@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <string>
 #include <vector>
 
 #include "gobot/core/object_id.hpp"
@@ -28,6 +29,8 @@ public:
 
     void OnImGuiContent() override;
 
+    void End() override;
+
     void ClearInspectedNodes();
 
     void SyncSelection(const std::vector<Node*>& selected_nodes);
@@ -45,6 +48,8 @@ private:
     ImGuiTextFilter* filter_;
 
     EditorInspector* editor_inspector_{nullptr};
+
+    std::string pending_open_source_scene_path_;
 };
 
 

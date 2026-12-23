@@ -85,6 +85,19 @@ public:
                       const Vector2f& uv1 = {1.0f, 1.0f}, const Color& tintCol = {1.0f, 1.0f, 1.0f, 1.0f},
                       const Color& borderCol = {0.0f, 0.0f, 0.0f, 0.0f});
 
+    struct PropertyLabelLayout {
+        float label_width{0.0f};
+        float action_x{0.0f};
+        bool label_truncated{false};
+        bool show_action{false};
+    };
+
+    static PropertyLabelLayout ComputePropertyLabelLayout(float available_width,
+                                                          float full_label_width,
+                                                          float action_width,
+                                                          float spacing_x,
+                                                          bool has_inline_action);
+
     struct PropertyGridRowOptions {
         ImVec4 label_color{0.0f, 0.0f, 0.0f, 0.0f};
         bool show_accent_bar{false};

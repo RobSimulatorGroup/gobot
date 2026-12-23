@@ -145,6 +145,15 @@ public:
 
     static SceneTreeRowLayout ComputeNodeRowLayout(const SceneTreeRowLayoutInput& input);
 
+    // Compute the horizontal scroll target to reveal a selected row without jittering
+    // already-visible rows. Returns true if horizontal scroll should be updated.
+    static bool ComputeRevealScrollTargetX(float arrow_content_x,
+                                           float reveal_right_x,
+                                           float current_scroll_x,
+                                           float visible_width,
+                                           float left_margin,
+                                           float* out_target_scroll_x);
+
     static bool CanRenameNode(const Node* node, const Node* scene_root, bool scene_tree_read_only);
 
     static bool CanAddChildToNode(const Node* node, const Node* scene_root, bool scene_tree_read_only);
@@ -265,6 +274,9 @@ private:
     std::unordered_set<ObjectID> active_filter_direct_match_ids_;
     std::unordered_set<ObjectID> active_filter_visible_ids_;
     bool node_context_popup_open_{false};
+    float tree_viewport_right_content_x_{0.0f};
+    float frame_max_content_right_x_{0.0f};
+    float last_tree_content_right_x_{0.0f};
 
 };
 

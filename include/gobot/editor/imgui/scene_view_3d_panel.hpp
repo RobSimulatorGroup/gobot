@@ -9,6 +9,7 @@
 
 #include "gobot/core/object_id.hpp"
 #include "gobot/editor/drag_transaction_controller.hpp"
+#include "gobot/editor/editor_viewport_renderer.hpp"
 #include "gobot/scene/resources/texture.hpp"
 #include "gobot/scene/imgui_window.hpp"
 #include "imgui.h"
@@ -66,6 +67,13 @@ public:
             std::string* out_text,
             ImU32* out_color);
 
+    [[nodiscard]] JointHandleDisplayMode GetJointHandleDisplayMode() const {
+        return joint_handle_display_mode_;
+    }
+    void SetJointHandleDisplayMode(JointHandleDisplayMode mode) {
+        joint_handle_display_mode_ = mode;
+    }
+
     [[nodiscard]] ObjectID GetHoveredNodeId() const { return hovered_node_id_; }
     [[nodiscard]] ObjectID GetMotionTargetJointId() const { return motion_target_joint_id_; }
     [[nodiscard]] ObjectID GetPressedJointId() const { return pressed_joint_id_; }
@@ -121,6 +129,7 @@ private:
     ImVec2 pending_ctrl_click_pos_{0.0f, 0.0f};
     std::uint64_t pending_ctrl_click_orbit_seq_{0};
     EditorDragTransactionController joint_drag_tx_;
+    JointHandleDisplayMode joint_handle_display_mode_{JointHandleDisplayMode::SelectedChain};
 };
 
 

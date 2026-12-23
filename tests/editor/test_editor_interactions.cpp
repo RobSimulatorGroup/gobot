@@ -6,6 +6,10 @@
 
 #include "editor_test_helpers.hpp"
 #include "gobot/core/io/scene_document_migration.hpp"
+#include "gobot/editor/imgui/imgui_utilities.hpp"
+#include "gobot/editor/property_inspector/editor_property_math.hpp"
+#include "gobot/scene/link_3d.hpp"
+#include "gobot/scene/rigid_body_3d.hpp"
 #include "imgui_internal.h"
 
 using gobot::test_editor::ContainsName;
@@ -4982,4 +4986,501 @@ TEST(TestEditorInteractions, p3_2c_inspector_groups_special_names_have_unique_id
     tree->Finalize();
     Object::Delete(tree);
     std::filesystem::remove_all(temp_dir, ec);
+}
+
+TEST(TestEditorInteractions, JointHandleDisplayModesAndPickingParity) {
+    using namespace gobot;
+
+    auto render_server = std::make_unique<RenderServer>();
+    auto* tree = Object::New<SceneTree>();
+    tree->Initialize();
+    EditorViewportRenderer renderer;
+
+    auto* world = Object::New<Node3D>();
+    world->SetName("World");
+    tree->GetRoot()->AddChild(world);
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("DualArmBot");
+    world->AddChild(robot);
+
+    auto* base_link = Object::New<Link3D>();
+    base_link->SetName("base_link");
+    robot->AddChild(base_link);
+
+    auto* body_joint = Object::New<Joint3D>();
+    body_joint->SetName("body_joint");
+    body_joint->SetJointType(JointType::Prismatic);
+    body_joint->SetAxis(Vector3::UnitZ());
+    base_link->AddChild(body_joint);
+
+    auto* torso_link = Object::New<Link3D>();
+    torso_link->SetName("torso_link");
+    body_joint->AddChild(torso_link);
+
+    auto* left_shoulder = Object::New<Joint3D>();
+    left_shoulder->SetName("left_shoulder");
+    left_shoulder->SetJointType(JointType::Revolute);
+    left_shoulder->SetAxis(Vector3::UnitY());
+    left_shoulder->SetPosition({0.0, 0.3, 0.0});
+    torso_link->AddChild(left_shoulder);
+
+    auto* left_arm_link = Object::New<Link3D>();
+    left_arm_link->SetName("left_arm_link");
+    left_shoulder->AddChild(left_arm_link);
+
+    auto* left_mount = Object::New<Joint3D>();
+    left_mount->SetName("left_mount");
+    left_mount->SetJointType(JointType::Fixed);
+    left_arm_link->AddChild(left_mount);
+
+    auto* left_tool_robot = Object::New<Robot3D>();
+    left_tool_robot->SetName("left_tool");
+    left_mount->AddChild(left_tool_robot);
+
+    auto* left_jaw = Object::New<Joint3D>();
+    left_jaw->SetName("left_jaw");
+    left_jaw->SetJointType(JointType::Revolute);
+    left_jaw->SetAxis(Vector3::UnitX());
+    left_tool_robot->AddChild(left_jaw);
+
+    auto* left_jaw_mesh = Object::New<MeshInstance3D>();
+    left_jaw_mesh->SetName("left_jaw_visual");
+    auto box = MakeRef<BoxMesh>();
+    box->SetSize({0.5, 0.5, 0.5});
+    left_jaw_mesh->SetMesh(box);
+    left_jaw->AddChild(left_jaw_mesh);
+
+    auto* right_shoulder = Object::New<Joint3D>();
+    right_shoulder->SetName("right_shoulder");
+    right_shoulder->SetJointType(JointType::Revolute);
+    right_shoulder->SetAxis(Vector3::UnitY());
+    right_shoulder->SetPosition({0.0, -0.3, 0.0});
+    torso_link->AddChild(right_shoulder);
+
+    auto* right_arm_link = Object::New<Link3D>();
+    right_arm_link->SetName("right_arm_link");
+    right_shoulder->AddChild(right_arm_link);
+
+    auto* prop_body = Object::New<RigidBody3D>();
+    prop_body->SetName("PropBox");
+    prop_body->SetPosition({2.0, 0.0, 0.0});
+    world->AddChild(prop_body);
+
+    const std::unordered_set<const Node*> empty_sel;
+
+    // 1. SelectedChain hides all handles when nothing, world, robot root, or unrelated prop is selected.
+    for (const Node* sel : std::vector<const Node*>{nullptr, world, robot, base_link, prop_body}) {
+        std::unordered_set<const Node*> sel_set;
+        if (sel != nullptr) {
+            sel_set.insert(sel);
+        }
+        EXPECT_FALSE(EditorViewportRenderer::ShouldShowJointHandle(
+                body_joint, JointHandleDisplayMode::SelectedChain, sel, sel_set));
+        EXPECT_FALSE(EditorViewportRenderer::ShouldShowJointHandle(
+                left_shoulder, JointHandleDisplayMode::SelectedChain, sel, sel_set));
+        EXPECT_FALSE(EditorViewportRenderer::ShouldShowJointHandle(
+                left_mount, JointHandleDisplayMode::SelectedChain, sel, sel_set));
+        EXPECT_FALSE(EditorViewportRenderer::ShouldShowJointHandle(
+                left_jaw, JointHandleDisplayMode::SelectedChain, sel, sel_set));
+        EXPECT_FALSE(EditorViewportRenderer::ShouldShowJointHandle(
+                right_shoulder, JointHandleDisplayMode::SelectedChain, sel, sel_set));
+    }
+
+    // 2. Selecting body_joint shows ONLY body_joint (not the 4 descendant arm/tool joints).
+    {
+        const std::unordered_set<const Node*> sel_set{body_joint};
+        EXPECT_TRUE(EditorViewportRenderer::ShouldShowJointHandle(
+                body_joint, JointHandleDisplayMode::SelectedChain, body_joint, sel_set));
+        EXPECT_FALSE(EditorViewportRenderer::ShouldShowJointHandle(
+                left_shoulder, JointHandleDisplayMode::SelectedChain, body_joint, sel_set));
+        EXPECT_FALSE(EditorViewportRenderer::ShouldShowJointHandle(
+                right_shoulder, JointHandleDisplayMode::SelectedChain, body_joint, sel_set));
+    }
+
+    // 3. Selecting a descendant mesh inside a mounted tool shows its entire movable ancestor chain
+    //    across the mount boundary, excludes Fixed ancestors, and hides the opposite arm.
+    {
+        const std::unordered_set<const Node*> sel_set{left_jaw_mesh};
+        EXPECT_TRUE(EditorViewportRenderer::ShouldShowJointHandle(
+                left_jaw, JointHandleDisplayMode::SelectedChain, left_jaw_mesh, sel_set));
+        EXPECT_TRUE(EditorViewportRenderer::ShouldShowJointHandle(
+                left_shoulder, JointHandleDisplayMode::SelectedChain, left_jaw_mesh, sel_set));
+        EXPECT_TRUE(EditorViewportRenderer::ShouldShowJointHandle(
+                body_joint, JointHandleDisplayMode::SelectedChain, left_jaw_mesh, sel_set));
+        EXPECT_FALSE(EditorViewportRenderer::ShouldShowJointHandle(
+                left_mount, JointHandleDisplayMode::SelectedChain, left_jaw_mesh, sel_set));
+        EXPECT_FALSE(EditorViewportRenderer::ShouldShowJointHandle(
+                right_shoulder, JointHandleDisplayMode::SelectedChain, left_jaw_mesh, sel_set));
+    }
+
+    // 4. Directly selecting a Fixed mount joint focuses on that Fixed joint directly
+    //    (without cluttering with ancestor/descendant joints).
+    {
+        const std::unordered_set<const Node*> sel_set{left_mount};
+        EXPECT_TRUE(EditorViewportRenderer::ShouldShowJointHandle(
+                left_mount, JointHandleDisplayMode::SelectedChain, left_mount, sel_set));
+        EXPECT_FALSE(EditorViewportRenderer::ShouldShowJointHandle(
+                left_shoulder, JointHandleDisplayMode::SelectedChain, left_mount, sel_set));
+        EXPECT_FALSE(EditorViewportRenderer::ShouldShowJointHandle(
+                body_joint, JointHandleDisplayMode::SelectedChain, left_mount, sel_set));
+        EXPECT_FALSE(EditorViewportRenderer::ShouldShowJointHandle(
+                left_jaw, JointHandleDisplayMode::SelectedChain, left_mount, sel_set));
+        EXPECT_FALSE(EditorViewportRenderer::ShouldShowJointHandle(
+                right_shoulder, JointHandleDisplayMode::SelectedChain, left_mount, sel_set));
+    }
+
+    // 5. Hovered / active motion-target joints remain visible in SelectedChain, All shows everything,
+    //    and Hidden hides everything.
+    EXPECT_TRUE(EditorViewportRenderer::ShouldShowJointHandle(
+            right_shoulder, JointHandleDisplayMode::SelectedChain, nullptr, empty_sel, nullptr, right_shoulder));
+    EXPECT_TRUE(EditorViewportRenderer::ShouldShowJointHandle(
+            right_shoulder, JointHandleDisplayMode::All, nullptr, empty_sel));
+    EXPECT_FALSE(EditorViewportRenderer::ShouldShowJointHandle(
+            right_shoulder, JointHandleDisplayMode::Hidden, right_shoulder, {right_shoulder}, right_shoulder, right_shoulder));
+
+    // 6. PickNode parity: hidden joint circles must not hijack clicks over a mesh behind them.
+    Camera3D camera;
+    camera.SetPerspective(60.0, 0.1, 100.0);
+    camera.SetAspect(1.0);
+    const ImVec2 vp_pos{0.0f, 0.0f};
+    const ImVec2 vp_size{200.0f, 200.0f};
+    const ImVec2 vp_center{100.0f, 100.0f};
+    camera.SetViewMatrix({0.0, 0.3, 4.0}, {0.0, 0.3, 0.0}, {0.0, 1.0, 0.0});
+
+    // Aim straight at left_jaw_mesh / left_jaw / left_shoulder at (0, 0.3, 0):
+    Node* picked_all = renderer.PickNode(
+            world, &camera, vp_pos, vp_size, vp_center, nullptr, false, false, JointHandleDisplayMode::All);
+    EXPECT_NE(Object::PointerCastTo<Joint3D>(picked_all), nullptr);
+
+    Node* picked_hidden = renderer.PickNode(
+            world, &camera, vp_pos, vp_size, vp_center, nullptr, false, false, JointHandleDisplayMode::Hidden);
+    EXPECT_EQ(picked_hidden, left_jaw_mesh);
+
+    Node* picked_unselected_chain = renderer.PickNode(
+            world, &camera, vp_pos, vp_size, vp_center, nullptr, false, false, JointHandleDisplayMode::SelectedChain);
+    EXPECT_EQ(picked_unselected_chain, left_jaw_mesh);
+
+    Node* picked_motion_target = renderer.PickNode(
+            world, &camera, vp_pos, vp_size, vp_center, nullptr, false, false,
+            JointHandleDisplayMode::SelectedChain, left_jaw);
+    EXPECT_EQ(picked_motion_target, left_jaw);
+
+    // 7. SceneView3DPanel defaults to SelectedChain and round-trips mode changes.
+    auto* viewport_panel = Object::New<SceneView3DPanel>();
+    EXPECT_EQ(viewport_panel->GetJointHandleDisplayMode(), JointHandleDisplayMode::SelectedChain);
+    viewport_panel->SetJointHandleDisplayMode(JointHandleDisplayMode::All);
+    EXPECT_EQ(viewport_panel->GetJointHandleDisplayMode(), JointHandleDisplayMode::All);
+    viewport_panel->SetJointHandleDisplayMode(JointHandleDisplayMode::Hidden);
+    EXPECT_EQ(viewport_panel->GetJointHandleDisplayMode(), JointHandleDisplayMode::Hidden);
+    Object::Delete(viewport_panel);
+
+    tree->GetRoot()->RemoveChild(world);
+    Object::Delete(world);
+    tree->Finalize();
+    Object::Delete(tree);
+}
+
+TEST(TestEditorInteractions, PropertyLabelLayoutPreventsInlineActionOverlap) {
+    using namespace gobot;
+
+    // Wide cell: full label fits with gap before right-pinned action icon.
+    const auto wide = ImGuiUtilities::ComputePropertyLabelLayout(180.0f, 90.0f, 22.0f, 4.0f, true);
+    EXPECT_TRUE(wide.show_action);
+    EXPECT_FALSE(wide.label_truncated);
+    EXPECT_FLOAT_EQ(wide.label_width, 90.0f);
+    EXPECT_FLOAT_EQ(wide.action_x, 158.0f);
+    EXPECT_LE(wide.label_width + 4.0f, wide.action_x);
+
+    // Narrow cell with long property name ("inertia_orientation"): truncated strictly left of action icon.
+    const auto narrow = ImGuiUtilities::ComputePropertyLabelLayout(110.0f, 145.0f, 22.0f, 4.0f, true);
+    EXPECT_TRUE(narrow.show_action);
+    EXPECT_TRUE(narrow.label_truncated);
+    EXPECT_FLOAT_EQ(narrow.action_x, 88.0f);
+    EXPECT_FLOAT_EQ(narrow.label_width, 84.0f);
+    EXPECT_LE(narrow.label_width + 4.0f, narrow.action_x);
+
+    // Extreme collapse: available width smaller than action button degrades cleanly without overlap.
+    const auto tiny = ImGuiUtilities::ComputePropertyLabelLayout(16.0f, 145.0f, 22.0f, 4.0f, true);
+    EXPECT_FALSE(tiny.show_action);
+    EXPECT_TRUE(tiny.label_truncated);
+    EXPECT_FLOAT_EQ(tiny.label_width, 16.0f);
+
+    // Headless ImGui BeginPropertyGrid smoke test in a narrow window.
+    ImGuiContext* imgui_ctx = ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(400.0f, 300.0f);
+    unsigned char* pixels = nullptr;
+    int w = 0;
+    int h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
+
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+    ImGui::SetNextWindowSize(ImVec2(180.0f, 200.0f));
+    ASSERT_TRUE(ImGui::Begin("NarrowPropertyGridTest"));
+    ImGuiUtilities::PropertyGridRowOptions opts;
+    opts.show_accent_bar = true;
+    opts.accent_color = ImVec4(0.24f, 0.62f, 0.98f, 0.95f);
+    opts.inline_action_icon = ICON_MDI_RESTORE;
+    opts.inline_action_tooltip = "Reset to Default";
+    if (ImGuiUtilities::BeginPropertyGrid("inertia_orientation", "Principal inertia orientation", true, opts)) {
+        float val = 0.0f;
+        ImGui::DragFloat("##val", &val);
+        ImGuiUtilities::EndPropertyGrid();
+    }
+    ImGui::End();
+    ImGui::EndFrame();
+    ImGui::DestroyContext(imgui_ctx);
+}
+
+TEST(TestEditorInteractions, SceneTreeRevealScrollsDeepSelectionAndSeparatesPlayBanner) {
+    using namespace gobot;
+
+    // 1. Pure horizontal reveal scroll math.
+    {
+        float target_x = -1.0f;
+        // Already visible shallow row -> no scroll jitter.
+        EXPECT_FALSE(SceneEditorPanel::ComputeRevealScrollTargetX(
+                24.0f, 140.0f, 0.0f, 260.0f, 20.0f, &target_x));
+
+        // Deep row extending past right viewport edge -> scrolls right without hiding the arrow.
+        EXPECT_TRUE(SceneEditorPanel::ComputeRevealScrollTargetX(
+                180.0f, 340.0f, 0.0f, 220.0f, 20.0f, &target_x));
+        EXPECT_GT(target_x, 0.0f);
+        EXPECT_LE(target_x, 160.0f);
+
+        // Selecting a shallow row while scrolled right -> snaps cleanly back to 0.
+        EXPECT_TRUE(SceneEditorPanel::ComputeRevealScrollTargetX(
+                24.0f, 140.0f, 140.0f, 220.0f, 20.0f, &target_x));
+        EXPECT_FLOAT_EQ(target_x, 0.0f);
+    }
+
+    // 2. Headless ImGui deep hierarchy auto-reveal (vertical + horizontal scroll) and Play banner.
+    ProjectSettings settings;
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>();
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+
+    Node* world = editor->GetEditedSceneRoot();
+    ASSERT_NE(world, nullptr);
+
+    // Add many siblings above the deep chain so the deep leaf is off-screen vertically too.
+    for (int i = 0; i < 25; ++i) {
+        auto* filler = Object::New<Node3D>();
+        filler->SetName("filler_prop_" + std::to_string(i));
+        world->AddChild(filler);
+    }
+
+    Node* cursor = world;
+    for (int depth = 0; depth < 14; ++depth) {
+        auto* link = Object::New<Node3D>();
+        link->SetName("kinematic_chain_node_level_" + std::to_string(depth));
+        cursor->AddChild(link);
+        cursor = link;
+    }
+    Node* deep_leaf = cursor;
+
+    {
+        auto* panel = Object::New<SceneEditorPanel>();
+        ImGuiIO& io = ImGui::GetIO();
+        io.DisplaySize = ImVec2(800.0f, 600.0f);
+        unsigned char* pixels = nullptr;
+        int w = 0;
+        int h = 0;
+        io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
+
+        auto render_tree_frame = [&](float* out_scroll_x, float* out_scroll_y) {
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+            ImGui::SetNextWindowSize(ImVec2(220.0f, 200.0f));
+            panel->OnImGui();
+            ImGuiContext& g = *GImGui;
+            for (::ImGuiWindow* win : g.Windows) {
+                if (win != nullptr && std::string(win->Name).find("/Nodes_") != std::string::npos) {
+                    if (out_scroll_x != nullptr) *out_scroll_x = win->Scroll.x;
+                    if (out_scroll_y != nullptr) *out_scroll_y = win->Scroll.y;
+                    break;
+                }
+            }
+            ImGui::EndFrame();
+        };
+
+        float scroll_x = 0.0f;
+        float scroll_y = 0.0f;
+        editor->SetSelected(world);
+        render_tree_frame(&scroll_x, &scroll_y);
+        render_tree_frame(&scroll_x, &scroll_y);
+        EXPECT_FLOAT_EQ(scroll_x, 0.0f);
+
+        // Select deep off-screen leaf: Frame 1 expands & targets scroll, Frame 2 applies ScrollX & ScrollY.
+        editor->SetSelected(deep_leaf);
+        render_tree_frame(&scroll_x, &scroll_y);
+        render_tree_frame(&scroll_x, &scroll_y);
+        EXPECT_GT(scroll_y, 0.0f);
+        EXPECT_GT(scroll_x, 0.0f);
+
+        // Deep leaf retains readable name width and non-overlapping right action slot.
+        SceneTreeRowLayout deep_layout{};
+        ASSERT_TRUE(panel->TryGetLastRenderedNodeRowLayout(deep_leaf->GetInstanceId(), &deep_layout));
+        EXPECT_GE(deep_layout.name_width, 80.0f);
+        EXPECT_LT(deep_layout.content_end_x, deep_layout.actions_left_x);
+
+        // Returning selection to root snaps horizontal scroll cleanly back to 0.
+        editor->SetSelected(world);
+        render_tree_frame(&scroll_x, &scroll_y);
+        render_tree_frame(&scroll_x, &scroll_y);
+        EXPECT_FLOAT_EQ(scroll_x, 0.0f);
+
+        Object::Delete(panel);
+    }
+
+    Object::Delete(editor);
+    tree->Finalize();
+    Object::Delete(tree);
+}
+
+TEST(TestEditorInteractions, QuaternionEditorPrecisionAndAdaptiveLayout) {
+    using namespace gobot;
+
+    // 1. Verify robotics-grade default precision, drag speed, and no-round flags.
+    EXPECT_STREQ(EditorPropertyQuaternion::kDefaultDisplayFormat, "%.4f");
+    EXPECT_FLOAT_EQ(EditorPropertyQuaternion::kDefaultDragSpeed, 0.001f);
+    EXPECT_NE(EditorPropertyQuaternion::kDefaultDragFlags & ImGuiSliderFlags_AlwaysClamp, 0);
+    EXPECT_NE(EditorPropertyQuaternion::kDefaultDragFlags & ImGuiSliderFlags_NoRoundToFormat, 0);
+
+    // 2. Verify adaptive 4-col / 2x2 / 1x4 layout guarantees unclipped "%.4f" display width.
+    constexpr float kBtnW = 26.0f;
+    constexpr float kMinValW = 64.0f;
+    constexpr float kGap = 4.0f;
+    {
+        const auto wide = EditorPropertyQuaternion::ComputeFieldLayout(420.0f, kBtnW, kMinValW, kGap);
+        EXPECT_EQ(wide.columns, 4);
+        EXPECT_GE(wide.input_width, kMinValW);
+        EXPECT_LE(4.0f * (wide.button_width + wide.input_width) + 3.0f * kGap, 420.0f + 0.01f);
+
+        const auto standard = EditorPropertyQuaternion::ComputeFieldLayout(250.0f, kBtnW, kMinValW, kGap);
+        EXPECT_EQ(standard.columns, 2);
+        EXPECT_GE(standard.input_width, kMinValW);
+        EXPECT_LE(2.0f * (standard.button_width + standard.input_width) + kGap, 250.0f + 0.01f);
+
+        const auto narrow = EditorPropertyQuaternion::ComputeFieldLayout(140.0f, kBtnW, kMinValW, kGap);
+        EXPECT_EQ(narrow.columns, 1);
+        EXPECT_FLOAT_EQ(narrow.input_width, 140.0f - kBtnW);
+    }
+
+    // 3. Headless ImGui verification on Link3D::inertia_orientation (double-precision Quaternion):
+    //    - 2x2 layout at default Inspector width, 4x1 at wide width.
+    //    - Fine drag uses 0.001 step without rounding to display precision (ImGuiSliderFlags_NoRoundToFormat).
+    //    - Ctrl+Click exact typing preserves full >4-decimal precision without float truncation.
+    auto* link = Object::New<Link3D>();
+    link->SetName("precision_link");
+    // Choose a unit quaternion whose qx sits well away from any 1e-4 rounding grid point.
+    const Quaternion initial_q = Quaternion(0.98, 0.12345678, 0.05432109, -0.09876543).normalized();
+    link->SetInertiaOrientation(initial_q);
+
+    Variant link_variant(link);
+    VariantCache cache(link_variant);
+    const Property prop = cache.type.get_property("inertia_orientation");
+    ASSERT_TRUE(prop.is_valid());
+    auto model = std::make_unique<PropertyDataModel>(cache, prop);
+    const TypeCategory quat_category =
+            std::is_same_v<Quaternion::Scalar, double> ? TypeCategory::Quaterniond : TypeCategory::Quaternionf;
+    auto* quat_editor = Object::New<EditorPropertyQuaternion>(quat_category, std::move(model));
+
+    ImGuiContext* imgui_ctx = ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(800.0f, 600.0f);
+    unsigned char* pixels = nullptr;
+    int font_w = 0;
+    int font_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &font_w, &font_h);
+
+    auto draw_in_width = [&](float win_w, ImVec2* out_qx_center) {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+        ImGui::SetNextWindowSize(ImVec2(win_w, 240.0f));
+        ASSERT_TRUE(ImGui::Begin("QuaternionInspectorTest"));
+        const ImVec2 content_start = ImGui::GetCursorScreenPos();
+        const float frame_h = ImGui::GetFrameHeight();
+        quat_editor->OnImGuiContent();
+        if (out_qx_center != nullptr) {
+            const auto layout = quat_editor->GetLastFieldLayout();
+            *out_qx_center = ImVec2(
+                    content_start.x + layout.button_width + layout.input_width * 0.5f,
+                    content_start.y + frame_h * 0.5f);
+        }
+        ImGui::End();
+        ImGui::EndFrame();
+    };
+
+    // Default Inspector value-column width (~250px inside ~266px window) -> 2x2 grid with comfortable width.
+    ImVec2 qx_center{};
+    draw_in_width(266.0f, &qx_center);
+    EXPECT_EQ(quat_editor->GetLastFieldLayout().columns, 2);
+    EXPECT_GE(quat_editor->GetLastFieldLayout().input_width, 75.0f);
+
+    // Wide Inspector value-column width (~520px) -> 4-column single row.
+    draw_in_width(520.0f, nullptr);
+    EXPECT_EQ(quat_editor->GetLastFieldLayout().columns, 4);
+
+    // Switch back to default 266px width and perform a 5-pixel horizontal drag on qx
+    // (past ImGui's MouseDragThreshold * 0.5 = 3 px).
+    draw_in_width(266.0f, &qx_center);
+    io.MousePos = qx_center;
+    draw_in_width(266.0f, nullptr);
+    io.MouseDown[0] = true;
+    draw_in_width(266.0f, nullptr);
+
+    constexpr float kDragPixels = 5.0f;
+    io.MousePos = ImVec2(qx_center.x + kDragPixels, qx_center.y);
+    draw_in_width(266.0f, nullptr);
+    io.MouseDown[0] = false;
+    draw_in_width(266.0f, nullptr);
+
+    const Quaternion after_drag = link->GetInertiaOrientation();
+    const double expected_delta = static_cast<double>(kDragPixels * EditorPropertyQuaternion::kDefaultDragSpeed);
+    Quaternion expected_unrounded = initial_q;
+    expected_unrounded.x() += static_cast<Quaternion::Scalar>(expected_delta);
+    expected_unrounded.normalize();
+    Quaternion expected_rounded_4 = initial_q;
+    expected_rounded_4.x() = static_cast<Quaternion::Scalar>(
+            std::round((static_cast<double>(initial_q.x()) + expected_delta) * 10000.0) / 10000.0);
+    expected_rounded_4.normalize();
+
+    // 5 px drag at speed 0.001f produces an unrounded ~0.005 adjustment (not rounded to %.4f, not 0.5).
+    EXPECT_NEAR(after_drag.x(), expected_unrounded.x(), 1e-6);
+    EXPECT_GT(std::abs(after_drag.x() - expected_rounded_4.x()), 1e-5);
+    EXPECT_NEAR(after_drag.norm(), 1.0, 1e-12);
+
+    // Verify exact numeric input via Ctrl+Click + typing an 8-decimal value without float truncation.
+    const Quaternion before_input = link->GetInertiaOrientation();
+    io.MousePos = qx_center;
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.MouseDown[0] = true;
+    draw_in_width(266.0f, nullptr);
+    io.MouseDown[0] = false;
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    io.AddInputCharactersUTF8("0.12345678");
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    draw_in_width(266.0f, nullptr);
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    draw_in_width(266.0f, nullptr);
+
+    Quaternion expected_after_input = before_input;
+    expected_after_input.x() = static_cast<Quaternion::Scalar>(0.12345678);
+    expected_after_input.normalize();
+    const Quaternion after_input = link->GetInertiaOrientation();
+    const double input_tol = std::is_same_v<Quaternion::Scalar, double> ? 1e-10 : 1e-6;
+    EXPECT_NEAR(after_input.x(), expected_after_input.x(), input_tol);
+    EXPECT_NEAR(after_input.y(), expected_after_input.y(), input_tol);
+    EXPECT_NEAR(after_input.z(), expected_after_input.z(), input_tol);
+    EXPECT_NEAR(after_input.w(), expected_after_input.w(), input_tol);
+
+    ImGui::DestroyContext(imgui_ctx);
+    Object::Delete(quat_editor);
+    Object::Delete(link);
 }

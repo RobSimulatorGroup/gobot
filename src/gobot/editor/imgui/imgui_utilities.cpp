@@ -63,6 +63,33 @@ bool ImGuiUtilities::BeginPropertyGrid(const char* label, const char* tooltip, b
     return BeginPropertyGrid(label, tooltip, rightAlignNextColumn, PropertyGridRowOptions{});
 }
 
+ImGuiUtilities::PropertyLabelLayout ImGuiUtilities::ComputePropertyLabelLayout(
+        float available_width,
+        float full_label_width,
+        float action_width,
+        float spacing_x,
+        bool has_inline_action) {
+    PropertyLabelLayout layout;
+    const float avail = std::max(0.0f, available_width);
+    const float full_w = std::max(0.0f, full_label_width);
+    const float act_w = has_inline_action ? std::max(0.0f, action_width) : 0.0f;
+    const float gap = has_inline_action ? std::max(0.0f, spacing_x) : 0.0f;
+
+    if (has_inline_action && avail >= act_w) {
+        layout.show_action = true;
+        layout.action_x = std::max(0.0f, avail - act_w);
+        const float label_budget = std::max(0.0f, layout.action_x - gap);
+        layout.label_width = std::min(full_w, label_budget);
+        layout.label_truncated = layout.label_width + 0.5f < full_w;
+    } else {
+        layout.show_action = false;
+        layout.action_x = avail;
+        layout.label_width = std::min(full_w, avail);
+        layout.label_truncated = layout.label_width + 0.5f < full_w;
+    }
+    return layout;
+}
+
 bool ImGuiUtilities::BeginPropertyGrid(const char* label,
                                        const char* tooltip,
                                        bool rightAlignNextColumn,
@@ -71,7 +98,7 @@ bool ImGuiUtilities::BeginPropertyGrid(const char* label,
                                          ImGuiTableFlags_BordersInner | ImGuiTableFlags_BordersOuterH |
                                          ImGuiTableFlags_PadOuterX);
     if (success) {
-        ImGui::TableSetupColumn("PropertyName", 0, 0.5f);
+        ImGui::TableSetupColumn("PropertyName", 0, 0.58f);
         ImGui::TableSetupColumn("Property", ImGuiTableColumnFlags_WidthStretch);
 
         ImGui::TableNextRow();
@@ -79,7 +106,10 @@ bool ImGuiUtilities::BeginPropertyGrid(const char* label,
 
         ImGui::PushID(label);
         const ImVec2 cell_cursor = ImGui::GetCursorScreenPos();
+        const float cell_start_x = ImGui::GetCursorPosX();
+        const float cell_avail_x = ImGui::GetContentRegionAvail().x;
         const float frame_height = ImGui::GetFrameHeight();
+        const ImGuiStyle& style = ImGui::GetStyle();
         if (options.show_accent_bar) {
             ImGui::GetWindowDrawList()->AddRectFilled(
                     {cell_cursor.x - 4.0f, cell_cursor.y + 1.0f},
@@ -89,36 +119,80 @@ bool ImGuiUtilities::BeginPropertyGrid(const char* label,
         }
 
         const bool has_inline_action = options.inline_action_icon != nullptr && options.inline_action_icon[0] != '\0';
-        const float action_width = has_inline_action ? frame_height : 0.0f;
+        const float action_width = has_inline_action
+                ? (ImGui::CalcTextSize(options.inline_action_icon).x + style.FramePadding.x * 2.0f)
+                : 0.0f;
 
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + ImGui::GetStyle().FramePadding.y * 0.5f);
+        const char* label_begin = label != nullptr ? label : "";
+        const char* label_end = ImGui::FindRenderedTextEnd(label_begin);
+        const ImVec2 label_size = ImGui::CalcTextSize(label_begin, label_end, false, 0.0f);
+        const PropertyLabelLayout label_layout = ComputePropertyLabelLayout(
+                cell_avail_x, label_size.x, action_width, style.ItemInnerSpacing.x, has_inline_action);
+
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + style.FramePadding.y * 0.5f);
         const bool custom_label_color = options.label_color.w > 0.0f;
         if (custom_label_color) {
             ImGui::PushStyleColor(ImGuiCol_Text, options.label_color);
         }
-        ImGui::TextUnformatted(label);
+        bool label_hovered = false;
+        bool label_right_clicked = false;
+        ::ImGuiWindow* window = ImGui::GetCurrentWindow();
+        if (!window->SkipItems) {
+            const ImVec2 text_pos(window->DC.CursorPos.x,
+                                  window->DC.CursorPos.y + window->DC.CurrLineTextBaseOffset);
+            const ImRect bb(text_pos,
+                            ImVec2(text_pos.x + label_layout.label_width, text_pos.y + label_size.y));
+            ImGui::ItemSize(ImVec2(label_layout.label_width, label_size.y), 0.0f);
+            if (ImGui::ItemAdd(bb, 0) && label_layout.label_width > 0.0f && label_begin != label_end) {
+                if (label_layout.label_truncated) {
+                    ImGui::RenderTextEllipsis(window->DrawList,
+                                              bb.Min,
+                                              bb.Max,
+                                              bb.Max.x,
+                                              label_begin,
+                                              label_end,
+                                              &label_size);
+                } else {
+                    ImGui::RenderTextClippedEx(window->DrawList,
+                                               bb.Min,
+                                               ImVec2(bb.Max.x + 1.0f, bb.Max.y),
+                                               label_begin,
+                                               label_end,
+                                               &label_size,
+                                               ImVec2(0.0f, 0.0f));
+                }
+                const ImGuiHoveredFlags hover_flags =
+                        (label_layout.label_truncated ? ImGuiHoveredFlags_DelayShort
+                                                      : ImGuiHoveredFlags_DelayNormal) |
+                        ImGuiHoveredFlags_NoSharedDelay;
+                label_hovered = ImGui::IsItemHovered(hover_flags);
+                label_right_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Right);
+            }
+        }
         if (custom_label_color) {
             ImGui::PopStyleColor();
         }
-        if (tooltip && tooltip[0] != '\0' &&
-            ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
+        const bool has_tooltip = tooltip != nullptr && tooltip[0] != '\0';
+        if (label_hovered && (has_tooltip || label_layout.label_truncated)) {
             ImGui::BeginTooltip();
-            ImGui::TextUnformatted(tooltip);
+            if (label_layout.label_truncated) {
+                ImGui::TextUnformatted(label_begin, label_end);
+                if (has_tooltip) {
+                    ImGui::Separator();
+                }
+            }
+            if (has_tooltip) {
+                ImGui::TextUnformatted(tooltip);
+            }
             ImGui::EndTooltip();
         }
-        if (options.out_label_right_clicked != nullptr &&
-            ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+        if (options.out_label_right_clicked != nullptr && label_right_clicked) {
             *options.out_label_right_clicked = true;
         }
 
-        if (has_inline_action) {
-            const float target_x = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - action_width;
-            if (target_x > ImGui::GetCursorPosX()) {
-                ImGui::SameLine(0.0f, 0.0f);
-                ImGui::SetCursorPosX(target_x);
-            } else {
-                ImGui::SameLine();
-            }
+        if (label_layout.show_action) {
+            ImGui::SameLine(0.0f, 0.0f);
+            ImGui::SetCursorPosX(cell_start_x + label_layout.action_x);
             if (!options.inline_action_enabled) {
                 ImGui::BeginDisabled();
             }

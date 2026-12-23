@@ -12,20 +12,19 @@ inline void BuildDefaultEditorDockLayout(ImGuiID dockspace_id, ImVec2 size) {
     ImGui::DockBuilderSetNodeSize(dockspace_id, size);
 
     ImGuiID main = dockspace_id;
-    ImGuiID left = ImGui::DockBuilderSplitNode(main, ImGuiDir_Left, 0.14f, nullptr, &main);
+    ImGuiID left = ImGui::DockBuilderSplitNode(main, ImGuiDir_Left, 0.19f, nullptr, &main);
     ImGuiID right = ImGui::DockBuilderSplitNode(main, ImGuiDir_Right, 0.35f, nullptr, &main);
-    ImGuiID resources = ImGui::DockBuilderSplitNode(left, ImGuiDir_Down, 0.40f, nullptr, &left);
-    ImGuiID simulation = ImGui::DockBuilderSplitNode(right, ImGuiDir_Down, 0.56f, nullptr, &right);
-    ImGuiID python = ImGui::DockBuilderSplitNode(main, ImGuiDir_Down, 0.35f, nullptr, &main);
-    ImGuiID console = ImGui::DockBuilderSplitNode(python, ImGuiDir_Down, 0.43f, nullptr, &python);
+    ImGuiID resources = ImGui::DockBuilderSplitNode(left, ImGuiDir_Down, 0.36f, nullptr, &left);
+    ImGuiID simulation = ImGui::DockBuilderSplitNode(right, ImGuiDir_Down, 0.52f, nullptr, &right);
+    ImGuiID bottom = ImGui::DockBuilderSplitNode(main, ImGuiDir_Down, 0.22f, nullptr, &main);
 
     ImGui::DockBuilderDockWindow("###scene_view3d", main);
-    ImGui::DockBuilderDockWindow("###python", python);
+    ImGui::DockBuilderDockWindow("###console", bottom);
+    ImGui::DockBuilderDockWindow("###python", bottom);
     ImGui::DockBuilderDockWindow("###inspector", right);
     ImGui::DockBuilderDockWindow("###physics", simulation);
     ImGui::DockBuilderDockWindow("###tactile", simulation);
     ImGui::DockBuilderDockWindow("###motion_planning", simulation);
-    ImGui::DockBuilderDockWindow("###console", console);
     ImGui::DockBuilderDockWindow("###resources", resources);
     ImGui::DockBuilderDockWindow("###scene_editor", left);
 
@@ -39,6 +38,11 @@ inline void BuildDefaultEditorDockLayout(ImGuiID dockspace_id, ImVec2 size) {
     set_tab_order("###tactile", 1);
     set_tab_order("###motion_planning", 2);
     ImGui::DockBuilderGetNode(simulation)->SelectedTabId = ImHashStr("###physics");
+
+    set_tab_order("###console", 0);
+    set_tab_order("###python", 1);
+    ImGui::DockBuilderGetNode(bottom)->SelectedTabId = ImHashStr("###console");
+
     ImGui::DockBuilderFinish(dockspace_id);
 }
 
