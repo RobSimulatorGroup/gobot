@@ -1233,8 +1233,11 @@ void MotionPlanningPanel::OnImGuiContent() {
         ImGui::SameLine();
         ImGui::BeginDisabled(!session->HasGoalJointPositions());
         if (ImGui::Button("Send Goal -> IK Ghost")) {
-            if (session->PushGoalToIKGhost(ik_session)) {
+            std::string reason;
+            if (session->PushGoalToIKGhost(ik_session, &reason)) {
                 last_action_note_.clear();
+            } else {
+                last_action_note_ = reason;
             }
         }
         ImGui::EndDisabled();

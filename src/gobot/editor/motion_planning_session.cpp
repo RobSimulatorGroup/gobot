@@ -455,6 +455,40 @@ int MotionPlanningSession::ResolveEndEffectorLinkId() const {
     return bridge.GetDefaultEndEffectorLinkId();
 }
 
+bool MotionPlanningSession::ValidateConfiguredReferences(const PlanningSceneBridge& bridge,
+                                                         std::string* out_reason) const {
+    if (!config_.end_effector_link.empty() && bridge.FindLinkId(config_.end_effector_link) < 0) {
+        if (out_reason != nullptr) {
+            *out_reason = "Configured end-effector link '" + config_.end_effector_link +
+                          "' was not found on the current robot.";
+        }
+        return false;
+    }
+
+    if (!config_.use_all_joints) {
+        const auto& available_joints = bridge.GetJointNames();
+        for (const std::string& requested_joint : config_.selected_joint_names) {
+            if (std::find(available_joints.begin(), available_joints.end(), requested_joint) ==
+                available_joints.end()) {
+                if (out_reason != nullptr) {
+                    *out_reason = "Selected joint '" + requested_joint +
+                                  "' was not found on the current robot.";
+                }
+                return false;
+            }
+        }
+        const auto mask = BuildActiveMask(bridge);
+        if (std::none_of(mask.begin(), mask.end(), [](auto active) { return active != 0; })) {
+            if (out_reason != nullptr) {
+                *out_reason = "Select at least one active joint on the current robot.";
+            }
+            return false;
+        }
+    }
+
+    return true;
+}
+
 std::vector<std::uint8_t> MotionPlanningSession::BuildActiveMask(const PlanningSceneBridge& bridge) const {
     const auto& joint_names = bridge.GetJointNames();
     const std::size_t J = joint_names.size();
@@ -509,6 +543,9 @@ bool MotionPlanningSession::CaptureGoalFromIKGhost(const InteractiveIKGhostSessi
         if (out_reason != nullptr) *out_reason = "Planning scene is not synchronized.";
         return false;
     }
+    if (!ValidateConfiguredReferences(bridge, out_reason)) {
+        return false;
+    }
     const PlanningSnapshotIdentity cur_id = bridge.GetCurrentSnapshotIdentity();
     std::string expected_ee = config_.end_effector_link;
     if (expected_ee.empty()) {
@@ -527,30 +564,53 @@ bool MotionPlanningSession::CaptureGoalFromIKGhost(const InteractiveIKGhostSessi
     return true;
 }
 
-bool MotionPlanningSession::PushGoalToIKGhost(InteractiveIKGhostSession* ghost) const {
-    if (ghost == nullptr || !has_goal_q_) {
+bool MotionPlanningSession::PushGoalToIKGhost(InteractiveIKGhostSession* ghost,
+                                              std::string* out_reason) const {
+    if (ghost == nullptr) {
+        if (out_reason != nullptr) *out_reason = "IK Ghost session is unavailable.";
+        return false;
+    }
+    if (!has_goal_q_) {
+        if (out_reason != nullptr) *out_reason = "Goal joint state is not set for the current robot.";
         return false;
     }
     const PlanningSceneBridge& bridge = GetBridge();
     if (!bridge.IsReady()) {
+        if (out_reason != nullptr) {
+            *out_reason = bridge.HasSyncError() ? bridge.GetLastSyncError()
+                                                : "Planning scene is not synchronized.";
+        }
         return false;
     }
-    if (!config_.end_effector_link.empty() && bridge.FindLinkId(config_.end_effector_link) < 0) {
+    if (!ValidateConfiguredReferences(bridge, out_reason)) {
         return false;
     }
     const int ee_id = ResolveEndEffectorLinkId();
-    if (ee_id < 0) {
+    if (ee_id < 0 || static_cast<std::size_t>(ee_id) >= bridge.GetLinkNames().size()) {
+        if (out_reason != nullptr) *out_reason = "No end-effector link is available on the current robot.";
         return false;
     }
+    const std::string& ee_name = bridge.GetLinkNames().at(static_cast<std::size_t>(ee_id));
     Affine3 ee_pose = Affine3::Identity();
     if (!bridge.ComputeLinkWorldTransform(goal_q_, ee_id, &ee_pose)) {
+        if (out_reason != nullptr) {
+            *out_reason = "Failed to compute end-effector pose for link '" + ee_name + "'.";
+        }
         return false;
     }
     if (!ghost->IsEnabled()) {
         ghost->SetEnabled(true);
     }
-    if (!ghost->GetBridge().GetCurrentSnapshotIdentity().MatchesSnapshot(bridge.GetCurrentSnapshotIdentity()) ||
-        !ghost->SetEndEffectorLink(bridge.GetLinkNames().at(ee_id)) || !ghost->HasActiveTarget()) {
+    if (!ghost->GetBridge().GetCurrentSnapshotIdentity().MatchesSnapshot(bridge.GetCurrentSnapshotIdentity())) {
+        if (out_reason != nullptr) {
+            *out_reason = "IK Ghost is not synchronized with the current planning snapshot.";
+        }
+        return false;
+    }
+    if (!ghost->SetEndEffectorLink(ee_name) || !ghost->HasActiveTarget()) {
+        if (out_reason != nullptr) {
+            *out_reason = "IK Ghost could not bind end-effector link '" + ee_name + "'.";
+        }
         return false;
     }
     ghost->SetTargetPose(ee_pose);
@@ -621,24 +681,11 @@ bool MotionPlanningSession::StartPlan() {
         return false;
     }
 
-    if (!config_.end_effector_link.empty() && bridge.FindLinkId(config_.end_effector_link) < 0) {
+    std::string ref_error;
+    if (!ValidateConfiguredReferences(bridge, &ref_error)) {
         status_ = MotionPlanningStatus::Failed;
-        last_status_message_ = "Configured end-effector link '" + config_.end_effector_link +
-                               "' was not found on the current robot.";
+        last_status_message_ = std::move(ref_error);
         return false;
-    }
-
-    if (!config_.use_all_joints) {
-        const auto& available_joints = bridge.GetJointNames();
-        for (const std::string& requested_joint : config_.selected_joint_names) {
-            if (std::find(available_joints.begin(), available_joints.end(), requested_joint) ==
-                available_joints.end()) {
-                status_ = MotionPlanningStatus::Failed;
-                last_status_message_ = "Selected joint '" + requested_joint +
-                                       "' was not found on the current robot.";
-                return false;
-            }
-        }
     }
 
     PendingPlanRequest req;

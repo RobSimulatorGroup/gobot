@@ -97,6 +97,10 @@ public:
     // Per-frame main-thread update. Synchronizes the planning world at most once per frame when
     // scene_epoch or scene_change_version advances, polls latest async IK results, and updates
     // ghost overlay meshes. Never mutates SceneTree or SceneCommandStack.
+    // Note: InteractiveIKGhostSession solves full-body preview IK (all robot joints active) for its
+    // configured end-effector link, independent of MotionPlanningConfig::selected_joint_names.
+    // MotionPlanningSession::{CaptureGoalFromIKGhost, PushGoalToIKGhost} validate planning config
+    // link and joint-selection references before exchanging goals with the preview ghost.
     void Update(const Node* scene_root,
                 const Robot3D* active_robot,
                 std::uint64_t scene_epoch,

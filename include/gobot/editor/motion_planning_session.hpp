@@ -260,10 +260,13 @@ public:
     [[nodiscard]] const MotionPlanningConfig& GetConfig() const noexcept { return config_; }
 
     // Start & Goal joint states.
+    // CaptureGoalFromIKGhost and PushGoalToIKGhost share StartPlan()'s configured end-effector
+    // link and active-joint-selection validation (returning named diagnostics via out_reason on
+    // stale references); InteractiveIKGhostSession itself still previews full-body IK independently.
     bool CaptureStartFromCurrentRobot();
     bool CaptureGoalFromCurrentRobot();
     bool CaptureGoalFromIKGhost(const InteractiveIKGhostSession& ghost, std::string* out_reason = nullptr);
-    bool PushGoalToIKGhost(InteractiveIKGhostSession* ghost) const;
+    bool PushGoalToIKGhost(InteractiveIKGhostSession* ghost, std::string* out_reason = nullptr) const;
     void SetStartJointPositions(const Eigen::VectorXd& q);
     void SetGoalJointPositions(const Eigen::VectorXd& q);
     [[nodiscard]] bool HasStartJointPositions() const noexcept { return has_start_q_; }
@@ -400,6 +403,8 @@ private:
     void UpdateCurrentTimeClearance(bool force);
     void AdvanceTimeline(double dt_seconds);
     [[nodiscard]] int ResolveEndEffectorLinkId() const;
+    [[nodiscard]] bool ValidateConfiguredReferences(const PlanningSceneBridge& bridge,
+                                                    std::string* out_reason) const;
     [[nodiscard]] std::vector<std::uint8_t> BuildActiveMask(const PlanningSceneBridge& bridge) const;
     static bool SolverConfigChanged(const MotionPlanningConfig& a, const MotionPlanningConfig& b) noexcept;
 

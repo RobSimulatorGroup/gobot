@@ -1435,26 +1435,48 @@ TEST(ModularRobotAssemblyRegression, Pillar4_ReferenceIntegrity_MountJointRename
         planner.SetStartJointPositions(start_q2);
         planner.SetGoalJointPositions(goal_q2);
 
-        // Stale configured end_effector_link must fail explicitly (NO silent fallback to default EE).
+        // Stale configured end_effector_link must fail explicitly (NO silent fallback to default EE)
+        // for both StartPlan() and PushGoalToIKGhost() / CaptureGoalFromIKGhost().
+        InteractiveIKGhostSession ghost(&bridge);
+        std::string ghost_reason;
+        EXPECT_FALSE(planner.PushGoalToIKGhost(&ghost, &ghost_reason));
+        EXPECT_NE(ghost_reason.find("left_tool/palm"), std::string::npos) << ghost_reason;
+        EXPECT_FALSE(ghost.IsEnabled());
+        ghost_reason.clear();
+        EXPECT_FALSE(planner.CaptureGoalFromIKGhost(ghost, &ghost_reason));
+        EXPECT_NE(ghost_reason.find("left_tool/palm"), std::string::npos) << ghost_reason;
+
         EXPECT_FALSE(planner.StartPlan());
         EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Failed);
         EXPECT_NE(planner.GetDiagnostics().status_message.find("left_tool/palm"), std::string::npos)
                 << planner.GetDiagnostics().status_message;
 
-        // Fixing EE while leaving a partially stale selected_joint_names list must STILL fail explicitly.
+        // Fixing EE while leaving a partially stale selected_joint_names list must STILL fail explicitly
+        // across StartPlan(), PushGoalToIKGhost(), and CaptureGoalFromIKGhost().
         MotionPlanningConfig partial_stale_cfg = planner.GetConfig();
         partial_stale_cfg.end_effector_link = "left_gripper_mount/palm";
         partial_stale_cfg.selected_joint_names = {"left_shoulder", "left_tool/moving_jaw_joint"};
         planner.SetConfig(partial_stale_cfg);
+        ghost_reason.clear();
+        EXPECT_FALSE(planner.PushGoalToIKGhost(&ghost, &ghost_reason));
+        EXPECT_NE(ghost_reason.find("left_tool/moving_jaw_joint"), std::string::npos) << ghost_reason;
+        EXPECT_FALSE(ghost.IsEnabled());
+        ghost_reason.clear();
+        EXPECT_FALSE(planner.CaptureGoalFromIKGhost(ghost, &ghost_reason));
+        EXPECT_NE(ghost_reason.find("left_tool/moving_jaw_joint"), std::string::npos) << ghost_reason;
+
         EXPECT_FALSE(planner.StartPlan());
         EXPECT_EQ(planner.GetStatus(), MotionPlanningStatus::Failed);
         EXPECT_NE(planner.GetDiagnostics().status_message.find("left_tool/moving_jaw_joint"), std::string::npos)
                 << planner.GetDiagnostics().status_message;
 
-        // Updating both EE and selected joints succeeds cleanly.
+        // Updating both EE and selected joints succeeds cleanly for both IK Ghost push and planning.
         MotionPlanningConfig updated_cfg = partial_stale_cfg;
         updated_cfg.selected_joint_names = {"left_shoulder", "left_gripper_mount/moving_jaw_joint"};
         planner.SetConfig(updated_cfg);
+        ghost_reason.clear();
+        EXPECT_TRUE(planner.PushGoalToIKGhost(&ghost, &ghost_reason)) << ghost_reason;
+        EXPECT_TRUE(ghost.IsEnabled());
         ASSERT_TRUE(planner.StartPlan()) << planner.GetDiagnostics().status_message;
         ASSERT_TRUE(planner.WaitForIdle(std::chrono::seconds(10)));
         planner.Update(h.root.get(), h.bot, 1, 2, false);
