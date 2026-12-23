@@ -41,6 +41,11 @@ public:
 
     [[nodiscard]] EditorInspector* GetEditorInspector() const { return editor_inspector_; }
 
+    bool TryGetLastProvenanceDropRect(float* out_min_x,
+                                      float* out_min_y,
+                                      float* out_max_x,
+                                      float* out_max_y) const;
+
 private:
     void RebuildInspector(const std::vector<Node*>& selected_nodes);
 
@@ -61,6 +66,11 @@ private:
     std::string replace_dialog_search_;
     std::vector<std::string> replace_dialog_candidates_;
     std::string replace_dialog_selected_path_;
+    bool has_last_provenance_drop_rect_{false};
+    float last_provenance_drop_min_x_{0.0f};
+    float last_provenance_drop_min_y_{0.0f};
+    float last_provenance_drop_max_x_{0.0f};
+    float last_provenance_drop_max_y_{0.0f};
 };
 
 

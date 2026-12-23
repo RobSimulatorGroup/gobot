@@ -2862,11 +2862,14 @@ void SceneEditorPanel::DrawReplaceInstanceDialog() {
     ImGui::EndChild();
 
     const bool can_apply = has_selection && preview.valid && replace_instance_selected_path_ != current_path;
+    const char* apply_label = (can_apply && preview.HasPotentialDataLoss())
+            ? (ICON_MDI_SWAP_HORIZONTAL " Replace...")
+            : (ICON_MDI_SWAP_HORIZONTAL " Replace");
     if (!can_apply) {
         ImGui::BeginDisabled();
     }
-    if (ImGui::Button(ICON_MDI_SWAP_HORIZONTAL " Replace", {140.0f, 0.0f})) {
-        if (editor->ReplaceSceneInstance(target, replace_instance_selected_path_)) {
+    if (ImGui::Button(apply_label, {140.0f, 0.0f})) {
+        if (editor->RequestReplaceSceneInstance(target, replace_instance_selected_path_)) {
             replace_instance_node_id_ = ObjectID{};
             ImGui::CloseCurrentPopup();
         }

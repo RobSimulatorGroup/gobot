@@ -386,23 +386,24 @@ void CollectInstanceOverrideDiagnosticsRecursive(const Node* node,
     }
 }
 
-std::size_t CountLocalChildrenInsideInstance(const Node* node, const Node* instance_root) {
-    if (node == nullptr || instance_root == nullptr) {
-        return 0;
+void CollectLocalChildrenInsideInstance(const Node* node,
+                                        const Node* instance_root,
+                                        std::vector<std::string>* out_paths) {
+    if (node == nullptr || instance_root == nullptr || out_paths == nullptr) {
+        return;
     }
-    std::size_t count = 0;
     for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
         const Node* child = node->GetChild(static_cast<int>(i));
         if (child == nullptr) {
             continue;
         }
         if (!child->IsInheritedFromSceneInstance()) {
-            ++count;
+            const std::string rel_path = static_cast<std::string>(instance_root->GetPathTo(child));
+            out_paths->push_back(rel_path.empty() ? child->GetName() : rel_path);
             continue;
         }
-        count += CountLocalChildrenInsideInstance(child, instance_root);
+        CollectLocalChildrenInsideInstance(child, instance_root, out_paths);
     }
-    return count;
 }
 
 } // namespace
@@ -821,7 +822,8 @@ ReplaceSceneInstancePreview SceneAuthoring::InspectReplaceSceneInstance(
         return preview;
     }
     preview.old_scene_path = instance_root->GetSceneInstance()->GetPath();
-    preview.local_child_count = CountLocalChildrenInsideInstance(instance_root, instance_root);
+    CollectLocalChildrenInsideInstance(instance_root, instance_root, &preview.local_child_paths);
+    preview.local_child_count = preview.local_child_paths.size();
 
     const Node* parent = instance_root->GetParent();
     if (parent == nullptr) {

@@ -879,3 +879,351 @@ TEST(TestEditorRobotSceneAuthoring, S24_5_EndToEndModularWorkstationAuthoringSav
     EXPECT_EQ(reloaded_right_mount->GetChildCount(), 1u);
 #endif
 }
+
+TEST(TestEditorRobotSceneAuthoring, S24_6_UnifiedLossyReplaceConfirmationAndLocalChildUndo) {
+    AuthoringEditorFixture f("gobot_s24_6_lossy_replace_confirm");
+    ASSERT_NE(f.Root(), nullptr);
+
+    std::string err;
+    ASSERT_TRUE(f.editor->AddSceneToEditedScene(f.assets.bot_path, f.Root(), &err)) << err;
+    auto* bot = Object::PointerCastTo<Robot3D>(f.editor->GetSelected());
+    ASSERT_NE(bot, nullptr);
+    auto* left_mount = Object::PointerCastTo<Joint3D>(
+            bot->GetNodeOrNull(NodePath("world_anchor/base_x_joint/base_y_joint/torso/left_shoulder/left_arm/left_tool_mount")));
+    ASSERT_NE(left_mount, nullptr);
+
+    // 1. Mount ParallelGripper with no incompatible overrides and no local children -> lossless replace executes immediately.
+    ASSERT_TRUE(f.editor->AddSceneToEditedScene(f.assets.gripper_path, left_mount, &err)) << err;
+    auto* left_tool = Object::PointerCastTo<Robot3D>(f.editor->GetSelected());
+    ASSERT_NE(left_tool, nullptr);
+    ASSERT_TRUE(f.Context()->ExecuteSceneCommand(std::make_unique<SetNodePropertyCommand>(
+            left_tool->GetInstanceId(), "position", Variant(Vector3(0.015, 0.0, 0.0)))));
+
+    bool awaiting_confirm = true;
+    ASSERT_TRUE(f.editor->RequestReplaceSceneInstance(left_tool, f.assets.clamp_path, &awaiting_confirm, &err)) << err;
+    EXPECT_FALSE(awaiting_confirm);
+    EXPECT_FALSE(f.editor->HasPendingLossyReplaceConfirmation());
+    ASSERT_EQ(left_mount->GetChildCount(), 1u);
+    EXPECT_NE(left_mount->GetChild(0)->GetNodeOrNull(NodePath("clamp_base/finger_joint")), nullptr);
+    EXPECT_NEAR(static_cast<double>(Object::PointerCastTo<Node3D>(left_mount->GetChild(0))->GetPosition().x()), 0.015, 1e-5);
+
+    // Undo restores ParallelGripper cleanly.
+    ASSERT_TRUE(f.Context()->UndoSceneCommand());
+    ASSERT_EQ(left_mount->GetChildCount(), 1u);
+    EXPECT_EQ(left_mount->GetChild(0), left_tool);
+
+    // 2. Attach a local child inside ParallelGripper ONLY (0 incompatible overrides) -> must require confirmation!
+    auto* palm = left_tool->GetNodeOrNull(NodePath("palm"));
+    ASSERT_NE(palm, nullptr);
+    auto* local_marker = Object::New<Node3D>();
+    local_marker->SetName("LocalWristSensor");
+    local_marker->SetPosition(Vector3(0.04, 0.02, 0.01));
+    ASSERT_TRUE(f.Context()->ExecuteSceneCommand(std::make_unique<AddChildNodeCommand>(
+            palm->GetInstanceId(), local_marker->GetInstanceId(), true)));
+    const ObjectID local_marker_id = local_marker->GetInstanceId();
+
+    awaiting_confirm = false;
+    ASSERT_TRUE(f.editor->RequestReplaceSceneInstance(left_tool, f.assets.clamp_path, &awaiting_confirm, &err)) << err;
+    EXPECT_TRUE(awaiting_confirm);
+    EXPECT_TRUE(f.editor->HasPendingLossyReplaceConfirmation());
+    EXPECT_EQ(left_mount->GetChild(0), left_tool); // Not mutated before confirmation!
+    EXPECT_EQ(f.editor->GetPendingLossyReplacePreview().local_child_count, 1u);
+    ASSERT_EQ(f.editor->GetPendingLossyReplacePreview().local_child_paths.size(), 1u);
+    EXPECT_EQ(f.editor->GetPendingLossyReplacePreview().local_child_paths.front(), "palm/LocalWristSensor");
+    EXPECT_TRUE(f.editor->GetPendingLossyReplacePreview().incompatible_overrides.empty());
+
+    // Cancel leaves instance and local child untouched.
+    f.editor->CancelPendingLossyReplace();
+    EXPECT_FALSE(f.editor->HasPendingLossyReplaceConfirmation());
+    EXPECT_EQ(left_mount->GetChild(0), left_tool);
+    EXPECT_EQ(left_tool->GetNodeOrNull(NodePath("palm/LocalWristSensor")), local_marker);
+
+    // 3. Also add an incompatible override on jaw_joint -> confirmation reports BOTH override and local child.
+    auto* jaw = Object::PointerCastTo<Joint3D>(left_tool->GetNodeOrNull(NodePath("palm/jaw_joint")));
+    ASSERT_NE(jaw, nullptr);
+    ASSERT_TRUE(f.Context()->ExecuteSceneCommand(std::make_unique<SetNodePropertyCommand>(
+            jaw->GetInstanceId(), "drive_stiffness", Variant(static_cast<RealType>(145.0)))));
+
+    awaiting_confirm = false;
+    ASSERT_TRUE(f.editor->RequestReplaceSceneInstance(left_tool, f.assets.clamp_path, &awaiting_confirm, &err)) << err;
+    EXPECT_TRUE(awaiting_confirm);
+    ASSERT_TRUE(f.editor->HasPendingLossyReplaceConfirmation());
+    const ReplaceSceneInstancePreview& pending_preview = f.editor->GetPendingLossyReplacePreview();
+    EXPECT_TRUE(pending_preview.HasPotentialDataLoss());
+    EXPECT_EQ(pending_preview.compatible_override_count, 1u);
+    ASSERT_EQ(pending_preview.incompatible_overrides.size(), 1u);
+    EXPECT_EQ(pending_preview.incompatible_overrides.front(), "palm/jaw_joint:drive_stiffness");
+    EXPECT_EQ(pending_preview.local_child_count, 1u);
+
+    // Confirm replaces the instance, detaches the old instance + local child, and updates status notice.
+    const ObjectID old_tool_id = left_tool->GetInstanceId();
+    ReplaceSceneInstanceReport report;
+    ASSERT_TRUE(f.editor->ConfirmPendingLossyReplace(&report, &err)) << err;
+    EXPECT_FALSE(f.editor->HasPendingLossyReplaceConfirmation());
+    EXPECT_EQ(report.old_node_id, old_tool_id);
+    EXPECT_EQ(report.preserved_override_count, 1u);
+    EXPECT_EQ(report.dropped_incompatible_overrides.size(), 1u);
+    EXPECT_EQ(report.detached_local_child_count, 1u);
+    EXPECT_NE(f.editor->GetAuthoringStatusNotice().message.find("local child"), std::string::npos);
+    ASSERT_EQ(left_mount->GetChildCount(), 1u);
+    EXPECT_EQ(left_mount->GetChild(0)->GetInstanceId(), report.new_node_id);
+    EXPECT_TRUE(local_marker->IsDeletedInUndo());
+
+    // Single Undo restores original instance, incompatible override, AND the local child with exact ObjectID & transform!
+    ASSERT_TRUE(f.Context()->UndoSceneCommand());
+    ASSERT_EQ(left_mount->GetChildCount(), 1u);
+    EXPECT_EQ(left_mount->GetChild(0)->GetInstanceId(), old_tool_id);
+    EXPECT_NEAR(static_cast<double>(jaw->GetDriveStiffness()), 145.0, 1e-5);
+    auto* restored_marker = Object::PointerCastTo<Node3D>(left_tool->GetNodeOrNull(NodePath("palm/LocalWristSensor")));
+    ASSERT_NE(restored_marker, nullptr);
+    EXPECT_EQ(restored_marker->GetInstanceId(), local_marker_id);
+    EXPECT_FALSE(restored_marker->IsDeletedInUndo());
+    EXPECT_NEAR(static_cast<double>(restored_marker->GetPosition().x()), 0.04, 1e-5);
+
+    // Redo cleanly re-applies RotaryClamp.
+    ASSERT_TRUE(f.Context()->RedoSceneCommand());
+    ASSERT_EQ(left_mount->GetChildCount(), 1u);
+    EXPECT_EQ(left_mount->GetChild(0)->GetInstanceId(), report.new_node_id);
+}
+
+TEST(TestEditorRobotSceneAuthoring, S24_7_InteractiveMouseDragDropMountReplaceAndConfirmModalFlow) {
+    AuthoringEditorFixture f("gobot_s24_7_mouse_drag_drop_flow");
+    ASSERT_NE(f.Root(), nullptr);
+
+    std::string err;
+    ASSERT_TRUE(f.editor->AddSceneToEditedScene(f.assets.bot_path, f.Root(), &err)) << err;
+    auto* bot = Object::PointerCastTo<Robot3D>(f.editor->GetSelected());
+    ASSERT_NE(bot, nullptr);
+    auto* left_mount = Object::PointerCastTo<Joint3D>(
+            bot->GetNodeOrNull(NodePath("world_anchor/base_x_joint/base_y_joint/torso/left_shoulder/left_arm/left_tool_mount")));
+    ASSERT_NE(left_mount, nullptr);
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(1440.0f, 900.0f);
+    io.DeltaTime = 1.0f / 60.0f;
+    unsigned char* font_pixels = nullptr;
+    int font_w = 0;
+    int font_h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&font_pixels, &font_w, &font_h);
+    const bool prev_conflict_flag = io.ConfigDebugHighlightIdConflicts;
+    io.ConfigDebugHighlightIdConflicts = true;
+
+    auto* resource_panel = Object::New<ResourcePanel>();
+    resource_panel->Refresh();
+    resource_panel->SelectResource(f.assets.gripper_path);
+    auto* scene_panel = Object::New<SceneEditorPanel>();
+    auto* inspector_panel = Object::New<InspectorPanel>();
+
+    auto render_panels = [&](bool draw_editor_modals) {
+        ImGui::NewFrame();
+
+        ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(420.0f, 840.0f), ImGuiCond_Always);
+        if (ImGui::Begin("TestResourcePanel")) {
+            if (auto* root_dir = resource_panel->GetBaseProjectDirectory()) {
+                resource_panel->DrawResourceTree(root_dir, true);
+            }
+        }
+        ImGui::End();
+
+        ImGui::SetNextWindowPos(ImVec2(440.0f, 10.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(460.0f, 840.0f), ImGuiCond_Always);
+        if (scene_panel->Begin()) {
+            scene_panel->OnImGuiContent();
+            scene_panel->End();
+        }
+
+        ImGui::SetNextWindowPos(ImVec2(910.0f, 10.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(500.0f, 840.0f), ImGuiCond_Always);
+        inspector_panel->SyncSelection(f.editor->GetSelectedNodes());
+        if (inspector_panel->Begin()) {
+            inspector_panel->OnImGuiContent();
+            inspector_panel->End();
+        }
+
+        if (draw_editor_modals) {
+            ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ImVec2(1440.0f, 900.0f), ImGuiCond_Always);
+            if (ImGui::Begin("TestEditorModalHost", nullptr,
+                             ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoBackground |
+                             ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoBringToFrontOnFocus)) {
+                f.editor->OnImGuiContent();
+            }
+            ImGui::End();
+        }
+
+        ImGui::Render();
+    };
+
+    // Expand SceneTree all the way to left_tool_mount by selecting it, and render warm-up frames.
+    f.editor->SetSelected(left_mount);
+    for (int i = 0; i < 3; ++i) {
+        render_panels(false);
+    }
+
+    float src_min_x = 0, src_min_y = 0, src_max_x = 0, src_max_y = 0;
+    ASSERT_TRUE(resource_panel->TryGetLastRenderedTreeItemRect(
+            f.assets.gripper_path, &src_min_x, &src_min_y, &src_max_x, &src_max_y));
+    float dst_min_x = 0, dst_min_y = 0, dst_max_x = 0, dst_max_y = 0;
+    ASSERT_TRUE(scene_panel->TryGetLastRenderedNodeRowRect(
+            left_mount->GetInstanceId(), &dst_min_x, &dst_min_y, &dst_max_x, &dst_max_y));
+
+    const ImVec2 gripper_src_pos((src_min_x + src_max_x) * 0.5f, (src_min_y + src_max_y) * 0.5f);
+    const ImVec2 mount_dst_pos((dst_min_x + dst_max_x) * 0.5f, (dst_min_y + dst_max_y) * 0.5f);
+
+    // 1. Real ImGui mouse drag from Resource Tree 'parallel_gripper.jscn' -> SceneTree 'left_tool_mount' row!
+    io.AddMousePosEvent(gripper_src_pos.x, gripper_src_pos.y);
+    render_panels(false);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_panels(false);
+    io.AddMousePosEvent(gripper_src_pos.x + 18.0f, gripper_src_pos.y + 4.0f);
+    render_panels(false);
+
+    // Confirm ImGui initiated a live GobotSceneResource drag payload directly from Resource Tree!
+    const ImGuiPayload* live_payload = ImGui::GetDragDropPayload();
+    ASSERT_NE(live_payload, nullptr);
+    EXPECT_TRUE(live_payload->IsDataType("GobotSceneResource"));
+
+    // Move cursor over left_tool_mount row and release to mount!
+    io.AddMousePosEvent(mount_dst_pos.x, mount_dst_pos.y);
+    render_panels(false);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_panels(false);
+    render_panels(false);
+
+    ASSERT_EQ(left_mount->GetChildCount(), 1u);
+    auto* mounted_gripper = Object::PointerCastTo<Robot3D>(left_mount->GetChild(0));
+    ASSERT_NE(mounted_gripper, nullptr);
+    EXPECT_EQ(f.editor->GetSelected(), mounted_gripper);
+
+    // 2a. Lossless Inspector provenance drag-drop replace: dragging rotary_clamp.jscn onto
+    //     the right-hand region of the provenance row replaces immediately without confirmation.
+    f.editor->SetSelected(mounted_gripper);
+    resource_panel->SelectResource(f.assets.clamp_path);
+    for (int i = 0; i < 3; ++i) {
+        render_panels(true);
+    }
+
+    float clamp_min_x = 0, clamp_min_y = 0, clamp_max_x = 0, clamp_max_y = 0;
+    ASSERT_TRUE(resource_panel->TryGetLastRenderedTreeItemRect(
+            f.assets.clamp_path, &clamp_min_x, &clamp_min_y, &clamp_max_x, &clamp_max_y));
+    float prov_min_x = 0, prov_min_y = 0, prov_max_x = 0, prov_max_y = 0;
+    ASSERT_TRUE(inspector_panel->TryGetLastProvenanceDropRect(
+            &prov_min_x, &prov_min_y, &prov_max_x, &prov_max_y));
+
+    const ImVec2 clamp_src_pos((clamp_min_x + clamp_max_x) * 0.5f, (clamp_min_y + clamp_max_y) * 0.5f);
+    // Drop near the right side of the provenance row (past text width) to verify expanded hit target!
+    const ImVec2 prov_dst_pos(prov_min_x + (prov_max_x - prov_min_x) * 0.85f,
+                              (prov_min_y + prov_max_y) * 0.5f);
+
+    io.AddMousePosEvent(clamp_src_pos.x, clamp_src_pos.y);
+    render_panels(true);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_panels(true);
+    io.AddMousePosEvent(clamp_src_pos.x + 20.0f, clamp_src_pos.y + 4.0f);
+    render_panels(true);
+    ASSERT_NE(ImGui::GetDragDropPayload(), nullptr);
+
+    io.AddMousePosEvent(prov_dst_pos.x, prov_dst_pos.y);
+    render_panels(true);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_panels(true);
+    render_panels(true);
+
+    EXPECT_FALSE(f.editor->HasPendingLossyReplaceConfirmation());
+    ASSERT_EQ(left_mount->GetChildCount(), 1u);
+    EXPECT_NE(left_mount->GetChild(0), mounted_gripper);
+    EXPECT_EQ(f.editor->GetSelected(), left_mount->GetChild(0));
+    EXPECT_NE(left_mount->GetChild(0)->GetNodeOrNull(NodePath("clamp_base/finger_joint")), nullptr);
+
+    // Undo restores mounted_gripper cleanly before lossy test.
+    ASSERT_TRUE(f.Context()->UndoSceneCommand());
+    ASSERT_EQ(left_mount->GetChildCount(), 1u);
+    EXPECT_EQ(left_mount->GetChild(0), mounted_gripper);
+
+    // 2b. Add incompatible override + local child, then drag rotary_clamp.jscn directly onto
+    //     InspectorPanel's Provenance row -> MUST open lossy confirmation modal (not silently drop)!
+    auto* jaw = Object::PointerCastTo<Joint3D>(mounted_gripper->GetNodeOrNull(NodePath("palm/jaw_joint")));
+    ASSERT_NE(jaw, nullptr);
+    ASSERT_TRUE(f.Context()->ExecuteSceneCommand(std::make_unique<SetNodePropertyCommand>(
+            jaw->GetInstanceId(), "drive_stiffness", Variant(static_cast<RealType>(111.0)))));
+    auto* local_child = Object::New<Node3D>();
+    local_child->SetName("LocalTipFrame");
+    ASSERT_TRUE(f.Context()->ExecuteSceneCommand(std::make_unique<AddChildNodeCommand>(
+            mounted_gripper->GetNodeOrNull(NodePath("palm"))->GetInstanceId(),
+            local_child->GetInstanceId(),
+            true)));
+    const ObjectID local_child_id = local_child->GetInstanceId();
+
+    f.editor->SetSelected(mounted_gripper);
+    // Advance past ImGui's MouseDoubleClickTime (0.30s) before starting a fresh drag from the same item.
+    io.DeltaTime = 0.5f;
+    render_panels(true);
+    io.DeltaTime = 1.0f / 60.0f;
+    for (int i = 0; i < 2; ++i) {
+        render_panels(true);
+    }
+
+    io.AddMousePosEvent(clamp_src_pos.x, clamp_src_pos.y);
+    render_panels(true);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_panels(true);
+    io.AddMousePosEvent(clamp_src_pos.x + 20.0f, clamp_src_pos.y + 4.0f);
+    render_panels(true);
+    ASSERT_NE(ImGui::GetDragDropPayload(), nullptr);
+
+    io.AddMousePosEvent(prov_dst_pos.x, prov_dst_pos.y);
+    render_panels(true);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_panels(true);
+
+    // Lossy drag-drop MUST queue confirmation without mutating the mounted gripper!
+    EXPECT_TRUE(f.editor->HasPendingLossyReplaceConfirmation());
+    EXPECT_EQ(left_mount->GetChild(0), mounted_gripper);
+
+    // Render modal frame so "Confirm Scene Instance Replacement" opens, then press Escape to cancel safely!
+    render_panels(true);
+    EXPECT_TRUE(f.editor->HasPendingLossyReplaceConfirmation());
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    render_panels(true);
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    render_panels(true);
+    EXPECT_FALSE(f.editor->HasPendingLossyReplaceConfirmation());
+    EXPECT_EQ(left_mount->GetChild(0), mounted_gripper);
+
+    // Re-trigger via drag-drop onto Inspector provenance row, then confirm replacement and test Undo/Redo!
+    io.DeltaTime = 0.5f;
+    render_panels(true);
+    io.DeltaTime = 1.0f / 60.0f;
+    io.AddMousePosEvent(clamp_src_pos.x, clamp_src_pos.y);
+    render_panels(true);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_panels(true);
+    io.AddMousePosEvent(clamp_src_pos.x + 20.0f, clamp_src_pos.y + 4.0f);
+    render_panels(true);
+    io.AddMousePosEvent(prov_dst_pos.x, prov_dst_pos.y);
+    render_panels(true);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_panels(true);
+    ASSERT_TRUE(f.editor->HasPendingLossyReplaceConfirmation());
+
+    ASSERT_TRUE(f.editor->ConfirmPendingLossyReplace());
+    ASSERT_EQ(left_mount->GetChildCount(), 1u);
+    EXPECT_NE(left_mount->GetChild(0), mounted_gripper);
+    EXPECT_EQ(f.editor->GetSelected(), left_mount->GetChild(0));
+    EXPECT_NE(left_mount->GetChild(0)->GetNodeOrNull(NodePath("clamp_base/finger_joint")), nullptr);
+
+    // Undo restores mounted_gripper, its incompatible override, and its local child!
+    ASSERT_TRUE(f.Context()->UndoSceneCommand());
+    ASSERT_EQ(left_mount->GetChildCount(), 1u);
+    EXPECT_EQ(left_mount->GetChild(0), mounted_gripper);
+    EXPECT_NEAR(static_cast<double>(jaw->GetDriveStiffness()), 111.0, 1e-5);
+    auto* restored_tip = mounted_gripper->GetNodeOrNull(NodePath("palm/LocalTipFrame"));
+    ASSERT_NE(restored_tip, nullptr);
+    EXPECT_EQ(restored_tip->GetInstanceId(), local_child_id);
+
+    io.ConfigDebugHighlightIdConflicts = prev_conflict_flag;
+    Object::Delete(inspector_panel);
+    Object::Delete(scene_panel);
+    Object::Delete(resource_panel);
+}

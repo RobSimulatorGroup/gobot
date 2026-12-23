@@ -14,6 +14,7 @@
 #include <string>
 
 #include "gobot/core/math/geometry.hpp"
+#include "gobot/editor/scene_authoring.hpp"
 #include "gobot/editor/scene_play_session.hpp"
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/node_path.hpp"
@@ -172,6 +173,27 @@ public:
                               ReplaceSceneInstanceReport* out_report = nullptr,
                               std::string* out_error = nullptr);
 
+    // Unified UI entry point for replacing a scene instance (from Inspector drag-drop, Inspector modal,
+    // or SceneTree context modal): executes immediately when lossless, or queues an explicit confirmation
+    // modal when incompatible overrides or local children would be dropped/detached.
+    bool RequestReplaceSceneInstance(Node* instance_root,
+                                     const std::string& new_scene_path,
+                                     bool* out_awaiting_confirmation = nullptr,
+                                     std::string* out_error = nullptr);
+
+    [[nodiscard]] bool HasPendingLossyReplaceConfirmation() const {
+        return pending_lossy_replace_node_id_.IsValid() && !pending_lossy_replace_path_.empty();
+    }
+
+    [[nodiscard]] const ReplaceSceneInstancePreview& GetPendingLossyReplacePreview() const {
+        return pending_lossy_replace_preview_;
+    }
+
+    bool ConfirmPendingLossyReplace(ReplaceSceneInstanceReport* out_report = nullptr,
+                                    std::string* out_error = nullptr);
+
+    void CancelPendingLossyReplace();
+
     struct AuthoringStatusNotice {
         bool active{false};
         bool is_error{false};
@@ -310,6 +332,8 @@ private:
 
     void DrawProjectLoadDialog();
 
+    void DrawLossyReplaceConfirmDialog();
+
     bool OpenProjectFromPath(const std::string& path);
 
     void BeginCurrentProjectLoad();
@@ -429,6 +453,11 @@ private:
 
     std::vector<ObjectID> selected_ids_;
     AuthoringStatusNotice authoring_status_notice_;
+
+    bool request_lossy_replace_confirm_dialog_{false};
+    ObjectID pending_lossy_replace_node_id_{};
+    std::string pending_lossy_replace_path_;
+    ReplaceSceneInstancePreview pending_lossy_replace_preview_;
 
 };
 

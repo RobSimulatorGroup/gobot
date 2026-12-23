@@ -104,6 +104,12 @@ public:
 
     void Refresh();
 
+    bool TryGetLastRenderedTreeItemRect(const std::string& local_path,
+                                        float* out_min_x,
+                                        float* out_min_y,
+                                        float* out_max_x,
+                                        float* out_max_y) const;
+
 private:
     void LoadExampleProjects(const Json& history_json = Json::object());
     bool IsExampleProjectPath(const std::string& project_path) const;
@@ -154,6 +160,14 @@ private:
     DirectoryInformation* next_directory_{nullptr};
     DirectoryInformation* previous_directory_{nullptr};
     std::vector<DirectoryInformation*> bread_crumb_data_;
+
+    struct RenderedRect {
+        float min_x{0.0f};
+        float min_y{0.0f};
+        float max_x{0.0f};
+        float max_y{0.0f};
+    };
+    std::unordered_map<std::string, RenderedRect> last_tree_item_rects_;
 
     std::unordered_map<std::string, std::unique_ptr<DirectoryInformation>> directories_;
 };

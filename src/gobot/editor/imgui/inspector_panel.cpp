@@ -65,7 +65,8 @@ void DrawElidedProvenanceRow(const std::string& summary_text,
                              bool* out_replace_clicked,
                              Node* drop_replace_target,
                              ObjectID* out_drop_replace_node_id,
-                             std::string* out_drop_replace_path) {
+                             std::string* out_drop_replace_path,
+                             ImRect* out_drop_rect = nullptr) {
     const ImGuiStyle& style = ImGui::GetStyle();
     const float row_start_x = ImGui::GetCursorPosX();
     const float avail_x = ImGui::GetContentRegionAvail().x;
@@ -121,11 +122,22 @@ void DrawElidedProvenanceRow(const std::string& summary_text,
                     ImGuiHoveredFlags_NoSharedDelay;
             text_hovered = ImGui::IsItemHovered(hover_flags);
 
-            // Allow dropping a .jscn directly onto an editable instance's provenance row to replace it.
+            // Allow dropping a .jscn anywhere along an editable instance's provenance row to replace it.
+            const float drop_right_x = has_any_action
+                    ? (window->Pos.x - window->Scroll.x + row_start_x + layout.action_x - style.ItemInnerSpacing.x)
+                    : (window->Pos.x - window->Scroll.x + row_start_x + avail_x);
+            const ImRect drop_rect(
+                    ImVec2(bb.Min.x, std::min(bb.Min.y, window->DC.CursorPos.y - style.FramePadding.y)),
+                    ImVec2(std::max(bb.Max.x, drop_right_x), bb.Max.y + style.FramePadding.y));
+            if (out_drop_rect != nullptr && drop_replace_target != nullptr) {
+                *out_drop_rect = drop_rect;
+            }
             if (drop_replace_target != nullptr && out_drop_replace_node_id != nullptr &&
-                out_drop_replace_path != nullptr && ImGui::BeginDragDropTarget()) {
+                out_drop_replace_path != nullptr &&
+                ImGui::BeginDragDropTargetCustom(drop_rect, window->GetID("##InspectorProvenanceDropTarget"))) {
                 const ImGuiPayload* peek = ImGui::AcceptDragDropPayload(
-                        "GobotSceneResource", ImGuiDragDropFlags_AcceptPeekOnly);
+                        "GobotSceneResource",
+                        ImGuiDragDropFlags_AcceptPeekOnly | ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
                 if (peek != nullptr && peek->Data != nullptr && peek->DataSize > 0) {
                     const std::string candidate_path(static_cast<const char*>(peek->Data));
                     auto* editor = Editor::GetInstanceOrNull();
@@ -140,6 +152,12 @@ void DrawElidedProvenanceRow(const std::string& summary_text,
                             editor != nullptr ? editor->GetEditedSceneRoot() : nullptr,
                             owner_path,
                             editor == nullptr || editor->IsSceneTreeReadOnly());
+                    const ImU32 border_col = !preview.valid
+                            ? IM_COL32(245, 76, 76, 240)
+                            : (preview.HasPotentialDataLoss()
+                                       ? IM_COL32(245, 188, 66, 240)
+                                       : IM_COL32(48, 224, 148, 240));
+                    window->DrawList->AddRect(drop_rect.Min, drop_rect.Max, border_col, 2.0f, 0, 1.8f);
                     ImGui::BeginTooltip();
                     if (preview.valid) {
                         ImGui::TextColored({0.35f, 0.92f, 0.58f, 1.0f},
@@ -147,6 +165,13 @@ void DrawElidedProvenanceRow(const std::string& summary_text,
                                            ICON_MDI_SWAP_HORIZONTAL,
                                            drop_replace_target->GetName().c_str(),
                                            preview.replacement_asset.file_name.c_str());
+                        if (preview.HasPotentialDataLoss()) {
+                            ImGui::TextColored({0.96f, 0.74f, 0.26f, 1.0f},
+                                               "%s Confirmation required: %zu incompatible override(s), %zu local child(ren).",
+                                               ICON_MDI_ALERT,
+                                               preview.incompatible_overrides.size(),
+                                               preview.local_child_count);
+                        }
                     } else {
                         ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f},
                                            "%s %s",
@@ -155,7 +180,8 @@ void DrawElidedProvenanceRow(const std::string& summary_text,
                     }
                     ImGui::EndTooltip();
 
-                    const ImGuiPayload* delivered = ImGui::AcceptDragDropPayload("GobotSceneResource");
+                    const ImGuiPayload* delivered = ImGui::AcceptDragDropPayload(
+                            "GobotSceneResource", ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
                     if (delivered != nullptr && delivered->IsDelivery()) {
                         if (preview.valid) {
                             *out_drop_replace_node_id = drop_replace_target->GetInstanceId();
@@ -307,6 +333,7 @@ void InspectorPanel::RebuildInspector(const std::vector<Node*>& selected_nodes) 
 }
 
 void InspectorPanel::OnImGuiContent() {
+    has_last_provenance_drop_rect_ = false;
     const std::vector<Node*> selected_nodes = Editor::GetInstance()->GetSelectedNodes();
     RebuildInspector(selected_nodes);
 
@@ -415,6 +442,7 @@ void InspectorPanel::OnImGuiContent() {
                     tooltip = "Source Scene: " + display_info.source_scene_path + "\n";
                 }
                 tooltip += "Local nested scene instance authored inside an enclosing scene instance. Owns its own property overrides.";
+                ImRect recorded_drop_rect{};
                 DrawElidedProvenanceRow(summary,
                                         tooltip,
                                         display_info.source_scene_path,
@@ -425,7 +453,15 @@ void InspectorPanel::OnImGuiContent() {
                                         &replace_clicked,
                                         can_replace_instance ? inspected_node : nullptr,
                                         &pending_replace_instance_node_id_,
-                                        &pending_replace_scene_path_);
+                                        &pending_replace_scene_path_,
+                                        &recorded_drop_rect);
+                if (can_replace_instance && recorded_drop_rect.GetWidth() > 0.0f && recorded_drop_rect.GetHeight() > 0.0f) {
+                    has_last_provenance_drop_rect_ = true;
+                    last_provenance_drop_min_x_ = recorded_drop_rect.Min.x;
+                    last_provenance_drop_min_y_ = recorded_drop_rect.Min.y;
+                    last_provenance_drop_max_x_ = recorded_drop_rect.Max.x;
+                    last_provenance_drop_max_y_ = recorded_drop_rect.Max.y;
+                }
             } else if (display_info.is_outermost_instance_root) {
                 const std::string summary = !display_info.source_scene_path.empty()
                         ? ("Scene Instance: " + ExtractPathFilename(display_info.source_scene_path))
@@ -435,6 +471,7 @@ void InspectorPanel::OnImGuiContent() {
                     tooltip = "Source Scene: " + display_info.source_scene_path + "\n";
                 }
                 tooltip += "Scene instance root. Property edits on descendants are stored as overrides on this instance.";
+                ImRect recorded_drop_rect{};
                 DrawElidedProvenanceRow(summary,
                                         tooltip,
                                         display_info.source_scene_path,
@@ -445,7 +482,15 @@ void InspectorPanel::OnImGuiContent() {
                                         &replace_clicked,
                                         can_replace_instance ? inspected_node : nullptr,
                                         &pending_replace_instance_node_id_,
-                                        &pending_replace_scene_path_);
+                                        &pending_replace_scene_path_,
+                                        &recorded_drop_rect);
+                if (can_replace_instance && recorded_drop_rect.GetWidth() > 0.0f && recorded_drop_rect.GetHeight() > 0.0f) {
+                    has_last_provenance_drop_rect_ = true;
+                    last_provenance_drop_min_x_ = recorded_drop_rect.Min.x;
+                    last_provenance_drop_min_y_ = recorded_drop_rect.Min.y;
+                    last_provenance_drop_max_x_ = recorded_drop_rect.Max.x;
+                    last_provenance_drop_max_y_ = recorded_drop_rect.Max.y;
+                }
             } else if (display_info.is_local_child) {
                 const std::string summary = !display_info.enclosing_instance_name.empty()
                         ? ("Local Child (inside " + display_info.enclosing_instance_name + ")")
@@ -631,10 +676,13 @@ void InspectorPanel::DrawReplaceInstanceDialog() {
     ImGui::EndChild();
 
     const bool can_apply = has_selection && preview.valid && replace_dialog_selected_path_ != current_path;
+    const char* apply_label = (can_apply && preview.HasPotentialDataLoss())
+            ? (ICON_MDI_SWAP_HORIZONTAL " Replace...")
+            : (ICON_MDI_SWAP_HORIZONTAL " Replace");
     if (!can_apply) {
         ImGui::BeginDisabled();
     }
-    if (ImGui::Button(ICON_MDI_SWAP_HORIZONTAL " Replace", {140.0f, 0.0f})) {
+    if (ImGui::Button(apply_label, {140.0f, 0.0f})) {
         pending_replace_instance_node_id_ = target->GetInstanceId();
         pending_replace_scene_path_ = replace_dialog_selected_path_;
         replace_dialog_node_id_ = ObjectID{};
@@ -662,7 +710,7 @@ void InspectorPanel::End() {
         if (auto* editor = Editor::GetInstanceOrNull(); editor != nullptr) {
             if (auto* target = Object::PointerCastTo<Node>(ObjectDB::GetInstance(target_id));
                 target != nullptr && !target->IsDeletedInUndo()) {
-                editor->ReplaceSceneInstance(target, path);
+                editor->RequestReplaceSceneInstance(target, path);
             }
         }
     }
@@ -673,6 +721,28 @@ void InspectorPanel::End() {
             editor->RequestOpenSceneFromPath(path);
         }
     }
+}
+
+bool InspectorPanel::TryGetLastProvenanceDropRect(float* out_min_x,
+                                                  float* out_min_y,
+                                                  float* out_max_x,
+                                                  float* out_max_y) const {
+    if (!has_last_provenance_drop_rect_) {
+        return false;
+    }
+    if (out_min_x != nullptr) {
+        *out_min_x = last_provenance_drop_min_x_;
+    }
+    if (out_min_y != nullptr) {
+        *out_min_y = last_provenance_drop_min_y_;
+    }
+    if (out_max_x != nullptr) {
+        *out_max_x = last_provenance_drop_max_x_;
+    }
+    if (out_max_y != nullptr) {
+        *out_max_y = last_provenance_drop_max_y_;
+    }
+    return true;
 }
 
 }

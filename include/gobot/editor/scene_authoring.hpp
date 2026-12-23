@@ -95,9 +95,14 @@ struct GOBOT_EXPORT ReplaceSceneInstancePreview {
     std::size_t compatible_override_count{0};
     std::vector<std::string> incompatible_overrides;
     std::size_t local_child_count{0};
+    std::vector<std::string> local_child_paths;
     bool is_joint_mount_replacement{false};
     bool update_mount_child_link{false};
     std::string resolved_mount_child_link;
+
+    [[nodiscard]] bool HasPotentialDataLoss() const {
+        return !incompatible_overrides.empty() || local_child_count > 0;
+    }
 };
 
 struct GOBOT_EXPORT SceneAssemblyDiagnostic {
