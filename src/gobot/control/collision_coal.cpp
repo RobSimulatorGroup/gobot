@@ -49,8 +49,11 @@
 #include <memory>
 #include <vector>
 
-#if defined(__SSE2__)
+#if defined(__SSE2__) && !defined(GOBOT_CONTROL_DISABLE_SIMD)
+#define GOBOT_CONTROL_USE_SSE2 1
 #include <emmintrin.h>
+#else
+#define GOBOT_CONTROL_USE_SSE2 0
 #endif
 
 #if defined(__clang__)
@@ -265,6 +268,7 @@ struct gobot_collision_shape_t {
     double param[3] = {0.0, 0.0, 0.0};
     double halfspace_offset = 0.0;
     double swept_sphere_radius = 0.0;
+    double convex_max_abs_coord = 0.0;
     std::vector<double> convex_xs;
     std::vector<double> convex_ys;
     std::vector<double> convex_zs;
@@ -318,6 +322,13 @@ gobot_collision_shape_t* WrapShape(gobot_collision_shape_kind_t kind,
     out->convex_xs = std::move(convex_xs);
     out->convex_ys = std::move(convex_ys);
     out->convex_zs = std::move(convex_zs);
+    double max_abs_coord = 0.0;
+    for (std::size_t k = 0; k < out->convex_xs.size(); ++k) {
+        max_abs_coord = std::max(max_abs_coord, std::fabs(out->convex_xs[k]));
+        max_abs_coord = std::max(max_abs_coord, std::fabs(out->convex_ys[k]));
+        max_abs_coord = std::max(max_abs_coord, std::fabs(out->convex_zs[k]));
+    }
+    out->convex_max_abs_coord = max_abs_coord;
 
     if (is_bounded) {
         geom->computeLocalAABB();
@@ -891,10 +902,60 @@ inline bool ConvexSupportPairUnchecked(const gobot_collision_shape_t& shape,
     const double* zs = shape.convex_zs.data();
     const double vpx = v_pos[0], vpy = v_pos[1], vpz = v_pos[2];
     const double vnx = v_neg[0], vny = v_neg[1], vnz = v_neg[2];
+    const double max_dir = std::max(
+        {std::fabs(vpx), std::fabs(vpy), std::fabs(vpz),
+         std::fabs(vnx), std::fabs(vny), std::fabs(vnz)});
+    /* If every vertex coordinate and direction component is <= 1e150, then
+     * every intermediate product <= 1e300 and every 3-term sum <= 3e300 < DBL_MAX,
+     * mathematically guaranteeing zero ±Inf or NaN intermediate values. */
+    constexpr double kSafeConvexDotCoordLimit = 1e150;
+    const bool safe_fast_path =
+        std::isfinite(max_dir) && max_dir <= kSafeConvexDotCoordLimit &&
+        shape.convex_max_abs_coord <= kSafeConvexDotCoordLimit;
+
     double bp = -std::numeric_limits<double>::infinity();
     double bn = -std::numeric_limits<double>::infinity();
+    if (!safe_fast_path) {
+        for (std::size_t i = 0; i < n; ++i) {
+            const double x = xs[i];
+            const double y = ys[i];
+            const double z = zs[i];
+            const double px = x * vpx;
+            const double py = y * vpy;
+            const double pz = z * vpz;
+            const double pxy = px + py;
+            const double dp = pxy + pz;
+            const double nx = x * vnx;
+            const double ny = y * vny;
+            const double nz = z * vnz;
+            const double nxy = nx + ny;
+            const double dn = nxy + nz;
+            if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz) ||
+                !std::isfinite(pxy) || !std::isfinite(dp) ||
+                !std::isfinite(nx) || !std::isfinite(ny) || !std::isfinite(nz) ||
+                !std::isfinite(nxy) || !std::isfinite(dn)) {
+                return false;
+            }
+            if (dp > bp) {
+                bp = dp;
+            }
+            if (dn > bn) {
+                bn = dn;
+            }
+        }
+        if (bp == 0.0) {
+            bp = 0.0;
+        }
+        if (bn == 0.0) {
+            bn = 0.0;
+        }
+        out_h_pos = bp;
+        out_h_neg = bn;
+        return true;
+    }
+
     std::size_t i = 0;
-#if defined(__SSE2__)
+#if GOBOT_CONTROL_USE_SSE2
     if (n >= 2U) {
         const __m128d vvpx = _mm_set1_pd(vpx);
         const __m128d vvpy = _mm_set1_pd(vpy);
@@ -959,14 +1020,22 @@ inline bool ConvexSupportPairUnchecked(const gobot_collision_shape_t& shape,
         const double x = xs[i];
         const double y = ys[i];
         const double z = zs[i];
-        const double dp = x * vpx + y * vpy + z * vpz;
+        const double dp = (x * vpx + y * vpy) + z * vpz;
         if (dp > bp) {
             bp = dp;
         }
-        const double dn = x * vnx + y * vny + z * vnz;
+        const double dn = (x * vnx + y * vny) + z * vnz;
         if (dn > bn) {
             bn = dn;
         }
+    }
+    /* Canonicalize -0.0 -> +0.0 so SSE2 lane reduction and scalar order are
+     * strictly bit-for-bit identical even across mixed +0.0 / -0.0 ties. */
+    if (bp == 0.0) {
+        bp = 0.0;
+    }
+    if (bn == 0.0) {
+        bn = 0.0;
     }
     out_h_pos = bp;
     out_h_neg = bn;
@@ -1010,9 +1079,35 @@ inline bool SupportCoreLocal(const gobot_collision_shape_t& shape,
             const double dx = dir_loc[0];
             const double dy = dir_loc[1];
             const double dz = dir_loc[2];
+            const double max_dir = std::max({std::fabs(dx), std::fabs(dy), std::fabs(dz)});
+            constexpr double kSafeConvexDotCoordLimit = 1e150;
+            const bool safe_fast_path =
+                std::isfinite(max_dir) && max_dir <= kSafeConvexDotCoordLimit &&
+                shape.convex_max_abs_coord <= kSafeConvexDotCoordLimit;
             double best = -std::numeric_limits<double>::infinity();
+            if (!safe_fast_path) {
+                for (std::size_t i = 0; i < n; ++i) {
+                    const double px = xs[i] * dx;
+                    const double py = ys[i] * dy;
+                    const double pz = zs[i] * dz;
+                    const double pxy = px + py;
+                    const double dot = pxy + pz;
+                    if (!std::isfinite(px) || !std::isfinite(py) || !std::isfinite(pz) ||
+                        !std::isfinite(pxy) || !std::isfinite(dot)) {
+                        return false;
+                    }
+                    if (dot > best) {
+                        best = dot;
+                    }
+                }
+                if (best == 0.0) {
+                    best = 0.0;
+                }
+                out_h = best;
+                return true;
+            }
             std::size_t i = 0;
-#if defined(__SSE2__)
+#if GOBOT_CONTROL_USE_SSE2
             if (n >= 2U) {
                 const __m128d vdx = _mm_set1_pd(dx);
                 const __m128d vdy = _mm_set1_pd(dy);
@@ -1044,10 +1139,13 @@ inline bool SupportCoreLocal(const gobot_collision_shape_t& shape,
             }
 #endif
             for (; i < n; ++i) {
-                const double dot = xs[i] * dx + ys[i] * dy + zs[i] * dz;
+                const double dot = (xs[i] * dx + ys[i] * dy) + zs[i] * dz;
                 if (dot > best) {
                     best = dot;
                 }
+            }
+            if (best == 0.0) {
+                best = 0.0;
             }
             out_h = best;
             return true;
@@ -1085,6 +1183,9 @@ inline bool ComputeWitnessSlopesUnchecked(const gobot_collision_shape_t& shape,
         ctx.n_loc[1] - cap_angle_rad * d_loc[1],
         ctx.n_loc[2] - cap_angle_rad * d_loc[2],
     };
+    if (!Finite3(d_loc) || !std::isfinite(w_d) || !Finite3(v_pos) || !Finite3(v_neg)) {
+        return false;
+    }
 
     double h_pos = 0.0;
     double h_neg = 0.0;
@@ -2274,7 +2375,7 @@ gobot_status_t gobot_collision_prepare_witness_context(
     };
     double h_n = 0.0;
     if (!SupportCoreLocal(*shape, n_loc, h_n)) {
-        return GOBOT_STATUS_UNSUPPORTED;
+        return GOBOT_STATUS_NUMERICAL_ERROR;
     }
     const double w_n = n_loc[0] * core_w[0] + n_loc[1] * core_w[1] + n_loc[2] * core_w[2];
     const double slack_raw = h_n - w_n;

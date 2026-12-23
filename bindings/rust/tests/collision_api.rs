@@ -592,6 +592,316 @@ fn box_support_is_process_order_deterministic_after_axis_aligned_query() {
     );
 }
 
+fn format_target_box_query_fingerprint(sdk: &ControlSdk, solver: &mut CollisionSolver) -> String {
+    let box_shape = sdk.create_box([0.21, 0.21, 0.18]).unwrap();
+    let stem = sdk.create_cylinder(0.027, 0.042).unwrap();
+    let pa = [1.4000393553403645, -1.2985872440808452e-5, 1.0199862362839605];
+    let ra = [
+        0.9999999953464088,
+        9.647373892536703e-5,
+        -1.051959502150242e-11,
+        -9.647373892536703e-5,
+        0.9999999953464088,
+        8.535611650319111e-13,
+        1.0519677318785516e-11,
+        -8.525462963960814e-13,
+        1.0,
+    ];
+    let pb = [0.9390634324903973, -0.1398490998843438, 0.969027455204994];
+    let rb = [
+        0.23382126084806948,
+        0.027724731536562016,
+        -0.9718842303673029,
+        -0.9571380313632649,
+        -0.16916023442833902,
+        -0.23509913654925002,
+        -0.17092222469144436,
+        0.9851985354990003,
+        -0.01301686433640925,
+    ];
+    let tfa = Transform3::from_pos_rot_row_major(pa, ra);
+    let tfb = Transform3::from_pos_rot_row_major(pb, rb);
+    let c = match solver.distance(&box_shape, &tfa, &stem, &tfb).unwrap() {
+        CollisionDistanceOutcome::Certified(c) => c,
+        other => panic!("expected Certified, got {other:?}"),
+    };
+    let n_ba = [
+        -c.normal_a_to_b[0],
+        -c.normal_a_to_b[1],
+        -c.normal_a_to_b[2],
+    ];
+    let ctx_a = box_shape
+        .prepare_witness_context(&tfa, c.normal_a_to_b, c.point_a)
+        .unwrap();
+    let ctx_b = stem
+        .prepare_witness_context(&tfb, n_ba, c.point_b)
+        .unwrap();
+    assert!(ctx_a.witness_support_slack_m() <= 1e-12);
+    assert!(ctx_b.witness_support_slack_m() <= 1e-12);
+
+    let tangents = [
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [0.0, 0.7071067811865475, 0.7071067811865475],
+        [0.3, -0.5, 0.8],
+    ];
+    let caps = [0.02, 0.05, 0.12, 0.25];
+    let mut lines = format!(
+        "BOX_DET_FP|{:016x}|{:016x},{:016x},{:016x}|{:016x},{:016x},{:016x}|{:016x},{:016x},{:016x}|{:016x},{:016x}",
+        c.distance_m.to_bits(),
+        c.normal_a_to_b[0].to_bits(),
+        c.normal_a_to_b[1].to_bits(),
+        c.normal_a_to_b[2].to_bits(),
+        c.point_a[0].to_bits(),
+        c.point_a[1].to_bits(),
+        c.point_a[2].to_bits(),
+        c.point_b[0].to_bits(),
+        c.point_b[1].to_bits(),
+        c.point_b[2].to_bits(),
+        ctx_a.witness_support_slack_m().to_bits(),
+        ctx_b.witness_support_slack_m().to_bits(),
+    );
+    for (dir, cap) in tangents.iter().zip(caps.iter()) {
+        let (spa, sna) = box_shape
+            .witness_overhang_slopes(&ctx_a, &tfa, *dir, *cap)
+            .unwrap();
+        let (spb, snb) = stem
+            .witness_overhang_slopes(&ctx_b, &tfb, *dir, *cap)
+            .unwrap();
+        lines.push_str(&format!(
+            "|{:016x},{:016x},{:016x},{:016x}",
+            spa.to_bits(),
+            sna.to_bits(),
+            spb.to_bits(),
+            snb.to_bits(),
+        ));
+    }
+    lines
+}
+
+#[test]
+#[ignore]
+fn box_determinism_child_worker() {
+    let mode = std::env::var("GOBOT_BOX_DET_MODE").expect("GOBOT_BOX_DET_MODE env var");
+    let sdk = ControlSdk::connect().expect("connect");
+    let mut solver = sdk.create_collision_solver().expect("solver");
+    let b1 = sdk.create_box([0.1, 0.1, 0.1]).unwrap();
+    let b2 = sdk.create_box([0.1, 0.1, 0.1]).unwrap();
+    let t_id = Transform3::IDENTITY;
+    let t_x = Transform3::from_pos_rot_row_major([0.5, 0.0, 0.0], Transform3::IDENTITY.rot_row_major());
+
+    let fp = match mode.as_str() {
+        "A" => {
+            let _ = solver.distance(&b1, &t_id, &b2, &t_x).unwrap();
+            format_target_box_query_fingerprint(&sdk, &mut solver)
+        }
+        "B" => {
+            let first = format_target_box_query_fingerprint(&sdk, &mut solver);
+            let _ = solver.distance(&b1, &t_id, &b2, &t_x).unwrap();
+            let after = format_target_box_query_fingerprint(&sdk, &mut solver);
+            assert_eq!(first, after, "Process B diverged before vs after axis-aligned query");
+            after
+        }
+        "C" => format_target_box_query_fingerprint(&sdk, &mut solver),
+        other => panic!("unexpected GOBOT_BOX_DET_MODE={other}"),
+    };
+    println!("{fp}");
+}
+
+#[test]
+fn box_support_multi_process_order_determinism() {
+    let exe = std::env::current_exe().expect("current_exe");
+    let run_child = |mode: &str| -> String {
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", "box_determinism_child_worker", "--ignored", "--nocapture"])
+            .env("GOBOT_BOX_DET_MODE", mode)
+            .output()
+            .expect("spawn child process");
+        assert!(
+            out.status.success(),
+            "child mode {mode} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8(out.stdout).expect("utf8 stdout");
+        stdout
+            .lines()
+            .find(|line| line.starts_with("BOX_DET_FP|"))
+            .unwrap_or_else(|| panic!("missing BOX_DET_FP line in mode {mode}: {stdout}"))
+            .to_string()
+    };
+
+    let fp_a = run_child("A"); // Process A: axis-aligned -> tilted
+    let fp_b = run_child("B"); // Process B: tilted -> axis-aligned -> tilted
+    let fp_c = run_child("C"); // Process C: direct tilted (first Box query in OS process)
+    assert_eq!(fp_a, fp_c, "Process A (axis->tilted) vs Process C (direct tilted) diverged");
+    assert_eq!(fp_b, fp_c, "Process B (tilted->axis->tilted) vs Process C (direct tilted) diverged");
+}
+
+#[test]
+fn box_analytic_and_critical_contact_geometry_bounds() {
+    let sdk = ControlSdk::connect().expect("connect");
+    let mut solver = sdk.create_collision_solver().expect("solver");
+
+    let h_a = [0.21, 0.17, 0.13];
+    let h_b = [0.15, 0.11, 0.09];
+    let box_a = sdk.create_box(h_a).unwrap();
+    let box_b = sdk.create_box(h_b).unwrap();
+    let sphere = sdk.create_sphere(0.05).unwrap();
+    let cyl = sdk.create_cylinder(0.05, 0.06).unwrap();
+    let halfspace = sdk.create_halfspace([0.0, 0.0, 1.0], 0.0).unwrap();
+    let id = Transform3::IDENTITY;
+    let rot_id = id.rot_row_major();
+
+    // Analytical Box-Sphere (all 6 signed faces) & Box-Halfspace (+Z exact vs -Z conservative inflate).
+    let flip_x_rot = rot_xyz(core::f64::consts::PI, 0.0, 0.0);
+    let expected_neg_z_inflate = 1e-10 * h_a[2];
+    for gap in [0.28, 0.02, 1e-3, 1e-5, 1e-7, 0.0, -1e-5, -1e-3, -0.02] {
+        for axis in 0..3usize {
+            for sign in [1.0, -1.0] {
+                let mut pos = [0.0; 3];
+                pos[axis] = sign * (h_a[axis] + 0.05 + gap);
+                let ts = Transform3::from_pos_rot_row_major(pos, rot_id);
+                match solver.distance(&box_a, &id, &sphere, &ts).unwrap() {
+                    CollisionDistanceOutcome::Certified(c) => {
+                        assert!(
+                            (c.distance_m - gap).abs() < 1e-11,
+                            "box-sphere gap={gap} axis={axis} sign={sign} got={}",
+                            c.distance_m
+                        );
+                    }
+                    CollisionDistanceOutcome::ConservativeStop(_) if gap == 0.0 => {}
+                    other => panic!("unexpected box-sphere outcome for gap={gap}: {other:?}"),
+                }
+            }
+        }
+        let tb_neg = Transform3::from_pos_rot_row_major([0.0, 0.0, h_a[2] + gap], rot_id);
+        let tb_pos = Transform3::from_pos_rot_row_major([0.0, 0.0, h_a[2] + gap], flip_x_rot);
+        let rn = solver.distance(&box_a, &tb_neg, &halfspace, &id).unwrap();
+        let rp = solver.distance(&box_a, &tb_pos, &halfspace, &id).unwrap();
+        if gap == 0.0 {
+            if let CollisionDistanceOutcome::Certified(cn) = rn {
+                assert!(cn.distance_m <= 1e-12 && cn.distance_m.abs() <= expected_neg_z_inflate + 1e-12);
+            }
+            if let CollisionDistanceOutcome::Certified(cp) = rp {
+                assert!(cp.distance_m.abs() <= 1e-12);
+            }
+        } else {
+            let (
+                CollisionDistanceOutcome::Certified(cn),
+                CollisionDistanceOutcome::Certified(cp),
+            ) = (rn, rp)
+            else {
+                panic!("unexpected box-halfspace outcome for gap={gap}");
+            };
+            assert!((cp.distance_m - gap).abs() < 1e-12);
+            assert!((cn.distance_m - (gap - expected_neg_z_inflate)).abs() < 1e-12);
+            assert!(cn.distance_m <= cp.distance_m);
+        }
+    }
+
+    // GJK/EPA Box-Cylinder on +X vs -X faces: bounded conservative asymmetry (~1e-10 * hx).
+    for gap in [0.28, 0.02, 1e-3, 1e-5, 1e-7, 0.0, -1e-5, -1e-3, -0.02] {
+        let tc_pos = Transform3::from_pos_rot_row_major([h_a[0] + 0.05 + gap, 0.0, 0.0], rot_id);
+        let tc_neg = Transform3::from_pos_rot_row_major([-(h_a[0] + 0.05 + gap), 0.0, 0.0], rot_id);
+        let rp = solver.distance(&box_a, &id, &cyl, &tc_pos).unwrap();
+        let rn = solver.distance(&box_a, &id, &cyl, &tc_neg).unwrap();
+        if gap > 1e-6 {
+            let (CollisionDistanceOutcome::Certified(cp), CollisionDistanceOutcome::Certified(cn)) =
+                (rp, rn)
+            else {
+                panic!("expected Certified for separated box-cyl gap={gap}");
+            };
+            assert!((cp.distance_m - gap).abs() <= 1e-6);
+            assert!((cn.distance_m - gap).abs() <= 1e-6);
+            assert!(cn.distance_m <= cp.distance_m + 1e-12);
+            assert!((cp.distance_m - cn.distance_m).abs() <= 1e-9);
+            let ctx_p = box_a
+                .prepare_witness_context(&id, cp.normal_a_to_b, cp.point_a)
+                .unwrap();
+            let ctx_n = box_a
+                .prepare_witness_context(&id, cn.normal_a_to_b, cn.point_a)
+                .unwrap();
+            assert!(ctx_p.witness_support_slack_m() <= 1e-12);
+            assert!(ctx_n.witness_support_slack_m() <= 1e-12);
+        } else if gap >= 0.0 {
+            for r in [rp, rn] {
+                if let CollisionDistanceOutcome::Certified(c) = r {
+                    assert!(c.distance_m <= 1e-5, "critical contact false clearance: {}", c.distance_m);
+                }
+            }
+        } else {
+            for r in [rp, rn] {
+                let CollisionDistanceOutcome::Certified(c) = r else {
+                    panic!("expected Certified penetration for gap={gap}");
+                };
+                assert!(c.penetrating && (c.distance_m - gap).abs() <= 1e-4);
+            }
+        }
+    }
+
+    // GJK/EPA Box-Box +/- faces & 45-degree rotated edge-to-face.
+    for axis in 0..3usize {
+        for gap in [0.02, 1e-3, 0.0, -1e-3, -0.03] {
+            let mut p_pos = [0.0; 3];
+            let mut p_neg = [0.0; 3];
+            p_pos[axis] = h_a[axis] + h_b[axis] + gap;
+            p_neg[axis] = -(h_a[axis] + h_b[axis] + gap);
+            let rp = solver
+                .distance(&box_a, &id, &box_b, &Transform3::from_pos_rot_row_major(p_pos, rot_id))
+                .unwrap();
+            let rn = solver
+                .distance(&box_a, &id, &box_b, &Transform3::from_pos_rot_row_major(p_neg, rot_id))
+                .unwrap();
+            if gap > 0.0 {
+                let (
+                    CollisionDistanceOutcome::Certified(cp),
+                    CollisionDistanceOutcome::Certified(cn),
+                ) = (rp, rn)
+                else {
+                    panic!("expected Certified separated box-box gap={gap}");
+                };
+                assert!((cp.distance_m - gap).abs() <= 1e-6);
+                assert!((cn.distance_m - gap).abs() <= 1e-6);
+                assert!((cp.distance_m - cn.distance_m).abs() <= 1e-9);
+            } else if gap == 0.0 {
+                for r in [rp, rn] {
+                    if let CollisionDistanceOutcome::Certified(c) = r {
+                        assert!(c.distance_m <= 1e-6);
+                    }
+                }
+            } else {
+                for r in [rp, rn] {
+                    let CollisionDistanceOutcome::Certified(c) = r else {
+                        panic!("expected Certified penetrating box-box gap={gap}");
+                    };
+                    assert!(c.penetrating && (c.distance_m - gap).abs() <= 1e-4);
+                }
+            }
+        }
+    }
+
+    let t_rot45 =
+        Transform3::from_pos_rot_row_major([0.0, 0.0, 0.0], rot_xyz(0.0, 0.0, core::f64::consts::FRAC_PI_4));
+    let diag_x = (h_a[0] + h_a[1]) * core::f64::consts::FRAC_1_SQRT_2;
+    for gap in [0.02, 1e-4, -1e-3] {
+        let tb = Transform3::from_pos_rot_row_major([diag_x + h_b[0] + gap, 0.0, 0.0], rot_id);
+        let CollisionDistanceOutcome::Certified(c) =
+            solver.distance(&box_a, &t_rot45, &box_b, &tb).unwrap()
+        else {
+            panic!("expected Certified rotated box-box gap={gap}");
+        };
+        let tol = if gap > 0.0 { 1e-6 } else { 1e-4 };
+        assert!((c.distance_m - gap).abs() <= tol);
+        if gap > 0.0 {
+            let ctx = box_a
+                .prepare_witness_context(&t_rot45, c.normal_a_to_b, c.point_a)
+                .unwrap();
+            assert!(ctx.witness_support_slack_m() <= 1e-12);
+        }
+    }
+}
+
 #[test]
 fn broad_phase_workspace_parity_capacity_transactionality_and_large_n_shapes() {
     let sdk = ControlSdk::connect().expect("connect");

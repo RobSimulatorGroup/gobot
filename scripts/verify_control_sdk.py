@@ -133,6 +133,10 @@ EXPECTED_C_ABI_SYMBOLS = {
     "gobot_collision_transform_halfspace",
     "gobot_collision_broad_phase_lower_bound",
     "gobot_collision_broad_phase_batch",
+    "gobot_collision_broad_phase_workspace_create",
+    "gobot_collision_broad_phase_workspace_destroy",
+    "gobot_collision_broad_phase_workspace_capacity",
+    "gobot_collision_broad_phase_batch_with_workspace",
     "gobot_collision_distance",
     "gobot_collision_distance_batch",
     "gobot_collision_prepare_witness_context",
@@ -471,6 +475,33 @@ def verify_mode(
     run(cfg_cmd)
     run([cmake_bin, "--build", str(build_dir), "--parallel"])
     run([ctest_bin, "--test-dir", str(build_dir), "--output-on-failure"])
+    if (
+        system_name == "Linux"
+        and platform.machine() in {"x86_64", "AMD64"}
+        and shutil.which("objdump")
+    ):
+        default_objs = list(build_dir.rglob("gobot_core.dir/**/*collision_coal.cpp.o"))
+        scalar_objs = list(build_dir.rglob("test_control_collision_simd_scalar.dir/**/*collision_coal.cpp.o"))
+        if not default_objs or not scalar_objs:
+            raise AssertionError(
+                f"Missing collision_coal object files for ISA parity check: default={default_objs}, scalar={scalar_objs}"
+            )
+        def_asm = run(["objdump", "-d", str(default_objs[0])])
+        scl_asm = run(["objdump", "-d", str(scalar_objs[0])])
+        def_maxpd = len(re.findall(r"\bmaxpd\b", def_asm))
+        scl_maxpd = len(re.findall(r"\bmaxpd\b", scl_asm))
+        fma_pat = re.compile(r"\b(?:vfmadd|vfmsub|vfnmadd|vfnmsub|vaddpd|vmulpd)\w*\b")
+        def_fma = len(fma_pat.findall(def_asm))
+        scl_fma = len(fma_pat.findall(scl_asm))
+        if def_maxpd == 0 or scl_maxpd != 0 or def_fma != 0 or scl_fma != 0:
+            raise AssertionError(
+                f"Non-vacuous SSE2/scalar ISA audit failed: default(maxpd={def_maxpd}, fma/avx={def_fma}), "
+                f"scalar(maxpd={scl_maxpd}, fma/avx={scl_fma})"
+            )
+        print(
+            f"  [OK] Non-vacuous SSE2 vs scalar ISA audit: default(maxpd={def_maxpd}, fma/avx=0), "
+            f"scalar(maxpd=0, fma/avx=0)."
+        )
     run([cmake_bin, "--install", str(build_dir), "--prefix", str(install_dir)])
 
     check_installed_cmake_relocatable(install_dir, repo_root, build_dir)
@@ -593,6 +624,33 @@ def verify_alloc_check_mode(
     run(cfg_cmd)
     run([cmake_bin, "--build", str(build_dir), "--parallel"])
     run([ctest_bin, "--test-dir", str(build_dir), "--output-on-failure"])
+    if (
+        system_name == "Linux"
+        and platform.machine() in {"x86_64", "AMD64"}
+        and shutil.which("objdump")
+    ):
+        default_objs = list(build_dir.rglob("gobot_core.dir/**/*collision_coal.cpp.o"))
+        scalar_objs = list(build_dir.rglob("test_control_collision_simd_scalar.dir/**/*collision_coal.cpp.o"))
+        if not default_objs or not scalar_objs:
+            raise AssertionError(
+                f"Missing collision_coal object files for ISA parity check: default={default_objs}, scalar={scalar_objs}"
+            )
+        def_asm = run(["objdump", "-d", str(default_objs[0])])
+        scl_asm = run(["objdump", "-d", str(scalar_objs[0])])
+        def_maxpd = len(re.findall(r"\bmaxpd\b", def_asm))
+        scl_maxpd = len(re.findall(r"\bmaxpd\b", scl_asm))
+        fma_pat = re.compile(r"\b(?:vfmadd|vfmsub|vfnmadd|vfnmsub|vaddpd|vmulpd)\w*\b")
+        def_fma = len(fma_pat.findall(def_asm))
+        scl_fma = len(fma_pat.findall(scl_asm))
+        if def_maxpd == 0 or scl_maxpd != 0 or def_fma != 0 or scl_fma != 0:
+            raise AssertionError(
+                f"Non-vacuous SSE2/scalar ISA audit failed: default(maxpd={def_maxpd}, fma/avx={def_fma}), "
+                f"scalar(maxpd={scl_maxpd}, fma/avx={scl_fma})"
+            )
+        print(
+            f"  [OK] Non-vacuous SSE2 vs scalar ISA audit: default(maxpd={def_maxpd}, fma/avx=0), "
+            f"scalar(maxpd=0, fma/avx=0)."
+        )
     run([cmake_bin, "--install", str(build_dir), "--prefix", str(install_dir)])
 
     lib_dir = install_dir / "lib"
@@ -853,7 +911,7 @@ def _build_synthetic_shared_lib(
 {extra_stub_code}
 
 uint32_t gobot_abi_version(void) {{ return {abi_major}U; }}
-uint32_t gobot_abi_minor_version(void) {{ return 2U; }}
+uint32_t gobot_abi_minor_version(void) {{ return 3U; }}
 uint64_t gobot_build_features_mask(void) {{ return {features_expr}; }}
 const char* gobot_version_string(void) {{ return "0.0.0-fake"; }}
 const char* gobot_status_string(gobot_status_t s) {{
@@ -982,6 +1040,10 @@ gobot_status_t gobot_collision_transform_aabbs(const gobot_collision_shape_t* co
 gobot_status_t gobot_collision_transform_halfspace(const gobot_collision_shape_t* s, const gobot_transform_t* t, gobot_collision_halfspace_world_t* o) {{ (void)s; (void)t; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
 gobot_status_t gobot_collision_broad_phase_lower_bound(const gobot_collision_shape_t* a, const gobot_transform_t* ta, const gobot_collision_shape_t* b, const gobot_transform_t* tb, gobot_collision_broad_phase_result_t* o) {{ (void)a; (void)ta; (void)b; (void)tb; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
 gobot_status_t gobot_collision_broad_phase_batch(const gobot_collision_shape_t* const* s, const gobot_transform_t* t, uint64_t ns, const gobot_collision_pair_index_t* p, uint64_t np, gobot_collision_broad_phase_result_t* o) {{ (void)s; (void)t; (void)ns; (void)p; (void)np; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_broad_phase_workspace_create(uint64_t cap, gobot_collision_broad_phase_workspace_t** o) {{ (void)cap; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
+void gobot_collision_broad_phase_workspace_destroy(gobot_collision_broad_phase_workspace_t* w) {{ (void)w; }}
+gobot_status_t gobot_collision_broad_phase_workspace_capacity(const gobot_collision_broad_phase_workspace_t* w, uint64_t* cap) {{ (void)w; (void)cap; return GOBOT_STATUS_UNSUPPORTED; }}
+gobot_status_t gobot_collision_broad_phase_batch_with_workspace(gobot_collision_broad_phase_workspace_t* w, const gobot_collision_shape_t* const* s, const gobot_transform_t* t, uint64_t ns, const gobot_collision_pair_index_t* p, uint64_t np, gobot_collision_broad_phase_result_t* o) {{ (void)w; (void)s; (void)t; (void)ns; (void)p; (void)np; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
 gobot_status_t gobot_collision_distance(gobot_collision_solver_t* sv, const gobot_collision_shape_t* a, const gobot_transform_t* ta, const gobot_collision_shape_t* b, const gobot_transform_t* tb, const gobot_collision_query_options_t* opt, gobot_collision_distance_result_t* o) {{ (void)sv; (void)a; (void)ta; (void)b; (void)tb; (void)opt; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
 gobot_status_t gobot_collision_distance_batch(gobot_collision_solver_t* sv, const gobot_collision_shape_t* const* s, const gobot_transform_t* t, uint64_t ns, const gobot_collision_batch_query_t* q, uint64_t nq, gobot_collision_distance_result_t* o) {{ (void)sv; (void)s; (void)t; (void)ns; (void)q; (void)nq; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
 gobot_status_t gobot_collision_prepare_witness_context(const gobot_collision_shape_t* s, const gobot_transform_t* t, const double n[3], const double w[3], gobot_collision_witness_context_t* o) {{ (void)s; (void)t; (void)n; (void)w; (void)o; return GOBOT_STATUS_UNSUPPORTED; }}
@@ -1574,7 +1636,7 @@ def main() -> int:
                 clarabel_offline=args.clarabel_offline,
             )
 
-    print("\nALL GOBOT CONTROL SDK M1.1–M1.4 CHECKS PASSED.")
+    print("\nALL GOBOT CONTROL SDK M1.1–M1.5 CHECKS PASSED.")
     return 0
 
 

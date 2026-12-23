@@ -21,6 +21,9 @@ option(GOB_CONTROL_BUILD_SHARED
 option(GOB_CONTROL_ALLOC_CHECK
        "Enable opt-in C++ operator new/delete and Eigen EIGEN_NO_MALLOC instrumentation (default OFF)"
        OFF)
+option(GOB_CONTROL_DISABLE_SIMD
+       "Force scalar collision support kernels instead of SSE2 (portability & differential testing, default OFF)"
+       OFF)
 set(GOB_VERSION_COMMIT "" CACHE STRING
     "Git commit or build identifier embedded in Gobot version output")
 
@@ -367,6 +370,10 @@ if(GOB_CONTROL_ALLOC_CHECK)
     elseif(MSVC)
         target_compile_options(gobot_core PRIVATE /UNDEBUG)
     endif()
+endif()
+
+if(GOB_CONTROL_DISABLE_SIMD)
+    target_compile_definitions(gobot_core PRIVATE GOBOT_CONTROL_DISABLE_SIMD=1)
 endif()
 
 if(GOBOT_CONTROL_IS_SHARED)
