@@ -414,6 +414,7 @@ TEST(TestDynamicAttachmentsZeroAlloc, S32b_AttachmentPadSteppingHotPathZeroAlloc
     ASSERT_TRUE(world->Step(0.002).completed);
     ASSERT_TRUE(world->StepEnvironmentBatch(0.002, 2, 2));
 
+    const Vector3d custom_ref(0.05, -0.04, 0.90);
     {
         ScopedAllocCounter counter;
         for (int i = 0; i < 100; ++i) {
@@ -421,9 +422,15 @@ TEST(TestDynamicAttachmentsZeroAlloc, S32b_AttachmentPadSteppingHotPathZeroAlloc
             const auto* ps = world->GetAttachmentPadState(pad_ref, 0);
             ASSERT_NE(ps, nullptr);
             ASSERT_TRUE(ps->attached);
+            ASSERT_EQ(ps->wrench.wrench_validity, AttachmentWrenchValidity::Valid);
+            ASSERT_TRUE(ps->wrench.linear_forces_observable);
+            ASSERT_TRUE(ps->wrench.rotational_moments_observable);
+            ASSERT_GT(ps->wrench.normal_tension_n, 5.0);
+            const AttachmentPadWrench shifted = world->QueryAttachmentPadWrench(pad_ref, custom_ref, 0);
+            ASSERT_EQ(shifted.wrench_validity, AttachmentWrenchValidity::Valid);
         }
         EXPECT_EQ(counter.Count(), 0u)
-                << "Single-env Step() with attached AttachmentPad3D allocated "
+                << "Single-env Step() with attached AttachmentPad3D + wrench query allocated "
                 << counter.Count() << " time(s) (" << counter.Bytes() << " bytes).";
     }
     {
@@ -434,6 +441,8 @@ TEST(TestDynamicAttachmentsZeroAlloc, S32b_AttachmentPadSteppingHotPathZeroAlloc
                 const auto* ps = world->GetAttachmentPadState(pad_ref, env);
                 ASSERT_NE(ps, nullptr);
                 ASSERT_TRUE(ps->attached);
+                ASSERT_EQ(ps->wrench.wrench_validity, AttachmentWrenchValidity::Valid);
+                ASSERT_GT(ps->wrench.normal_tension_n, 5.0);
             }
         }
         EXPECT_EQ(counter.Count(), 0u)

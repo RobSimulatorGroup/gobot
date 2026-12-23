@@ -436,6 +436,211 @@ struct AttachmentPadEngagementResult {
     std::string message;
 };
 
+// Exact f64 (double) pad-frame 4-component wrench decomposition.
+// Sign convention: PayloadOnPad (wrench exerted BY attached payload ON attachment pad),
+// expressed in the pad's local frame (with world-frame quantities also reported for
+// diagnostics and multi-pad reference-point aggregation).
+//   - normal_force_signed_n > 0: outward pull / tension along +pad_normal
+//   - normal_force_signed_n < 0: inward push / compression along -pad_normal
+//   - normal_tension_n      = max(0, normal_force_signed_n) >= 0
+//   - tangential_shear_n    = ||F_pad - (F_pad . n_local) n_local||_2 >= 0
+//   - twist_moment_signed_nm = tau_pad . n_local        (Weld only; 0 when unobservable)
+//   - twist_moment_nm       = |twist_moment_signed_nm|  (Weld only; 0 when unobservable)
+//   - peel_moment_nm        = ||tau_pad - (tau_pad . n_local) n_local||_2 >= 0 (Weld only)
+//
+// Connect observability contract:
+//   Connect constrains 3 translational DOFs only. When valid, linear_forces_observable is true
+//   and lever_arm_torque_world = (anchor_a_world - reference_point_world) x force_world is
+//   reported explicitly, while rotational_moments_observable is ALWAYS false and
+//   direct_constraint_torque_world / total_torque_at_ref_world / torque_pad /
+//   twist_moment_* / peel_moment_nm remain zero (unobservable, never interpreted as 6D Weld).
+struct AttachmentPadWrench {
+    AttachmentWrenchValidity wrench_validity{AttachmentWrenchValidity::Unattached};
+    AttachmentWrenchInvalidReason invalid_reason{AttachmentWrenchInvalidReason::None};
+    DynamicAttachmentType constraint_type{DynamicAttachmentType::Weld};
+    double measured_time_s{0.0};
+
+    bool linear_forces_observable{false};
+    bool rotational_moments_observable{false};
+
+    Vector3d pad_origin_world{Vector3d::Zero()};
+    Vector3d pad_normal_world{0.0, 0.0, 1.0};
+    Vector3d anchor_a_world{Vector3d::Zero()};
+    Vector3d reference_point_world{Vector3d::Zero()};
+    Vector3d moment_arm_world{Vector3d::Zero()}; // anchor_a_world - reference_point_world
+
+    // PayloadOnPad linear force in world frame and pad local frame.
+    Vector3d force_world{Vector3d::Zero()};
+    Vector3d force_pad{Vector3d::Zero()};
+
+    // Explicit separation of point-force lever-arm torque vs direct rotational constraint torque.
+    Vector3d lever_arm_torque_world{Vector3d::Zero()};         // moment_arm_world x force_world
+    Vector3d direct_constraint_torque_world{Vector3d::Zero()}; // Weld direct torque at anchor_a_world
+    Vector3d total_torque_at_ref_world{Vector3d::Zero()};      // direct + lever_arm (Weld only)
+    Vector3d torque_pad{Vector3d::Zero()};                     // R_world_pad^T * total_torque_at_ref_world (Weld only)
+
+    // 4-component pad-frame decomposition (explicit double precision).
+    double normal_force_signed_n{0.0};
+    double normal_tension_n{0.0};
+    double tangential_shear_n{0.0};
+    double twist_moment_signed_nm{0.0};
+    double twist_moment_nm{0.0};
+    double peel_moment_nm{0.0};
+};
+
+inline AttachmentPadWrench DecomposeAttachmentPadWrench(
+        DynamicAttachmentType constraint_type,
+        AttachmentWrenchValidity source_validity,
+        AttachmentWrenchInvalidReason source_invalid_reason,
+        double measured_time_s,
+        const Vector3d& pad_origin_world,
+        const Eigen::Matrix3d& pad_rotation_world,
+        const Vector3d& pad_normal_local,
+        const Vector3d& anchor_a_world,
+        const Vector3d& force_world,
+        const Vector3d& torque_world,
+        const std::optional<Vector3d>& reference_point_world = std::nullopt) noexcept {
+    AttachmentPadWrench out;
+    out.constraint_type = constraint_type;
+    out.measured_time_s = std::isfinite(measured_time_s) ? measured_time_s : 0.0;
+
+    auto make_invalid = [&](AttachmentWrenchInvalidReason reason) noexcept -> AttachmentPadWrench {
+        AttachmentPadWrench invalid;
+        invalid.constraint_type = constraint_type;
+        invalid.wrench_validity = AttachmentWrenchValidity::Invalid;
+        invalid.invalid_reason = reason;
+        invalid.measured_time_s = std::isfinite(measured_time_s) ? measured_time_s : 0.0;
+        if (pad_origin_world.allFinite()) {
+            invalid.pad_origin_world = pad_origin_world;
+        }
+        if (reference_point_world.has_value() && reference_point_world->allFinite()) {
+            invalid.reference_point_world = *reference_point_world;
+        } else if (pad_origin_world.allFinite()) {
+            invalid.reference_point_world = pad_origin_world;
+        }
+        if (pad_rotation_world.allFinite() && pad_normal_local.allFinite() &&
+            pad_normal_local.squaredNorm() > 1.0e-18) {
+            const Vector3d n_world = pad_rotation_world * pad_normal_local.normalized();
+            if (n_world.allFinite() && n_world.squaredNorm() > 1.0e-18) {
+                invalid.pad_normal_world = n_world.normalized();
+            }
+        }
+        return invalid;
+    };
+
+    if (!pad_origin_world.allFinite() || !pad_rotation_world.allFinite() ||
+        !pad_normal_local.allFinite() || pad_normal_local.squaredNorm() <= 1.0e-18) {
+        return make_invalid(AttachmentWrenchInvalidReason::InvalidBodyFrame);
+    }
+    const Eigen::Matrix3d ortho_err =
+            pad_rotation_world.transpose() * pad_rotation_world - Eigen::Matrix3d::Identity();
+    const double det = pad_rotation_world.determinant();
+    if (!ortho_err.allFinite() || ortho_err.norm() > 1.0e-3 || !std::isfinite(det) || det <= 0.5) {
+        return make_invalid(AttachmentWrenchInvalidReason::InvalidBodyFrame);
+    }
+    if (reference_point_world.has_value() && !reference_point_world->allFinite()) {
+        return make_invalid(AttachmentWrenchInvalidReason::InvalidBodyFrame);
+    }
+
+    const Vector3d n_local = pad_normal_local.normalized();
+    Vector3d n_world = pad_rotation_world * n_local;
+    if (!n_world.allFinite() || n_world.squaredNorm() <= 1.0e-18) {
+        return make_invalid(AttachmentWrenchInvalidReason::InvalidBodyFrame);
+    }
+    n_world.normalize();
+
+    out.pad_origin_world = pad_origin_world;
+    out.pad_normal_world = n_world;
+    out.reference_point_world = reference_point_world.value_or(pad_origin_world);
+
+    if (source_validity == AttachmentWrenchValidity::Unattached) {
+        out.wrench_validity = AttachmentWrenchValidity::Unattached;
+        out.invalid_reason = AttachmentWrenchInvalidReason::None;
+        return out;
+    }
+    if (source_validity == AttachmentWrenchValidity::PendingFirstStep) {
+        if (anchor_a_world.allFinite()) {
+            out.anchor_a_world = anchor_a_world;
+            out.moment_arm_world = anchor_a_world - out.reference_point_world;
+        }
+        out.wrench_validity = AttachmentWrenchValidity::PendingFirstStep;
+        out.invalid_reason = AttachmentWrenchInvalidReason::None;
+        return out;
+    }
+    if (source_validity != AttachmentWrenchValidity::Valid) {
+        const AttachmentWrenchInvalidReason reason =
+                source_invalid_reason != AttachmentWrenchInvalidReason::None
+                        ? source_invalid_reason
+                        : AttachmentWrenchInvalidReason::MissingEqualityRows;
+        return make_invalid(reason);
+    }
+
+    if (!std::isfinite(measured_time_s) || !force_world.allFinite() || !torque_world.allFinite()) {
+        return make_invalid(AttachmentWrenchInvalidReason::NonFiniteForce);
+    }
+    if (!anchor_a_world.allFinite()) {
+        return make_invalid(AttachmentWrenchInvalidReason::InvalidBodyFrame);
+    }
+
+    const Vector3d moment_arm = anchor_a_world - out.reference_point_world;
+    const Vector3d force_pad = pad_rotation_world.transpose() * force_world;
+    const double normal_signed = force_pad.dot(n_local);
+    const double normal_tension = normal_signed > 0.0 ? normal_signed : 0.0;
+    const Vector3d tangential_pad = force_pad - normal_signed * n_local;
+    const double tangential_shear = tangential_pad.norm();
+    const Vector3d lever_torque_world = moment_arm.cross(force_world);
+
+    if (!moment_arm.allFinite() || !force_pad.allFinite() || !std::isfinite(normal_signed) ||
+        !std::isfinite(normal_tension) || !std::isfinite(tangential_shear) ||
+        !lever_torque_world.allFinite()) {
+        return make_invalid(AttachmentWrenchInvalidReason::NonFiniteForce);
+    }
+
+    out.anchor_a_world = anchor_a_world;
+    out.moment_arm_world = moment_arm;
+    out.force_world = force_world;
+    out.force_pad = force_pad;
+    out.lever_arm_torque_world = lever_torque_world;
+    out.normal_force_signed_n = normal_signed;
+    out.normal_tension_n = normal_tension;
+    out.tangential_shear_n = tangential_shear;
+    out.linear_forces_observable = true;
+
+    if (constraint_type == DynamicAttachmentType::Weld) {
+        const Vector3d total_torque_world = torque_world + lever_torque_world;
+        const Vector3d torque_pad = pad_rotation_world.transpose() * total_torque_world;
+        const double twist_signed = torque_pad.dot(n_local);
+        const double twist_mag = std::abs(twist_signed);
+        const Vector3d peel_pad = torque_pad - twist_signed * n_local;
+        const double peel_mag = peel_pad.norm();
+        if (!total_torque_world.allFinite() || !torque_pad.allFinite() ||
+            !std::isfinite(twist_signed) || !std::isfinite(twist_mag) ||
+            !std::isfinite(peel_mag)) {
+            return make_invalid(AttachmentWrenchInvalidReason::NonFiniteForce);
+        }
+        out.direct_constraint_torque_world = torque_world;
+        out.total_torque_at_ref_world = total_torque_world;
+        out.torque_pad = torque_pad;
+        out.twist_moment_signed_nm = twist_signed;
+        out.twist_moment_nm = twist_mag;
+        out.peel_moment_nm = peel_mag;
+        out.rotational_moments_observable = true;
+    } else {
+        // Connect constrains translational DOFs only: rotational moments are unobservable.
+        out.rotational_moments_observable = false;
+        out.direct_constraint_torque_world.setZero();
+        out.total_torque_at_ref_world.setZero();
+        out.torque_pad.setZero();
+        out.twist_moment_signed_nm = 0.0;
+        out.twist_moment_nm = 0.0;
+        out.peel_moment_nm = 0.0;
+    }
+
+    out.wrench_validity = AttachmentWrenchValidity::Valid;
+    out.invalid_reason = AttachmentWrenchInvalidReason::None;
+    return out;
+}
+
 struct AttachmentPadState {
     AttachmentPadRef pad;
     std::string host_link_name;
@@ -446,6 +651,7 @@ struct AttachmentPadState {
     DynamicAttachmentHandle active_handle;
     DynamicAttachmentBodyRef attached_body;
     double attached_at_time_s{0.0};
+    AttachmentPadWrench wrench;
 };
 
 struct MuJoCoSolverSettings {
@@ -1222,6 +1428,10 @@ struct PhysicsAttachmentPadCheckpointEntry {
     std::uint32_t slot{DynamicAttachmentHandle::kInvalidSlot};
     DynamicAttachmentBodyRef attached_body;
     double attached_at_time_s{0.0};
+    bool has_measured_pad_frame{false};
+    Vector3d last_pad_origin_world{Vector3d::Zero()};
+    Eigen::Matrix3d last_pad_rotation_world{Eigen::Matrix3d::Identity()};
+    AttachmentPadWrench wrench;
 };
 
 class GOBOT_EXPORT PhysicsRuntimeCheckpoint : public RefCounted {

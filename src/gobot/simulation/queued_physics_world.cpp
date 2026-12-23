@@ -510,6 +510,19 @@ bool QueuedPhysicsWorld::ReleaseAttachmentPad(
     return false;
 }
 
+AttachmentPadWrench QueuedPhysicsWorld::QueryAttachmentPadWrench(
+        const AttachmentPadRef& pad,
+        const std::optional<Vector3d>& reference_point_world,
+        std::size_t environment_index) const {
+    GOB_UNUSED(pad);
+    GOB_UNUSED(reference_point_world);
+    GOB_UNUSED(environment_index);
+    AttachmentPadWrench invalid;
+    invalid.wrench_validity = AttachmentWrenchValidity::Invalid;
+    invalid.invalid_reason = AttachmentWrenchInvalidReason::MissingEqualityRows;
+    return invalid;
+}
+
 bool QueuedPhysicsWorld::RejectSynchronousOperation() {
     last_error_ = "This operation requires the SimulationServer asynchronous request API or a synchronous headless world.";
     return false;

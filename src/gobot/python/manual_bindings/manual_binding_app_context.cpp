@@ -810,6 +810,37 @@ void RegisterManualAppContextBindings(py::module_& module) {
                 return out;
             },
             py::arg("environment_index") = 0)
+            .def("query_attachment_pad_wrench", [](EngineContext& context,
+                                                   const std::string& robot_name,
+                                                   const std::string& pad_name,
+                                                   const py::object& reference_point_world,
+                                                   std::size_t environment_index) {
+                SimulationServer* simulation = context.GetSimulationServer();
+                Ref<PhysicsWorld> world =
+                        simulation != nullptr ? simulation->GetWorld() : Ref<PhysicsWorld>{};
+                if (!world.IsValid()) {
+                    throw std::runtime_error("simulation world has not been built from a scene");
+                }
+                std::optional<Vector3d> ref_point;
+                if (!reference_point_world.is_none()) {
+                    const py::sequence seq = reference_point_world.cast<py::sequence>();
+                    if (py::len(seq) != 3) {
+                        throw std::invalid_argument(
+                                "reference_point_world must be a 3-element sequence of floats");
+                    }
+                    ref_point = Vector3d(
+                            seq[0].cast<double>(),
+                            seq[1].cast<double>(),
+                            seq[2].cast<double>());
+                }
+                const AttachmentPadWrench wrench = world->QueryAttachmentPadWrench(
+                        {robot_name, pad_name}, ref_point, environment_index);
+                return AttachmentPadWrenchToPythonDict(wrench);
+            },
+            py::arg("robot_name"),
+            py::arg("pad_name"),
+            py::arg("reference_point_world") = py::none(),
+            py::arg("environment_index") = 0)
             .def("get_physics_debug_settings", [](EngineContext& context) {
                 SimulationServer* simulation = context.GetSimulationServer();
                 if (simulation == nullptr) {

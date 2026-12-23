@@ -110,6 +110,10 @@ public:
             const AttachmentPadRef& pad,
             std::size_t environment_index = 0,
             std::string* out_error = nullptr) override;
+    AttachmentPadWrench QueryAttachmentPadWrench(
+            const AttachmentPadRef& pad,
+            const std::optional<Vector3d>& reference_point_world = std::nullopt,
+            std::size_t environment_index = 0) const override;
 
     bool Build(PhysicsSceneSnapshot) override;
     bool RestoreCompatibleState(const PhysicsSceneState&) override;

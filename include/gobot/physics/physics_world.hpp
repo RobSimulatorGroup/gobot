@@ -222,6 +222,11 @@ public:
             const AttachmentPadRef& pad,
             std::size_t environment_index = 0) const;
 
+    virtual AttachmentPadWrench QueryAttachmentPadWrench(
+            const AttachmentPadRef& pad,
+            const std::optional<Vector3d>& reference_point_world = std::nullopt,
+            std::size_t environment_index = 0) const;
+
     const PhysicsSceneSnapshot& GetSceneSnapshot() const;
 
     const PhysicsSceneTopology& GetSceneTopology() const;

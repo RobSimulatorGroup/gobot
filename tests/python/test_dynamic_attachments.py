@@ -242,17 +242,93 @@ def test_attachment_pad_engagement_and_attach_release_python():
         assert vac_state["attached"]
         assert vac_state["attached_body"]["robot_name"] == "payload"
 
-        ctx.step(40)
+        ctx.step(120)
         state = ctx.get_physics_state()
         assert len(state["attachment_pads"]) == 2
-        assert any(p["pad_name"] == "vac_pad" and p["attached"] for p in state["attachment_pads"])
+        vac_pad_state = next(p for p in state["attachment_pads"] if p["pad_name"] == "vac_pad")
+        assert vac_pad_state["attached"]
+        assert vac_pad_state["wrench"]["wrench_validity"] == "valid"
+        assert vac_pad_state["wrench"]["linear_forces_observable"] is True
+        assert vac_pad_state["wrench"]["rotational_moments_observable"] is True
+        assert math.isclose(vac_pad_state["wrench"]["normal_tension_n"], 1.0 * 9.81, rel_tol=0.05)
+        assert vac_pad_state["wrench"]["tangential_shear_n"] < 0.2
+
+        queried = ctx.query_attachment_pad_wrench("gantry", "vac_pad")
+        assert queried["wrench_validity"] == "valid"
+        assert math.isclose(queried["normal_tension_n"], vac_pad_state["wrench"]["normal_tension_n"], abs_tol=1e-12)
+
+        shifted = ctx.query_attachment_pad_wrench("gantry", "vac_pad", [0.1, 0.0, 1.0])
+        assert shifted["wrench_validity"] == "valid"
+        assert shifted["rotational_moments_observable"] is True
+        assert abs(shifted["total_torque_at_ref_world"][1]) > 0.8
+
         payload_z_held = next(r for r in state["robots"] if r["name"] == "payload")["links"][0]["global_transform"]["position"][2]
         assert abs(payload_z_held - 0.935) < 0.01
 
         ctx.release_attachment_pad("gantry", "vac_pad")
         pads_after = ctx.get_attachment_pads()
-        assert not next(p for p in pads_after if p["pad_name"] == "vac_pad")["attached"]
+        vac_after = next(p for p in pads_after if p["pad_name"] == "vac_pad")
+        assert not vac_after["attached"]
+        assert vac_after["wrench"]["wrench_validity"] == "unattached"
         ctx.step(40)
         state_after = ctx.get_physics_state()
         payload_z_dropped = next(r for r in state_after["robots"] if r["name"] == "payload")["links"][0]["global_transform"]["position"][2]
         assert payload_z_dropped < payload_z_held - 0.02
+
+
+def test_attachment_pad_connect_unobservable_moments_python():
+    infos = gobot.backend_infos()
+    if not any(info["name"] == "MuJoCo CPU" and info["available"] for info in infos):
+        pytest.skip("MuJoCo CPU backend unavailable")
+
+    with TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        root = gobot.create_node("Node3D", "world")
+
+        gantry = gobot.create_node("Robot3D", "gantry")
+        gantry.position = (0.0, 0.0, 1.0)
+        tool = gobot.create_node("Link3D", "tool_link")
+        tool.has_inertial = True
+        tool.mass = 2.0
+        tool.inertia_diagonal = (0.02, 0.02, 0.02)
+
+        conn_pad = gobot.create_node("AttachmentPad3D", "conn_pad")
+        conn_pad.mechanism = gobot.AttachmentPadMechanism.Vacuum
+        conn_pad.constraint_type = gobot.AttachmentPadConstraintType.Connect
+        conn_pad.pad_normal = (0.0, 0.0, -1.0)
+        conn_pad.contact_point_offsets = [(0.0, 0.0, 0.0)]
+        conn_pad.engagement_distance = 0.02
+        tool.add_child(conn_pad)
+
+        gantry.add_child(tool)
+        root.add_child(gantry)
+
+        box = gobot.create_node("RigidBody3D", "payload")
+        box.position = (0.0, 0.0, 0.935)
+        box.mass = 1.2
+        box.center_of_mass = (0.1, 0.0, 0.0)
+        box.inertia_diagonal = (0.01, 0.01, 0.01)
+        box.add_child(gobot.create_box_collision("box_shape", (0.20, 0.20, 0.12)))
+        root.add_child(box)
+
+        scene_path = tmpdir / "pad_conn.jscn"
+        gobot.save_scene(root, str(scene_path))
+
+        ctx = gobot.app.create_context()
+        ctx.set_project_path(str(tmpdir))
+        ctx.load_scene("res://pad_conn.jscn")
+        ctx.fixed_time_step = 0.002
+        ctx.build_world(gobot.PhysicsBackendType.MuJoCoCpu)
+        ctx.attach_attachment_pad("gantry", "conn_pad")
+        ctx.step(120)
+
+        w = ctx.query_attachment_pad_wrench("gantry", "conn_pad", [0.1, 0.0, 1.0])
+        assert w["wrench_validity"] == "valid"
+        assert w["constraint_type"] == "connect"
+        assert w["linear_forces_observable"] is True
+        assert w["rotational_moments_observable"] is False
+        assert w["normal_tension_n"] > 1.0
+        assert w["peel_moment_nm"] == 0.0
+        assert w["twist_moment_nm"] == 0.0
+        assert w["total_torque_at_ref_world"] == [0.0, 0.0, 0.0]
+        assert abs(w["lever_arm_torque_world"][1]) > 0.1

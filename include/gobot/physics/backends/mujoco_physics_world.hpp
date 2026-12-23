@@ -242,6 +242,11 @@ public:
             const AttachmentPadRef& pad,
             std::size_t environment_index = 0) const override;
 
+    AttachmentPadWrench QueryAttachmentPadWrench(
+            const AttachmentPadRef& pad,
+            const std::optional<Vector3d>& reference_point_world = std::nullopt,
+            std::size_t environment_index = 0) const override;
+
     PhysicsRaycastHit RaycastTerrain(const PhysicsRaycastQuery& query) const override;
 
     Diagnostics GetDiagnostics() const;
@@ -312,6 +317,8 @@ private:
     void SyncDynamicAttachmentsFromMuJoCo(std::size_t environment_index);
 
     void SyncAttachmentPadStatesFromMuJoCo(std::size_t environment_index);
+
+    void UpdateAttachmentPadWrenchesAfterStep(std::size_t environment_index);
 
     void InitializeAttachmentPadStatesForEnvironment(std::size_t environment_index);
 
@@ -463,6 +470,10 @@ private:
         DynamicAttachmentHandle active_handle;
         DynamicAttachmentBodyRef attached_body;
         double attached_at_time_s{0.0};
+        bool has_measured_pad_frame{false};
+        Vector3d last_pad_origin_world{Vector3d::Zero()};
+        Eigen::Matrix3d last_pad_rotation_world{Eigen::Matrix3d::Identity()};
+        AttachmentPadWrench wrench;
     };
 
     struct MuJoCoRobotBinding {

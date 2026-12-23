@@ -597,6 +597,7 @@ PhysicsStepResult MuJoCoPhysicsWorld::Step(RealType delta_time) {
         return result;
     }
     MarkDynamicAttachmentsStepped(0);
+    UpdateAttachmentPadWrenchesAfterStep(0);
     try {
         mujoco_detail::MuJoCoBatch::RefreshKinematics(model, data);
     } catch (const std::exception& error) {
@@ -737,6 +738,10 @@ Ref<PhysicsRuntimeCheckpoint> MuJoCoPhysicsWorld::CaptureCheckpoint() const {
                                             : DynamicAttachmentHandle::kInvalidSlot;
                 entry.attached_body = pad_slot.attached_body;
                 entry.attached_at_time_s = pad_slot.attached_at_time_s;
+                entry.has_measured_pad_frame = pad_slot.has_measured_pad_frame;
+                entry.last_pad_origin_world = pad_slot.last_pad_origin_world;
+                entry.last_pad_rotation_world = pad_slot.last_pad_rotation_world;
+                entry.wrench = pad_slot.wrench;
                 saved_pads.push_back(std::move(entry));
             }
         }
@@ -861,6 +866,10 @@ bool MuJoCoPhysicsWorld::RestoreCheckpoint(
                     dst.active_handle = dyn_slots[src.slot].handle;
                     dst.attached_body = src.attached_body;
                     dst.attached_at_time_s = src.attached_at_time_s;
+                    dst.has_measured_pad_frame = src.has_measured_pad_frame;
+                    dst.last_pad_origin_world = src.last_pad_origin_world;
+                    dst.last_pad_rotation_world = src.last_pad_rotation_world;
+                    dst.wrench = src.wrench;
                 } else {
                     dst = {};
                 }
@@ -875,6 +884,7 @@ bool MuJoCoPhysicsWorld::RestoreCheckpoint(
                 pub.active_handle = dst.active_handle;
                 pub.attached_body = dst.attached_body;
                 pub.attached_at_time_s = dst.attached_at_time_s;
+                pub.wrench = dst.wrench;
             }
         }
         for (std::size_t binding_index = 0; binding_index < joint_bindings_.size();
@@ -987,6 +997,7 @@ bool MuJoCoPhysicsWorld::StepEnvironment(std::size_t environment_index, RealType
         return false;
     }
     MarkDynamicAttachmentsStepped(environment_index);
+    UpdateAttachmentPadWrenchesAfterStep(environment_index);
     try {
         mujoco_detail::MuJoCoBatch::RefreshKinematics(model, data);
     } catch (const std::exception& error) {
@@ -1091,9 +1102,14 @@ bool MuJoCoPhysicsWorld::StepEnvironmentBatchInternal(RealType delta_time,
                     model->opt.timestep = delta_time;
                     ApplyControlsToMuJoCo(environment_index, delta_time);
                     ApplyExternalForcesToMuJoCo(environment_index);
-                }, {}, {});
+                },
+                [this](int environment_index) {
+                    const auto env = static_cast<std::size_t>(environment_index);
+                    MarkDynamicAttachmentsStepped(env);
+                    UpdateAttachmentPadWrenchesAfterStep(env);
+                },
+                {});
         for (std::size_t i = 0; i < environment_count; ++i) {
-            MarkDynamicAttachmentsStepped(i);
             auto access = batch_runtime_->Access(static_cast<int>(i));
             mujoco_detail::MuJoCoBatch::RefreshKinematics(batch_runtime_->Model(i), batch_runtime_->Data(i));
             SyncStateFromMuJoCo(i);
