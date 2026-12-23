@@ -167,27 +167,40 @@ void CollectLinkVisualsRecursive(const Node* node,
                                  const Affine3& current_link_global_inv,
                                  const std::unordered_map<std::string, int>& link_name_to_body_id,
                                  const ObjectID& owner_robot_id,
-                                 std::vector<LinkVisualTemplate>& out) {
+                                 std::vector<LinkVisualTemplate>& out,
+                                 const std::string& scope_prefix = {}) {
     if (node == nullptr) {
         return;
     }
     if (node->GetInstanceId() != owner_robot_id &&
-        (Object::PointerCastTo<Robot3D>(node) != nullptr ||
-         Object::PointerCastTo<RigidBody3D>(node) != nullptr)) {
+        Object::PointerCastTo<RigidBody3D>(node) != nullptr) {
         return;
     }
 
     const auto* node_3d = Object::PointerCastTo<Node3D>(node);
     const Affine3 global = ResolveNodeGlobal(node_3d, parent_global);
 
+    std::string child_scope = scope_prefix;
+    if (const auto* sub_robot = Object::PointerCastTo<Robot3D>(node);
+        sub_robot != nullptr && node->GetInstanceId() != owner_robot_id) {
+        if (!sub_robot->IsMountedSubRobot()) {
+            return;
+        }
+        if (const auto* mount_joint = Object::PointerCastTo<Joint3D>(sub_robot->GetParent());
+            mount_joint != nullptr && !mount_joint->GetName().empty()) {
+            child_scope = scope_prefix + mount_joint->GetName() + "/";
+        }
+    }
+
     int body_id = current_body_id;
     std::string link_name = current_link_name;
     Affine3 link_global_inv = current_link_global_inv;
 
     if (const auto* link = Object::PointerCastTo<Link3D>(node)) {
-        if (auto it = link_name_to_body_id.find(link->GetName()); it != link_name_to_body_id.end()) {
+        const std::string scoped_name = scope_prefix + link->GetName();
+        if (auto it = link_name_to_body_id.find(scoped_name); it != link_name_to_body_id.end()) {
             body_id = it->second;
-            link_name = link->GetName();
+            link_name = scoped_name;
             link_global_inv = global.inverse();
         }
     }
@@ -233,7 +246,8 @@ void CollectLinkVisualsRecursive(const Node* node,
                                     link_global_inv,
                                     link_name_to_body_id,
                                     owner_robot_id,
-                                    out);
+                                    out,
+                                    child_scope);
     }
 }
 

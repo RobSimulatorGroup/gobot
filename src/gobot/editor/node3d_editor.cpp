@@ -36,14 +36,7 @@ Node3DEditor* Node3DEditor::s_singleton = nullptr;
 namespace {
 
 Robot3D* FindRobotAncestor(Node* node) {
-    Node* current = node;
-    while (current) {
-        if (auto* robot = Object::PointerCastTo<Robot3D>(current)) {
-            return robot;
-        }
-        current = current->GetParent();
-    }
-    return nullptr;
+    return Robot3D::FindOwningRobot(node);
 }
 
 bool IsLockedByRobotMotionMode(Node* selected) {

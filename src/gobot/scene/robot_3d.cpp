@@ -10,6 +10,7 @@
 
 #include "gobot/core/registration.hpp"
 #include "gobot/scene/joint_3d.hpp"
+#include "gobot/scene/rigid_body_3d.hpp"
 
 namespace gobot {
 namespace {
@@ -31,7 +32,8 @@ void CollectJointReferenceSnapshots(
     if (node == nullptr || out_snapshots == nullptr) {
         return;
     }
-    if (node != root_robot && Object::PointerCastTo<Robot3D>(node) != nullptr) {
+    if (node != root_robot && Object::PointerCastTo<Robot3D>(node) != nullptr &&
+        !Robot3D::IsMountedSubRobot(node)) {
         return;
     }
     if (const auto* joint = Object::PointerCastTo<Joint3D>(node)) {
@@ -50,7 +52,8 @@ bool HasLockedMotionJoint(const Node* node, const Node* root_robot) {
     if (node == nullptr) {
         return false;
     }
-    if (node != root_robot && Object::PointerCastTo<Robot3D>(node) != nullptr) {
+    if (node != root_robot && Object::PointerCastTo<Robot3D>(node) != nullptr &&
+        !Robot3D::IsMountedSubRobot(node)) {
         return false;
     }
     if (const auto* joint = Object::PointerCastTo<Joint3D>(node);
@@ -85,6 +88,12 @@ const std::vector<std::array<std::string, 2>>& Robot3D::GetCollisionExclusions()
 
 void Robot3D::SetMode(RobotMode mode) {
     reenter_motion_after_bulk_restore_ = false;
+    const Robot3D* owner = FindOwningRobot(this);
+    if (owner != nullptr && owner != this) {
+        mode_ = mode;
+        SetJointMotionModeRecursive(this, owner->GetMode() == RobotMode::Motion);
+        return;
+    }
     if (mode_ == mode) {
         return;
     }
@@ -101,17 +110,84 @@ RobotMode Robot3D::GetMode() const {
     return mode_;
 }
 
-const Robot3D* Robot3D::FindOwningRobot(const Node* parent) {
-    for (const Node* ancestor = parent; ancestor != nullptr; ancestor = ancestor->GetParent()) {
+bool Robot3D::IsMountedSubRobot() const {
+    return IsMountedSubRobot(this);
+}
+
+bool Robot3D::IsMountedSubRobot(const Node* node) {
+    if (node == nullptr || Object::PointerCastTo<Robot3D>(node) == nullptr) {
+        return false;
+    }
+    const Node* parent = node->GetParent();
+    if (parent == nullptr || Object::PointerCastTo<Joint3D>(parent) == nullptr) {
+        return false;
+    }
+    for (const Node* ancestor = parent->GetParent(); ancestor != nullptr; ancestor = ancestor->GetParent()) {
+        if (Object::PointerCastTo<RigidBody3D>(ancestor) != nullptr) {
+            return false;
+        }
+        if (Object::PointerCastTo<Robot3D>(ancestor) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const Robot3D* Robot3D::FindOwningRobot(const Node* node) {
+    for (const Node* ancestor = node; ancestor != nullptr; ancestor = ancestor->GetParent()) {
+        if (Object::PointerCastTo<RigidBody3D>(ancestor) != nullptr) {
+            return nullptr;
+        }
         if (const auto* robot = Object::PointerCastTo<Robot3D>(ancestor)) {
-            return robot;
+            if (!robot->IsMountedSubRobot()) {
+                return robot;
+            }
         }
     }
     return nullptr;
 }
 
+Robot3D* Robot3D::FindOwningRobot(Node* node) {
+    return const_cast<Robot3D*>(FindOwningRobot(static_cast<const Node*>(node)));
+}
+
+std::string Robot3D::GetMountedScopePrefix(const Node* node, const Robot3D* owning_robot) {
+    if (node == nullptr || owning_robot == nullptr) {
+        return {};
+    }
+    std::vector<std::string> mount_segments;
+    const Node* current = node;
+    for (; current != nullptr && current != owning_robot; current = current->GetParent()) {
+        if (Object::PointerCastTo<RigidBody3D>(current) != nullptr) {
+            return {};
+        }
+        if (const auto* sub_robot = Object::PointerCastTo<Robot3D>(current)) {
+            if (!sub_robot->IsMountedSubRobot()) {
+                return {};
+            }
+            const auto* mount_joint = Object::PointerCastTo<Joint3D>(sub_robot->GetParent());
+            if (mount_joint == nullptr || mount_joint->GetName().empty()) {
+                return {};
+            }
+            mount_segments.push_back(mount_joint->GetName());
+        }
+    }
+    if (current != owning_robot) {
+        return {};
+    }
+    std::string prefix;
+    for (auto it = mount_segments.rbegin(); it != mount_segments.rend(); ++it) {
+        prefix += *it;
+        prefix.push_back('/');
+    }
+    return prefix;
+}
+
 bool Robot3D::HasArticulatedJoint(const Node* node, bool posed_only) {
-    if (node == nullptr || Object::PointerCastTo<Robot3D>(node) != nullptr) {
+    if (node == nullptr) {
+        return false;
+    }
+    if (Object::PointerCastTo<Robot3D>(node) != nullptr && !IsMountedSubRobot(node)) {
         return false;
     }
     if (const auto* joint = Object::PointerCastTo<Joint3D>(node);
@@ -124,6 +200,22 @@ bool Robot3D::HasArticulatedJoint(const Node* node, bool posed_only) {
         }
     }
     return false;
+}
+
+void Robot3D::NotificationCallBack(NotificationType notification) {
+    switch (notification) {
+        case NotificationType::Parented:
+        case NotificationType::Unparented: {
+            const Robot3D* owner = FindOwningRobot(this);
+            const bool should_enable =
+                    owner != nullptr ? (owner->GetMode() == RobotMode::Motion)
+                                     : (mode_ == RobotMode::Motion);
+            SetJointMotionModeRecursive(this, should_enable);
+            break;
+        }
+        default:
+            break;
+    }
 }
 
 bool Robot3D::CanEditChildren(const Node* child, std::string* out_reason) const {
@@ -200,7 +292,8 @@ void Robot3D::SetJointMotionModeRecursive(Node* node, bool enabled) {
         return;
     }
 
-    if (node != this && Object::PointerCastTo<Robot3D>(node) != nullptr) {
+    if (node != this && Object::PointerCastTo<Robot3D>(node) != nullptr &&
+        !IsMountedSubRobot(node)) {
         return;
     }
 

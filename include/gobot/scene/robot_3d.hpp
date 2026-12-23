@@ -38,6 +38,24 @@ public:
 
     RobotMode GetMode() const;
 
+    // Returns true when this Robot3D is mounted as a child of a Joint3D inside
+    // an enclosing Robot3D, meaning it merges into the owning articulation with
+    // scoped local names rather than compiling as an independent robot.
+    bool IsMountedSubRobot() const;
+
+    static bool IsMountedSubRobot(const Node* node);
+
+    // Walks ancestors to find the outermost owning Robot3D, traversing across
+    // mounted sub-robots while stopping at independent nested Robot3D boundaries.
+    static const Robot3D* FindOwningRobot(const Node* node);
+
+    static Robot3D* FindOwningRobot(Node* node);
+
+    // Computes the '<mount_joint>/' scope prefix for a node belonging to
+    // owning_robot (empty for nodes directly under owning_robot, or nested
+    // 'outer_mount/inner_mount/' for recursively mounted sub-robots).
+    static std::string GetMountedScopePrefix(const Node* node, const Robot3D* owning_robot);
+
     bool CanEditChildren(
             const Node* child = nullptr,
             std::string* out_reason = nullptr) const override;
@@ -53,10 +71,12 @@ public:
 
     void OnAfterBulkPropertyRestore() override;
 
+protected:
+    void NotificationCallBack(NotificationType notification);
+
 private:
     friend class Joint3D;
 
-    static const Robot3D* FindOwningRobot(const Node* parent);
     static bool HasArticulatedJoint(const Node* subtree, bool posed_only);
 
     void SetJointMotionModeRecursive(Node* node, bool enabled);

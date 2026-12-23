@@ -32,6 +32,7 @@
 #include <gobot/scene/scene_initializer.hpp>
 #include <gobot/scene/sensor_3d.hpp>
 #include <gobot/scene/terrain_3d.hpp>
+#include <gobot/simulation/simulation_server.hpp>
 
 namespace {
 
@@ -5184,5 +5185,832 @@ TEST(TestPhysicsServer, mujoco_loose_static_collision_preserves_stable_names_and
     EXPECT_TRUE(saw_pickup_contact);
 
     Object::Delete(root);
+}
+
+TEST(TestPhysicsServer, mujoco_joint_mounted_dual_arm_shared_tool_parity_and_isolation) {
+    using namespace gobot;
+
+    const auto make_box_col = [](const std::string& name, const Vector3& size, const Vector3& pos) {
+        auto* col = Object::New<CollisionShape3D>();
+        col->SetName(name);
+        col->SetPosition(pos);
+        auto box = MakeRef<BoxShape3D>();
+        box->SetSize(size);
+        col->SetShape(box);
+        return col;
+    };
+
+    // Build ONE standalone reusable articulated gripper Robot3D asset with actuators,
+    // mimic equality (custom solref/solimp), IMU sensor, named collisions, and exclusions.
+    const auto build_gripper_subtree = [&](Robot3D* container,
+                                           const std::string& pfx,
+                                           Link3D* attach_parent_link) {
+        const auto scoped = [&](const std::string& n) { return pfx.empty() ? n : (pfx + n); };
+        auto* palm = Object::New<Link3D>();
+        palm->SetName(scoped("palm"));
+        palm->SetPosition({0.0, 0.0, -0.05});
+        palm->SetHasInertial(true);
+        palm->SetMass(0.45);
+        palm->SetCenterOfMass({0.0, 0.0, -0.01});
+        palm->SetInertiaDiagonal({0.002, 0.0025, 0.0015});
+        palm->SetGravityCompensation(1.0);
+        palm->AddChild(make_box_col(scoped("palm_col"), {0.06, 0.08, 0.04}, {0.0, 0.0, 0.0}));
+
+        auto* imu = Object::New<IMUSensor3D>();
+        imu->SetName(scoped("palm_imu"));
+        imu->SetPosition({0.0, 0.0, -0.02});
+        palm->AddChild(imu);
+
+        auto* master = Object::New<Joint3D>();
+        master->SetName(scoped("moving_jaw_joint"));
+        master->SetPosition({-0.06, 0.0, -0.03});
+        master->SetJointType(JointType::Prismatic);
+        master->SetParentLink(scoped("palm"));
+        master->SetChildLink(scoped("moving_jaw"));
+        master->SetAxis({1.0, 0.0, 0.0});
+        master->SetLowerLimit(-0.08);
+        master->SetUpperLimit(0.08);
+        master->SetDamping(1.5);
+        master->SetDriveMode(JointDriveMode::Position);
+        master->SetDriveStiffness(900.0);
+        master->SetDriveDamping(45.0);
+        master->SetForceLowerLimit(-150.0);
+        master->SetForceUpperLimit(150.0);
+        palm->AddChild(master);
+
+        auto* jaw1 = Object::New<Link3D>();
+        jaw1->SetName(scoped("moving_jaw"));
+        jaw1->SetHasInertial(true);
+        jaw1->SetMass(0.15);
+        jaw1->SetInertiaDiagonal({0.0005, 0.0005, 0.0005});
+        jaw1->SetGravityCompensation(1.0);
+        jaw1->AddChild(make_box_col(scoped("moving_jaw_col"), {0.015, 0.04, 0.05}, {0.0, 0.0, -0.025}));
+        master->AddChild(jaw1);
+
+        auto* follower = Object::New<Joint3D>();
+        follower->SetName(scoped("counter_jaw_joint"));
+        follower->SetPosition({0.06, 0.0, -0.03});
+        follower->SetJointType(JointType::Prismatic);
+        follower->SetParentLink(scoped("palm"));
+        follower->SetChildLink(scoped("counter_jaw"));
+        follower->SetAxis({1.0, 0.0, 0.0});
+        follower->SetLowerLimit(-0.15);
+        follower->SetUpperLimit(0.15);
+        follower->SetDamping(1.0);
+        follower->SetMimicJoint(scoped("moving_jaw_joint"));
+        follower->SetMimicMultiplier(-1.5);
+        follower->SetMimicOffset(0.02);
+        follower->SetMimicCompliance(RealType(0.005 * 0.005));
+        follower->SetMimicDampingRatio(RealType(0.95));
+        follower->SetMimicImpedance({RealType(0.95), RealType(0.99), RealType(0.001), RealType(0.5), RealType(2.0)});
+        palm->AddChild(follower);
+
+        auto* jaw2 = Object::New<Link3D>();
+        jaw2->SetName(scoped("counter_jaw"));
+        jaw2->SetHasInertial(true);
+        jaw2->SetMass(0.15);
+        jaw2->SetInertiaDiagonal({0.0005, 0.0005, 0.0005});
+        jaw2->SetGravityCompensation(1.0);
+        jaw2->AddChild(make_box_col(scoped("counter_jaw_col"), {0.015, 0.04, 0.05}, {0.0, 0.0, -0.025}));
+        follower->AddChild(jaw2);
+
+        if (attach_parent_link != nullptr) {
+            auto* weld = Object::New<Joint3D>();
+            weld->SetName(scoped("mount"));
+            weld->SetJointType(JointType::Fixed);
+            weld->SetParentLink(attach_parent_link->GetName());
+            weld->SetChildLink(palm->GetName());
+            attach_parent_link->AddChild(weld);
+            weld->AddChild(palm);
+        } else {
+            container->AddChild(palm);
+        }
+        auto excl = container->GetCollisionExclusions();
+        excl.push_back({scoped("palm"), scoped("moving_jaw")});
+        excl.push_back({scoped("palm"), scoped("counter_jaw")});
+        container->SetCollisionExclusions(std::move(excl));
+    };
+
+    auto* tool_template = Object::New<Robot3D>();
+    tool_template->SetName("gripper_tool");
+    build_gripper_subtree(tool_template, "", nullptr);
+    auto tool_packed = MakeRef<PackedScene>();
+    ASSERT_TRUE(tool_packed->Pack(tool_template));
+    Object::Delete(tool_template);
+
+    const auto build_dual_arm_base = [&](const std::string& scene_name,
+                                         Robot3D** out_bot,
+                                         Link3D** out_left_flange,
+                                         Link3D** out_right_flange) {
+        auto* root = Object::New<Node3D>();
+        root->SetName(scene_name);
+
+        auto* bot = Object::New<Robot3D>();
+        bot->SetName("dual_arm_bot");
+        root->AddChild(bot);
+
+        auto* torso = Object::New<Link3D>();
+        torso->SetName("torso");
+        torso->SetPosition({0.0, 0.0, 0.8});
+        torso->SetHasInertial(true);
+        torso->SetMass(5.0);
+        torso->SetInertiaDiagonal({0.1, 0.1, 0.1});
+        torso->AddChild(make_box_col("torso_col", {0.2, 0.3, 0.4}, {0.0, 0.0, 0.0}));
+        bot->AddChild(torso);
+
+        const auto add_arm = [&](const std::string& side, RealType y_offset) -> Link3D* {
+            auto* shoulder = Object::New<Joint3D>();
+            shoulder->SetName(side + "_shoulder");
+            shoulder->SetPosition({0.0, y_offset, 0.1});
+            shoulder->SetJointType(JointType::Revolute);
+            shoulder->SetParentLink("torso");
+            shoulder->SetChildLink(side + "_arm");
+            shoulder->SetAxis({0.0, 1.0, 0.0});
+            shoulder->SetLowerLimit(-1.5);
+            shoulder->SetUpperLimit(1.5);
+            shoulder->SetDamping(2.0);
+            shoulder->SetDriveMode(JointDriveMode::Position);
+            shoulder->SetDriveStiffness(600.0);
+            shoulder->SetDriveDamping(40.0);
+            shoulder->SetForceLowerLimit(-200.0);
+            shoulder->SetForceUpperLimit(200.0);
+            torso->AddChild(shoulder);
+
+            auto* arm = Object::New<Link3D>();
+            arm->SetName(side + "_arm");
+            arm->SetPosition({0.25, 0.0, 0.0});
+            arm->SetHasInertial(true);
+            arm->SetMass(1.2);
+            arm->SetInertiaDiagonal({0.01, 0.02, 0.02});
+            arm->SetGravityCompensation(1.0);
+            arm->AddChild(make_box_col(side + "_arm_col", {0.2, 0.06, 0.06}, {-0.1, 0.0, 0.0}));
+            shoulder->AddChild(arm);
+
+            auto* flange_joint = Object::New<Joint3D>();
+            flange_joint->SetName(side + "_flange_joint");
+            flange_joint->SetPosition({0.15, 0.0, 0.0});
+            flange_joint->SetJointType(JointType::Fixed);
+            flange_joint->SetParentLink(side + "_arm");
+            flange_joint->SetChildLink(side + "_flange");
+            arm->AddChild(flange_joint);
+
+            auto* flange = Object::New<Link3D>();
+            flange->SetName(side + "_flange");
+            flange->SetHasInertial(true);
+            flange->SetMass(0.0);
+            flange->SetInertiaDiagonal({0.0, 0.0, 0.0});
+            flange_joint->AddChild(flange);
+            return flange;
+        };
+
+        *out_left_flange = add_arm("left", 0.25);
+        *out_right_flange = add_arm("right", -0.25);
+        *out_bot = bot;
+        return root;
+    };
+
+    // 1. Modular scene: mount the EXACT SAME tool_packed onto BOTH left_tool and right_tool!
+    Robot3D* mod_bot = nullptr;
+    Link3D* mod_left_flange = nullptr;
+    Link3D* mod_right_flange = nullptr;
+    Node3D* mod_root = build_dual_arm_base("ModularScene", &mod_bot, &mod_left_flange, &mod_right_flange);
+
+    auto* left_mount = Object::New<Joint3D>();
+    left_mount->SetName("left_tool");
+    left_mount->SetJointType(JointType::Fixed);
+    // Intentionally leave parent_link & child_link empty to verify automatic structural binding.
+    mod_left_flange->AddChild(left_mount);
+    auto* left_tool_inst = Object::PointerCastTo<Robot3D>(tool_packed->Instantiate());
+    ASSERT_NE(left_tool_inst, nullptr);
+    left_tool_inst->SetSceneInstance(tool_packed);
+    // Keep default root name "gripper_tool" on BOTH sides to prove scope prefix disambiguates!
+    left_mount->AddChild(left_tool_inst);
+
+    auto* right_mount = Object::New<Joint3D>();
+    right_mount->SetName("right_tool");
+    right_mount->SetJointType(JointType::Fixed);
+    mod_right_flange->AddChild(right_mount);
+    auto* right_tool_inst = Object::PointerCastTo<Robot3D>(tool_packed->Instantiate());
+    ASSERT_NE(right_tool_inst, nullptr);
+    right_tool_inst->SetSceneInstance(tool_packed);
+    right_mount->AddChild(right_tool_inst);
+
+    EXPECT_TRUE(left_tool_inst->IsMountedSubRobot());
+    EXPECT_TRUE(right_tool_inst->IsMountedSubRobot());
+    EXPECT_FALSE(mod_bot->IsMountedSubRobot());
+    EXPECT_EQ(Robot3D::FindOwningRobot(left_tool_inst), mod_bot);
+    EXPECT_EQ(Robot3D::FindOwningRobot(right_tool_inst), mod_bot);
+
+    // 2. Monolithic baseline scene with identical geometry, inertias, joints, and exclusions.
+    Robot3D* mono_bot = nullptr;
+    Link3D* mono_left_flange = nullptr;
+    Link3D* mono_right_flange = nullptr;
+    Node3D* mono_root = build_dual_arm_base("MonolithicScene", &mono_bot, &mono_left_flange, &mono_right_flange);
+    build_gripper_subtree(mono_bot, "left_mono_", mono_left_flange);
+    build_gripper_subtree(mono_bot, "right_mono_", mono_right_flange);
+
+    CompiledPhysicsScene mod_compiled;
+    CompiledPhysicsScene mono_compiled;
+    std::string err;
+    ASSERT_TRUE(PhysicsSceneCompiler::Compile(mod_root, &mod_compiled, &err)) << err;
+    ASSERT_TRUE(PhysicsSceneCompiler::Compile(mono_root, &mono_compiled, &err)) << err;
+
+    ASSERT_EQ(mod_compiled.snapshot.robots.size(), 1u);
+    ASSERT_EQ(mono_compiled.snapshot.robots.size(), 1u);
+    const PhysicsRobotSnapshot& mod_robot = mod_compiled.snapshot.robots.front();
+    const PhysicsRobotSnapshot& mono_robot = mono_compiled.snapshot.robots.front();
+
+    EXPECT_EQ(mod_robot.links.size(), mono_robot.links.size());
+    EXPECT_EQ(mod_robot.joints.size(), mono_robot.joints.size());
+    EXPECT_EQ(mod_robot.sensors.size(), mono_robot.sensors.size());
+    EXPECT_EQ(mod_robot.collision_exclusions.size(), mono_robot.collision_exclusions.size());
+
+    // Verify exact total mass and CoM parity between modular and monolithic compilation.
+    const auto compute_mass_and_com = [](const PhysicsRobotSnapshot& r) {
+        double total_m = 0.0;
+        Vector3 weighted_com = Vector3::Zero();
+        for (const auto& l : r.links) {
+            total_m += static_cast<double>(l.mass);
+            weighted_com += static_cast<RealType>(l.mass) * (l.global_transform * l.center_of_mass);
+        }
+        return std::pair<double, Vector3>{total_m, weighted_com / static_cast<RealType>(total_m)};
+    };
+    const auto [mod_mass, mod_com] = compute_mass_and_com(mod_robot);
+    const auto [mono_mass, mono_com] = compute_mass_and_com(mono_robot);
+    EXPECT_NEAR(mod_mass, mono_mass, 1e-9);
+    EXPECT_NEAR((mod_com - mono_com).norm(), 0.0, 1e-6);
+
+    // Verify scoped names, mimic isolation, and unique stable_ids.
+    const auto find_joint = [&](const std::string& name) -> const PhysicsJointSnapshot* {
+        for (const auto& j : mod_robot.joints) {
+            if (j.name == name) return &j;
+        }
+        return nullptr;
+    };
+    const auto* lj_mount = find_joint("left_tool");
+    const auto* rj_mount = find_joint("right_tool");
+    const auto* lj_master = find_joint("left_tool/moving_jaw_joint");
+    const auto* lj_follower = find_joint("left_tool/counter_jaw_joint");
+    const auto* rj_master = find_joint("right_tool/moving_jaw_joint");
+    const auto* rj_follower = find_joint("right_tool/counter_jaw_joint");
+    ASSERT_NE(lj_mount, nullptr);
+    ASSERT_NE(rj_mount, nullptr);
+    ASSERT_NE(lj_master, nullptr);
+    ASSERT_NE(lj_follower, nullptr);
+    ASSERT_NE(rj_master, nullptr);
+    ASSERT_NE(rj_follower, nullptr);
+    EXPECT_EQ(lj_mount->parent_link, "left_flange");
+    EXPECT_EQ(lj_mount->child_link, "left_tool/palm");
+    EXPECT_EQ(rj_mount->parent_link, "right_flange");
+    EXPECT_EQ(rj_mount->child_link, "right_tool/palm");
+    EXPECT_EQ(lj_follower->mimic_joint, "left_tool/moving_jaw_joint");
+    EXPECT_EQ(rj_follower->mimic_joint, "right_tool/moving_jaw_joint");
+    EXPECT_NE(lj_master->stable_id, rj_master->stable_id);
+    EXPECT_NE(lj_master->scene_path, rj_master->scene_path);
+
+    // 3. Simulate BOTH modular and monolithic in MuJoCo and verify FK parity & zero cross-talk!
+    PhysicsServer physics_server;
+    PhysicsWorldSettings settings;
+    settings.gravity = {0.0, 0.0, -9.81};
+    settings.fixed_time_step = 0.002;
+    Ref<PhysicsWorld> mod_world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, settings);
+    Ref<PhysicsWorld> mono_world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, settings);
+    ASSERT_TRUE(mod_world->Build(mod_compiled.snapshot)) << mod_world->GetLastError();
+    ASSERT_TRUE(mono_world->Build(mono_compiled.snapshot)) << mono_world->GetLastError();
+
+    // Command left shoulder + left jaw; hold right shoulder + right jaw at 0.
+    ASSERT_TRUE(mod_world->SetJointControl("dual_arm_bot", "left_shoulder", PhysicsJointControlMode::Position, RealType(0.35)));
+    ASSERT_TRUE(mod_world->SetJointControl("dual_arm_bot", "right_shoulder", PhysicsJointControlMode::Position, RealType(0.0)));
+    ASSERT_TRUE(mod_world->SetJointControl("dual_arm_bot", "left_tool/moving_jaw_joint", PhysicsJointControlMode::Position, RealType(0.04)));
+    ASSERT_TRUE(mod_world->SetJointControl("dual_arm_bot", "right_tool/moving_jaw_joint", PhysicsJointControlMode::Position, RealType(0.0)));
+
+    ASSERT_TRUE(mono_world->SetJointControl("dual_arm_bot", "left_shoulder", PhysicsJointControlMode::Position, RealType(0.35)));
+    ASSERT_TRUE(mono_world->SetJointControl("dual_arm_bot", "right_shoulder", PhysicsJointControlMode::Position, RealType(0.0)));
+    ASSERT_TRUE(mono_world->SetJointControl("dual_arm_bot", "left_mono_moving_jaw_joint", PhysicsJointControlMode::Position, RealType(0.04)));
+    ASSERT_TRUE(mono_world->SetJointControl("dual_arm_bot", "right_mono_moving_jaw_joint", PhysicsJointControlMode::Position, RealType(0.0)));
+
+    for (int step = 0; step < 300; ++step) {
+        ASSERT_TRUE(mod_world->Step(0.002).completed);
+        ASSERT_TRUE(mono_world->Step(0.002).completed);
+    }
+
+    const auto get_joint_pos = [](const PhysicsRobotState& st, const std::string& name) {
+        for (const auto& j : st.joints) {
+            if (j.joint_name == name) return static_cast<double>(j.position);
+        }
+        return std::numeric_limits<double>::quiet_NaN();
+    };
+    const auto get_link_pos = [](const PhysicsRobotState& st, const std::string& name) -> Vector3 {
+        for (const auto& l : st.links) {
+            if (l.link_name == name) return Vector3(l.global_transform.translation());
+        }
+        return Vector3(std::numeric_limits<RealType>::quiet_NaN(), 0.0, 0.0);
+    };
+
+    const PhysicsRobotState& mod_st = mod_world->GetSceneState().robots.front();
+    const PhysicsRobotState& mono_st = mono_world->GetSceneState().robots.front();
+
+    // Independent left/right jaw actuation & mimic isolation.
+    const double q_l_master = get_joint_pos(mod_st, "left_tool/moving_jaw_joint");
+    const double q_l_follower = get_joint_pos(mod_st, "left_tool/counter_jaw_joint");
+    const double q_r_master = get_joint_pos(mod_st, "right_tool/moving_jaw_joint");
+    const double q_r_follower = get_joint_pos(mod_st, "right_tool/counter_jaw_joint");
+    EXPECT_NEAR(q_l_master, 0.04, 2e-3);
+    EXPECT_NEAR(q_l_follower, 0.02 + (-1.5) * q_l_master, 2e-3);
+    EXPECT_NEAR(q_r_master, 0.0, 2e-3);
+    EXPECT_NEAR(q_r_follower, 0.02, 2e-3);
+
+    // Dynamic & FK parity against monolithic baseline across both arms and jaws!
+    EXPECT_NEAR(q_l_master, get_joint_pos(mono_st, "left_mono_moving_jaw_joint"), 1e-5);
+    EXPECT_NEAR(q_l_follower, get_joint_pos(mono_st, "left_mono_counter_jaw_joint"), 1e-5);
+    EXPECT_NEAR(q_r_master, get_joint_pos(mono_st, "right_mono_moving_jaw_joint"), 1e-5);
+    EXPECT_NEAR((get_link_pos(mod_st, "left_tool/moving_jaw") -
+                 get_link_pos(mono_st, "left_mono_moving_jaw")).norm(), 0.0, 1e-5);
+    EXPECT_NEAR((get_link_pos(mod_st, "right_tool/moving_jaw") -
+                 get_link_pos(mono_st, "right_mono_moving_jaw")).norm(), 0.0, 1e-5);
+
+    // Scoped IMU sensors on both sides must both exist and report finite readings.
+    bool saw_left_imu = false;
+    bool saw_right_imu = false;
+    for (const auto& s : mod_st.sensors) {
+        if (s.sensor_name == "left_tool/palm_imu" && !s.values.empty()) saw_left_imu = true;
+        if (s.sensor_name == "right_tool/palm_imu" && !s.values.empty()) saw_right_imu = true;
+    }
+    EXPECT_TRUE(saw_left_imu);
+    EXPECT_TRUE(saw_right_imu);
+
+    // 4. Motion mode propagation + SimulationServer::SyncSceneFromState into mounted tool joints.
+    mod_bot->SetMode(RobotMode::Motion);
+    auto* left_jaw_node = Object::PointerCastTo<Joint3D>(
+            left_tool_inst->GetNodeOrNull(NodePath("palm/moving_jaw_joint")));
+    auto* right_jaw_node = Object::PointerCastTo<Joint3D>(
+            right_tool_inst->GetNodeOrNull(NodePath("palm/moving_jaw_joint")));
+    ASSERT_NE(left_jaw_node, nullptr);
+    ASSERT_NE(right_jaw_node, nullptr);
+    EXPECT_TRUE(left_jaw_node->IsMotionModeEnabled());
+    EXPECT_TRUE(right_jaw_node->IsMotionModeEnabled());
+
+    SimulationServer sim_server(PhysicsBackendType::MuJoCoCpu, false);
+    sim_server.SetPhysicsWorldSettings(settings);
+    sim_server.SetPaused(false);
+    ASSERT_TRUE(sim_server.BuildWorldFromScene(mod_root)) << sim_server.GetLastError();
+    ASSERT_TRUE(sim_server.GetWorld()->SetJointControl(
+            "dual_arm_bot", "left_tool/moving_jaw_joint", PhysicsJointControlMode::Position, RealType(0.035)));
+    ASSERT_TRUE(sim_server.GetWorld()->SetJointControl(
+            "dual_arm_bot", "right_tool/moving_jaw_joint", PhysicsJointControlMode::Position, RealType(-0.02)));
+    for (int step = 0; step < 250; ++step) {
+        ASSERT_EQ(sim_server.Step(0.002), 1);
+    }
+    EXPECT_NEAR(left_jaw_node->GetJointPosition(), 0.035, 3e-3);
+    EXPECT_NEAR(right_jaw_node->GetJointPosition(), -0.02, 3e-3);
+    sim_server.ClearWorld();
+    mod_bot->SetMode(RobotMode::Assembly);
+    EXPECT_FALSE(left_jaw_node->IsMotionModeEnabled());
+    EXPECT_FALSE(right_jaw_node->IsMotionModeEnabled());
+
+    // 5. Independent property override on left_tool + PackedScene round-trip + left-only tool swap.
+    ASSERT_TRUE(left_tool_inst->SetPropertyOverride(
+            NodePath("palm/moving_jaw_joint"), "drive_stiffness", Variant(RealType(1234.0))));
+    EXPECT_NEAR(left_jaw_node->GetDriveStiffness(), 1234.0, 1e-4);
+    EXPECT_NEAR(right_jaw_node->GetDriveStiffness(), 900.0, 1e-4);
+
+    for (const auto pack_mode : {PackedScene::PackMode::Authoring, PackedScene::PackMode::ExpandInstances}) {
+        auto scene_pack = MakeRef<PackedScene>();
+        ASSERT_TRUE(scene_pack->Pack(mod_root, pack_mode));
+        auto* reloaded = Object::PointerCastTo<Node3D>(scene_pack->Instantiate());
+        ASSERT_NE(reloaded, nullptr);
+        CompiledPhysicsScene re_compiled;
+        ASSERT_TRUE(PhysicsSceneCompiler::Compile(reloaded, &re_compiled, &err)) << err;
+        ASSERT_EQ(re_compiled.snapshot.robots.size(), 1u);
+        double l_kp = 0.0;
+        double r_kp = 0.0;
+        for (const auto& j : re_compiled.snapshot.robots.front().joints) {
+            if (j.name == "left_tool/moving_jaw_joint") l_kp = j.drive_stiffness;
+            if (j.name == "right_tool/moving_jaw_joint") r_kp = j.drive_stiffness;
+        }
+        EXPECT_NEAR(l_kp, 1234.0, 1e-4);
+        EXPECT_NEAR(r_kp, 900.0, 1e-4);
+        Object::Delete(reloaded);
+    }
+
+    // Swap ONLY left_tool's child to an alternate 1-link rigid tool; right_tool must remain intact.
+    auto* alt_tool = Object::New<Robot3D>();
+    alt_tool->SetName("rigid_probe");
+    auto* probe_link = Object::New<Link3D>();
+    probe_link->SetName("probe_tip");
+    probe_link->SetPosition({0.0, 0.0, -0.08});
+    probe_link->SetHasInertial(true);
+    probe_link->SetMass(0.25);
+    probe_link->SetInertiaDiagonal({0.001, 0.001, 0.001});
+    alt_tool->AddChild(probe_link);
+
+    left_mount->RemoveChild(left_tool_inst);
+    Object::Delete(left_tool_inst);
+    left_mount->AddChild(alt_tool);
+
+    CompiledPhysicsScene swapped_compiled;
+    ASSERT_TRUE(PhysicsSceneCompiler::Compile(mod_root, &swapped_compiled, &err)) << err;
+    ASSERT_EQ(swapped_compiled.snapshot.robots.size(), 1u);
+    bool has_probe = false;
+    bool has_right_palm = false;
+    bool has_right_mimic = false;
+    for (const auto& l : swapped_compiled.snapshot.robots.front().links) {
+        if (l.name == "left_tool/probe_tip") has_probe = true;
+        if (l.name == "right_tool/palm") has_right_palm = true;
+        EXPECT_NE(l.name, "left_tool/palm");
+    }
+    for (const auto& j : swapped_compiled.snapshot.robots.front().joints) {
+        if (j.name == "right_tool/counter_jaw_joint" && j.mimic_joint == "right_tool/moving_jaw_joint") {
+            has_right_mimic = true;
+        }
+    }
+    EXPECT_TRUE(has_probe);
+    EXPECT_TRUE(has_right_palm);
+    EXPECT_TRUE(has_right_mimic);
+    Ref<PhysicsWorld> swapped_world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, settings);
+    ASSERT_TRUE(swapped_world->Build(swapped_compiled.snapshot)) << swapped_world->GetLastError();
+
+    Object::Delete(mod_root);
+    Object::Delete(mono_root);
+}
+
+TEST(TestPhysicsServer, mujoco_joint_mounted_recursive_movable_virtual_root_and_independent_nested) {
+    using namespace gobot;
+
+    PhysicsServer physics_server;
+    PhysicsWorldSettings settings;
+    settings.gravity = {0.0, 0.0, -9.81};
+    settings.fixed_time_step = 0.002;
+    std::string err;
+
+    // 1. Nested Robot3D NOT under a Joint3D preserves independent robot semantics!
+    {
+        auto* root = Object::New<Node3D>();
+        root->SetName("NestedIndependent");
+        auto* outer = Object::New<Robot3D>();
+        outer->SetName("outer_bot");
+        root->AddChild(outer);
+
+        auto* base = Object::New<Link3D>();
+        base->SetName("base");
+        base->SetHasInertial(true);
+        base->SetMass(2.0);
+        base->SetInertiaDiagonal({0.05, 0.05, 0.05});
+        outer->AddChild(base);
+
+        auto* companion = Object::New<Robot3D>();
+        companion->SetName("companion_bot");
+        base->AddChild(companion); // Directly under Link3D, NO Joint3D!
+        EXPECT_FALSE(companion->IsMountedSubRobot());
+
+        auto* comp_link = Object::New<Link3D>();
+        comp_link->SetName("base"); // Same link name is legal because it's a separate robot!
+        comp_link->SetPosition({1.0, 0.0, 0.5});
+        comp_link->SetHasInertial(true);
+        comp_link->SetMass(1.0);
+        comp_link->SetInertiaDiagonal({0.01, 0.01, 0.01});
+        companion->AddChild(comp_link);
+
+        CompiledPhysicsScene compiled;
+        ASSERT_TRUE(PhysicsSceneCompiler::Compile(root, &compiled, &err)) << err;
+        EXPECT_EQ(compiled.snapshot.robots.size(), 2u);
+        Object::Delete(root);
+    }
+
+    // 2. Recursive 2-level mounting + movable Revolute mount + VirtualRoot bridging + shape collision guard.
+    {
+        auto* root = Object::New<Node3D>();
+        root->SetName("RecursiveMountScene");
+        auto* bot = Object::New<Robot3D>();
+        bot->SetName("carrier_bot");
+        root->AddChild(bot);
+
+        auto* base = Object::New<Link3D>();
+        base->SetName("base");
+        base->SetPosition({0.0, 0.0, 1.0});
+        base->SetHasInertial(true);
+        base->SetMass(5.0);
+        base->SetInertiaDiagonal({0.1, 0.1, 0.1});
+        // Intentionally collide sanitized underscore form `arm_mount_arm_col` against scoped `arm_mount/arm_col`!
+        auto* base_col = Object::New<CollisionShape3D>();
+        base_col->SetName("arm_mount_arm_col");
+        auto box_s = MakeRef<BoxShape3D>();
+        box_s->SetSize({0.1, 0.1, 0.1});
+        base_col->SetShape(box_s);
+        base->AddChild(base_col);
+        bot->AddChild(base);
+
+        // Level 1: Fixed mount -> arm sub-robot (with VirtualRoot -> Fixed -> arm_link).
+        auto* arm_mount = Object::New<Joint3D>();
+        arm_mount->SetName("arm_mount");
+        arm_mount->SetJointType(JointType::Fixed);
+        base->AddChild(arm_mount);
+
+        auto* arm_sub = Object::New<Robot3D>();
+        arm_sub->SetName("arm_module");
+        arm_mount->AddChild(arm_sub);
+
+        auto* arm_vr = Object::New<Link3D>();
+        arm_vr->SetName("arm_root");
+        arm_vr->SetRole(LinkRole::VirtualRoot);
+        arm_sub->AddChild(arm_vr);
+
+        auto* arm_vr_fix = Object::New<Joint3D>();
+        arm_vr_fix->SetName("arm_root_fix");
+        arm_vr_fix->SetJointType(JointType::Fixed);
+        arm_vr_fix->SetParentLink("arm_root");
+        arm_vr_fix->SetChildLink("arm_link");
+        arm_vr->AddChild(arm_vr_fix);
+
+        auto* arm_link = Object::New<Link3D>();
+        arm_link->SetName("arm_link");
+        arm_link->SetPosition({0.3, 0.0, 0.0});
+        arm_link->SetHasInertial(true);
+        arm_link->SetMass(1.0);
+        arm_link->SetInertiaDiagonal({0.01, 0.01, 0.01});
+        auto* arm_col = Object::New<CollisionShape3D>();
+        arm_col->SetName("arm_col"); // Becomes `arm_mount/arm_col` (must NOT collide with `arm_mount_arm_col`!)
+        arm_col->SetShape(box_s);
+        arm_link->AddChild(arm_col);
+        arm_vr_fix->AddChild(arm_link);
+
+        // Level 2: Movable Revolute mount -> tool sub-robot (with VirtualRoot -> Fixed -> tip).
+        auto* wrist_roll = Object::New<Joint3D>();
+        wrist_roll->SetName("wrist_roll");
+        wrist_roll->SetPosition({0.2, 0.0, 0.0});
+        wrist_roll->SetJointType(JointType::Revolute);
+        wrist_roll->SetAxis({1.0, 0.0, 0.0});
+        wrist_roll->SetLowerLimit(-3.0);
+        wrist_roll->SetUpperLimit(3.0);
+        wrist_roll->SetDamping(1.0);
+        wrist_roll->SetDriveMode(JointDriveMode::Position);
+        wrist_roll->SetDriveStiffness(300.0);
+        wrist_roll->SetDriveDamping(4.0);
+        wrist_roll->SetForceLowerLimit(-50.0);
+        wrist_roll->SetForceUpperLimit(50.0);
+        arm_link->AddChild(wrist_roll);
+
+        auto* tool_sub = Object::New<Robot3D>();
+        tool_sub->SetName("end_tool");
+        wrist_roll->AddChild(tool_sub);
+
+        auto* tool_vr = Object::New<Link3D>();
+        tool_vr->SetName("tool_vr");
+        tool_vr->SetRole(LinkRole::VirtualRoot);
+        tool_sub->AddChild(tool_vr);
+
+        auto* tool_vr_fix = Object::New<Joint3D>();
+        tool_vr_fix->SetName("tool_vr_fix");
+        tool_vr_fix->SetJointType(JointType::Fixed);
+        tool_vr_fix->SetParentLink("tool_vr");
+        tool_vr_fix->SetChildLink("tip");
+        tool_vr->AddChild(tool_vr_fix);
+
+        auto* tip = Object::New<Link3D>();
+        tip->SetName("tip");
+        tip->SetPosition({0.0, 0.15, 0.0});
+        tip->SetHasInertial(true);
+        tip->SetMass(0.3);
+        tip->SetInertiaDiagonal({0.002, 0.002, 0.002});
+        tip->SetGravityCompensation(1.0);
+        tool_vr_fix->AddChild(tip);
+
+        // Also mount a VirtualRoot -> Prismatic rail under a Fixed mount on base!
+        auto* rail_mount = Object::New<Joint3D>();
+        rail_mount->SetName("rail_mount");
+        rail_mount->SetJointType(JointType::Fixed);
+        base->AddChild(rail_mount);
+
+        auto* rail_sub = Object::New<Robot3D>();
+        rail_sub->SetName("rail_tool");
+        rail_mount->AddChild(rail_sub);
+
+        auto* rail_vr = Object::New<Link3D>();
+        rail_vr->SetName("rail_world");
+        rail_vr->SetRole(LinkRole::VirtualRoot);
+        rail_sub->AddChild(rail_vr);
+
+        auto* rail_slide = Object::New<Joint3D>();
+        rail_slide->SetName("slide_joint");
+        rail_slide->SetJointType(JointType::Prismatic);
+        rail_slide->SetParentLink("rail_world");
+        rail_slide->SetChildLink("carriage");
+        rail_slide->SetAxis({0.0, 0.0, 1.0});
+        rail_slide->SetLowerLimit(-0.2);
+        rail_slide->SetUpperLimit(0.2);
+        rail_slide->SetDamping(2.0);
+        rail_slide->SetDriveMode(JointDriveMode::Position);
+        rail_slide->SetDriveStiffness(500.0);
+        rail_slide->SetDriveDamping(30.0);
+        rail_slide->SetForceLowerLimit(-100.0);
+        rail_slide->SetForceUpperLimit(100.0);
+        rail_vr->AddChild(rail_slide);
+
+        auto* carriage = Object::New<Link3D>();
+        carriage->SetName("carriage");
+        carriage->SetPosition({-0.3, 0.0, 0.0});
+        carriage->SetHasInertial(true);
+        carriage->SetMass(0.5);
+        carriage->SetInertiaDiagonal({0.005, 0.005, 0.005});
+        carriage->SetGravityCompensation(1.0);
+        rail_slide->AddChild(carriage);
+
+        CompiledPhysicsScene compiled;
+        ASSERT_TRUE(PhysicsSceneCompiler::Compile(root, &compiled, &err)) << err;
+        ASSERT_EQ(compiled.snapshot.robots.size(), 1u);
+
+        Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, settings);
+        ASSERT_TRUE(world->Build(compiled.snapshot)) << world->GetLastError();
+
+        // Actuate both the nested movable mount joint and the VirtualRoot prismatic rail!
+        ASSERT_TRUE(world->SetJointControl("carrier_bot", "arm_mount/wrist_roll", PhysicsJointControlMode::Position, RealType(1.5707963)));
+        ASSERT_TRUE(world->SetJointControl("carrier_bot", "rail_mount/slide_joint", PhysicsJointControlMode::Position, RealType(0.12)));
+        for (int step = 0; step < 300; ++step) {
+            ASSERT_TRUE(world->Step(0.002).completed);
+        }
+
+        const PhysicsRobotState& st = world->GetSceneState().robots.front();
+        double wrist_q = 0.0;
+        double rail_q = 0.0;
+        Vector3 tip_pos = Vector3::Zero();
+        for (const auto& j : st.joints) {
+            if (j.joint_name == "arm_mount/wrist_roll") wrist_q = j.position;
+            if (j.joint_name == "rail_mount/slide_joint") rail_q = j.position;
+        }
+        for (const auto& l : st.links) {
+            if (l.link_name == "arm_mount/wrist_roll/tip") tip_pos = l.global_transform.translation();
+        }
+        EXPECT_NEAR(wrist_q, 1.5707963, 2e-2);
+        EXPECT_NEAR(rail_q, 0.12, 5e-3);
+        // Tip starts at local (0, 0.15, 0) from wrist_roll; after +90 deg about +X, +Y rotates to +Z!
+        EXPECT_NEAR(tip_pos.z(), 1.15, 1e-2);
+        Object::Delete(root);
+    }
+}
+
+TEST(TestPhysicsServer, joint_mounted_sub_robot_validation_rejects_invalid_topologies) {
+    using namespace gobot;
+
+    const auto make_host = [](Link3D** out_base, Joint3D** out_mount) {
+        auto* root = Object::New<Node3D>();
+        root->SetName("HostScene");
+        auto* bot = Object::New<Robot3D>();
+        bot->SetName("host_bot");
+        root->AddChild(bot);
+        auto* base = Object::New<Link3D>();
+        base->SetName("base");
+        base->SetHasInertial(true);
+        base->SetMass(1.0);
+        base->SetInertiaDiagonal({0.01, 0.01, 0.01});
+        bot->AddChild(base);
+        auto* mount = Object::New<Joint3D>();
+        mount->SetName("tool_mount");
+        mount->SetJointType(JointType::Fixed);
+        base->AddChild(mount);
+        *out_base = base;
+        *out_mount = mount;
+        return root;
+    };
+
+    CompiledPhysicsScene compiled;
+    std::string err;
+
+    // 1. Mounted sub-robot with 0 links rejected.
+    {
+        Link3D* base = nullptr;
+        Joint3D* mount = nullptr;
+        Node3D* root = make_host(&base, &mount);
+        auto* sub = Object::New<Robot3D>();
+        sub->SetName("empty_tool");
+        mount->AddChild(sub);
+        EXPECT_FALSE(PhysicsSceneCompiler::Compile(root, &compiled, &err));
+        EXPECT_NE(err.find("contains no Link3D"), std::string::npos) << err;
+        Object::Delete(root);
+    }
+
+    // 2. Mounted sub-robot with root Floating joint rejected.
+    {
+        Link3D* base = nullptr;
+        Joint3D* mount = nullptr;
+        Node3D* root = make_host(&base, &mount);
+        auto* sub = Object::New<Robot3D>();
+        sub->SetName("floating_tool");
+        mount->AddChild(sub);
+        auto* fj = Object::New<Joint3D>();
+        fj->SetName("free");
+        fj->SetJointType(JointType::Floating);
+        fj->SetChildLink("body");
+        sub->AddChild(fj);
+        auto* body = Object::New<Link3D>();
+        body->SetName("body");
+        body->SetHasInertial(true);
+        body->SetMass(0.5);
+        body->SetInertiaDiagonal({0.01, 0.01, 0.01});
+        fj->AddChild(body);
+        EXPECT_FALSE(PhysicsSceneCompiler::Compile(root, &compiled, &err));
+        EXPECT_NE(err.find("Floating"), std::string::npos) << err;
+        Object::Delete(root);
+    }
+
+    // 3. Mounted sub-robot with 2 disconnected physical root links rejected.
+    {
+        Link3D* base = nullptr;
+        Joint3D* mount = nullptr;
+        Node3D* root = make_host(&base, &mount);
+        auto* sub = Object::New<Robot3D>();
+        sub->SetName("two_root_tool");
+        mount->AddChild(sub);
+        for (const char* name : {"root_a", "root_b"}) {
+            auto* l = Object::New<Link3D>();
+            l->SetName(name);
+            l->SetHasInertial(true);
+            l->SetMass(0.2);
+            l->SetInertiaDiagonal({0.001, 0.001, 0.001});
+            sub->AddChild(l);
+        }
+        EXPECT_FALSE(PhysicsSceneCompiler::Compile(root, &compiled, &err));
+        EXPECT_NE(err.find("unattached root Link3D"), std::string::npos) << err;
+        Object::Delete(root);
+    }
+
+    // 4. Mount Joint3D mixing a direct Link3D child and a mounted Robot3D rejected.
+    {
+        Link3D* base = nullptr;
+        Joint3D* mount = nullptr;
+        Node3D* root = make_host(&base, &mount);
+        auto* direct = Object::New<Link3D>();
+        direct->SetName("direct_link");
+        direct->SetHasInertial(true);
+        direct->SetMass(0.2);
+        direct->SetInertiaDiagonal({0.001, 0.001, 0.001});
+        mount->AddChild(direct);
+        auto* sub = Object::New<Robot3D>();
+        sub->SetName("tool_sub");
+        auto* sub_link = Object::New<Link3D>();
+        sub_link->SetName("palm");
+        sub_link->SetHasInertial(true);
+        sub_link->SetMass(0.2);
+        sub_link->SetInertiaDiagonal({0.001, 0.001, 0.001});
+        sub->AddChild(sub_link);
+        mount->AddChild(sub);
+        EXPECT_FALSE(PhysicsSceneCompiler::Compile(root, &compiled, &err));
+        EXPECT_NE(err.find("cannot mix a mounted Robot3D"), std::string::npos) << err;
+        Object::Delete(root);
+    }
+
+    // 5. Mount Joint3D with no enclosing parent Link3D and empty parent_link rejected.
+    {
+        auto* root = Object::New<Node3D>();
+        root->SetName("NoParentLinkScene");
+        auto* bot = Object::New<Robot3D>();
+        bot->SetName("host_bot");
+        root->AddChild(bot);
+        auto* mount = Object::New<Joint3D>();
+        mount->SetName("orphan_mount");
+        mount->SetJointType(JointType::Fixed);
+        bot->AddChild(mount);
+        auto* sub = Object::New<Robot3D>();
+        sub->SetName("tool_sub");
+        auto* sub_link = Object::New<Link3D>();
+        sub_link->SetName("palm");
+        sub_link->SetHasInertial(true);
+        sub_link->SetMass(0.2);
+        sub_link->SetInertiaDiagonal({0.001, 0.001, 0.001});
+        sub->AddChild(sub_link);
+        mount->AddChild(sub);
+        EXPECT_FALSE(PhysicsSceneCompiler::Compile(root, &compiled, &err));
+        EXPECT_NE(err.find("parent Link3D"), std::string::npos) << err;
+        Object::Delete(root);
+    }
+
+    // 6. Movable mount Joint3D onto a VirtualRoot with a movable outgoing joint rejected.
+    {
+        Link3D* base = nullptr;
+        Joint3D* mount = nullptr;
+        Node3D* root = make_host(&base, &mount);
+        mount->SetJointType(JointType::Revolute);
+        auto* sub = Object::New<Robot3D>();
+        sub->SetName("rail_sub");
+        mount->AddChild(sub);
+        auto* vr = Object::New<Link3D>();
+        vr->SetName("vr");
+        vr->SetRole(LinkRole::VirtualRoot);
+        sub->AddChild(vr);
+        auto* slide = Object::New<Joint3D>();
+        slide->SetName("slide");
+        slide->SetJointType(JointType::Prismatic);
+        slide->SetParentLink("vr");
+        slide->SetChildLink("carriage");
+        vr->AddChild(slide);
+        auto* carriage = Object::New<Link3D>();
+        carriage->SetName("carriage");
+        carriage->SetHasInertial(true);
+        carriage->SetMass(0.3);
+        carriage->SetInertiaDiagonal({0.002, 0.002, 0.002});
+        slide->AddChild(carriage);
+        EXPECT_FALSE(PhysicsSceneCompiler::Compile(root, &compiled, &err));
+        EXPECT_NE(err.find("Movable mount Joint3D"), std::string::npos) << err;
+        Object::Delete(root);
+    }
 }
 #endif

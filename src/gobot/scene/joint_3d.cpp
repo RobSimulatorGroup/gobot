@@ -562,13 +562,7 @@ bool Joint3D::IsMotionEditLocked() const {
 }
 
 void Joint3D::SyncMotionModeFromAncestorRobot() {
-    const Robot3D* owning_robot = nullptr;
-    for (const Node* ancestor = GetParent(); ancestor != nullptr; ancestor = ancestor->GetParent()) {
-        if (const auto* robot = Object::PointerCastTo<Robot3D>(ancestor)) {
-            owning_robot = robot;
-            break;
-        }
-    }
+    const Robot3D* owning_robot = Robot3D::FindOwningRobot(GetParent());
 
     const bool should_enable = owning_robot != nullptr && owning_robot->GetMode() == RobotMode::Motion;
     if (!should_enable) {

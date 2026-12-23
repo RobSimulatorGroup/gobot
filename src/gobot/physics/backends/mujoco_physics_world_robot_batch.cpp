@@ -334,9 +334,7 @@ bool MuJoCoPhysicsWorld::StepRobotBatch(const PhysicsRobotBatchStepRequest& requ
                  ++shape_index) {
                 const PhysicsShapeSnapshot& shape = link.collision_shapes[shape_index];
                 const std::string runtime_name =
-                        shape.name.empty()
-                                ? fmt::format("{}{}_geom_{}", robot_prefix, link.name, shape_index)
-                                : robot_prefix + SanitizeMuJoCoName(shape.name);
+                        mujoco_detail::ResolveRobotShapeMuJoCoName(robot_prefix, link, shape, shape_index);
                 const int geom_id = mj_name2id(model, mjOBJ_GEOM, runtime_name.c_str());
                 if (geom_id < 0) {
                     continue;

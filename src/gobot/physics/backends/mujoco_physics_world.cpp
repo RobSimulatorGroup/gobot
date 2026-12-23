@@ -1112,9 +1112,8 @@ void MuJoCoPhysicsWorld::BuildShapeBindings() {
             const PhysicsLinkSnapshot& link = robot.links[link_index];
             for (std::size_t shape_index = 0; shape_index < link.collision_shapes.size(); ++shape_index) {
                 const PhysicsShapeSnapshot& shape = link.collision_shapes[shape_index];
-                const std::string runtime_name = shape.name.empty()
-                                                         ? fmt::format("{}{}_geom_{}", prefix, link.name, shape_index)
-                                                         : prefix + SanitizeMuJoCoName(shape.name);
+                const std::string runtime_name =
+                        mujoco_detail::ResolveRobotShapeMuJoCoName(prefix, link, shape, shape_index);
                 add_binding(runtime_name, shape.name, shape.scene_path, shape.stable_id);
             }
         }

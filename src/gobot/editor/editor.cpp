@@ -2154,16 +2154,16 @@ Robot3D* Editor::ResolvePlanningRobot(Node* scene_root) const {
             }
         }
     }
-    for (Node* cur = GetSelected(); cur != nullptr; cur = cur->GetParent()) {
-        if (auto* robot = Object::PointerCastTo<Robot3D>(cur)) {
-            if (robot == scene_root || scene_root->IsAncestorOf(robot)) {
-                return robot;
-            }
-        }
+    if (auto* robot = Robot3D::FindOwningRobot(GetSelected());
+        robot != nullptr && (robot == scene_root || scene_root->IsAncestorOf(robot))) {
+        return robot;
     }
     std::function<Robot3D*(Node*)> find_first = [&](Node* node) -> Robot3D* {
         if (node == nullptr) return nullptr;
-        if (auto* robot = Object::PointerCastTo<Robot3D>(node)) return robot;
+        if (auto* robot = Object::PointerCastTo<Robot3D>(node);
+            robot != nullptr && !robot->IsMountedSubRobot()) {
+            return robot;
+        }
         for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
             if (auto* r = find_first(node->GetChild(static_cast<int>(i)))) return r;
         }
