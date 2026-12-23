@@ -1511,6 +1511,20 @@ bool ValidateCompiledScene(CompiledPhysicsScene* compiled_scene) {
                 valid = false;
             }
         }
+
+        for (const auto& pair : robot.collision_exclusions) {
+            if (pair[0].empty() || pair[1].empty() || pair[0] == pair[1] ||
+                !link_names.contains(pair[0]) || !link_names.contains(pair[1])) {
+                AddDiagnostic(
+                        compiled_scene,
+                        PhysicsSceneCompileSeverity::Warning,
+                        fmt::format("{}/collision_exclusions", robot_path),
+                        fmt::format("Collision exclusion pair ('{}', '{}') references an unknown or identical link in robot '{}'.",
+                                    pair[0],
+                                    pair[1],
+                                    robot.name));
+            }
+        }
     }
 
     for (const PhysicsShapeSnapshot& shape : compiled_scene->snapshot.loose_collision_shapes) {

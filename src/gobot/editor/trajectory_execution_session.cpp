@@ -736,6 +736,17 @@ bool TrajectoryExecutionSession::Start(Editor* editor, MotionPlanningSession* pl
         return false;
     }
 
+    for (const auto& [jname, _] : config_.per_joint_gains) {
+        if (std::find(joint_names.begin(), joint_names.end(), jname) == joint_names.end()) {
+            last_error_ = fmt::format(
+                    "Trajectory execution per_joint_gains references unknown joint '{}' on robot '{}'.",
+                    jname,
+                    bridge.GetRobotName());
+            status_message_ = last_error_;
+            return false;
+        }
+    }
+
     const Eigen::VectorXd q_start = traj_ptr->positions.row(0).transpose();
     const Eigen::VectorXd q_goal = traj_ptr->positions.row(traj_ptr->num_waypoints() - 1).transpose();
     if (!q_start.allFinite() || !q_goal.allFinite()) {

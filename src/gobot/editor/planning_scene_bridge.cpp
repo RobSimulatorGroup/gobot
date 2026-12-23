@@ -603,6 +603,17 @@ bool PlanningSceneBridge::SyncFromScene(
         links_by_name[lk.name] = &lk;
     }
 
+    for (const auto& pair : robot_snap.collision_exclusions) {
+        if (pair[0].empty() || pair[1].empty() || pair[0] == pair[1] ||
+            !links_by_name.contains(pair[0]) || !links_by_name.contains(pair[1])) {
+            if (error != nullptr) {
+                *error = "Invalid collision exclusion in robot '" + robot_name + "': '" +
+                         pair[0] + "' / '" + pair[1] + "' references an unknown or identical link.";
+            }
+            return false;
+        }
+    }
+
     std::unordered_map<std::string, std::vector<std::string>> children_by_link;
     std::unordered_map<std::string, std::size_t> parent_joint_index;
     std::set<std::pair<std::string, std::string>> adjacent_link_pairs;

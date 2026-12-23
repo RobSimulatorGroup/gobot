@@ -535,6 +535,9 @@ bool MotionPlanningSession::PushGoalToIKGhost(InteractiveIKGhostSession* ghost) 
     if (!bridge.IsReady()) {
         return false;
     }
+    if (!config_.end_effector_link.empty() && bridge.FindLinkId(config_.end_effector_link) < 0) {
+        return false;
+    }
     const int ee_id = ResolveEndEffectorLinkId();
     if (ee_id < 0) {
         return false;
@@ -616,6 +619,26 @@ bool MotionPlanningSession::StartPlan() {
         status_ = MotionPlanningStatus::Failed;
         last_status_message_ = "Goal joint state is not set for the current robot.";
         return false;
+    }
+
+    if (!config_.end_effector_link.empty() && bridge.FindLinkId(config_.end_effector_link) < 0) {
+        status_ = MotionPlanningStatus::Failed;
+        last_status_message_ = "Configured end-effector link '" + config_.end_effector_link +
+                               "' was not found on the current robot.";
+        return false;
+    }
+
+    if (!config_.use_all_joints) {
+        const auto& available_joints = bridge.GetJointNames();
+        for (const std::string& requested_joint : config_.selected_joint_names) {
+            if (std::find(available_joints.begin(), available_joints.end(), requested_joint) ==
+                available_joints.end()) {
+                status_ = MotionPlanningStatus::Failed;
+                last_status_message_ = "Selected joint '" + requested_joint +
+                                       "' was not found on the current robot.";
+                return false;
+            }
+        }
     }
 
     PendingPlanRequest req;

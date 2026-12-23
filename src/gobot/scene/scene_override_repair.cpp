@@ -103,16 +103,12 @@ const Robot3D* FindOwningRobotForDescendant(const Node* node) {
     if (node == nullptr) {
         return nullptr;
     }
-    for (const Node* ancestor = node->GetParent(); ancestor != nullptr; ancestor = ancestor->GetParent()) {
-        if (const auto* robot = Object::PointerCastTo<Robot3D>(ancestor)) {
-            return robot;
-        }
-    }
-    return nullptr;
+    return Robot3D::FindOwningRobot(node->GetParent());
 }
 
 bool SubtreeHasArticulatedJoint(const Node* node) {
-    if (node == nullptr || Object::PointerCastTo<Robot3D>(node) != nullptr) {
+    if (node == nullptr ||
+        (Object::PointerCastTo<Robot3D>(node) != nullptr && !Robot3D::IsMountedSubRobot(node))) {
         return false;
     }
     if (Object::PointerCastTo<Joint3D>(node) != nullptr) {
@@ -1177,7 +1173,8 @@ TargetNodeStateSnapshot CaptureTargetNodeStateSnapshotImpl(
         snapshot.joint_has_authored_motion_reference = joint->HasAuthoredMotionReference();
         snapshot.joint_motion_mode_enabled = joint->IsMotionModeEnabled();
     }
-    if (const auto* self_robot = Object::PointerCastTo<Robot3D>(target_node)) {
+    if (const auto* self_robot = Object::PointerCastTo<Robot3D>(target_node);
+        self_robot != nullptr && !self_robot->IsMountedSubRobot()) {
         snapshot.owning_robot_mode = static_cast<int>(self_robot->GetMode());
     } else if (const Robot3D* owning_robot = FindOwningRobotForDescendant(target_node)) {
         snapshot.owning_robot_mode = static_cast<int>(owning_robot->GetMode());
