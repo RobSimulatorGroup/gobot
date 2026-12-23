@@ -378,6 +378,11 @@ py::dict RuntimeStateToPythonDict(const PhysicsSceneState& state,
         sensors.append(SensorStateToPythonDict(sensor));
     }
 
+    py::list dynamic_attachments;
+    for (const DynamicAttachmentState& attachment : state.dynamic_attachments) {
+        dynamic_attachments.append(DynamicAttachmentStateToPythonDict(attachment));
+    }
+
     py::list deformables;
     for (const PhysicsDeformableState& deformable : state.deformables) {
         py::dict value;
@@ -426,11 +431,219 @@ py::dict RuntimeStateToPythonDict(const PhysicsSceneState& state,
     result["deformables"] = deformables;
     result["contacts"] = contacts;
     result["sensors"] = sensors;
+    result["dynamic_attachments"] = dynamic_attachments;
     result["total_link_count"] = state.total_link_count;
     result["total_joint_count"] = state.total_joint_count;
     result["total_sensor_count"] = state.total_sensor_count;
     result["total_deformable_count"] = state.total_deformable_count;
     return result;
+}
+
+py::dict DynamicAttachmentHandleToPythonDict(DynamicAttachmentHandle handle) {
+    py::dict out;
+    out["slot"] = handle.slot;
+    out["generation"] = handle.generation;
+    out["valid"] = handle.IsValid();
+    return out;
+}
+
+DynamicAttachmentHandle DynamicAttachmentHandleFromPython(const py::handle& value) {
+    if (!py::isinstance<py::dict>(value)) {
+        throw std::invalid_argument("dynamic attachment handle must be a dict with 'slot' and 'generation'");
+    }
+    const py::dict dict = py::reinterpret_borrow<py::dict>(value);
+    if (!dict.contains("slot") || !dict.contains("generation")) {
+        throw std::invalid_argument("dynamic attachment handle dict must contain 'slot' and 'generation'");
+    }
+    DynamicAttachmentHandle handle;
+    handle.slot = dict["slot"].cast<std::uint32_t>();
+    handle.generation = dict["generation"].cast<std::uint64_t>();
+    return handle;
+}
+
+namespace {
+
+Vector3d PythonToVector3d(const py::handle& object) {
+    const py::sequence seq = py::reinterpret_borrow<py::sequence>(object);
+    if (py::len(seq) != 3) {
+        throw std::invalid_argument("expected 3-element sequence for f64 vector");
+    }
+    return Vector3d(seq[0].cast<double>(), seq[1].cast<double>(), seq[2].cast<double>());
+}
+
+Quaterniond PythonToQuaterniondWxyz(const py::handle& object) {
+    const py::sequence seq = py::reinterpret_borrow<py::sequence>(object);
+    if (py::len(seq) != 4) {
+        throw std::invalid_argument("expected 4-element (w, x, y, z) sequence for f64 quaternion");
+    }
+    return Quaterniond(seq[0].cast<double>(),
+                       seq[1].cast<double>(),
+                       seq[2].cast<double>(),
+                       seq[3].cast<double>());
+}
+
+py::list Vector3dToPythonList(const Vector3d& value) {
+    py::list out;
+    out.append(value.x());
+    out.append(value.y());
+    out.append(value.z());
+    return out;
+}
+
+DynamicAttachmentBodyRef DynamicAttachmentBodyRefFromPython(const py::handle& value) {
+    if (value.is_none()) {
+        return DynamicAttachmentBodyRef::World();
+    }
+    if (py::isinstance<py::str>(value)) {
+        const std::string text = value.cast<std::string>();
+        if (text.empty() || text == "world") {
+            return DynamicAttachmentBodyRef::World();
+        }
+        throw std::invalid_argument("body ref string must be 'world' or a dict with 'robot_name' and 'link_name'");
+    }
+    if (!py::isinstance<py::dict>(value)) {
+        throw std::invalid_argument("body ref must be 'world', None, or a dict");
+    }
+    const py::dict dict = py::reinterpret_borrow<py::dict>(value);
+    if (dict.contains("is_world") && dict["is_world"].cast<bool>()) {
+        return DynamicAttachmentBodyRef::World();
+    }
+    DynamicAttachmentBodyRef ref;
+    if (dict.contains("robot_name")) {
+        ref.robot_name = dict["robot_name"].cast<std::string>();
+    }
+    if (dict.contains("link_name")) {
+        ref.link_name = dict["link_name"].cast<std::string>();
+    }
+    return ref;
+}
+
+} // namespace
+
+DynamicAttachmentCompliance DynamicAttachmentComplianceFromPython(const py::handle& value) {
+    if (!py::isinstance<py::dict>(value)) {
+        throw std::invalid_argument("dynamic attachment compliance must be a dict");
+    }
+    const py::dict dict = py::reinterpret_borrow<py::dict>(value);
+    DynamicAttachmentCompliance compliance;
+    if (dict.contains("solref")) {
+        const py::sequence seq = py::reinterpret_borrow<py::sequence>(dict["solref"]);
+        if (py::len(seq) != 2) {
+            throw std::invalid_argument("solref must have 2 elements");
+        }
+        compliance.solref = {seq[0].cast<double>(), seq[1].cast<double>()};
+    }
+    if (dict.contains("solimp")) {
+        const py::sequence seq = py::reinterpret_borrow<py::sequence>(dict["solimp"]);
+        if (py::len(seq) != 5) {
+            throw std::invalid_argument("solimp must have 5 elements");
+        }
+        for (int i = 0; i < 5; ++i) {
+            compliance.solimp[static_cast<std::size_t>(i)] = seq[i].cast<double>();
+        }
+    }
+    if (dict.contains("torquescale")) {
+        compliance.torquescale = dict["torquescale"].cast<double>();
+    }
+    return compliance;
+}
+
+DynamicAttachmentSpec DynamicAttachmentSpecFromPython(const py::handle& value) {
+    if (!py::isinstance<py::dict>(value)) {
+        throw std::invalid_argument("dynamic attachment spec must be a dict");
+    }
+    const py::dict dict = py::reinterpret_borrow<py::dict>(value);
+    DynamicAttachmentSpec spec;
+    if (dict.contains("attachment_id")) {
+        spec.attachment_id = dict["attachment_id"].cast<std::string>();
+    }
+    if (dict.contains("type")) {
+        const std::string t = dict["type"].cast<std::string>();
+        if (t == "weld" || t == "Weld") {
+            spec.type = DynamicAttachmentType::Weld;
+        } else if (t == "connect" || t == "Connect") {
+            spec.type = DynamicAttachmentType::Connect;
+        } else {
+            throw std::invalid_argument("dynamic attachment type must be 'weld' or 'connect'");
+        }
+    }
+    if (!dict.contains("body_a") || !dict.contains("body_b")) {
+        throw std::invalid_argument("dynamic attachment spec must specify 'body_a' and 'body_b'");
+    }
+    spec.body_a = DynamicAttachmentBodyRefFromPython(dict["body_a"]);
+    spec.body_b = DynamicAttachmentBodyRefFromPython(dict["body_b"]);
+    if (dict.contains("capture_current_relative_pose")) {
+        spec.capture_current_relative_pose = dict["capture_current_relative_pose"].cast<bool>();
+    }
+    if (dict.contains("anchor_a_local")) {
+        spec.anchor_a_local = PythonToVector3d(dict["anchor_a_local"]);
+    }
+    if (dict.contains("anchor_b_local")) {
+        spec.anchor_b_local = PythonToVector3d(dict["anchor_b_local"]);
+    }
+    if (dict.contains("rel_quat_a_to_b")) {
+        spec.rel_quat_a_to_b = PythonToQuaterniondWxyz(dict["rel_quat_a_to_b"]);
+    }
+    if (dict.contains("compliance")) {
+        spec.compliance = DynamicAttachmentComplianceFromPython(dict["compliance"]);
+    }
+    return spec;
+}
+
+py::dict DynamicAttachmentStateToPythonDict(const DynamicAttachmentState& attachment) {
+    py::dict out;
+    out["handle"] = DynamicAttachmentHandleToPythonDict(attachment.handle);
+    out["attachment_id"] = attachment.attachment_id;
+    out["type"] = attachment.type == DynamicAttachmentType::Weld ? "weld" : "connect";
+    out["active"] = attachment.active;
+
+    py::dict body_a;
+    body_a["robot_name"] = attachment.body_a.robot_name;
+    body_a["link_name"] = attachment.body_a.link_name;
+    body_a["is_world"] = attachment.body_a.IsWorld();
+    out["body_a"] = std::move(body_a);
+
+    py::dict body_b;
+    body_b["robot_name"] = attachment.body_b.robot_name;
+    body_b["link_name"] = attachment.body_b.link_name;
+    body_b["is_world"] = attachment.body_b.IsWorld();
+    out["body_b"] = std::move(body_b);
+
+    out["attached_at_time_s"] = attachment.attached_at_time_s;
+    out["measured_time_s"] = attachment.measured_time_s;
+    switch (attachment.wrench_validity) {
+        case AttachmentWrenchValidity::Unattached:
+            out["wrench_validity"] = "unattached";
+            break;
+        case AttachmentWrenchValidity::PendingFirstStep:
+            out["wrench_validity"] = "pending_first_step";
+            break;
+        case AttachmentWrenchValidity::Valid:
+            out["wrench_validity"] = "valid";
+            break;
+        case AttachmentWrenchValidity::Invalid:
+            out["wrench_validity"] = "invalid";
+            break;
+    }
+    out["invalid_reason"] = AttachmentWrenchInvalidReasonToString(attachment.invalid_reason);
+    out["anchor_a_world"] = Vector3dToPythonList(attachment.anchor_a_world);
+    out["anchor_b_world"] = Vector3dToPythonList(attachment.anchor_b_world);
+    out["force_world"] = Vector3dToPythonList(attachment.force_world);
+    out["torque_world"] = Vector3dToPythonList(attachment.torque_world);
+
+    py::dict compliance;
+    py::list solref;
+    solref.append(attachment.compliance.solref[0]);
+    solref.append(attachment.compliance.solref[1]);
+    compliance["solref"] = std::move(solref);
+    py::list solimp;
+    for (double v : attachment.compliance.solimp) {
+        solimp.append(v);
+    }
+    compliance["solimp"] = std::move(solimp);
+    compliance["torquescale"] = attachment.compliance.torquescale;
+    out["compliance"] = std::move(compliance);
+    return out;
 }
 
 const PhysicsRobotSnapshot* FindRobotSnapshot(const PhysicsSceneSnapshot& snapshot,

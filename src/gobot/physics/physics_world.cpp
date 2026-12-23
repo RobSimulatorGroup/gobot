@@ -332,6 +332,11 @@ std::string PhysicsWorld::GetCheckpointCompatibilityKey() const {
     append("gobot.physics-checkpoint-contract.v2");
     const PhysicsSceneArtifact* artifact = GetSceneArtifact();
     append(artifact != nullptr ? artifact->content_digest : std::string_view{});
+    append_integer(scene_snapshot_.required_dynamic_weld_slots);
+    append_integer(scene_snapshot_.required_dynamic_connect_slots);
+    append_integer(static_cast<int>(settings_.dynamic_attachment_pool.mode));
+    append_integer(settings_.dynamic_attachment_pool.weld_slot_capacity);
+    append_integer(settings_.dynamic_attachment_pool.connect_slot_capacity);
     append_real(settings_.default_joint_gains.position_stiffness);
     append_real(settings_.default_joint_gains.velocity_damping);
     append_real(settings_.default_joint_gains.integral_gain);
@@ -925,6 +930,123 @@ void PhysicsWorld::ClearExternalForces() {
     ClearDeformableExternalForces();
 }
 
+DynamicAttachmentPoolCapacity PhysicsWorld::GetDynamicAttachmentPoolCapacity() const {
+    return {};
+}
+
+DynamicAttachmentHandle PhysicsWorld::CreateDynamicAttachment(
+        const DynamicAttachmentSpec& spec,
+        std::size_t environment_index,
+        std::string* out_error) {
+    GOB_UNUSED(spec);
+    GOB_UNUSED(environment_index);
+    SetLastError("Dynamic rigid attachments are not supported by this physics backend.");
+    if (out_error != nullptr) {
+        *out_error = last_error_;
+    }
+    return {};
+}
+
+bool PhysicsWorld::RebindDynamicAttachment(
+        DynamicAttachmentHandle handle,
+        const DynamicAttachmentSpec& spec,
+        std::size_t environment_index,
+        DynamicAttachmentHandle* out_new_handle,
+        std::string* out_error) {
+    GOB_UNUSED(handle);
+    GOB_UNUSED(spec);
+    GOB_UNUSED(environment_index);
+    if (out_new_handle != nullptr) {
+        *out_new_handle = {};
+    }
+    SetLastError("Dynamic rigid attachments are not supported by this physics backend.");
+    if (out_error != nullptr) {
+        *out_error = last_error_;
+    }
+    return false;
+}
+
+bool PhysicsWorld::ReleaseDynamicAttachment(
+        DynamicAttachmentHandle handle,
+        std::size_t environment_index,
+        std::string* out_error) {
+    GOB_UNUSED(handle);
+    GOB_UNUSED(environment_index);
+    SetLastError("Dynamic rigid attachments are not supported by this physics backend.");
+    if (out_error != nullptr) {
+        *out_error = last_error_;
+    }
+    return false;
+}
+
+bool PhysicsWorld::UpdateDynamicAttachmentCompliance(
+        DynamicAttachmentHandle handle,
+        const DynamicAttachmentCompliance& compliance,
+        std::size_t environment_index,
+        std::string* out_error) {
+    GOB_UNUSED(handle);
+    GOB_UNUSED(compliance);
+    GOB_UNUSED(environment_index);
+    SetLastError("Dynamic rigid attachments are not supported by this physics backend.");
+    if (out_error != nullptr) {
+        *out_error = last_error_;
+    }
+    return false;
+}
+
+void PhysicsWorld::ClearDynamicAttachments(std::size_t environment_index) {
+    GOB_UNUSED(environment_index);
+}
+
+const DynamicAttachmentState* PhysicsWorld::GetDynamicAttachmentState(
+        DynamicAttachmentHandle handle,
+        std::size_t environment_index) const {
+    if (!handle.IsValid()) {
+        return nullptr;
+    }
+    const PhysicsSceneState* state = GetEnvironmentState(environment_index);
+    if (state == nullptr || handle.slot >= state->dynamic_attachments.size()) {
+        return nullptr;
+    }
+    const DynamicAttachmentState& candidate = state->dynamic_attachments[handle.slot];
+    if (!candidate.active || candidate.handle != handle) {
+        return nullptr;
+    }
+    return &candidate;
+}
+
+bool PhysicsWorld::ApplyDynamicAttachmentCreateWithHandle(
+        DynamicAttachmentHandle handle,
+        const DynamicAttachmentSpec& spec,
+        std::size_t environment_index,
+        std::string* out_error) {
+    GOB_UNUSED(handle);
+    GOB_UNUSED(spec);
+    GOB_UNUSED(environment_index);
+    SetLastError("Dynamic rigid attachments are not supported by this physics backend.");
+    if (out_error != nullptr) {
+        *out_error = last_error_;
+    }
+    return false;
+}
+
+bool PhysicsWorld::ApplyDynamicAttachmentRebindWithHandle(
+        DynamicAttachmentHandle old_handle,
+        DynamicAttachmentHandle new_handle,
+        const DynamicAttachmentSpec& spec,
+        std::size_t environment_index,
+        std::string* out_error) {
+    GOB_UNUSED(old_handle);
+    GOB_UNUSED(new_handle);
+    GOB_UNUSED(spec);
+    GOB_UNUSED(environment_index);
+    SetLastError("Dynamic rigid attachments are not supported by this physics backend.");
+    if (out_error != nullptr) {
+        *out_error = last_error_;
+    }
+    return false;
+}
+
 const PhysicsSceneSnapshot& PhysicsWorld::GetSceneSnapshot() const {
     return scene_snapshot_;
 }
@@ -1329,6 +1451,22 @@ GOBOT_REGISTRATION {
     QuickEnumeration_<PhysicsFrictionConeType>("PhysicsFrictionConeType");
     QuickEnumeration_<PhysicsJacobianType>("PhysicsJacobianType");
     QuickEnumeration_<PhysicsSolverConvergenceStatus>("PhysicsSolverConvergenceStatus");
+    QuickEnumeration_<DynamicAttachmentType>("DynamicAttachmentType");
+    QuickEnumeration_<DynamicAttachmentPoolMode>("DynamicAttachmentPoolMode");
+    QuickEnumeration_<AttachmentWrenchValidity>("AttachmentWrenchValidity");
+    QuickEnumeration_<AttachmentWrenchInvalidReason>("AttachmentWrenchInvalidReason");
+
+    Class_<DynamicAttachmentPoolSettings>("DynamicAttachmentPoolSettings")
+            .constructor()
+            .property("mode", &DynamicAttachmentPoolSettings::mode)
+            .property("weld_slot_capacity", &DynamicAttachmentPoolSettings::weld_slot_capacity)
+            .property("connect_slot_capacity", &DynamicAttachmentPoolSettings::connect_slot_capacity);
+
+    Class_<DynamicAttachmentCompliance>("DynamicAttachmentCompliance")
+            .constructor()
+            .property("solref", &DynamicAttachmentCompliance::solref)
+            .property("solimp", &DynamicAttachmentCompliance::solimp)
+            .property("torquescale", &DynamicAttachmentCompliance::torquescale);
 
     Class_<PhysicsBackendInfo>("PhysicsBackendInfo")
             .constructor()
@@ -1362,6 +1500,7 @@ GOBOT_REGISTRATION {
             .property("fixed_time_step", &PhysicsWorldSettings::fixed_time_step)
             .property("default_joint_gains", &PhysicsWorldSettings::default_joint_gains)
             .property("mujoco_solver", &PhysicsWorldSettings::mujoco_solver)
+            .property("dynamic_attachment_pool", &PhysicsWorldSettings::dynamic_attachment_pool)
             .property("debug_draw_contacts", &PhysicsWorldSettings::debug_draw_contacts)
             .property("debug_draw_contact_forces", &PhysicsWorldSettings::debug_draw_contact_forces)
             .property("debug_contact_force_scale", &PhysicsWorldSettings::debug_contact_force_scale)

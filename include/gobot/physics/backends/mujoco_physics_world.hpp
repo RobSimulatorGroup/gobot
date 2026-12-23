@@ -8,7 +8,9 @@
 
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "gobot/physics/physics_world.hpp"
@@ -188,11 +190,55 @@ public:
 
     void ClearExternalForces() override;
 
+    DynamicAttachmentPoolCapacity GetDynamicAttachmentPoolCapacity() const override;
+
+    DynamicAttachmentHandle CreateDynamicAttachment(
+            const DynamicAttachmentSpec& spec,
+            std::size_t environment_index = 0,
+            std::string* out_error = nullptr) override;
+
+    bool RebindDynamicAttachment(
+            DynamicAttachmentHandle handle,
+            const DynamicAttachmentSpec& spec,
+            std::size_t environment_index = 0,
+            DynamicAttachmentHandle* out_new_handle = nullptr,
+            std::string* out_error = nullptr) override;
+
+    bool ReleaseDynamicAttachment(
+            DynamicAttachmentHandle handle,
+            std::size_t environment_index = 0,
+            std::string* out_error = nullptr) override;
+
+    bool UpdateDynamicAttachmentCompliance(
+            DynamicAttachmentHandle handle,
+            const DynamicAttachmentCompliance& compliance,
+            std::size_t environment_index = 0,
+            std::string* out_error = nullptr) override;
+
+    void ClearDynamicAttachments(std::size_t environment_index = 0) override;
+
+    const DynamicAttachmentState* GetDynamicAttachmentState(
+            DynamicAttachmentHandle handle,
+            std::size_t environment_index = 0) const override;
+
     PhysicsRaycastHit RaycastTerrain(const PhysicsRaycastQuery& query) const override;
 
     Diagnostics GetDiagnostics() const;
 
 protected:
+    bool ApplyDynamicAttachmentCreateWithHandle(
+            DynamicAttachmentHandle handle,
+            const DynamicAttachmentSpec& spec,
+            std::size_t environment_index,
+            std::string* out_error) override;
+
+    bool ApplyDynamicAttachmentRebindWithHandle(
+            DynamicAttachmentHandle old_handle,
+            DynamicAttachmentHandle new_handle,
+            const DynamicAttachmentSpec& spec,
+            std::size_t environment_index,
+            std::string* out_error) override;
+
     PhysicsRaycastHit RaycastTerrainForSensor(const PhysicsRaycastQuery& query,
                                               std::size_t environment_index) const override;
 
@@ -235,6 +281,49 @@ private:
     void SyncContactsFromMuJoCo(std::size_t environment_index);
 
     void SyncSensorsFromMuJoCo(std::size_t environment_index);
+
+    void SyncDynamicAttachmentsFromMuJoCo(std::size_t environment_index);
+
+    bool ResolveDynamicAttachmentBodyId(const DynamicAttachmentBodyRef& ref,
+                                        int* out_body_id,
+                                        std::string* out_error) const;
+
+    bool ValidateDynamicAttachmentSpec(const DynamicAttachmentSpec& spec,
+                                       std::size_t environment_index,
+                                       std::optional<std::uint32_t> ignore_slot_for_duplicate_id,
+                                       int* out_body_a_id,
+                                       int* out_body_b_id,
+                                       std::string* out_error) const;
+
+    bool WriteDynamicAttachmentSlot(std::size_t environment_index,
+                                    std::uint32_t slot,
+                                    DynamicAttachmentHandle handle,
+                                    const DynamicAttachmentSpec& spec,
+                                    int body_a_id,
+                                    int body_b_id,
+                                    std::string* out_error);
+
+    void ResetDynamicAttachmentSlotInMuJoCo(std::size_t environment_index, std::uint32_t slot);
+
+    void RestoreBaselineDynamicEqualities(std::size_t environment_index);
+
+    void InitializeDynamicAttachmentStatesForEnvironment(std::size_t environment_index);
+
+    void MarkDynamicAttachmentsStepped(std::size_t environment_index);
+
+    struct MuJoCoDynamicAttachmentSlot {
+        bool active{false};
+        bool pending_first_step{false};
+        DynamicAttachmentType type{DynamicAttachmentType::Weld};
+        DynamicAttachmentHandle handle;
+        int body_a_id{-1};
+        int body_b_id{-1};
+        std::string attachment_id;
+        DynamicAttachmentBodyRef body_a;
+        DynamicAttachmentBodyRef body_b;
+        double attached_at_time_s{0.0};
+        DynamicAttachmentCompliance compliance;
+    };
 
     PhysicsRaycastHit RaycastTerrainWithMuJoCo(const PhysicsRaycastQuery& query,
                                                std::size_t environment_index) const;
@@ -331,6 +420,10 @@ private:
     std::vector<MuJoCoLinkBinding> link_bindings_;
     std::vector<MuJoCoShapeBinding> shape_bindings_;
     std::vector<MuJoCoSensorBinding> sensor_bindings_;
+    std::unordered_map<std::string, int> link_body_id_lookup_;
+    DynamicAttachmentPoolCapacity dynamic_attachment_capacity_{};
+    std::vector<int> dynamic_attachment_eq_ids_;
+    std::vector<std::vector<MuJoCoDynamicAttachmentSlot>> env_dynamic_attachments_;
     std::unique_ptr<RobotBatchLayout> robot_batch_layout_;
 
 #endif

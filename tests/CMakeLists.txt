@@ -377,6 +377,7 @@ gtest_discover_tests(test_modular_robot_assembly
         EXTRA_ARGS --gtest_color=yes
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 set_target_properties(test_modular_robot_assembly PROPERTIES FOLDER tests)
+package_add_test(test_dynamic_attachments physics/test_dynamic_attachments.cpp)
 package_add_test(test_joint_controller physics/test_joint_controller.cpp)
 package_add_test(test_ipc_scene_compiler physics/test_ipc_scene_compiler.cpp)
 
@@ -1215,4 +1216,14 @@ if(GOB_BUILD_MUJOCO)
     set_tests_properties(test_python_ipc_articulation_ab_cpu PROPERTIES
             ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+    if(GOB_BUILD_MUJOCO)
+        add_test(NAME test_python_dynamic_attachments
+                COMMAND ${Python3_EXECUTABLE} -S
+                        ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                        ${CMAKE_CURRENT_SOURCE_DIR}/python/test_dynamic_attachments.py)
+        set_tests_properties(test_python_dynamic_attachments PROPERTIES
+                ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+                WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    endif()
 endif()

@@ -596,6 +596,11 @@ py::dict RobotStateToPythonDict(const PhysicsRobotState& robot, const PhysicsSce
 py::dict JointStateToPythonDict(const PhysicsJointState& joint);
 py::dict LinkStateToPythonDict(const PhysicsLinkState& link);
 py::dict SensorStateToPythonDict(const PhysicsSensorState& sensor);
+py::dict DynamicAttachmentStateToPythonDict(const DynamicAttachmentState& attachment);
+py::dict DynamicAttachmentHandleToPythonDict(DynamicAttachmentHandle handle);
+DynamicAttachmentHandle DynamicAttachmentHandleFromPython(const py::handle& value);
+DynamicAttachmentCompliance DynamicAttachmentComplianceFromPython(const py::handle& value);
+DynamicAttachmentSpec DynamicAttachmentSpecFromPython(const py::handle& value);
 py::dict BatchRobotStateToPythonDict(SimulationServer& simulation,
                                      const std::string& robot_name,
                                      const std::string& base_link,

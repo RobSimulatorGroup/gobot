@@ -32,6 +32,8 @@ struct CompiledModel {
     std::unique_ptr<mjModel, ModelDeleter> model;
     PhysicsSceneArtifact artifact;
     std::vector<std::string> robot_prefixes;
+    std::vector<int> dynamic_weld_eq_ids;
+    std::vector<int> dynamic_connect_eq_ids;
 };
 
 bool CompileModel(const PhysicsSceneSnapshot& snapshot,

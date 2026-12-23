@@ -7,6 +7,8 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -15,6 +17,7 @@
 #include <vector>
 
 #include "gobot/core/color.hpp"
+#include "gobot/core/constraint_impedance.hpp"
 #include "gobot/core/math/geometry.hpp"
 #include "gobot/core/ref_counted.hpp"
 #include "gobot/core/robotics_types.hpp"
@@ -103,8 +106,181 @@ struct PhysicsBackendCapabilities {
     bool masked_reset{false};
     bool runtime_checkpoint{false};
     bool exact_contact_wrench{false};
+    bool dynamic_attachments{false};
     bool sensor_batch{false};
     bool solver_substeps{false};
+};
+
+enum class DynamicAttachmentType : std::uint8_t {
+    Weld = 0,     // 6-DOF rigid/compliant relative pose constraint (mjEQ_WELD)
+    Connect = 1,  // 3-DOF ball-socket point constraint (mjEQ_CONNECT)
+};
+
+enum class DynamicAttachmentPoolMode : std::uint8_t {
+    Auto = 0,      // Pre-allocate exact scene-declared demand (0 when none declared)
+    Disabled = 1,  // Explicitly 0 slots; build fails if scene declares > 0 demand
+    Explicit = 2,  // Explicitly pre-allocate weld/connect capacities; build fails if < scene demand
+};
+
+struct DynamicAttachmentPoolSettings {
+    DynamicAttachmentPoolMode mode{DynamicAttachmentPoolMode::Auto};
+    std::size_t weld_slot_capacity{0};
+    std::size_t connect_slot_capacity{0};
+
+    static constexpr DynamicAttachmentPoolSettings Auto() noexcept {
+        return {DynamicAttachmentPoolMode::Auto, 0, 0};
+    }
+    static constexpr DynamicAttachmentPoolSettings Disabled() noexcept {
+        return {DynamicAttachmentPoolMode::Disabled, 0, 0};
+    }
+    static constexpr DynamicAttachmentPoolSettings Explicit(std::size_t weld_slots,
+                                                            std::size_t connect_slots = 0) noexcept {
+        return {DynamicAttachmentPoolMode::Explicit, weld_slots, connect_slots};
+    }
+};
+
+struct DynamicAttachmentPoolCapacity {
+    std::size_t weld_slots{0};
+    std::size_t connect_slots{0};
+
+    constexpr std::size_t TotalSlots() const noexcept { return weld_slots + connect_slots; }
+    constexpr bool operator==(const DynamicAttachmentPoolCapacity& other) const noexcept = default;
+};
+
+struct DynamicAttachmentHandle {
+    static constexpr std::uint32_t kInvalidSlot = std::numeric_limits<std::uint32_t>::max();
+
+    std::uint32_t slot{kInvalidSlot};
+    std::uint64_t generation{0};
+
+    constexpr bool IsValid() const noexcept { return slot != kInvalidSlot && generation != 0; }
+    constexpr bool operator==(const DynamicAttachmentHandle& other) const noexcept = default;
+};
+
+enum class AttachmentWrenchValidity : std::uint8_t {
+    Unattached = 0,
+    PendingFirstStep = 1, // Attached at current sim time before next physics step
+    Valid = 2,            // Exact equality constraint rows present & finite
+    Invalid = 3,          // Missing/unexpected row count, non-finite force, or bad frame
+};
+
+enum class AttachmentWrenchInvalidReason : std::uint8_t {
+    None = 0,
+    MissingEqualityRows = 1,
+    UnexpectedRowCount = 2,
+    NonFiniteForce = 3,
+    InvalidBodyFrame = 4,
+    InvalidBodyId = 5,
+};
+
+inline constexpr const char* AttachmentWrenchInvalidReasonToString(
+        AttachmentWrenchInvalidReason reason) noexcept {
+    switch (reason) {
+        case AttachmentWrenchInvalidReason::None:
+            return "";
+        case AttachmentWrenchInvalidReason::MissingEqualityRows:
+            return "equality constraint rows missing from solver output";
+        case AttachmentWrenchInvalidReason::UnexpectedRowCount:
+            return "unexpected equality constraint row count";
+        case AttachmentWrenchInvalidReason::NonFiniteForce:
+            return "non-finite equality constraint force";
+        case AttachmentWrenchInvalidReason::InvalidBodyFrame:
+            return "non-finite or degenerate body frame";
+        case AttachmentWrenchInvalidReason::InvalidBodyId:
+            return "invalid body id on equality slot";
+    }
+    return "unknown invalid wrench reason";
+}
+
+struct DynamicAttachmentCompliance {
+    // Explicit f64 (double) precision regardless of GOB_REAL_T_IS_DOUBLE.
+    std::array<double, 2> solref{0.006, 1.0};
+    std::array<double, 5> solimp{0.95, 0.99, 0.001, 0.5, 2.0};
+    double torquescale{1.0};
+};
+
+inline bool ValidateDynamicAttachmentCompliance(const DynamicAttachmentCompliance& compliance,
+                                                DynamicAttachmentType type,
+                                                std::string* out_error = nullptr) {
+    if (!std::isfinite(compliance.solref[0]) || !std::isfinite(compliance.solref[1])) {
+        if (out_error) *out_error = "Dynamic attachment solref values must be finite.";
+        return false;
+    }
+    const bool standard_solref = compliance.solref[0] > 0.0 && compliance.solref[1] >= 0.0;
+    const bool direct_solref = compliance.solref[0] <= 0.0 && compliance.solref[1] <= 0.0 &&
+                               (compliance.solref[0] < 0.0 || compliance.solref[1] < 0.0);
+    if (!standard_solref && !direct_solref) {
+        if (out_error) {
+            *out_error = "Dynamic attachment solref must be (timeconst > 0, dampratio >= 0) or direct (-stiffness, -damping) with at least one negative entry.";
+        }
+        return false;
+    }
+    if (!IsValidConstraintImpedance(compliance.solimp)) {
+        if (out_error) *out_error = "Dynamic attachment solimp impedance curve is invalid.";
+        return false;
+    }
+    if (!std::isfinite(compliance.torquescale) ||
+        (type == DynamicAttachmentType::Weld && compliance.torquescale <= 0.0) ||
+        (type == DynamicAttachmentType::Connect && compliance.torquescale < 0.0)) {
+        if (out_error) *out_error = "Dynamic attachment torquescale must be finite and positive for Weld.";
+        return false;
+    }
+    if (out_error) out_error->clear();
+    return true;
+}
+
+struct DynamicAttachmentBodyRef {
+    std::string robot_name;
+    std::string link_name;
+
+    static DynamicAttachmentBodyRef World() { return {{}, {}}; }
+    bool IsWorld() const noexcept {
+        return robot_name.empty() && (link_name.empty() || link_name == "world");
+    }
+    bool operator==(const DynamicAttachmentBodyRef& other) const = default;
+};
+
+struct DynamicAttachmentSpec {
+    std::string attachment_id;
+    DynamicAttachmentType type{DynamicAttachmentType::Weld};
+    DynamicAttachmentBodyRef body_a;
+    DynamicAttachmentBodyRef body_b;
+
+    // Explicit f64 (double) precision regardless of GOB_REAL_T_IS_DOUBLE.
+    // When capture_current_relative_pose is true:
+    //   - anchor_a_local is respected (default zero = body_a origin);
+    //   - anchor_b_local is solved so body_b's anchor coincides with body_a's world anchor;
+    //   - rel_quat_a_to_b is captured as conj(q_a) * q_b (for Weld).
+    bool capture_current_relative_pose{true};
+    Vector3d anchor_a_local{Vector3d::Zero()};
+    Vector3d anchor_b_local{Vector3d::Zero()};
+    Quaterniond rel_quat_a_to_b{Quaterniond::Identity()};
+
+    DynamicAttachmentCompliance compliance;
+};
+
+struct DynamicAttachmentState {
+    DynamicAttachmentHandle handle;
+    std::string attachment_id;
+    DynamicAttachmentType type{DynamicAttachmentType::Weld};
+    bool active{false};
+    DynamicAttachmentBodyRef body_a;
+    DynamicAttachmentBodyRef body_b;
+
+    double attached_at_time_s{0.0};
+    double measured_time_s{0.0};
+
+    // Exact 6D constraint wrench exerted BY body_b ON body_a ("PayloadOnTool"),
+    // expressed in world frame and resolved at anchor_a_world (application point on body_a).
+    // Equal-and-opposite wrench on body_b acts at anchor_b_world: (-force_world, -torque_world).
+    AttachmentWrenchValidity wrench_validity{AttachmentWrenchValidity::Unattached};
+    AttachmentWrenchInvalidReason invalid_reason{AttachmentWrenchInvalidReason::None};
+    Vector3d anchor_a_world{Vector3d::Zero()};
+    Vector3d anchor_b_world{Vector3d::Zero()};
+    Vector3d force_world{Vector3d::Zero()};
+    Vector3d torque_world{Vector3d::Zero()}; // Always zero for Connect
+
+    DynamicAttachmentCompliance compliance;
 };
 
 struct MuJoCoSolverSettings {
@@ -159,6 +335,7 @@ struct PhysicsWorldSettings {
     RealType fixed_time_step{0.002};
     JointControllerGains default_joint_gains{100.0, 10.0, 0.0, 0.0};
     MuJoCoSolverSettings mujoco_solver;
+    DynamicAttachmentPoolSettings dynamic_attachment_pool{};
     bool debug_draw_contacts{false};
     bool debug_draw_contact_forces{false};
     RealType debug_contact_force_scale{0.08};
@@ -438,7 +615,59 @@ struct PhysicsSceneSnapshot {
     std::size_t total_terrain_count{0};
     std::size_t total_deformable_count{0};
     std::size_t total_coupling_count{0};
+    std::size_t required_dynamic_weld_slots{0};
+    std::size_t required_dynamic_connect_slots{0};
 };
+
+inline bool ResolveDynamicAttachmentPoolCapacity(const PhysicsSceneSnapshot& snapshot,
+                                                 const PhysicsWorldSettings& settings,
+                                                 DynamicAttachmentPoolCapacity* out_capacity,
+                                                 std::string* out_error = nullptr) {
+    const std::size_t req_weld = snapshot.required_dynamic_weld_slots;
+    const std::size_t req_connect = snapshot.required_dynamic_connect_slots;
+    const auto& pool = settings.dynamic_attachment_pool;
+    DynamicAttachmentPoolCapacity resolved{};
+    switch (pool.mode) {
+        case DynamicAttachmentPoolMode::Auto:
+            resolved.weld_slots = req_weld;
+            resolved.connect_slots = req_connect;
+            break;
+        case DynamicAttachmentPoolMode::Disabled:
+            if (req_weld > 0 || req_connect > 0) {
+                if (out_error) {
+                    *out_error = "Dynamic attachment pool is explicitly disabled, but the scene requires " +
+                                 std::to_string(req_weld) + " Weld and " +
+                                 std::to_string(req_connect) + " Connect slot(s).";
+                }
+                return false;
+            }
+            resolved = {0, 0};
+            break;
+        case DynamicAttachmentPoolMode::Explicit:
+            if (pool.weld_slot_capacity < req_weld || pool.connect_slot_capacity < req_connect) {
+                if (out_error) {
+                    *out_error = "Explicit dynamic attachment pool capacity (weld=" +
+                                 std::to_string(pool.weld_slot_capacity) + ", connect=" +
+                                 std::to_string(pool.connect_slot_capacity) +
+                                 ") is smaller than scene-declared requirement (weld=" +
+                                 std::to_string(req_weld) + ", connect=" +
+                                 std::to_string(req_connect) + ").";
+                }
+                return false;
+            }
+            resolved.weld_slots = pool.weld_slot_capacity;
+            resolved.connect_slots = pool.connect_slot_capacity;
+            break;
+    }
+    if (out_capacity) *out_capacity = resolved;
+    if (out_error) out_error->clear();
+    return true;
+}
+
+inline std::uint64_t AllocateDynamicAttachmentGeneration() noexcept {
+    static std::atomic<std::uint64_t> counter{1};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+}
 
 inline constexpr std::size_t kInvalidPhysicsTopologyIndex =
         std::numeric_limits<std::size_t>::max();
@@ -511,6 +740,8 @@ struct PhysicsSceneArtifact {
     std::size_t ngeom{0};
     std::size_t nsensor{0};
     std::size_t nhfield{0};
+    std::size_t dynamic_weld_slot_count{0};
+    std::size_t dynamic_connect_slot_count{0};
     std::vector<std::string> robot_names;
     std::vector<std::string> robot_prefixes;
     std::vector<PhysicsArtifactRobotTopology> robots;
@@ -756,10 +987,24 @@ struct PhysicsSceneState {
     std::vector<PhysicsDeformableState> deformables;
     std::vector<PhysicsContactState> contacts;
     std::vector<PhysicsSensorState> loose_sensors;
+    std::vector<DynamicAttachmentState> dynamic_attachments;
     std::size_t total_link_count{0};
     std::size_t total_joint_count{0};
     std::size_t total_sensor_count{0};
     std::size_t total_deformable_count{0};
+};
+
+struct PhysicsDynamicAttachmentCheckpointSlot {
+    bool active{false};
+    bool pending_first_step{false};
+    DynamicAttachmentType type{DynamicAttachmentType::Weld};
+    int body_a_id{-1};
+    int body_b_id{-1};
+    std::string attachment_id;
+    DynamicAttachmentBodyRef body_a;
+    DynamicAttachmentBodyRef body_b;
+    double attached_at_time_s{0.0};
+    DynamicAttachmentCompliance compliance;
 };
 
 class GOBOT_EXPORT PhysicsRuntimeCheckpoint : public RefCounted {
@@ -787,6 +1032,7 @@ private:
     std::vector<std::vector<double>> backend_states_;
     std::vector<std::vector<std::uint8_t>> backend_state_blobs_;
     std::vector<JointControllerRuntimeState> controller_states_;
+    std::vector<std::vector<PhysicsDynamicAttachmentCheckpointSlot>> dynamic_attachment_slots_;
 };
 
 } // namespace gobot

@@ -11,6 +11,16 @@ QueuedPhysicsWorld::QueuedPhysicsWorld(PhysicsBackendType backend, const Physics
     settings_ = preview.GetSettings();
     scene_snapshot_ = preview.GetSceneSnapshot();
     scene_topology_ = preview.GetSceneTopology();
+    if (!ResolveDynamicAttachmentPoolCapacity(scene_snapshot_, settings_, &dynamic_attachment_capacity_, nullptr)) {
+        dynamic_attachment_capacity_ = preview.GetDynamicAttachmentPoolCapacity();
+    }
+    attachment_slots_.resize(dynamic_attachment_capacity_.TotalSlots());
+    for (std::size_t i = 0; i < dynamic_attachment_capacity_.TotalSlots(); ++i) {
+        attachment_slots_[i].type = i < dynamic_attachment_capacity_.weld_slots
+                                            ? DynamicAttachmentType::Weld
+                                            : DynamicAttachmentType::Connect;
+    }
+    SyncAttachmentMirrorFromFrame();
 }
 
 void QueuedPhysicsWorld::SetBackendReady(PhysicsBackendCapabilities capabilities,
@@ -42,7 +52,12 @@ const PhysicsSceneArtifact* QueuedPhysicsWorld::GetSceneArtifact() const {
 }
 
 void QueuedPhysicsWorld::Publish(std::shared_ptr<const SimulationStateFrame> frame) {
-    if (active_ && frame) frame_ = std::move(frame);
+    if (active_ && frame) {
+        frame_ = std::move(frame);
+        if (!has_pending_attachment_commands_) {
+            SyncAttachmentMirrorFromFrame();
+        }
+    }
 }
 
 bool QueuedPhysicsWorld::QueueCommands(PhysicsCommands commands) {
@@ -74,14 +89,17 @@ bool QueuedPhysicsWorld::TakeCommands(PhysicsCommands* commands) {
     *commands = std::move(commands_);
     commands_.clear();
     command_bytes_ = 0;
+    has_pending_attachment_commands_ = false;
     return true;
 }
 
 void QueuedPhysicsWorld::DiscardCommands() {
     commands_.clear();
     command_bytes_ = 0;
+    has_pending_attachment_commands_ = false;
     command_error_.clear();
     last_error_.clear();
+    SyncAttachmentMirrorFromFrame();
 }
 
 void QueuedPhysicsWorld::Retire() {
@@ -204,6 +222,248 @@ bool QueuedPhysicsWorld::SetDeformableExternalForces(std::uint64_t stable_id, co
 
 void QueuedPhysicsWorld::ClearExternalForces() { QueueCommands({PhysicsClearForcesCommand{false}}); }
 void QueuedPhysicsWorld::ClearDeformableExternalForces() { QueueCommands({PhysicsClearForcesCommand{true}}); }
+
+DynamicAttachmentPoolCapacity QueuedPhysicsWorld::GetDynamicAttachmentPoolCapacity() const {
+    return dynamic_attachment_capacity_;
+}
+
+void QueuedPhysicsWorld::SyncAttachmentMirrorFromFrame() {
+    for (std::size_t i = 0; i < attachment_slots_.size(); ++i) {
+        attachment_slots_[i].active = false;
+        attachment_slots_[i].handle = {};
+        attachment_slots_[i].attachment_id.clear();
+    }
+    if (!frame_) return;
+    const auto& published = frame_->state.dynamic_attachments;
+    const std::size_t count = std::min(published.size(), attachment_slots_.size());
+    for (std::size_t i = 0; i < count; ++i) {
+        attachment_slots_[i].type = published[i].type;
+        attachment_slots_[i].active = published[i].active;
+        attachment_slots_[i].handle = published[i].handle;
+        attachment_slots_[i].attachment_id = published[i].attachment_id;
+    }
+}
+
+bool QueuedPhysicsWorld::ResolveBodyTarget(const DynamicAttachmentBodyRef& ref,
+        PhysicsDynamicAttachmentBodyTarget* out_target, std::string* out_error) {
+    if (ref.IsWorld()) {
+        *out_target = {true, 0, 0};
+        return true;
+    }
+    std::size_t robot_index = 0;
+    std::size_t link_index = 0;
+    if (!Resolve(ref.robot_name, ref.link_name, false, &robot_index, &link_index)) {
+        if (out_error) *out_error = last_error_;
+        return false;
+    }
+    if (scene_snapshot_.robots[robot_index].links[link_index].role == PhysicsLinkRole::VirtualRoot) {
+        last_error_ = "Dynamic attachment cannot bind virtual root link: " + ref.robot_name + "::" + ref.link_name;
+        if (out_error) *out_error = last_error_;
+        return false;
+    }
+    *out_target = {false, robot_index, link_index};
+    return true;
+}
+
+DynamicAttachmentHandle QueuedPhysicsWorld::CreateDynamicAttachment(
+        const DynamicAttachmentSpec& spec,
+        std::size_t environment_index,
+        std::string* out_error) {
+    if (environment_index != 0) {
+        RejectSynchronousOperation();
+        if (out_error) *out_error = last_error_;
+        return {};
+    }
+    if (!spec.attachment_id.empty()) {
+        for (const auto& slot : attachment_slots_) {
+            if (slot.active && slot.attachment_id == spec.attachment_id) {
+                last_error_ = "Duplicate active dynamic attachment_id: '" + spec.attachment_id + "'.";
+                if (out_error) *out_error = last_error_;
+                return {};
+            }
+        }
+    }
+    PhysicsCreateDynamicAttachmentCommand cmd;
+    if (!ResolveBodyTarget(spec.body_a, &cmd.body_a, out_error) ||
+        !ResolveBodyTarget(spec.body_b, &cmd.body_b, out_error)) {
+        return {};
+    }
+    const std::size_t begin = spec.type == DynamicAttachmentType::Weld
+                                      ? 0
+                                      : dynamic_attachment_capacity_.weld_slots;
+    const std::size_t end = spec.type == DynamicAttachmentType::Weld
+                                    ? dynamic_attachment_capacity_.weld_slots
+                                    : dynamic_attachment_capacity_.TotalSlots();
+    std::size_t chosen = end;
+    for (std::size_t i = begin; i < end; ++i) {
+        if (!attachment_slots_[i].active) {
+            chosen = i;
+            break;
+        }
+    }
+    if (chosen == end) {
+        last_error_ = spec.type == DynamicAttachmentType::Weld
+                              ? "Dynamic Weld attachment slot pool is exhausted (no runtime expansion allowed)."
+                              : "Dynamic Connect attachment slot pool is exhausted (no runtime expansion allowed).";
+        if (out_error) *out_error = last_error_;
+        return {};
+    }
+    const DynamicAttachmentHandle handle{
+            static_cast<std::uint32_t>(chosen),
+            AllocateDynamicAttachmentGeneration()};
+    cmd.handle = handle;
+    cmd.attachment_id = spec.attachment_id;
+    cmd.type = spec.type;
+    cmd.capture_current_relative_pose = spec.capture_current_relative_pose;
+    cmd.anchor_a_local = spec.anchor_a_local;
+    cmd.anchor_b_local = spec.anchor_b_local;
+    cmd.rel_quat_a_to_b = spec.rel_quat_a_to_b;
+    cmd.compliance = spec.compliance;
+    if (!QueueCommands({cmd})) {
+        if (out_error) *out_error = last_error_;
+        return {};
+    }
+    attachment_slots_[chosen].active = true;
+    attachment_slots_[chosen].handle = handle;
+    attachment_slots_[chosen].attachment_id = spec.attachment_id;
+    has_pending_attachment_commands_ = true;
+    if (out_error) out_error->clear();
+    return handle;
+}
+
+bool QueuedPhysicsWorld::RebindDynamicAttachment(
+        DynamicAttachmentHandle handle,
+        const DynamicAttachmentSpec& spec,
+        std::size_t environment_index,
+        DynamicAttachmentHandle* out_new_handle,
+        std::string* out_error) {
+    if (out_new_handle) *out_new_handle = {};
+    if (environment_index != 0) {
+        RejectSynchronousOperation();
+        if (out_error) *out_error = last_error_;
+        return false;
+    }
+    if (!handle.IsValid() || handle.slot >= attachment_slots_.size() ||
+        !attachment_slots_[handle.slot].active ||
+        attachment_slots_[handle.slot].handle != handle) {
+        last_error_ = "Stale or inactive dynamic attachment handle.";
+        if (out_error) *out_error = last_error_;
+        return false;
+    }
+    if (attachment_slots_[handle.slot].type != spec.type) {
+        last_error_ = "Cannot rebind a dynamic attachment across Weld and Connect pools.";
+        if (out_error) *out_error = last_error_;
+        return false;
+    }
+    if (!spec.attachment_id.empty()) {
+        for (std::size_t i = 0; i < attachment_slots_.size(); ++i) {
+            if (i != handle.slot && attachment_slots_[i].active &&
+                attachment_slots_[i].attachment_id == spec.attachment_id) {
+                last_error_ = "Duplicate active dynamic attachment_id: '" + spec.attachment_id + "'.";
+                if (out_error) *out_error = last_error_;
+                return false;
+            }
+        }
+    }
+    PhysicsRebindDynamicAttachmentCommand cmd;
+    if (!ResolveBodyTarget(spec.body_a, &cmd.body_a, out_error) ||
+        !ResolveBodyTarget(spec.body_b, &cmd.body_b, out_error)) {
+        return false;
+    }
+    const DynamicAttachmentHandle new_handle{handle.slot, AllocateDynamicAttachmentGeneration()};
+    cmd.old_handle = handle;
+    cmd.new_handle = new_handle;
+    cmd.attachment_id = spec.attachment_id;
+    cmd.type = spec.type;
+    cmd.capture_current_relative_pose = spec.capture_current_relative_pose;
+    cmd.anchor_a_local = spec.anchor_a_local;
+    cmd.anchor_b_local = spec.anchor_b_local;
+    cmd.rel_quat_a_to_b = spec.rel_quat_a_to_b;
+    cmd.compliance = spec.compliance;
+    if (!QueueCommands({cmd})) {
+        if (out_error) *out_error = last_error_;
+        return false;
+    }
+    attachment_slots_[handle.slot].handle = new_handle;
+    attachment_slots_[handle.slot].attachment_id = spec.attachment_id;
+    has_pending_attachment_commands_ = true;
+    if (out_new_handle) *out_new_handle = new_handle;
+    if (out_error) out_error->clear();
+    return true;
+}
+
+bool QueuedPhysicsWorld::ReleaseDynamicAttachment(
+        DynamicAttachmentHandle handle,
+        std::size_t environment_index,
+        std::string* out_error) {
+    if (environment_index != 0) {
+        RejectSynchronousOperation();
+        if (out_error) *out_error = last_error_;
+        return false;
+    }
+    if (!handle.IsValid() || handle.slot >= attachment_slots_.size() ||
+        !attachment_slots_[handle.slot].active ||
+        attachment_slots_[handle.slot].handle != handle) {
+        last_error_ = "Stale or inactive dynamic attachment handle.";
+        if (out_error) *out_error = last_error_;
+        return false;
+    }
+    if (!QueueCommands({PhysicsReleaseDynamicAttachmentCommand{handle}})) {
+        if (out_error) *out_error = last_error_;
+        return false;
+    }
+    attachment_slots_[handle.slot].active = false;
+    attachment_slots_[handle.slot].handle = {};
+    attachment_slots_[handle.slot].attachment_id.clear();
+    has_pending_attachment_commands_ = true;
+    if (out_error) out_error->clear();
+    return true;
+}
+
+bool QueuedPhysicsWorld::UpdateDynamicAttachmentCompliance(
+        DynamicAttachmentHandle handle,
+        const DynamicAttachmentCompliance& compliance,
+        std::size_t environment_index,
+        std::string* out_error) {
+    if (environment_index != 0) {
+        RejectSynchronousOperation();
+        if (out_error) *out_error = last_error_;
+        return false;
+    }
+    if (!handle.IsValid() || handle.slot >= attachment_slots_.size() ||
+        !attachment_slots_[handle.slot].active ||
+        attachment_slots_[handle.slot].handle != handle) {
+        last_error_ = "Stale or inactive dynamic attachment handle.";
+        if (out_error) *out_error = last_error_;
+        return false;
+    }
+    if (!ValidateDynamicAttachmentCompliance(compliance, attachment_slots_[handle.slot].type, &last_error_)) {
+        if (out_error) *out_error = last_error_;
+        return false;
+    }
+    if (!QueueCommands({PhysicsUpdateDynamicAttachmentComplianceCommand{handle, compliance}})) {
+        if (out_error) *out_error = last_error_;
+        return false;
+    }
+    has_pending_attachment_commands_ = true;
+    if (out_error) out_error->clear();
+    return true;
+}
+
+void QueuedPhysicsWorld::ClearDynamicAttachments(std::size_t environment_index) {
+    if (environment_index != 0) {
+        RejectSynchronousOperation();
+        return;
+    }
+    if (QueueCommands({PhysicsClearDynamicAttachmentsCommand{}})) {
+        for (auto& slot : attachment_slots_) {
+            slot.active = false;
+            slot.handle = {};
+            slot.attachment_id.clear();
+        }
+        has_pending_attachment_commands_ = true;
+    }
+}
 
 bool QueuedPhysicsWorld::RejectSynchronousOperation() {
     last_error_ = "This operation requires the SimulationServer asynchronous request API or a synchronous headless world.";
