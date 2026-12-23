@@ -308,6 +308,7 @@ class AppContext:
     def step(self, ticks: int = 1) -> None: ...
     def get_physics_state(self) -> dict[str, Any]: ...
     def get_physics_state_view(self) -> dict[str, Any]: ...
+    def capture_observation_snapshot(self, environment_index: int = 0) -> ObservationSnapshot: ...
     def get_solver_diagnostics(self) -> dict[str, Any]: ...
     def set_link_external_force(
         self,
@@ -927,9 +928,90 @@ class RenderBuffer:
     def __dlpack_device__(self) -> tuple[int, int]: ...
 
 
+class CameraProjectionType(Enum):
+    Perspective: Any
+    Orthogonal: Any
+
+
+class CameraOpticalFrame(Enum):
+    OpenGL: Any
+    OpenCV: Any
+
+
+class CameraIntrinsicsMode(Enum):
+    FieldOfView: Any
+    Pinhole: Any
+
+
+class Camera3D(Node3D):
+    fov_y: float
+    z_near: float
+    z_far: float
+    projection_type: CameraProjectionType
+    ortho_size: float
+    image_width: int
+    image_height: int
+    optical_frame: CameraOpticalFrame
+    intrinsics_mode: CameraIntrinsicsMode
+    fx: float
+    fy: float
+    cx: float
+    cy: float
+    stereo_baseline: float
+    frame_id: str
+    def set_pinhole_intrinsics(
+        self, width: int, height: int, fx: float, fy: float, cx: float, cy: float
+    ) -> None: ...
+    def set_look_at(
+        self, eye: Vector3, target: Vector3, up: Vector3 = (0.0, 0.0, 1.0)
+    ) -> None: ...
+    def intrinsics(self, width: int = 0, height: int = 0) -> dict[str, Any]: ...
+    def extrinsics(self) -> dict[str, Any]: ...
+
+
+class ObservationSnapshot:
+    @property
+    def simulation_time(self) -> float: ...
+    @property
+    def simulation_tick(self) -> int: ...
+    @property
+    def simulation_epoch(self) -> int: ...
+    @property
+    def environment_id(self) -> int: ...
+    @property
+    def has_simulation_state(self) -> bool: ...
+    @property
+    def cameras(self) -> list[dict[str, Any]]: ...
+    def find_camera(self, path_or_name: str) -> dict[str, Any] | None: ...
+
+
 class RenderFrame:
     @property
     def frame_index(self) -> int: ...
+    @property
+    def simulation_time(self) -> float: ...
+    @property
+    def simulation_tick(self) -> int: ...
+    @property
+    def simulation_epoch(self) -> int: ...
+    @property
+    def environment_id(self) -> int: ...
+    @property
+    def has_simulation_state(self) -> bool: ...
+    @property
+    def frame_id(self) -> str: ...
+    @property
+    def camera_name(self) -> str: ...
+    @property
+    def camera_path(self) -> str: ...
+    @property
+    def stereo_baseline_m(self) -> float: ...
+    @property
+    def stereo_pair_id(self) -> str: ...
+    @property
+    def intrinsics(self) -> dict[str, Any]: ...
+    @property
+    def extrinsics(self) -> dict[str, Any]: ...
     @property
     def instance_id_to_path(self) -> dict[int, str]: ...
     @property
@@ -938,6 +1020,22 @@ class RenderFrame:
     def __getitem__(self, output: str) -> RenderBuffer: ...
     def __contains__(self, output: object) -> bool: ...
     def __len__(self) -> int: ...
+
+
+class StereoCameraFrame:
+    left: RenderFrame
+    right: RenderFrame
+    simulation_time: float
+    simulation_tick: int
+    simulation_epoch: int
+    environment_id: int
+    has_simulation_state: bool
+    pair_id: str
+    baseline_m: float
+    @property
+    def left_from_right_optical(self) -> np.ndarray: ...
+    @property
+    def left_from_right_opencv(self) -> np.ndarray: ...
 
 
 class RenderProduct:

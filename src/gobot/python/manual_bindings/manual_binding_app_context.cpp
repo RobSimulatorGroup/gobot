@@ -421,6 +421,32 @@ void RegisterManualAppContextBindings(py::module_& module) {
                 result["simulation_time"] = (*retained)->simulation_time;
                 return result;
             })
+            .def("capture_observation_snapshot", [](EngineContext& context,
+                                                    std::size_t environment_index) {
+                auto* simulation = context.GetSimulationServer();
+                if (simulation == nullptr) {
+                    throw std::runtime_error(
+                            "active Gobot app context has no SimulationServer");
+                }
+                SimulationPoseSnapshot pose;
+                std::string error;
+                if (!simulation->CaptureSimulationPoseSnapshot(environment_index, &pose, &error)) {
+                    throw std::runtime_error(error.empty()
+                                                     ? "failed to capture simulation observation snapshot"
+                                                     : error);
+                }
+                return std::make_shared<ObservationSceneSnapshot>(
+                        CaptureObservationSnapshotWithOverrides(
+                                pose.scene_root,
+                                pose.world_transform_overrides,
+                                pose.simulation_time,
+                                pose.simulation_tick,
+                                pose.simulation_epoch,
+                                pose.environment_id,
+                                pose.has_simulation_state));
+            },
+            py::arg("environment_index") = 0,
+            "Capture a non-mutating, physics-decoupled ObservationSnapshot for the requested environment.")
             .def("get_solver_diagnostics", [](EngineContext& context) {
                 SimulationServer* simulation = context.GetSimulationServer();
                 if (simulation == nullptr) {

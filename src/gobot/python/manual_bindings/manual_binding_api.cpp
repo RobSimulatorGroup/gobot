@@ -28,6 +28,8 @@ void RegisterManualApis(py::module_& module) {
             py::class_<PyCollisionShape3DHandle, PyNode3DHandle>(module, "CollisionShape3D");
     auto mesh_instance_class =
             py::class_<PyMeshInstance3DHandle, PyNode3DHandle>(module, "MeshInstance3D");
+    auto camera3d_class =
+            py::class_<PyCamera3DHandle, PyNode3DHandle>(module, "Camera3D");
     auto terrain3d_class = py::class_<PyTerrain3DHandle, PyNode3DHandle>(module, "Terrain3D");
     auto sensor3d_class = py::class_<PySensor3DHandle, PyNode3DHandle>(module, "Sensor3D");
     auto imu_sensor3d_class = py::class_<PyIMUSensor3DHandle, PySensor3DHandle>(module, "IMUSensor3D");
@@ -61,6 +63,7 @@ void RegisterManualApis(py::module_& module) {
     py::implicitly_convertible<PyJoint3DHandle, PyNodeHandle>();
     py::implicitly_convertible<PyCollisionShape3DHandle, PyNodeHandle>();
     py::implicitly_convertible<PyMeshInstance3DHandle, PyNodeHandle>();
+    py::implicitly_convertible<PyCamera3DHandle, PyNodeHandle>();
     py::implicitly_convertible<PySensor3DHandle, PyNodeHandle>();
     py::implicitly_convertible<PyIMUSensor3DHandle, PyNodeHandle>();
     py::implicitly_convertible<PyAngularMomentumSensor3DHandle, PyNodeHandle>();
@@ -97,6 +100,7 @@ void RegisterManualApis(py::module_& module) {
                                    tactile_sensor3d_class);
     RegisterManualIpcSolverBindings(module);
     RegisterManualTactileBindings(module);
+    RegisterManualCameraBindings(camera3d_class);
     RegisterManualModuleFunctions(module);
 }
 

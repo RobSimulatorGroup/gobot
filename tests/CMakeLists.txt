@@ -132,6 +132,7 @@ package_add_test(test_attachment_pad_3d scene/test_attachment_pad_3d.cpp)
 package_add_test(test_resource_creation_registry scene/test_resource_creation_registry.cpp)
 package_add_test(test_packed_scene scene/test_packed_scene.cpp)
 package_add_test(test_render_product rendering/test_render_product.cpp)
+package_add_test(test_camera_observations rendering/test_camera_observations.cpp)
 package_add_test(test_render_resource_lifetime rendering/test_render_resource_lifetime.cpp)
 package_add_test(test_render_scene_preparation rendering/test_render_scene_preparation.cpp)
 if(GOB_BUILD_LUISA_RENDERER)
@@ -554,6 +555,15 @@ set_tests_properties(test_python_render_product
         PROPERTIES
             ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV}"
             SKIP_RETURN_CODE 77
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
+add_test(
+        NAME test_python_camera_observations
+        COMMAND ${Python3_EXECUTABLE} -S ${CMAKE_CURRENT_SOURCE_DIR}/python/test_camera_observations.py
+)
+set_tests_properties(test_python_camera_observations
+        PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV}"
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
 )
 add_test(

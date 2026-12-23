@@ -119,10 +119,25 @@ public:
     [[nodiscard]] const std::map<std::uint32_t, std::string>& GetInstancePaths() const;
     [[nodiscard]] const std::map<std::uint32_t, std::string>& GetSemanticLabels() const;
 
+    [[nodiscard]] const CameraObservationMetadata& GetMetadata() const;
+    [[nodiscard]] double GetSimulationTime() const;
+    [[nodiscard]] std::uint64_t GetSimulationTick() const;
+    [[nodiscard]] std::uint64_t GetSimulationEpoch() const;
+    [[nodiscard]] std::uint32_t GetEnvironmentId() const;
+    [[nodiscard]] bool HasSimulationState() const;
+    [[nodiscard]] const std::string& GetFrameId() const;
+    [[nodiscard]] const std::string& GetCameraName() const;
+    [[nodiscard]] const std::string& GetCameraPath() const;
+    [[nodiscard]] const CameraIntrinsics& GetIntrinsics() const;
+    [[nodiscard]] const CameraExtrinsics& GetExtrinsics() const;
+    [[nodiscard]] double GetStereoBaseline() const;
+    [[nodiscard]] const std::string& GetStereoPairId() const;
+
 private:
     std::map<RenderOutputType, std::shared_ptr<RenderBuffer>> buffers_;
     std::map<std::uint32_t, std::string> instance_paths_;
     std::map<std::uint32_t, std::string> semantic_labels_;
+    CameraObservationMetadata metadata_;
     std::shared_ptr<void> frame_lease_;
     std::uint64_t frame_index_ = 0;
 
@@ -139,8 +154,10 @@ public:
 
     [[nodiscard]] const RenderProductDesc& GetDesc() const;
     [[nodiscard]] RenderDevice GetDevice() const;
-    [[nodiscard]] std::shared_ptr<RenderFrame> Capture(const RenderSceneSnapshot& scene,
-                                                       const RenderViewSnapshot& view);
+    [[nodiscard]] std::shared_ptr<RenderFrame> Capture(
+            const RenderSceneSnapshot& scene,
+            const RenderViewSnapshot& view,
+            const CameraObservationMetadata& metadata = {});
 
 private:
     struct FrameSlot {
@@ -164,12 +181,57 @@ public:
     CameraSensor(Camera3D* camera, Node* root, RenderProductDesc desc);
 
     [[nodiscard]] std::shared_ptr<RenderFrame> Capture();
+    [[nodiscard]] std::shared_ptr<RenderFrame> Capture(const ObservationSceneSnapshot& snapshot);
     [[nodiscard]] std::shared_ptr<RenderProduct> GetRenderProduct() const;
+    [[nodiscard]] ObjectID GetCameraId() const;
 
 private:
     ObjectID camera_id_;
     ObjectID root_id_;
     std::shared_ptr<RenderProduct> render_product_;
+};
+
+struct GOBOT_EXPORT StereoCameraFrame {
+    std::shared_ptr<RenderFrame> left;
+    std::shared_ptr<RenderFrame> right;
+    double simulation_time = 0.0;
+    std::uint64_t simulation_tick = 0;
+    std::uint64_t simulation_epoch = 0;
+    std::uint32_t environment_id = 0;
+    bool has_simulation_state = false;
+    std::string pair_id;
+    double baseline_m = 0.0;
+    Matrix4d left_from_right_optical = Matrix4d::Identity();
+    Matrix4d left_from_right_opencv = Matrix4d::Identity();
+};
+
+class GOBOT_EXPORT StereoCameraSensor {
+public:
+    // Single-node symmetric stereo rig using stereo_camera's stereo_baseline (or positive override).
+    StereoCameraSensor(Camera3D* stereo_camera,
+                       Node* root,
+                       RenderProductDesc desc,
+                       double baseline_override_m = -1.0);
+
+    // Dual-node stereo rig using independent left and right Camera3D nodes.
+    StereoCameraSensor(Camera3D* left_camera,
+                       Camera3D* right_camera,
+                       Node* root,
+                       RenderProductDesc desc);
+
+    [[nodiscard]] StereoCameraFrame Capture();
+    [[nodiscard]] StereoCameraFrame Capture(const ObservationSceneSnapshot& snapshot);
+    [[nodiscard]] std::shared_ptr<RenderProduct> GetLeftRenderProduct() const;
+    [[nodiscard]] std::shared_ptr<RenderProduct> GetRightRenderProduct() const;
+
+private:
+    ObjectID left_camera_id_;
+    ObjectID right_camera_id_;
+    ObjectID root_id_;
+    bool symmetric_single_camera_ = false;
+    double baseline_override_m_ = -1.0;
+    std::shared_ptr<RenderProduct> left_product_;
+    std::shared_ptr<RenderProduct> right_product_;
 };
 
 } // namespace gobot

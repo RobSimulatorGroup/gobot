@@ -10,6 +10,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "gobot/core/object.hpp"
@@ -24,8 +25,19 @@
 namespace gobot {
 
 class Node;
+class Node3D;
 class SimulationSession;
 class PhysicsWorldExecutor;
+
+struct GOBOT_EXPORT SimulationPoseSnapshot {
+    const Node* scene_root{nullptr};
+    std::unordered_map<const Node3D*, Affine3> world_transform_overrides;
+    double simulation_time{0.0};
+    std::uint64_t simulation_tick{0};
+    std::uint64_t simulation_epoch{0};
+    std::uint32_t environment_id{0};
+    bool has_simulation_state{false};
+};
 
 struct GOBOT_EXPORT ExternalSessionDiagnostics {
     std::string provider_name;
@@ -128,6 +140,14 @@ public:
     Ref<PhysicsWorld> GetWorld() const;
 
     [[nodiscard]] std::shared_ptr<const SimulationStateFrame> CaptureStateFrame() const;
+
+    // Captures a non-mutating, physics-decoupled pose snapshot for the requested environment
+    // (env 0 reads the latest immutable SimulationStateFrame without blocking async workers;
+    // env > 0 reads that environment's PhysicsSceneState without mutating the env 0 scene tree).
+    [[nodiscard]] bool CaptureSimulationPoseSnapshot(
+            std::size_t environment_index,
+            SimulationPoseSnapshot* out_snapshot,
+            std::string* out_error = nullptr) const;
 
     SimulationScene* GetRuntimeScene();
 
@@ -285,6 +305,11 @@ private:
     RealType simulation_time_{0.0};
     std::uint64_t frame_count_{0};
     std::uint64_t session_clock_epoch_{1};
+    struct EnvironmentClock {
+        double simulation_time{0.0};
+        std::uint64_t tick{0};
+    };
+    std::vector<EnvironmentClock> environment_clocks_;
     std::string last_error_;
     PhysicsStepResult last_physics_step_result_;
     bool async_stepping_enabled_{false};

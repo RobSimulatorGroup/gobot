@@ -135,6 +135,20 @@ const std::map<std::uint32_t, std::string>& RenderFrame::GetSemanticLabels() con
     return semantic_labels_;
 }
 
+const CameraObservationMetadata& RenderFrame::GetMetadata() const { return metadata_; }
+double RenderFrame::GetSimulationTime() const { return metadata_.simulation_time; }
+std::uint64_t RenderFrame::GetSimulationTick() const { return metadata_.simulation_tick; }
+std::uint64_t RenderFrame::GetSimulationEpoch() const { return metadata_.simulation_epoch; }
+std::uint32_t RenderFrame::GetEnvironmentId() const { return metadata_.environment_id; }
+bool RenderFrame::HasSimulationState() const { return metadata_.has_simulation_state; }
+const std::string& RenderFrame::GetFrameId() const { return metadata_.frame_id; }
+const std::string& RenderFrame::GetCameraName() const { return metadata_.camera_name; }
+const std::string& RenderFrame::GetCameraPath() const { return metadata_.camera_path; }
+const CameraIntrinsics& RenderFrame::GetIntrinsics() const { return metadata_.intrinsics; }
+const CameraExtrinsics& RenderFrame::GetExtrinsics() const { return metadata_.extrinsics; }
+double RenderFrame::GetStereoBaseline() const { return metadata_.stereo_baseline_m; }
+const std::string& RenderFrame::GetStereoPairId() const { return metadata_.stereo_pair_id; }
+
 RenderProduct::RenderProduct(RenderProductDesc desc) : desc_(std::move(desc)) {
     if (desc_.width <= 0 || desc_.height <= 0) {
         throw std::invalid_argument("render product dimensions must be positive");
@@ -208,7 +222,8 @@ void RenderProduct::EnsureCpuViewport() {
 }
 
 std::shared_ptr<RenderFrame> RenderProduct::Capture(const RenderSceneSnapshot& scene,
-                                                    const RenderViewSnapshot& view) {
+                                                    const RenderViewSnapshot& view,
+                                                    const CameraObservationMetadata& metadata) {
     if (!scene.gaussian_splat_error.empty()) {
         throw std::runtime_error(scene.gaussian_splat_error);
     }
@@ -273,6 +288,7 @@ std::shared_ptr<RenderFrame> RenderProduct::Capture(const RenderSceneSnapshot& s
     frame->frame_index_ = frame_index_;
     frame->instance_paths_ = scene.instance_paths;
     frame->semantic_labels_ = scene.semantic_labels;
+    frame->metadata_ = metadata;
 
     RenderServer* render_server = RenderServer::GetInstance();
     if (device_ == RenderDevice::Cpu && !captured_with_cuda) {
@@ -336,6 +352,61 @@ std::shared_ptr<RenderFrame> RenderProduct::Capture(const RenderSceneSnapshot& s
     return frame;
 }
 
+namespace {
+
+CapturedCameraPose BuildLiveCameraPose(const Camera3D& camera) {
+    CapturedCameraPose pose;
+    pose.camera_id = camera.GetInstanceId();
+    pose.name = camera.GetName();
+    pose.scene_path = camera.GetName();
+    pose.frame_id = camera.GetFrameId().empty() ? camera.GetName() : camera.GetFrameId();
+    pose.orthographic = camera.GetProjectionType() == Camera3D::ProjectionType::Orthogonal;
+    pose.ortho_size = static_cast<double>(camera.GetOrthoSize());
+    pose.intrinsics = camera.ComputeIntrinsics();
+    pose.extrinsics = camera.ComputeExtrinsics();
+    pose.stereo_baseline_m = static_cast<double>(camera.GetStereoBaseline());
+    return pose;
+}
+
+CapturedCameraPose ResolveCameraPoseForSnapshot(const ObservationSceneSnapshot& snapshot,
+                                                ObjectID camera_id,
+                                                const char* role_label) {
+    if (const CapturedCameraPose* captured = snapshot.FindCameraById(camera_id)) {
+        return *captured;
+    }
+    auto* camera = Object::PointerCastTo<Camera3D>(ObjectDB::GetInstance(camera_id));
+    if (camera == nullptr || camera->IsDeletedInUndo()) {
+        throw std::runtime_error(std::string(role_label) + " camera is no longer valid");
+    }
+    return BuildLiveCameraPose(*camera);
+}
+
+CameraObservationMetadata BuildMetadataFromSnapshot(const ObservationSceneSnapshot& snapshot,
+                                                    const CapturedCameraPose& pose,
+                                                    int width,
+                                                    int height,
+                                                    const CameraExtrinsics& extrinsics,
+                                                    double stereo_baseline_m,
+                                                    std::string stereo_pair_id,
+                                                    std::string frame_id_override = {}) {
+    CameraObservationMetadata meta;
+    meta.camera_name = pose.name;
+    meta.camera_path = pose.scene_path;
+    meta.frame_id = frame_id_override.empty() ? pose.frame_id : std::move(frame_id_override);
+    meta.simulation_time = snapshot.simulation_time;
+    meta.simulation_tick = snapshot.simulation_tick;
+    meta.simulation_epoch = snapshot.simulation_epoch;
+    meta.environment_id = snapshot.environment_id;
+    meta.has_simulation_state = snapshot.has_simulation_state;
+    meta.intrinsics = pose.ComputeIntrinsicsForResolution(width, height);
+    meta.extrinsics = extrinsics;
+    meta.stereo_baseline_m = stereo_baseline_m;
+    meta.stereo_pair_id = std::move(stereo_pair_id);
+    return meta;
+}
+
+} // namespace
+
 CameraSensor::CameraSensor(Camera3D* camera, Node* root, RenderProductDesc desc)
     : camera_id_(camera != nullptr ? camera->GetInstanceId() : ObjectID()),
       root_id_(root != nullptr ? root->GetInstanceId() : ObjectID()),
@@ -354,17 +425,174 @@ std::shared_ptr<RenderFrame> CameraSensor::Capture() {
         throw std::runtime_error("camera sensor camera or scene root is no longer valid");
     }
 
-    RenderSceneSnapshot scene = CaptureRenderSceneSnapshot(root);
-    RenderViewSnapshot view = CaptureRenderViewSnapshot(*camera);
+    const ObservationSceneSnapshot snapshot = CaptureObservationSnapshot(root);
+    return Capture(snapshot);
+}
+
+std::shared_ptr<RenderFrame> CameraSensor::Capture(const ObservationSceneSnapshot& snapshot) {
+    const CapturedCameraPose pose =
+            ResolveCameraPoseForSnapshot(snapshot, camera_id_, "camera sensor");
     const RenderProductDesc& desc = render_product_->GetDesc();
-    view.camera.projection = Matrix4::Perspective(camera->GetFovy(),
-                                                   static_cast<RealType>(desc.width) / desc.height,
-                                                   camera->GetNear(),
-                                                   camera->GetFar());
-    view.camera.view_projection = view.camera.projection * view.camera.view;
-    return render_product_->Capture(scene, view);
+    const RenderViewMode view_mode = desc.mode == RenderProductMode::Minimal
+                                             ? RenderViewMode::Minimal
+                                             : RenderViewMode::Viewport;
+    const RenderViewSnapshot view =
+            CaptureRenderViewSnapshot(pose, desc.width, desc.height, view_mode);
+    const CameraObservationMetadata metadata = BuildMetadataFromSnapshot(
+            snapshot, pose, desc.width, desc.height, pose.extrinsics, pose.stereo_baseline_m, {});
+    return render_product_->Capture(snapshot.render_scene, view, metadata);
 }
 
 std::shared_ptr<RenderProduct> CameraSensor::GetRenderProduct() const { return render_product_; }
+ObjectID CameraSensor::GetCameraId() const { return camera_id_; }
+
+StereoCameraSensor::StereoCameraSensor(Camera3D* stereo_camera,
+                                       Node* root,
+                                       RenderProductDesc desc,
+                                       double baseline_override_m)
+    : left_camera_id_(stereo_camera != nullptr ? stereo_camera->GetInstanceId() : ObjectID()),
+      right_camera_id_(left_camera_id_),
+      root_id_(root != nullptr ? root->GetInstanceId() : ObjectID()),
+      symmetric_single_camera_(true),
+      baseline_override_m_(baseline_override_m),
+      left_product_(std::make_shared<RenderProduct>(desc)),
+      right_product_(std::make_shared<RenderProduct>(std::move(desc))) {
+    if (stereo_camera == nullptr || root == nullptr ||
+        stereo_camera->IsDeletedInUndo() || root->IsDeletedInUndo()) {
+        throw std::invalid_argument("stereo camera sensor requires a valid camera and scene root");
+    }
+    const double effective_baseline =
+            baseline_override_m_ >= 0.0 ? baseline_override_m_
+                                        : static_cast<double>(stereo_camera->GetStereoBaseline());
+    if (!std::isfinite(effective_baseline) || effective_baseline <= 0.0) {
+        throw std::invalid_argument(
+                "single-camera stereo sensor requires a positive stereo_baseline or baseline override");
+    }
+}
+
+StereoCameraSensor::StereoCameraSensor(Camera3D* left_camera,
+                                       Camera3D* right_camera,
+                                       Node* root,
+                                       RenderProductDesc desc)
+    : left_camera_id_(left_camera != nullptr ? left_camera->GetInstanceId() : ObjectID()),
+      right_camera_id_(right_camera != nullptr ? right_camera->GetInstanceId() : ObjectID()),
+      root_id_(root != nullptr ? root->GetInstanceId() : ObjectID()),
+      symmetric_single_camera_(false),
+      baseline_override_m_(-1.0),
+      left_product_(std::make_shared<RenderProduct>(desc)),
+      right_product_(std::make_shared<RenderProduct>(std::move(desc))) {
+    if (left_camera == nullptr || right_camera == nullptr || root == nullptr ||
+        left_camera->IsDeletedInUndo() || right_camera->IsDeletedInUndo() ||
+        root->IsDeletedInUndo()) {
+        throw std::invalid_argument("dual stereo camera sensor requires valid left/right cameras and scene root");
+    }
+    if (left_camera == right_camera) {
+        throw std::invalid_argument("dual stereo camera sensor requires two distinct Camera3D nodes");
+    }
+}
+
+StereoCameraFrame StereoCameraSensor::Capture() {
+    auto* root = Object::PointerCastTo<Node>(ObjectDB::GetInstance(root_id_));
+    if (root == nullptr || root->IsDeletedInUndo()) {
+        throw std::runtime_error("stereo camera sensor scene root is no longer valid");
+    }
+    const ObservationSceneSnapshot snapshot = CaptureObservationSnapshot(root);
+    return Capture(snapshot);
+}
+
+StereoCameraFrame StereoCameraSensor::Capture(const ObservationSceneSnapshot& snapshot) {
+    const RenderProductDesc& desc = left_product_->GetDesc();
+    const RenderViewMode view_mode = desc.mode == RenderProductMode::Minimal
+                                             ? RenderViewMode::Minimal
+                                             : RenderViewMode::Viewport;
+
+    StereoCameraFrame result;
+    result.simulation_time = snapshot.simulation_time;
+    result.simulation_tick = snapshot.simulation_tick;
+    result.simulation_epoch = snapshot.simulation_epoch;
+    result.environment_id = snapshot.environment_id;
+    result.has_simulation_state = snapshot.has_simulation_state;
+
+    if (symmetric_single_camera_) {
+        const CapturedCameraPose rig_pose =
+                ResolveCameraPoseForSnapshot(snapshot, left_camera_id_, "stereo");
+        const double baseline = baseline_override_m_ >= 0.0
+                                        ? baseline_override_m_
+                                        : rig_pose.stereo_baseline_m;
+        if (!std::isfinite(baseline) || baseline <= 0.0) {
+            throw std::runtime_error("stereo camera baseline must be finite and positive");
+        }
+        const CameraExtrinsics left_ext =
+                rig_pose.ComputeStereoEyeExtrinsics(StereoEye::Left, baseline);
+        const CameraExtrinsics right_ext =
+                rig_pose.ComputeStereoEyeExtrinsics(StereoEye::Right, baseline);
+
+        CapturedCameraPose left_pose = rig_pose;
+        left_pose.extrinsics = left_ext;
+        CapturedCameraPose right_pose = rig_pose;
+        right_pose.extrinsics = right_ext;
+
+        const std::string pair_id = rig_pose.frame_id.empty() ? rig_pose.scene_path : rig_pose.frame_id;
+        const CameraObservationMetadata left_meta = BuildMetadataFromSnapshot(
+                snapshot, left_pose, desc.width, desc.height, left_ext, baseline, pair_id,
+                pair_id + "/left");
+        const CameraObservationMetadata right_meta = BuildMetadataFromSnapshot(
+                snapshot, right_pose, desc.width, desc.height, right_ext, baseline, pair_id,
+                pair_id + "/right");
+
+        const RenderViewSnapshot left_view =
+                CaptureRenderViewSnapshot(left_pose, desc.width, desc.height, view_mode);
+        const RenderViewSnapshot right_view =
+                CaptureRenderViewSnapshot(right_pose, desc.width, desc.height, view_mode);
+
+        result.left = left_product_->Capture(snapshot.render_scene, left_view, left_meta);
+        result.right = right_product_->Capture(snapshot.render_scene, right_view, right_meta);
+        result.pair_id = pair_id;
+        result.baseline_m = baseline;
+        result.left_from_right_optical =
+                RigidTransformInverse(left_ext.world_from_optical) * right_ext.world_from_optical;
+        result.left_from_right_opencv =
+                RigidTransformInverse(left_ext.world_from_opencv) * right_ext.world_from_opencv;
+        return result;
+    }
+
+    const CapturedCameraPose left_pose =
+            ResolveCameraPoseForSnapshot(snapshot, left_camera_id_, "stereo left");
+    const CapturedCameraPose right_pose =
+            ResolveCameraPoseForSnapshot(snapshot, right_camera_id_, "stereo right");
+    const double baseline =
+            (right_pose.extrinsics.world_position - left_pose.extrinsics.world_position).norm();
+    const std::string pair_id = left_pose.frame_id + "|" + right_pose.frame_id;
+
+    const CameraObservationMetadata left_meta = BuildMetadataFromSnapshot(
+            snapshot, left_pose, desc.width, desc.height, left_pose.extrinsics, baseline, pair_id);
+    const CameraObservationMetadata right_meta = BuildMetadataFromSnapshot(
+            snapshot, right_pose, desc.width, desc.height, right_pose.extrinsics, baseline, pair_id);
+
+    const RenderViewSnapshot left_view =
+            CaptureRenderViewSnapshot(left_pose, desc.width, desc.height, view_mode);
+    const RenderViewSnapshot right_view =
+            CaptureRenderViewSnapshot(right_pose, desc.width, desc.height, view_mode);
+
+    result.left = left_product_->Capture(snapshot.render_scene, left_view, left_meta);
+    result.right = right_product_->Capture(snapshot.render_scene, right_view, right_meta);
+    result.pair_id = pair_id;
+    result.baseline_m = baseline;
+    result.left_from_right_optical =
+            RigidTransformInverse(left_pose.extrinsics.world_from_optical) *
+            right_pose.extrinsics.world_from_optical;
+    result.left_from_right_opencv =
+            RigidTransformInverse(left_pose.extrinsics.world_from_opencv) *
+            right_pose.extrinsics.world_from_opencv;
+    return result;
+}
+
+std::shared_ptr<RenderProduct> StereoCameraSensor::GetLeftRenderProduct() const {
+    return left_product_;
+}
+
+std::shared_ptr<RenderProduct> StereoCameraSensor::GetRightRenderProduct() const {
+    return right_product_;
+}
 
 } // namespace gobot

@@ -26,12 +26,15 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace gobot {
 
 class Camera3D;
 class Node;
+class Node3D;
 class Terrain3D;
 
 struct RenderImageSnapshot {
@@ -220,8 +223,57 @@ struct SceneRenderSnapshot {
     SceneRenderFingerprints fingerprints;
 };
 
+struct GOBOT_EXPORT CapturedCameraPose {
+    ObjectID camera_id;
+    std::string name;
+    std::string scene_path;
+    std::string frame_id;
+    bool orthographic = false;
+    double ortho_size = 2.0;
+    CameraIntrinsics intrinsics;
+    CameraExtrinsics extrinsics;
+    double stereo_baseline_m = 0.0;
+
+    [[nodiscard]] CameraIntrinsics ComputeIntrinsicsForResolution(int width, int height) const;
+    [[nodiscard]] Matrix4 ComputeProjectionForResolution(int width, int height) const;
+    [[nodiscard]] CameraExtrinsics ComputeStereoEyeExtrinsics(
+            StereoEye eye,
+            double baseline_override_m = -1.0) const;
+};
+
+// Immutable single-snapshot bundle sharing one RenderSceneSnapshot and all captured
+// Camera3D poses for synchronized multi-camera and stereo rendering decoupled from stepping.
+struct GOBOT_EXPORT ObservationSceneSnapshot {
+    RenderSceneSnapshot render_scene;
+    std::vector<CapturedCameraPose> cameras;
+    double simulation_time = 0.0;
+    std::uint64_t simulation_tick = 0;
+    std::uint64_t simulation_epoch = 0;
+    std::uint32_t environment_id = 0;
+    bool has_simulation_state = false;
+
+    [[nodiscard]] const CapturedCameraPose* FindCameraById(ObjectID id) const;
+    [[nodiscard]] const CapturedCameraPose* FindCameraByPath(std::string_view path) const;
+    [[nodiscard]] const CapturedCameraPose* FindCameraByName(std::string_view name) const;
+};
+
 GOBOT_EXPORT SceneRenderItems CollectSceneRenderItems(const Node* scene_root);
 GOBOT_EXPORT RenderSceneSnapshot CaptureRenderSceneSnapshot(const Node* scene_root);
+GOBOT_EXPORT ObservationSceneSnapshot CaptureObservationSnapshot(
+        const Node* scene_root,
+        double simulation_time = 0.0,
+        std::uint64_t simulation_tick = 0,
+        std::uint64_t simulation_epoch = 0,
+        std::uint32_t environment_id = 0,
+        bool has_simulation_state = false);
+GOBOT_EXPORT ObservationSceneSnapshot CaptureObservationSnapshotWithOverrides(
+        const Node* scene_root,
+        const std::unordered_map<const Node3D*, Affine3>& world_transform_overrides,
+        double simulation_time = 0.0,
+        std::uint64_t simulation_tick = 0,
+        std::uint64_t simulation_epoch = 0,
+        std::uint32_t environment_id = 0,
+        bool has_simulation_state = false);
 GOBOT_EXPORT RenderViewSnapshot CaptureRenderViewSnapshot(const Camera3D& camera,
                                                           RenderViewMode mode = RenderViewMode::Viewport);
 GOBOT_EXPORT RenderViewSnapshot CaptureRenderViewSnapshot(const Camera3D& camera,
@@ -230,6 +282,10 @@ GOBOT_EXPORT RenderViewSnapshot CaptureRenderViewSnapshot(const Camera3D& camera
                                                           RenderViewMode mode = RenderViewMode::Viewport);
 GOBOT_EXPORT RenderViewSnapshot CaptureRenderViewSnapshot(const CameraIntrinsics& intrinsics,
                                                           const CameraExtrinsics& extrinsics,
+                                                          RenderViewMode mode = RenderViewMode::Viewport);
+GOBOT_EXPORT RenderViewSnapshot CaptureRenderViewSnapshot(const CapturedCameraPose& camera_pose,
+                                                          int width = 0,
+                                                          int height = 0,
                                                           RenderViewMode mode = RenderViewMode::Viewport);
 GOBOT_EXPORT SceneRenderSnapshot CaptureSceneRenderSnapshot(const Node* scene_root,
                                                              const Camera3D& camera);

@@ -30,9 +30,31 @@ namespace gobot {
 
 namespace {
 
-Affine3 ResolveNodeRenderTransform(const Node3D* node, const Affine3& parent_transform) {
+Affine3 ResolveNodeRenderTransform(
+        const Node3D* node,
+        const Affine3& parent_transform,
+        const std::unordered_map<const Node3D*, Affine3>* world_overrides,
+        bool ancestor_overridden,
+        bool* out_subtree_overridden) {
     if (node == nullptr) {
+        if (out_subtree_overridden != nullptr) {
+            *out_subtree_overridden = ancestor_overridden;
+        }
         return parent_transform;
+    }
+    if (world_overrides != nullptr) {
+        if (const auto found = world_overrides->find(node); found != world_overrides->end()) {
+            if (out_subtree_overridden != nullptr) {
+                *out_subtree_overridden = true;
+            }
+            return found->second;
+        }
+    }
+    if (out_subtree_overridden != nullptr) {
+        *out_subtree_overridden = ancestor_overridden;
+    }
+    if (ancestor_overridden) {
+        return parent_transform * node->GetTransform();
     }
     return node->IsInsideTree() ? node->GetGlobalTransform() : parent_transform * node->GetTransform();
 }
@@ -241,12 +263,16 @@ void AppendMeshItems(SceneRenderItems& items,
 void CollectLighting(const Node* node,
                      RenderSceneSnapshot& snapshot,
                      const Affine3& parent_transform,
-                     bool* found_environment) {
+                     bool* found_environment,
+                     const std::unordered_map<const Node3D*, Affine3>* world_overrides = nullptr,
+                     bool ancestor_overridden = false) {
     if (node == nullptr) {
         return;
     }
     const auto* node_3d = Object::PointerCastTo<Node3D>(node);
-    const Affine3 node_transform = ResolveNodeRenderTransform(node_3d, parent_transform);
+    bool subtree_overridden = ancestor_overridden;
+    const Affine3 node_transform = ResolveNodeRenderTransform(
+            node_3d, parent_transform, world_overrides, ancestor_overridden, &subtree_overridden);
 
     if (!*found_environment) {
         const auto* environment = Object::PointerCastTo<Environment3D>(node);
@@ -290,7 +316,12 @@ void CollectLighting(const Node* node,
     }
 
     for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
-        CollectLighting(node->GetChild(static_cast<int>(i)), snapshot, node_transform, found_environment);
+        CollectLighting(node->GetChild(static_cast<int>(i)),
+                        snapshot,
+                        node_transform,
+                        found_environment,
+                        world_overrides,
+                        subtree_overridden);
     }
 }
 
@@ -322,19 +353,41 @@ void CollectNodeRenderItems(const Node* node,
                             const std::string& inherited_semantic_label,
                             bool parent_visible,
                             StableIdAllocator& instance_ids,
-                            StableIdAllocator& semantic_ids) {
+                            StableIdAllocator& semantic_ids,
+                            const std::unordered_map<const Node3D*, Affine3>* world_overrides = nullptr,
+                            bool ancestor_overridden = false,
+                            std::vector<CapturedCameraPose>* out_cameras = nullptr) {
     if (node == nullptr) {
         return;
     }
 
     const auto* node_3d = Object::PointerCastTo<Node3D>(node);
-    const Affine3 node_transform = ResolveNodeRenderTransform(node_3d, parent_transform);
+    bool subtree_overridden = ancestor_overridden;
+    const Affine3 node_transform = ResolveNodeRenderTransform(
+            node_3d, parent_transform, world_overrides, ancestor_overridden, &subtree_overridden);
     const bool visible = parent_visible && (node_3d == nullptr || node_3d->IsVisible());
     const std::string semantic_label = node->GetSemanticLabel().empty()
                                                ? inherited_semantic_label
                                                : node->GetSemanticLabel();
     const std::uint32_t instance_id = instance_ids.Get(relative_path);
     const std::uint32_t semantic_id = semantic_label.empty() ? 0u : semantic_ids.Get(semantic_label);
+
+    if (out_cameras != nullptr) {
+        if (const auto* camera = Object::PointerCastTo<Camera3D>(node)) {
+            CapturedCameraPose pose;
+            pose.camera_id = camera->GetInstanceId();
+            pose.name = camera->GetName();
+            pose.scene_path = relative_path;
+            pose.frame_id = camera->GetFrameId().empty() ? relative_path : camera->GetFrameId();
+            pose.orthographic = camera->GetProjectionType() == Camera3D::ProjectionType::Orthogonal;
+            pose.ortho_size = static_cast<double>(camera->GetOrthoSize());
+            pose.intrinsics = camera->ComputeIntrinsics();
+            pose.extrinsics = CameraExtrinsics::FromWorldOpticalTransform(
+                    node_transform.matrix().cast<double>(), camera->GetOpticalFrame());
+            pose.stereo_baseline_m = static_cast<double>(camera->GetStereoBaseline());
+            out_cameras->emplace_back(std::move(pose));
+        }
+    }
 
     const auto* mesh_instance = Object::PointerCastTo<MeshInstance3D>(node);
     if (mesh_instance && visible) {
@@ -500,13 +553,17 @@ void CollectNodeRenderItems(const Node* node,
                                semantic_label,
                                visible,
                                instance_ids,
-                               semantic_ids);
+                               semantic_ids,
+                               world_overrides,
+                               subtree_overridden,
+                               out_cameras);
     }
 }
 
-}
-
-SceneRenderItems CollectSceneRenderItems(const Node* scene_root) {
+RenderSceneSnapshot BuildRenderSceneSnapshotInternal(
+        const Node* scene_root,
+        const std::unordered_map<const Node3D*, Affine3>* world_overrides,
+        std::vector<CapturedCameraPose>* out_cameras) {
     SceneRenderItems items;
     StableIdAllocator instance_ids;
     StableIdAllocator semantic_ids;
@@ -517,18 +574,16 @@ SceneRenderItems CollectSceneRenderItems(const Node* scene_root) {
                            {},
                            true,
                            instance_ids,
-                           semantic_ids);
+                           semantic_ids,
+                           world_overrides,
+                           false,
+                           out_cameras);
     for (const VisualMeshRenderItem& item : items.visual_meshes) {
         items.instance_paths.emplace(item.instance_id, item.instance_path);
         if (item.semantic_id != 0) {
             items.semantic_labels.emplace(item.semantic_id, item.semantic_label);
         }
     }
-    return items;
-}
-
-RenderSceneSnapshot CaptureRenderSceneSnapshot(const Node* scene_root) {
-    SceneRenderItems items = CollectSceneRenderItems(scene_root);
 
     RenderSceneSnapshot snapshot;
     snapshot.visual_meshes = std::move(items.visual_meshes);
@@ -540,7 +595,7 @@ RenderSceneSnapshot CaptureRenderSceneSnapshot(const Node* scene_root) {
     snapshot.instance_paths = std::move(items.instance_paths);
     snapshot.semantic_labels = std::move(items.semantic_labels);
     bool found_environment = false;
-    CollectLighting(scene_root, snapshot, Affine3::Identity(), &found_environment);
+    CollectLighting(scene_root, snapshot, Affine3::Identity(), &found_environment, world_overrides, false);
     if (snapshot.lights.empty()) {
         RenderLightSnapshot fallback;
         fallback.direction = snapshot.environment.directional_light_direction.normalized();
@@ -638,6 +693,134 @@ RenderSceneSnapshot CaptureRenderSceneSnapshot(const Node* scene_root) {
     return snapshot;
 }
 
+}
+
+CameraIntrinsics CapturedCameraPose::ComputeIntrinsicsForResolution(int width, int height) const {
+    const int target_w = width > 0 ? width : intrinsics.width;
+    const int target_h = height > 0 ? height : intrinsics.height;
+    return intrinsics.ScaledTo(target_w, target_h);
+}
+
+Matrix4 CapturedCameraPose::ComputeProjectionForResolution(int width, int height) const {
+    const int safe_w = std::max(width > 0 ? width : intrinsics.width, 1);
+    const int safe_h = std::max(height > 0 ? height : intrinsics.height, 1);
+    if (orthographic) {
+        const RealType safe_near = static_cast<RealType>(
+                std::isfinite(intrinsics.z_near) && intrinsics.z_near > 1.0e-6 ? intrinsics.z_near : 0.05);
+        const RealType safe_far = static_cast<RealType>(
+                std::isfinite(intrinsics.z_far) && intrinsics.z_far > static_cast<double>(safe_near) + 1.0e-4
+                        ? intrinsics.z_far
+                        : static_cast<double>(safe_near) + 1.0);
+        const RealType aspect = static_cast<RealType>(safe_w) / static_cast<RealType>(safe_h);
+        const RealType half_h = static_cast<RealType>(0.5 * std::max(ortho_size, 1.0e-4));
+        const RealType half_w = half_h * aspect;
+        return Matrix4::Ortho(-half_w, half_w, -half_h, half_h, safe_near, safe_far);
+    }
+    return ComputeIntrinsicsForResolution(safe_w, safe_h).PerspectiveProjectionMatrix();
+}
+
+CameraExtrinsics CapturedCameraPose::ComputeStereoEyeExtrinsics(
+        StereoEye eye,
+        double baseline_override_m) const {
+    const double baseline = baseline_override_m >= 0.0 ? baseline_override_m : stereo_baseline_m;
+    const double signed_half = (eye == StereoEye::Left ? -0.5 : 0.5) * baseline;
+    Matrix4d eye_offset = Matrix4d::Identity();
+    eye_offset(0, 3) = signed_half;
+    const Matrix4d world_from_eye_optical = extrinsics.world_from_optical * eye_offset;
+    return CameraExtrinsics::FromWorldOpticalTransform(
+            world_from_eye_optical, extrinsics.optical_frame);
+}
+
+const CapturedCameraPose* ObservationSceneSnapshot::FindCameraById(ObjectID id) const {
+    if (id.IsNull()) {
+        return nullptr;
+    }
+    for (const CapturedCameraPose& camera : cameras) {
+        if (camera.camera_id == id) {
+            return &camera;
+        }
+    }
+    return nullptr;
+}
+
+const CapturedCameraPose* ObservationSceneSnapshot::FindCameraByPath(std::string_view path) const {
+    for (const CapturedCameraPose& camera : cameras) {
+        if (camera.scene_path == path) {
+            return &camera;
+        }
+    }
+    return nullptr;
+}
+
+const CapturedCameraPose* ObservationSceneSnapshot::FindCameraByName(std::string_view name) const {
+    for (const CapturedCameraPose& camera : cameras) {
+        if (camera.name == name) {
+            return &camera;
+        }
+    }
+    return nullptr;
+}
+
+SceneRenderItems CollectSceneRenderItems(const Node* scene_root) {
+    SceneRenderItems items;
+    StableIdAllocator instance_ids;
+    StableIdAllocator semantic_ids;
+    CollectNodeRenderItems(scene_root,
+                           items,
+                           Affine3::Identity(),
+                           ".",
+                           {},
+                           true,
+                           instance_ids,
+                           semantic_ids);
+    for (const VisualMeshRenderItem& item : items.visual_meshes) {
+        items.instance_paths.emplace(item.instance_id, item.instance_path);
+        if (item.semantic_id != 0) {
+            items.semantic_labels.emplace(item.semantic_id, item.semantic_label);
+        }
+    }
+    return items;
+}
+
+RenderSceneSnapshot CaptureRenderSceneSnapshot(const Node* scene_root) {
+    return BuildRenderSceneSnapshotInternal(scene_root, nullptr, nullptr);
+}
+
+ObservationSceneSnapshot CaptureObservationSnapshot(const Node* scene_root,
+                                                    double simulation_time,
+                                                    std::uint64_t simulation_tick,
+                                                    std::uint64_t simulation_epoch,
+                                                    std::uint32_t environment_id,
+                                                    bool has_simulation_state) {
+    ObservationSceneSnapshot obs;
+    obs.simulation_time = simulation_time;
+    obs.simulation_tick = simulation_tick;
+    obs.simulation_epoch = simulation_epoch;
+    obs.environment_id = environment_id;
+    obs.has_simulation_state = has_simulation_state;
+    obs.render_scene = BuildRenderSceneSnapshotInternal(scene_root, nullptr, &obs.cameras);
+    return obs;
+}
+
+ObservationSceneSnapshot CaptureObservationSnapshotWithOverrides(
+        const Node* scene_root,
+        const std::unordered_map<const Node3D*, Affine3>& world_transform_overrides,
+        double simulation_time,
+        std::uint64_t simulation_tick,
+        std::uint64_t simulation_epoch,
+        std::uint32_t environment_id,
+        bool has_simulation_state) {
+    ObservationSceneSnapshot obs;
+    obs.simulation_time = simulation_time;
+    obs.simulation_tick = simulation_tick;
+    obs.simulation_epoch = simulation_epoch;
+    obs.environment_id = environment_id;
+    obs.has_simulation_state = has_simulation_state;
+    const auto* overrides_ptr = world_transform_overrides.empty() ? nullptr : &world_transform_overrides;
+    obs.render_scene = BuildRenderSceneSnapshotInternal(scene_root, overrides_ptr, &obs.cameras);
+    return obs;
+}
+
 RenderViewSnapshot CaptureRenderViewSnapshot(const Camera3D& camera, RenderViewMode mode) {
     RenderViewSnapshot snapshot;
     const CameraExtrinsics extrinsics = camera.ComputeExtrinsics();
@@ -683,6 +866,24 @@ RenderViewSnapshot CaptureRenderViewSnapshot(const CameraIntrinsics& intrinsics,
     snapshot.camera.world_position = extrinsics.world_position.cast<RealType>();
     snapshot.camera.z_near = static_cast<RealType>(intrinsics.z_near);
     snapshot.camera.z_far = static_cast<RealType>(intrinsics.z_far);
+    snapshot.mode = mode;
+    constexpr std::uint64_t seed = 1469598103934665603ULL;
+    snapshot.fingerprint = HashMatrix(seed, snapshot.camera.view_projection);
+    snapshot.fingerprint = HashMatrix(snapshot.fingerprint, snapshot.camera.view);
+    return snapshot;
+}
+
+RenderViewSnapshot CaptureRenderViewSnapshot(const CapturedCameraPose& camera_pose,
+                                             int width,
+                                             int height,
+                                             RenderViewMode mode) {
+    RenderViewSnapshot snapshot;
+    snapshot.camera.view = camera_pose.extrinsics.view_gl.cast<RealType>();
+    snapshot.camera.projection = camera_pose.ComputeProjectionForResolution(width, height);
+    snapshot.camera.view_projection = snapshot.camera.projection * snapshot.camera.view;
+    snapshot.camera.world_position = camera_pose.extrinsics.world_position.cast<RealType>();
+    snapshot.camera.z_near = static_cast<RealType>(camera_pose.intrinsics.z_near);
+    snapshot.camera.z_far = static_cast<RealType>(camera_pose.intrinsics.z_far);
     snapshot.mode = mode;
     constexpr std::uint64_t seed = 1469598103934665603ULL;
     snapshot.fingerprint = HashMatrix(seed, snapshot.camera.view_projection);
