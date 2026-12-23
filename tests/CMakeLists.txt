@@ -358,6 +358,24 @@ add_dependencies(test_python_script_runner gobot_python)
 package_add_test(test_physics_server physics/test_physics_server.cpp)
 target_compile_definitions(test_physics_server PRIVATE
         GOBOT_ROOT_DIR="${PROJECT_SOURCE_DIR}")
+add_executable(test_modular_robot_assembly
+        physics/test_modular_robot_assembly.cpp)
+target_compile_options(test_modular_robot_assembly PUBLIC "${GOBOT_COMPILE_OPTIONS}")
+target_compile_definitions(test_modular_robot_assembly PRIVATE
+        GOBOT_ROOT_DIR="${PROJECT_SOURCE_DIR}")
+target_link_libraries(test_modular_robot_assembly gtest gmock gobot_editor_runtime)
+if(GOB_BUILD_MUJOCO AND GOBOT_MUJOCO_TARGET)
+    target_link_libraries(test_modular_robot_assembly ${GOBOT_MUJOCO_TARGET})
+endif()
+if (MSVC)
+    target_link_libraries(test_modular_robot_assembly -Wl,--whole-archive gobot_test_support)
+else ()
+    target_link_libraries(test_modular_robot_assembly -Wl,--no-as-needed gobot_test_support)
+endif ()
+gtest_discover_tests(test_modular_robot_assembly
+        EXTRA_ARGS --gtest_color=yes
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+set_target_properties(test_modular_robot_assembly PROPERTIES FOLDER tests)
 package_add_test(test_joint_controller physics/test_joint_controller.cpp)
 package_add_test(test_ipc_scene_compiler physics/test_ipc_scene_compiler.cpp)
 

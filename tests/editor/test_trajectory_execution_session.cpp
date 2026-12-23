@@ -2486,6 +2486,80 @@ TEST(TestTrajectoryExecutionSession, TelemetryCapturesSingleStepEventsAndRenders
     }
 }
 
+TEST(TrajectoryExecutionSession, RejectsUnknownPerJointGainsAfterMountRename) {
+    HeadlessEditorHarness h(/*async_stepping=*/false);
+    Node3D* edited_root = h.editor->GetEditedSceneRoot();
+    Robot3D* arm = BuildTwoDofArm("MountedGainCheckArm", JointDriveMode::Position, /*effort_limit=*/80.0);
+    edited_root->AddChild(arm);
+
+    auto* tip_link = Object::PointerCastTo<Link3D>(arm->GetNodeOrNull(NodePath("base_link/joint1/link1/joint2/link2")));
+    ASSERT_NE(tip_link, nullptr);
+    auto* mount = Object::New<Joint3D>();
+    mount->SetName("tool_mount");
+    mount->SetJointType(JointType::Fixed);
+    tip_link->AddChild(mount);
+
+    auto* tool = Object::New<Robot3D>();
+    tool->SetName("mini_tool");
+    auto* palm = Object::New<Link3D>();
+    palm->SetName("palm");
+    palm->SetHasInertial(true);
+    palm->SetMass(RealType(0.2));
+    palm->SetInertiaDiagonal({0.001, 0.001, 0.001});
+    tool->AddChild(palm);
+    auto* jaw_j = Object::New<Joint3D>();
+    jaw_j->SetName("jaw");
+    jaw_j->SetJointType(JointType::Prismatic);
+    jaw_j->SetParentLink("palm");
+    jaw_j->SetChildLink("jaw_link");
+    jaw_j->SetAxis({1.0, 0.0, 0.0});
+    jaw_j->SetLowerLimit(RealType(-0.05));
+    jaw_j->SetUpperLimit(RealType(0.05));
+    jaw_j->SetEffortLimit(RealType(40.0));
+    jaw_j->SetDriveMode(JointDriveMode::Position);
+    jaw_j->SetDriveStiffness(RealType(300.0));
+    jaw_j->SetDriveDamping(RealType(15.0));
+    palm->AddChild(jaw_j);
+    auto* jaw_link = Object::New<Link3D>();
+    jaw_link->SetName("jaw_link");
+    jaw_link->SetHasInertial(true);
+    jaw_link->SetMass(RealType(0.05));
+    jaw_link->SetInertiaDiagonal({0.0002, 0.0002, 0.0002});
+    jaw_j->AddChild(jaw_link);
+    mount->AddChild(tool);
+    // Rename mount joint so old scoped name `tool_mount/jaw` becomes stale.
+    RenameNodeCommand rename_cmd(mount->GetInstanceId(), "tool_mount_v2");
+    ASSERT_TRUE(rename_cmd.Do());
+    h.editor->ClearSceneDirty();
+
+    MotionPlanningSession* planning = h.editor->GetMotionPlanningSession();
+    planning->GetBridge().InvalidateSyncCache();
+    TrajectoryExecutionSession* exec = h.editor->GetTrajectoryExecutionSession();
+    MotionPlanningConfig plan_cfg = planning->GetConfig();
+    plan_cfg.retimer = MotionPlanningRetimer::Builtin;
+    plan_cfg.spline_order = 3;
+    plan_cfg.waypoints = 8;
+    Eigen::VectorXd q_start(3);
+    q_start << 0.0, 0.0, 0.0;
+    Eigen::VectorXd q_goal(3);
+    q_goal << 0.25, -0.2, 0.02;
+    ASSERT_TRUE(PlanSynchronously(h.editor, planning, q_start, q_goal, plan_cfg));
+
+    // Stale `tool_mount/jaw` in per_joint_gains must fail explicitly rather than silently falling back.
+    TrajectoryExecutionConfig exec_cfg = exec->GetConfig();
+    exec_cfg.per_joint_gains["tool_mount/jaw"] = JointControllerGains{350.0, 18.0, 0.0, 0.0};
+    exec->SetConfig(exec_cfg);
+    EXPECT_FALSE(exec->Start(h.editor, planning));
+    EXPECT_NE(exec->GetLastError().find("tool_mount/jaw"), std::string::npos) << exec->GetLastError();
+
+    // Updating the key to the renamed scope `tool_mount_v2/jaw` starts cleanly!
+    exec_cfg.per_joint_gains.clear();
+    exec_cfg.per_joint_gains["tool_mount_v2/jaw"] = JointControllerGains{350.0, 18.0, 0.0, 0.0};
+    exec->SetConfig(exec_cfg);
+    ASSERT_TRUE(exec->Start(h.editor, planning)) << exec->GetLastError();
+    ASSERT_TRUE(exec->Stop());
+}
+
 #endif // defined(GOBOT_HAS_PLANNING)
 
 } // namespace gobot

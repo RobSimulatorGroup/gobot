@@ -1841,6 +1841,85 @@ TEST(MotionPlanningSession, TrajectoryJsonRoundTripJointPermutationAndEligibilit
     Object::Delete(root);
 }
 
+TEST(MotionPlanningSession, PushAndCaptureIKGhostRejectStaleConfiguredReferencesWithNamedDiagnostics) {
+    ProjectSettings settings;
+    Node* root = LoadPandaWorld(&settings);
+    ASSERT_NE(root, nullptr);
+    Robot3D* robot = FindFirstRobot(root);
+    ASSERT_NE(robot, nullptr);
+
+    PlanningSceneBridge bridge;
+    InteractiveIKGhostSession ghost(&bridge);
+    MotionPlanningSession planner(&bridge);
+    planner.Update(root, robot, 1, 1, false);
+    ASSERT_TRUE(bridge.IsReady()) << bridge.GetLastSyncError();
+
+    const int default_ee_id = bridge.GetDefaultEndEffectorLinkId();
+    ASSERT_GE(default_ee_id, 0);
+    const std::string valid_ee = bridge.GetLinkNames().at(static_cast<std::size_t>(default_ee_id));
+    ASSERT_FALSE(bridge.GetJointNames().empty());
+    const std::string valid_joint = bridge.GetJointNames().front();
+
+    const Eigen::VectorXd start_q = MakeSafePandaStart(bridge);
+    Eigen::VectorXd goal_q = start_q;
+    goal_q(0) += 0.2;
+    planner.SetStartJointPositions(start_q);
+    planner.SetGoalJointPositions(goal_q);
+
+    // 1. Stale end-effector link must fail with named diagnostic without enabling a cold IK ghost.
+    MotionPlanningConfig cfg = planner.GetConfig();
+    cfg.end_effector_link = "stale_mount/tool_tip";
+    cfg.use_all_joints = true;
+    planner.SetConfig(cfg);
+
+    std::string reason;
+    EXPECT_FALSE(planner.PushGoalToIKGhost(&ghost, &reason));
+    EXPECT_NE(reason.find("stale_mount/tool_tip"), std::string::npos) << reason;
+    EXPECT_FALSE(ghost.IsEnabled());
+
+    reason.clear();
+    EXPECT_FALSE(planner.CaptureGoalFromIKGhost(ghost, &reason));
+    EXPECT_NE(reason.find("stale_mount/tool_tip"), std::string::npos) << reason;
+
+    // 2. Valid EE + partially stale selected_joint_names must fail with the stale joint name.
+    cfg.end_effector_link = valid_ee;
+    cfg.use_all_joints = false;
+    cfg.selected_joint_names = {valid_joint, "stale_mount/jaw_joint"};
+    planner.SetConfig(cfg);
+
+    reason.clear();
+    EXPECT_FALSE(planner.PushGoalToIKGhost(&ghost, &reason));
+    EXPECT_NE(reason.find("stale_mount/jaw_joint"), std::string::npos) << reason;
+    EXPECT_FALSE(ghost.IsEnabled());
+
+    reason.clear();
+    EXPECT_FALSE(planner.CaptureGoalFromIKGhost(ghost, &reason));
+    EXPECT_NE(reason.find("stale_mount/jaw_joint"), std::string::npos) << reason;
+
+    // 3. Empty selected_joint_names with use_all_joints=false must fail explicitly.
+    cfg.selected_joint_names.clear();
+    planner.SetConfig(cfg);
+    reason.clear();
+    EXPECT_FALSE(planner.PushGoalToIKGhost(&ghost, &reason));
+    EXPECT_NE(reason.find("active joint"), std::string::npos) << reason;
+
+    // 4. Valid EE + valid selected_joint_names succeeds for PushGoalToIKGhost and CaptureGoalFromIKGhost.
+    cfg.selected_joint_names = {valid_joint};
+    planner.SetConfig(cfg);
+    reason.clear();
+    ASSERT_TRUE(planner.PushGoalToIKGhost(&ghost, &reason)) << reason;
+    EXPECT_TRUE(ghost.IsEnabled());
+
+    ASSERT_TRUE(ghost.WaitForIdle(std::chrono::seconds(5)));
+    ghost.Update(root, robot, 1, 1, false);
+    if (ghost.GetDiagnostics().status == IKGhostStatus::Ok) {
+        reason.clear();
+        EXPECT_TRUE(planner.CaptureGoalFromIKGhost(ghost, &reason)) << reason;
+    }
+
+    Object::Delete(root);
+}
+
 #endif
 
 } // namespace gobot
