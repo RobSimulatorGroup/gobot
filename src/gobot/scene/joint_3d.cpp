@@ -719,6 +719,48 @@ PropertySerializationAction Joint3D::ResolveSerializedProperty(
         }
         return PropertySerializationAction::Override;
     }
+    if (property_name == "joint_reference_position" &&
+        joint_reference_position_ == static_cast<RealType>(0.0)) {
+        return PropertySerializationAction::Skip;
+    }
+    if (property_name == "mimic_joint" && mimic_joint_.empty()) {
+        return PropertySerializationAction::Skip;
+    }
+    if (property_name == "mimic_multiplier" &&
+        mimic_multiplier_ == static_cast<RealType>(1.0)) {
+        return PropertySerializationAction::Skip;
+    }
+    if (property_name == "mimic_offset" &&
+        mimic_offset_ == static_cast<RealType>(0.0)) {
+        return PropertySerializationAction::Skip;
+    }
+    if (property_name == "mimic_stiffness" &&
+        mimic_stiffness_ == static_cast<RealType>(0.0)) {
+        return PropertySerializationAction::Skip;
+    }
+    if (property_name == "mimic_damping" &&
+        mimic_damping_ == static_cast<RealType>(0.0)) {
+        return PropertySerializationAction::Skip;
+    }
+    if (property_name == "mimic_compliance" &&
+        mimic_compliance_ == static_cast<RealType>(0.0)) {
+        return PropertySerializationAction::Skip;
+    }
+    if (property_name == "mimic_damping_ratio" &&
+        mimic_damping_ratio_ == static_cast<RealType>(1.0)) {
+        return PropertySerializationAction::Skip;
+    }
+    if (property_name == "mimic_impedance") {
+        static const std::vector<RealType> kDefaultMimicImpedance{
+                static_cast<RealType>(0.9),
+                static_cast<RealType>(0.95),
+                static_cast<RealType>(0.001),
+                static_cast<RealType>(0.5),
+                static_cast<RealType>(2.0)};
+        if (mimic_impedance_ == kDefaultMimicImpedance) {
+            return PropertySerializationAction::Skip;
+        }
+    }
     return Node3D::ResolveSerializedProperty(property_name, out_value);
 }
 

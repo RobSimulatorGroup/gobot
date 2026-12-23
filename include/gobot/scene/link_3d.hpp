@@ -59,6 +59,10 @@ public:
             const Variant& value,
             Variant* out_accepted_value = nullptr) const override;
 
+    PropertySerializationAction ResolveSerializedProperty(
+            const std::string& property_name,
+            Variant* out_value) const override;
+
 private:
     bool has_inertial_{false};
     RealType mass_{0.0};

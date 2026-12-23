@@ -155,6 +155,16 @@ bool Link3D::ValidatePropertyValue(
     return Node3D::ValidatePropertyValue(property_name, value, out_accepted_value);
 }
 
+PropertySerializationAction Link3D::ResolveSerializedProperty(
+        const std::string& property_name,
+        Variant* out_value) const {
+    if (property_name == "gravity_compensation" &&
+        gravity_compensation_ == static_cast<RealType>(0.0)) {
+        return PropertySerializationAction::Skip;
+    }
+    return Node3D::ResolveSerializedProperty(property_name, out_value);
+}
+
 } // namespace gobot
 
 GOBOT_REGISTRATION {
