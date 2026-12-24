@@ -976,6 +976,178 @@ std::shared_ptr<const SimulationStateFrame> SimulationServer::CaptureStateFrame(
             session_clock_epoch_, frame_count_, simulation_time_, last_physics_step_result_, world_->GetSceneState()});
 }
 
+bool SimulationServer::CaptureSimulationPoseSnapshot(
+        std::size_t environment_index,
+        SimulationPoseSnapshot* out_snapshot,
+        std::string* out_error) const {
+    auto fail = [out_error](std::string message) {
+        if (out_error != nullptr) {
+            *out_error = std::move(message);
+        }
+        return false;
+    };
+    if (out_snapshot == nullptr) {
+        return fail("SimulationPoseSnapshot output pointer is null.");
+    }
+    *out_snapshot = {};
+
+    if (external_driver_.IsValid()) {
+        if (environment_index != 0) {
+            return fail("External simulation sessions only expose environment 0.");
+        }
+        const Node* root = ResolveLiveNode<Node>(external_scene_root_id_);
+        if (root == nullptr) {
+            return fail("External simulation scene is no longer alive.");
+        }
+        const auto frame = external_driver_->CaptureStateFrame();
+        out_snapshot->scene_root = root;
+        out_snapshot->simulation_time = frame ? static_cast<double>(frame->simulation_time)
+                                              : static_cast<double>(simulation_time_);
+        out_snapshot->simulation_tick = frame ? frame->tick : frame_count_;
+        out_snapshot->simulation_epoch = frame ? frame->epoch : session_clock_epoch_;
+        out_snapshot->environment_epoch = GetEnvironmentEpoch(0);
+        out_snapshot->environment_id = 0;
+        out_snapshot->has_simulation_state = true;
+        return true;
+    }
+
+    if (!world_.IsValid()) {
+        return fail("Simulation world has not been built from a scene.");
+    }
+    const Node* root = ResolveLiveNode<Node>(scene_bindings_.scene_root_id);
+    if (root == nullptr) {
+        return fail("Compiled physics scene root is no longer alive.");
+    }
+
+    const std::size_t env_count = std::max<std::size_t>(world_->GetEnvironmentCount(), 1u);
+    if (environment_index >= env_count) {
+        return fail(fmt::format("Environment index {} out of range (count={}).",
+                                environment_index, env_count));
+    }
+
+    std::shared_ptr<const SimulationStateFrame> state_frame;
+    const PhysicsSceneState* scene_state = nullptr;
+    double sim_time = static_cast<double>(simulation_time_);
+    std::uint64_t sim_tick = frame_count_;
+    std::uint64_t sim_epoch = session_clock_epoch_;
+
+    if (environment_index == 0) {
+        state_frame = CaptureStateFrame();
+        if (!state_frame) {
+            return fail("Simulation state frame is not available.");
+        }
+        scene_state = &state_frame->state;
+        sim_time = static_cast<double>(state_frame->simulation_time);
+        sim_tick = state_frame->tick;
+        sim_epoch = state_frame->epoch;
+        if (!environment_clocks_.empty() && environment_clocks_[0].tick > sim_tick) {
+            sim_time = environment_clocks_[0].simulation_time;
+            sim_tick = environment_clocks_[0].tick;
+        }
+    } else {
+        scene_state = world_->GetEnvironmentState(environment_index);
+        if (scene_state == nullptr) {
+            return fail(fmt::format("Physics state for environment {} is not available.",
+                                    environment_index));
+        }
+        if (environment_index < environment_clocks_.size()) {
+            sim_time = environment_clocks_[environment_index].simulation_time;
+            sim_tick = environment_clocks_[environment_index].tick;
+        } else {
+            sim_time = 0.0;
+            sim_tick = 0;
+        }
+    }
+
+    const PhysicsSceneSnapshot& scene_snapshot = world_->GetSceneSnapshot();
+    ResolvedSceneBindings resolved_bindings;
+    std::string binding_error;
+    if (!ResolveSceneBindings(scene_bindings_, scene_snapshot, &resolved_bindings, &binding_error)) {
+        return fail(std::move(binding_error));
+    }
+
+    std::unordered_map<const Node3D*, Affine3> overrides;
+    for (std::size_t robot_index = 0; robot_index < scene_state->robots.size(); ++robot_index) {
+        const PhysicsRobotState& robot_state = scene_state->robots[robot_index];
+        const PhysicsRobotSnapshot* robot_snapshot =
+                FindRobotSnapshot(scene_snapshot, robot_index, robot_state.name);
+        ResolvedRobotSceneBinding* scene_binding =
+                FindRobotSceneBinding(resolved_bindings, scene_snapshot, robot_index, robot_state.name);
+        Robot3D* robot = scene_binding != nullptr ? scene_binding->robot : nullptr;
+        RigidBody3D* rigid_body =
+                scene_binding != nullptr ? scene_binding->rigid_body : nullptr;
+        if (robot == nullptr && rigid_body == nullptr) {
+            continue;
+        }
+
+        if (rigid_body != nullptr) {
+            if (const PhysicsLinkState* body_state =
+                        FindLinkState(robot_state, rigid_body->GetName())) {
+                overrides.insert_or_assign(rigid_body, body_state->global_transform);
+            }
+            continue;
+        }
+
+        if (robot_snapshot != nullptr && scene_binding != nullptr) {
+            for (const PhysicsJointSnapshot& joint_snapshot : robot_snapshot->joints) {
+                if (static_cast<JointType>(joint_snapshot.joint_type) != JointType::Floating) {
+                    continue;
+                }
+                const PhysicsLinkState* floating_link_state =
+                        FindLinkState(robot_state, joint_snapshot.child_link);
+                if (floating_link_state == nullptr) {
+                    continue;
+                }
+                Joint3D* joint =
+                        FindJointSceneNode(*scene_binding, *robot_snapshot, joint_snapshot.name);
+                const PhysicsLinkSnapshot* floating_link_snapshot =
+                        FindLinkSnapshot(*robot_snapshot, joint_snapshot.child_link);
+                if (joint != nullptr && floating_link_snapshot != nullptr) {
+                    const Affine3 joint_to_child =
+                            joint_snapshot.global_transform.inverse() *
+                            floating_link_snapshot->global_transform;
+                    overrides.insert_or_assign(
+                            joint, floating_link_state->global_transform * joint_to_child.inverse());
+                }
+            }
+        }
+
+        for (const PhysicsLinkState& link_state : robot_state.links) {
+            if (link_state.role == PhysicsLinkRole::VirtualRoot) {
+                continue;
+            }
+            Link3D* link = robot_snapshot != nullptr && scene_binding != nullptr
+                                   ? FindLinkSceneNode(
+                                             *scene_binding, *robot_snapshot, link_state.link_name)
+                                   : nullptr;
+            if (link != nullptr) {
+                overrides.insert_or_assign(link, link_state.global_transform);
+            }
+        }
+    }
+
+    out_snapshot->scene_root = root;
+    out_snapshot->world_transform_overrides = std::move(overrides);
+    out_snapshot->simulation_time = sim_time;
+    out_snapshot->simulation_tick = sim_tick;
+    out_snapshot->simulation_epoch = sim_epoch;
+    out_snapshot->environment_epoch = GetEnvironmentEpoch(environment_index);
+    out_snapshot->environment_id = static_cast<std::uint32_t>(environment_index);
+    out_snapshot->has_simulation_state = true;
+    return true;
+}
+
+std::uint64_t SimulationServer::GetEnvironmentEpoch(std::size_t environment_index) const {
+    if (environment_index < environment_clocks_.size()) {
+        return environment_clocks_[environment_index].epoch;
+    }
+    if (environment_index < environment_epoch_watermarks_.size() &&
+        environment_epoch_watermarks_[environment_index] > 0) {
+        return environment_epoch_watermarks_[environment_index];
+    }
+    return 1;
+}
+
 SimulationScene* SimulationServer::GetRuntimeScene() {
     return runtime_scene_.IsValid() ? &runtime_scene_ : nullptr;
 }
@@ -1193,6 +1365,14 @@ bool SimulationServer::ConfigureEnvironmentBatch(std::size_t environment_count) 
         return false;
     }
 
+    const std::size_t actual_count = std::max<std::size_t>(world_->GetEnvironmentCount(), 1u);
+    environment_clocks_.resize(actual_count);
+    for (std::size_t i = 0; i < actual_count; ++i) {
+        environment_clocks_[i] = EnvironmentClock{0.0, 0, AllocateNextEnvironmentEpoch(i)};
+    }
+    simulation_time_ = 0.0;
+    frame_count_ = 0;
+
     last_error_.clear();
     return true;
 }
@@ -1270,6 +1450,10 @@ int SimulationServer::PollWorker() {
     last_physics_step_result_ = frame->step;
     simulation_time_ = frame->simulation_time;
     frame_count_ = frame->tick;
+    if (!environment_clocks_.empty()) {
+        environment_clocks_[0].simulation_time = static_cast<double>(simulation_time_);
+        environment_clocks_[0].tick = frame_count_;
+    }
     const int advanced = completion->operation == SimulationWorker::Operation::Step &&
             frame->step.completed && frame->step.state_valid ? 1 : 0;
     const bool backend_initialized = frame->step.completed && frame->step.state_valid &&
@@ -1525,7 +1709,15 @@ bool SimulationServer::RequestCheckpoint() {
     if (faulted_ || !EnsureWorldReady()) return false;
     auto queued = dynamic_pointer_cast<QueuedPhysicsWorld>(world_);
     if (!queued) {
-        completed_checkpoint_ = {world_->CaptureCheckpoint(), frame_count_, simulation_time_};
+        completed_checkpoint_ = {world_->CaptureCheckpoint(), frame_count_, simulation_time_, {}, {}};
+        if (!environment_clocks_.empty()) {
+            completed_checkpoint_.environment_ticks.reserve(environment_clocks_.size());
+            completed_checkpoint_.environment_times.reserve(environment_clocks_.size());
+            for (const EnvironmentClock& clock : environment_clocks_) {
+                completed_checkpoint_.environment_ticks.push_back(clock.tick);
+                completed_checkpoint_.environment_times.push_back(clock.simulation_time);
+            }
+        }
         return completed_checkpoint_.physics.IsValid();
     }
     if (!worker_->CanSubmit()) return false;
@@ -1557,6 +1749,19 @@ bool SimulationServer::RequestRestoreCheckpoint(const SimulationCheckpoint& chec
         ResetClock();
         frame_count_ = checkpoint.tick;
         simulation_time_ = checkpoint.simulation_time;
+        const std::size_t env_count = std::max<std::size_t>(world_->GetEnvironmentCount(), 1u);
+        EnsureEnvironmentClocks(env_count);
+        if (!checkpoint.environment_ticks.empty() &&
+            checkpoint.environment_ticks.size() == checkpoint.environment_times.size()) {
+            const std::size_t count = std::min(env_count, checkpoint.environment_ticks.size());
+            for (std::size_t i = 0; i < count; ++i) {
+                environment_clocks_[i].tick = checkpoint.environment_ticks[i];
+                environment_clocks_[i].simulation_time = checkpoint.environment_times[i];
+            }
+        } else if (!environment_clocks_.empty()) {
+            environment_clocks_[0].tick = checkpoint.tick;
+            environment_clocks_[0].simulation_time = static_cast<double>(checkpoint.simulation_time);
+        }
         return ApplyWorldStateToScene();
     }
     SimulationWorker::Request request;
@@ -1596,6 +1801,16 @@ bool SimulationServer::ResetEnvironment(std::size_t environment_index) {
         SetLastError(runtime_scene_.GetLastError());
         return false;
     }
+    const std::size_t env_count =
+            std::max<std::size_t>(world_->GetEnvironmentCount(), environment_index + 1);
+    EnsureEnvironmentClocks(env_count);
+    environment_clocks_[environment_index].simulation_time = 0.0;
+    environment_clocks_[environment_index].tick = 0;
+    environment_clocks_[environment_index].epoch = AllocateNextEnvironmentEpoch(environment_index);
+    if (environment_index == 0) {
+        simulation_time_ = 0.0;
+        frame_count_ = 0;
+    }
 
     last_error_.clear();
     return true;
@@ -1612,6 +1827,17 @@ bool SimulationServer::StepEnvironment(std::size_t environment_index, std::uint6
             return false;
         }
     }
+    const std::size_t env_count = std::max<std::size_t>(world_->GetEnvironmentCount(), 1u);
+    EnsureEnvironmentClocks(env_count);
+    if (environment_index < environment_clocks_.size()) {
+        environment_clocks_[environment_index].simulation_time +=
+                static_cast<double>(ticks) * static_cast<double>(physics_world_settings_.fixed_time_step);
+        environment_clocks_[environment_index].tick += ticks;
+    }
+    if (environment_index == 0) {
+        simulation_time_ += static_cast<RealType>(ticks) * physics_world_settings_.fixed_time_step;
+        frame_count_ += ticks;
+    }
 
     last_error_.clear();
     return true;
@@ -1626,6 +1852,16 @@ bool SimulationServer::StepEnvironmentBatch(std::uint64_t ticks, std::size_t wor
         SetLastError(runtime_scene_.GetLastError());
         return false;
     }
+    const std::size_t env_count = std::max<std::size_t>(world_->GetEnvironmentCount(), 1u);
+    EnsureEnvironmentClocks(env_count);
+    const double dt_total =
+            static_cast<double>(ticks) * static_cast<double>(physics_world_settings_.fixed_time_step);
+    for (std::size_t i = 0; i < env_count; ++i) {
+        environment_clocks_[i].simulation_time += dt_total;
+        environment_clocks_[i].tick += ticks;
+    }
+    simulation_time_ += static_cast<RealType>(dt_total);
+    frame_count_ += ticks;
 
     last_error_.clear();
     return true;
@@ -1883,6 +2119,10 @@ SimulationServer::FixedStepResult SimulationServer::StepFixed(
         return {};
     }
     ++frame_count_;
+    if (!environment_clocks_.empty()) {
+        environment_clocks_[0].simulation_time = static_cast<double>(simulation_time_);
+        environment_clocks_[0].tick = frame_count_;
+    }
     if (sync_scene_on_fixed_step_) {
         GOBOT_PROFILE_ZONE("SimulationServer::ApplyWorldStateToScene");
         if (active_external_driver.IsValid()) {
@@ -2061,6 +2301,37 @@ void SimulationServer::ResetClock() {
     faulted_ = false;
     deferred_scene_sync_pending_ = false;
     last_physics_step_result_ = {};
+    const std::size_t env_count = world_.IsValid()
+                                          ? std::max<std::size_t>(world_->GetEnvironmentCount(), 1u)
+                                          : std::max<std::size_t>(environment_clocks_.size(), 1u);
+    environment_clocks_.resize(env_count);
+    for (std::size_t i = 0; i < env_count; ++i) {
+        environment_clocks_[i] = EnvironmentClock{0.0, 0, AllocateNextEnvironmentEpoch(i)};
+    }
+}
+
+std::uint64_t SimulationServer::AllocateNextEnvironmentEpoch(std::size_t environment_index) {
+    if (environment_index >= environment_epoch_watermarks_.size()) {
+        environment_epoch_watermarks_.resize(environment_index + 1, 0);
+    }
+    std::uint64_t& watermark = environment_epoch_watermarks_[environment_index];
+    ++watermark;
+    if (watermark == 0) {
+        ++watermark;
+    }
+    return watermark;
+}
+
+void SimulationServer::EnsureEnvironmentClocks(std::size_t environment_count) {
+    const std::size_t target = std::max<std::size_t>(environment_count, 1u);
+    const std::size_t previous = environment_clocks_.size();
+    if (previous >= target) {
+        return;
+    }
+    environment_clocks_.resize(target);
+    for (std::size_t i = previous; i < target; ++i) {
+        environment_clocks_[i] = EnvironmentClock{0.0, 0, AllocateNextEnvironmentEpoch(i)};
+    }
 }
 
 void SimulationServer::LatchFailure(const char* operation) {

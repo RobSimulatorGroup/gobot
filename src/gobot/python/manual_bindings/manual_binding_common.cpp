@@ -98,6 +98,21 @@ class NodeScript:
             .value("Grid", RayPatternMode::Grid)
             .export_values();
 
+    py::enum_<Camera3D::ProjectionType>(module, "CameraProjectionType")
+            .value("Perspective", Camera3D::ProjectionType::Perspective)
+            .value("Orthogonal", Camera3D::ProjectionType::Orthogonal)
+            .export_values();
+
+    py::enum_<CameraOpticalFrame>(module, "CameraOpticalFrame")
+            .value("OpenGL", CameraOpticalFrame::OpenGL)
+            .value("OpenCV", CameraOpticalFrame::OpenCV)
+            .export_values();
+
+    py::enum_<CameraIntrinsicsMode>(module, "CameraIntrinsicsMode")
+            .value("FieldOfView", CameraIntrinsicsMode::FieldOfView)
+            .value("Pinhole", CameraIntrinsicsMode::Pinhole)
+            .export_values();
+
     py::enum_<RayAlignmentMode>(module, "RayAlignmentMode")
             .value("World", RayAlignmentMode::World)
             .value("Base", RayAlignmentMode::Base)

@@ -9,7 +9,13 @@ from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence
 if TYPE_CHECKING:
     import numpy as np
 
-    from ._core import RenderBuffer, RenderFrame, RenderProduct
+    from ._core import (
+        ObservationSnapshot,
+        RenderBuffer,
+        RenderFrame,
+        RenderProduct,
+        StereoCameraFrame,
+    )
 
 from . import _core
 
@@ -64,7 +70,13 @@ class RasterSettings:
 
 DebugArrowLike = DebugArrow | Mapping[str, Any]
 
-_NATIVE_RENDER_TYPES = {"RenderBuffer", "RenderFrame", "RenderProduct"}
+_NATIVE_RENDER_TYPES = {
+    "ObservationSnapshot",
+    "RenderBuffer",
+    "RenderFrame",
+    "RenderProduct",
+    "StereoCameraFrame",
+}
 
 
 def __getattr__(name: str) -> Any:
@@ -78,6 +90,12 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
+def _resolve_camera_resolution(camera: Any, width: int | None, height: int | None) -> tuple[int, int]:
+    resolved_w = width if width is not None else int(getattr(camera, "image_width", 640))
+    resolved_h = height if height is not None else int(getattr(camera, "image_height", 480))
+    return resolved_w, resolved_h
+
+
 class CameraSensor:
     """Synchronous pinhole camera backed by a reusable render product."""
 
@@ -86,8 +104,8 @@ class CameraSensor:
         camera: Any,
         *,
         root: Any | None = None,
-        width: int = 640,
-        height: int = 480,
+        width: int | None = None,
+        height: int | None = None,
         outputs: Sequence[str] = ("rgb",),
         device: str = "auto",
         mode: str = "minimal",
@@ -100,11 +118,12 @@ class CameraSensor:
             raise RuntimeError(
                 "gobot.render.CameraSensor requires a Gobot native module with RenderProduct support"
             )
+        resolved_w, resolved_h = _resolve_camera_resolution(camera, width, height)
         self._impl = sensor_type(
             camera,
             root,
-            width,
-            height,
+            resolved_w,
+            resolved_h,
             tuple(outputs),
             device,
             mode,
@@ -115,8 +134,81 @@ class CameraSensor:
     def render_product(self) -> RenderProduct:
         return self._impl.render_product
 
-    def capture(self) -> RenderFrame:
-        return self._impl.capture()
+    def capture(self, snapshot: ObservationSnapshot | None = None) -> RenderFrame:
+        return self._impl.capture(snapshot)
+
+
+class StereoCameraSensor:
+    """Synchronized stereo camera sensor rendering left/right eyes from one snapshot."""
+
+    def __init__(
+        self,
+        camera: Any,
+        right_camera: Any | None = None,
+        *,
+        root: Any | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        baseline: float | None = None,
+        outputs: Sequence[str] = ("rgb",),
+        device: str = "auto",
+        mode: str = "minimal",
+        frame_slots: int = 3,
+    ) -> None:
+        self.camera = camera
+        self.right_camera = right_camera
+        self.root = root
+        sensor_type = getattr(_core, "_StereoCameraSensor", None)
+        if sensor_type is None:
+            raise RuntimeError(
+                "gobot.render.StereoCameraSensor requires a Gobot native module with RenderProduct support"
+            )
+        resolved_w, resolved_h = _resolve_camera_resolution(camera, width, height)
+        self._impl = sensor_type(
+            camera,
+            right_camera,
+            root,
+            resolved_w,
+            resolved_h,
+            -1.0 if baseline is None else float(baseline),
+            tuple(outputs),
+            device,
+            mode,
+            frame_slots,
+        )
+
+    @property
+    def left_render_product(self) -> RenderProduct:
+        return self._impl.left_render_product
+
+    @property
+    def right_render_product(self) -> RenderProduct:
+        return self._impl.right_render_product
+
+    def capture(self, snapshot: ObservationSnapshot | None = None) -> StereoCameraFrame:
+        return self._impl.capture(snapshot)
+
+
+def capture_observation_snapshot(
+    *,
+    root: Any | None = None,
+    simulation_time: float = 0.0,
+    simulation_tick: int = 0,
+    simulation_epoch: int = 0,
+    environment_id: int = 0,
+    has_simulation_state: bool = False,
+    environment_epoch: int = 0,
+) -> ObservationSnapshot:
+    """Capture a single immutable ObservationSnapshot shared across cameras."""
+    return _core._capture_observation_snapshot(
+        root,
+        float(simulation_time),
+        int(simulation_tick),
+        int(simulation_epoch),
+        int(environment_id),
+        bool(has_simulation_state),
+        int(environment_epoch),
+    )
 
 
 def capture_rgb(
@@ -189,11 +281,15 @@ def shutdown() -> None:
 
 __all__ = [
     "CameraSensor",
+    "StereoCameraSensor",
     "DebugArrow",
+    "ObservationSnapshot",
     "RasterSettings",
     "RenderBuffer",
     "RenderFrame",
     "RenderProduct",
+    "StereoCameraFrame",
+    "capture_observation_snapshot",
     "capture_rgb",
     "shutdown",
     "clear_debug_arrows",

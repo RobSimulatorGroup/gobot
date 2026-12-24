@@ -4,9 +4,11 @@ from typing import Any, Literal, Mapping, Sequence
 import numpy as np
 
 from ._core import (
+    ObservationSnapshot as ObservationSnapshot,
     RenderBuffer as RenderBuffer,
     RenderFrame as RenderFrame,
     RenderProduct as RenderProduct,
+    StereoCameraFrame as StereoCameraFrame,
 )
 
 Vector3Like = Sequence[float]
@@ -41,8 +43,8 @@ class CameraSensor:
         camera: Any,
         *,
         root: Any | None = None,
-        width: int = 640,
-        height: int = 480,
+        width: int | None = None,
+        height: int | None = None,
         outputs: Sequence[str] = ("rgb",),
         device: str = "auto",
         mode: str = "minimal",
@@ -50,7 +52,44 @@ class CameraSensor:
     ) -> None: ...
     @property
     def render_product(self) -> RenderProduct: ...
-    def capture(self) -> RenderFrame: ...
+    def capture(self, snapshot: ObservationSnapshot | None = None) -> RenderFrame: ...
+
+
+class StereoCameraSensor:
+    camera: Any
+    right_camera: Any | None
+    root: Any | None
+    def __init__(
+        self,
+        camera: Any,
+        right_camera: Any | None = None,
+        *,
+        root: Any | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        baseline: float | None = None,
+        outputs: Sequence[str] = ("rgb",),
+        device: str = "auto",
+        mode: str = "minimal",
+        frame_slots: int = 3,
+    ) -> None: ...
+    @property
+    def left_render_product(self) -> RenderProduct: ...
+    @property
+    def right_render_product(self) -> RenderProduct: ...
+    def capture(self, snapshot: ObservationSnapshot | None = None) -> StereoCameraFrame: ...
+
+
+def capture_observation_snapshot(
+    *,
+    root: Any | None = None,
+    simulation_time: float = 0.0,
+    simulation_tick: int = 0,
+    simulation_epoch: int = 0,
+    environment_id: int = 0,
+    has_simulation_state: bool = False,
+    environment_epoch: int = 0,
+) -> ObservationSnapshot: ...
 
 def capture_rgb(
     *,

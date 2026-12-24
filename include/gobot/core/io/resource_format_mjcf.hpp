@@ -31,10 +31,13 @@ public:
 
     [[nodiscard]] const std::string& GetLastError() const { return last_error_; }
 
+    [[nodiscard]] const std::vector<std::string>& GetLastWarnings() const { return last_warnings_; }
+
     [[nodiscard]] static bool IsMuJoCoAvailable();
 
 private:
     std::string last_error_;
+    std::vector<std::string> last_warnings_;
 };
 
 }

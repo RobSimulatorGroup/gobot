@@ -230,6 +230,10 @@ struct PyMeshInstance3DHandle : public PyNode3DHandle {
     using PyNode3DHandle::PyNode3DHandle;
 };
 
+struct PyCamera3DHandle : public PyNode3DHandle {
+    using PyNode3DHandle::PyNode3DHandle;
+};
+
 struct PyTerrain3DHandle : public PyNode3DHandle {
     using PyNode3DHandle::PyNode3DHandle;
 };
@@ -405,6 +409,7 @@ using PyRigidBody3DClass = py::class_<PyRigidBody3DHandle, PyLink3DHandle>;
 using PyJoint3DClass = py::class_<PyJoint3DHandle, PyNode3DHandle>;
 using PyCollisionShape3DClass = py::class_<PyCollisionShape3DHandle, PyNode3DHandle>;
 using PyMeshInstance3DClass = py::class_<PyMeshInstance3DHandle, PyNode3DHandle>;
+using PyCamera3DClass = py::class_<PyCamera3DHandle, PyNode3DHandle>;
 using PyTerrain3DClass = py::class_<PyTerrain3DHandle, PyNode3DHandle>;
 using PySensor3DClass = py::class_<PySensor3DHandle, PyNode3DHandle>;
 using PyIMUSensor3DClass = py::class_<PyIMUSensor3DHandle, PySensor3DHandle>;
@@ -458,6 +463,10 @@ PyMeshInstance3DHandle MakeMeshInstance3DHandle(MeshInstance3D* node,
                                                 PyNodeOwnership ownership = PyNodeOwnership::Borrowed,
                                                 EngineContext* context = nullptr,
                                                 std::uint64_t epoch = 0);
+PyCamera3DHandle MakeCamera3DHandle(Camera3D* node,
+                                    PyNodeOwnership ownership = PyNodeOwnership::Borrowed,
+                                    EngineContext* context = nullptr,
+                                    std::uint64_t epoch = 0);
 
 template <typename Func>
 void ExecuteSceneMutation(const std::string&, Func&& func) {
@@ -654,5 +663,9 @@ void RegisterManualIpcSceneBindings(
 void RegisterManualIpcSolverBindings(py::module_& module);
 void RegisterManualTactileBindings(py::module_& module);
 void RegisterManualModuleFunctions(py::module_& module);
+void RegisterManualCameraBindings(PyCamera3DClass& camera3d_class);
+py::dict CameraIntrinsicsToPythonDict(const CameraIntrinsics& intrinsics);
+py::dict CameraExtrinsicsToPythonDict(const CameraExtrinsics& extrinsics);
+py::dict CapturedCameraPoseToPythonDict(const CapturedCameraPose& pose);
 
 } // namespace gobot::python

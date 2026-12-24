@@ -1306,6 +1306,14 @@ PyMeshInstance3DHandle MakeMeshInstance3DHandle(MeshInstance3D* node,
     return PyMeshInstance3DHandle(node, "MeshInstance3D", resolved_context, ResolveHandleEpoch(resolved_context, epoch), ownership);
 }
 
+PyCamera3DHandle MakeCamera3DHandle(Camera3D* node,
+                                    PyNodeOwnership ownership,
+                                    EngineContext* context,
+                                    std::uint64_t epoch) {
+    EngineContext* resolved_context = ResolveHandleContext(context);
+    return PyCamera3DHandle(node, "Camera3D", resolved_context, ResolveHandleEpoch(resolved_context, epoch), ownership);
+}
+
 PyTerrain3DHandle MakeTerrain3DHandle(Terrain3D* node,
                                       PyNodeOwnership ownership,
                                       EngineContext* context,
@@ -1472,6 +1480,9 @@ PyNodeHandle MakeTypedNodeHandle(Node* node,
     if (auto* mesh_instance = Object::PointerCastTo<MeshInstance3D>(node)) {
         return MakeMeshInstance3DHandle(mesh_instance, ownership, context, epoch);
     }
+    if (auto* camera = Object::PointerCastTo<Camera3D>(node)) {
+        return MakeCamera3DHandle(camera, ownership, context, epoch);
+    }
     if (auto* terrain = Object::PointerCastTo<Terrain3D>(node)) {
         return MakeTerrain3DHandle(terrain, ownership, context, epoch);
     }
@@ -1542,6 +1553,9 @@ py::object MakeTypedNodeObject(Node* node,
     }
     if (auto* mesh_instance = Object::PointerCastTo<MeshInstance3D>(node)) {
         return py::cast(MakeMeshInstance3DHandle(mesh_instance, ownership, context, epoch));
+    }
+    if (auto* camera = Object::PointerCastTo<Camera3D>(node)) {
+        return py::cast(MakeCamera3DHandle(camera, ownership, context, epoch));
     }
     if (auto* terrain = Object::PointerCastTo<Terrain3D>(node)) {
         return py::cast(MakeTerrain3DHandle(terrain, ownership, context, epoch));

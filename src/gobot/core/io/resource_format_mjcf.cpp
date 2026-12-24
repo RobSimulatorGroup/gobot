@@ -29,6 +29,7 @@
 #include "gobot/core/registration.hpp"
 #include "gobot/core/string_utils.hpp"
 #include "gobot/log.hpp"
+#include "gobot/scene/camera_3d.hpp"
 #include "gobot/scene/collision_shape_3d.hpp"
 #include "gobot/scene/joint_3d.hpp"
 #include "gobot/scene/link_3d.hpp"
@@ -479,10 +480,28 @@ SceneState::NodeData MakeAngularMomentumSensorNode(const mjModel* model,
     return MakeCommonSensorNode("AngularMomentumSensor3D", name, parent, sensor_ids, model);
 }
 
+const char* MJCFCameraModeName(int mode) {
+    switch (mode) {
+        case mjCAMLIGHT_FIXED:
+            return "fixed";
+        case mjCAMLIGHT_TRACK:
+            return "track";
+        case mjCAMLIGHT_TRACKCOM:
+            return "trackcom";
+        case mjCAMLIGHT_TARGETBODY:
+            return "targetbody";
+        case mjCAMLIGHT_TARGETBODYCOM:
+            return "targetbodycom";
+        default:
+            return "unknown";
+    }
+}
+
 void AddSensorsAndSitesToSceneState(const Ref<SceneState>& state,
                                     const mjModel* model,
                                     const std::unordered_map<int, int>& body_to_link_node,
-                                    int robot_index) {
+                                    int robot_index,
+                                    std::vector<std::string>* out_warnings) {
     if (!state.IsValid() || model == nullptr) {
         return;
     }
@@ -607,6 +626,132 @@ void AddSensorsAndSitesToSceneState(const Ref<SceneState>& state,
                                ToMatrix3FromMuJoCoQuat(model->site_quat + 4 * site_id));
         AddProperty(site_node, "groups", std::vector<std::string>{"mjcf_site"});
         state->AddNode(std::move(site_node));
+    }
+
+    // Import compiled MJCF <camera> elements as Camera3D nodes attached to their parent body
+    // (or to the robot root when attached to worldbody, body_id == 0).
+    // Only fixed-mode cameras are imported in S3.3; tracking/targeting modes emit an explicit
+    // diagnostic and are skipped rather than silently downgraded to fixed cameras.
+    for (int cam_id = 0; cam_id < model->ncam; ++cam_id) {
+        const std::string raw_name =
+                GetMuJoCoName(model, mjOBJ_CAMERA, cam_id, fmt::format("camera_{}", cam_id));
+        const int cam_mode = model->cam_mode[cam_id];
+        const int target_body_id = model->cam_targetbodyid[cam_id];
+        if (cam_mode != mjCAMLIGHT_FIXED || target_body_id >= 0) {
+            std::string warning;
+            if (target_body_id >= 0 && target_body_id < model->nbody) {
+                const std::string target_name = GetMuJoCoName(
+                        model, mjOBJ_BODY, target_body_id, fmt::format("body_{}", target_body_id));
+                warning = fmt::format(
+                        "MJCF camera '{}' uses unsupported mode '{}' (target='{}'); "
+                        "only 'fixed' cameras are currently supported, so this camera was not imported.",
+                        raw_name, MJCFCameraModeName(cam_mode), target_name);
+            } else {
+                warning = fmt::format(
+                        "MJCF camera '{}' uses unsupported mode '{}'; "
+                        "only 'fixed' cameras are currently supported, so this camera was not imported.",
+                        raw_name, MJCFCameraModeName(cam_mode));
+            }
+            LOG_WARN("{}", warning);
+            if (out_warnings != nullptr) {
+                out_warnings->push_back(std::move(warning));
+            }
+            continue;
+        }
+
+        const int body_id = model->cam_bodyid[cam_id];
+        int parent_node_index = -1;
+        if (body_id == 0) {
+            parent_node_index = robot_index;
+        } else if (const auto parent_iter = body_to_link_node.find(body_id);
+                   parent_iter != body_to_link_node.end()) {
+            parent_node_index = parent_iter->second;
+        } else {
+            continue;
+        }
+
+        auto& siblings = sibling_names_by_parent[parent_node_index];
+        std::string node_name = raw_name;
+        if (siblings.contains(node_name)) {
+            node_name = raw_name + "_camera";
+            int suffix = 2;
+            while (siblings.contains(node_name)) {
+                node_name = fmt::format("{}_camera_{}", raw_name, suffix++);
+            }
+        }
+        siblings.insert(node_name);
+
+        SceneState::NodeData cam_node;
+        cam_node.type = "Camera3D";
+        cam_node.name = std::move(node_name);
+        cam_node.parent = parent_node_index;
+
+        AddTransformProperties(cam_node,
+                               ToVector3(model->cam_pos + 3 * cam_id),
+                               ToMatrix3FromMuJoCoQuat(model->cam_quat + 4 * cam_id));
+
+        const bool is_ortho = model->cam_projection[cam_id] == mjPROJ_ORTHOGRAPHIC;
+        if (is_ortho) {
+            AddProperty(cam_node, "projection_type", Camera3D::ProjectionType::Orthogonal);
+            const double ortho_size = static_cast<double>(model->cam_fovy[cam_id]);
+            if (std::isfinite(ortho_size) && ortho_size > 1.0e-4) {
+                AddProperty(cam_node, "ortho_size", static_cast<RealType>(ortho_size));
+            }
+        } else {
+            const double fovy = static_cast<double>(model->cam_fovy[cam_id]);
+            if (std::isfinite(fovy) && fovy >= 1.0 && fovy <= 179.0) {
+                AddProperty(cam_node, "fov_y", static_cast<RealType>(fovy));
+            }
+        }
+
+        const int res_w = model->cam_resolution[2 * cam_id];
+        const int res_h = model->cam_resolution[2 * cam_id + 1];
+        const bool has_explicit_res = res_w > 1 && res_h > 1;
+        if (has_explicit_res) {
+            AddProperty(cam_node, "image_width", res_w);
+            AddProperty(cam_node, "image_height", res_h);
+        }
+
+        const double sensor_w = static_cast<double>(model->cam_sensorsize[2 * cam_id]);
+        const double sensor_h = static_cast<double>(model->cam_sensorsize[2 * cam_id + 1]);
+        const double intr_fx_len = static_cast<double>(model->cam_intrinsic[4 * cam_id + 0]);
+        const double intr_fy_len = static_cast<double>(model->cam_intrinsic[4 * cam_id + 1]);
+        const double intr_px_len = static_cast<double>(model->cam_intrinsic[4 * cam_id + 2]);
+        const double intr_py_len = static_cast<double>(model->cam_intrinsic[4 * cam_id + 3]);
+        if (!is_ortho && sensor_w > 0.0 && sensor_h > 0.0 &&
+            intr_fx_len > 0.0 && intr_fy_len > 0.0 && res_w > 0 && res_h > 0) {
+            // MuJoCo stores intrinsic focal/principal in sensor-length units with principal
+            // offsets measured from sensor center (see engine_vis_visualize.c:getFrustum).
+            const double px_per_len_x = static_cast<double>(res_w) / sensor_w;
+            const double px_per_len_y = static_cast<double>(res_h) / sensor_h;
+            const double fx_px = intr_fx_len * px_per_len_x;
+            const double fy_px = intr_fy_len * px_per_len_y;
+            const double cx_px = 0.5 * static_cast<double>(res_w) - intr_px_len * px_per_len_x;
+            const double cy_px = 0.5 * static_cast<double>(res_h) - intr_py_len * px_per_len_y;
+            if (std::isfinite(fx_px) && fx_px > 0.0 &&
+                std::isfinite(fy_px) && fy_px > 0.0 &&
+                std::isfinite(cx_px) && std::isfinite(cy_px)) {
+                if (!has_explicit_res) {
+                    AddProperty(cam_node, "image_width", res_w);
+                    AddProperty(cam_node, "image_height", res_h);
+                }
+                AddProperty(cam_node, "intrinsics_mode", CameraIntrinsicsMode::Pinhole);
+                AddProperty(cam_node, "fx", static_cast<RealType>(fx_px));
+                AddProperty(cam_node, "fy", static_cast<RealType>(fy_px));
+                AddProperty(cam_node, "cx", static_cast<RealType>(cx_px));
+                AddProperty(cam_node, "cy", static_cast<RealType>(cy_px));
+            }
+        }
+
+        // MuJoCo's mjs_defaultCamera initializes ipd to 0.068 for every monocular camera;
+        // only import stereo_baseline when explicitly customized away from MuJoCo's default.
+        constexpr double kMuJoCoDefaultIpd = 0.068;
+        const double ipd = static_cast<double>(model->cam_ipd[cam_id]);
+        if (std::isfinite(ipd) && ipd > 0.0 && std::abs(ipd - kMuJoCoDefaultIpd) > 1.0e-6) {
+            AddProperty(cam_node, "stereo_baseline", static_cast<RealType>(ipd));
+        }
+
+        state->AddNode(std::move(cam_node));
     }
 }
 
@@ -1586,9 +1731,13 @@ Ref<Resource> ReadMJCFPackedScene(const std::string& path,
                                   const std::string& original_path,
                                   RobotImportMeshes& meshes,
                                   ResourceImportFiles* import_files,
-                                  std::string* out_error) {
+                                  std::string* out_error,
+                                  std::vector<std::string>* out_warnings) {
     if (out_error != nullptr) {
         out_error->clear();
+    }
+    if (out_warnings != nullptr) {
+        out_warnings->clear();
     }
     auto set_error = [&](std::string message) -> Ref<Resource> {
         if (out_error != nullptr) {
@@ -1798,7 +1947,7 @@ Ref<Resource> ReadMJCFPackedScene(const std::string& path,
             }
         }
     }
-    AddSensorsAndSitesToSceneState(state, model.get(), body_to_link_node, robot_index);
+    AddSensorsAndSitesToSceneState(state, model.get(), body_to_link_node, robot_index, out_warnings);
 
     LOG_INFO("MJCF '{}' generated PackedScene with {} nodes.", path, state->GetNodeCount());
     return packed_scene;
@@ -1821,7 +1970,8 @@ Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
     ResourceImportFiles files;
     auto* pending = cache_mode == CacheMode::Ignore ? nullptr : &files;
     RobotImportMeshes meshes(cache_mode, pending);
-    Ref<Resource> resource = ReadMJCFPackedScene(path, original_path, meshes, pending, &last_error_);
+    Ref<Resource> resource = ReadMJCFPackedScene(
+            path, original_path, meshes, pending, &last_error_, &last_warnings_);
     if (!resource.IsValid() || !files.Commit()) {
         return {};
     }
@@ -1831,7 +1981,7 @@ Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
 
 Ref<Resource> ResourceFormatLoaderMJCF::LoadForImport(const std::string& path, ResourceImportFiles& files) {
     RobotImportMeshes meshes(CacheMode::Ignore, &files);
-    return ReadMJCFPackedScene(path, path, meshes, &files, &last_error_);
+    return ReadMJCFPackedScene(path, path, meshes, &files, &last_error_, &last_warnings_);
 }
 
 bool ResourceFormatLoaderMJCF::RecognizePath(const std::string& path, const std::string& type_hint) const {
@@ -1871,6 +2021,7 @@ GOBOT_REGISTRATION {
     Class_<ResourceFormatLoaderMJCF>("ResourceFormatLoaderMJCF")
             .constructor()(CtorAsRawPtr)
             .method("get_last_error", &ResourceFormatLoaderMJCF::GetLastError)
+            .method("get_last_warnings", &ResourceFormatLoaderMJCF::GetLastWarnings)
             .method("is_mujoco_available", &ResourceFormatLoaderMJCF::IsMuJoCoAvailable);
 
 };

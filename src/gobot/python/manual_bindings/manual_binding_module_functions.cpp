@@ -212,6 +212,28 @@ py::dict IdMapToPython(const std::map<std::uint32_t, std::string>& values) {
     return result;
 }
 
+py::array_t<double> Matrix4dToNumpy(const Matrix4d& m) {
+    py::array_t<double> arr({4, 4});
+    auto buf = arr.mutable_unchecked<2>();
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            buf(r, c) = m(r, c);
+        }
+    }
+    return arr;
+}
+
+py::array_t<double> Matrix3dToNumpy(const Matrix3d& m) {
+    py::array_t<double> arr({3, 3});
+    auto buf = arr.mutable_unchecked<2>();
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            buf(r, c) = m(r, c);
+        }
+    }
+    return arr;
+}
+
 void EnsureRenderContext() {
     if (RenderServer::HasInstance()) {
         return;
@@ -223,6 +245,163 @@ void EnsureRenderContext() {
 }
 
 } // namespace
+
+py::dict CameraIntrinsicsToPythonDict(const CameraIntrinsics& intrinsics) {
+    py::dict d;
+    d["width"] = intrinsics.width;
+    d["height"] = intrinsics.height;
+    d["fx"] = intrinsics.fx;
+    d["fy"] = intrinsics.fy;
+    d["cx"] = intrinsics.cx;
+    d["cy"] = intrinsics.cy;
+    d["z_near"] = intrinsics.z_near;
+    d["z_far"] = intrinsics.z_far;
+    d["fov_y_deg"] = intrinsics.fov_y_deg;
+    d["optical_frame"] = std::string(ToString(intrinsics.optical_frame));
+    d["K"] = Matrix3dToNumpy(intrinsics.KMatrix());
+    return d;
+}
+
+py::dict CameraExtrinsicsToPythonDict(const CameraExtrinsics& extrinsics) {
+    py::dict d;
+    d["world_from_camera_gl"] = Matrix4dToNumpy(extrinsics.world_from_camera_gl);
+    d["world_from_optical"] = Matrix4dToNumpy(extrinsics.world_from_optical);
+    d["world_from_opencv"] = Matrix4dToNumpy(extrinsics.world_from_opencv);
+    d["view_gl"] = Matrix4dToNumpy(extrinsics.view_gl);
+    d["world_position"] = py::make_tuple(
+            extrinsics.world_position.x(),
+            extrinsics.world_position.y(),
+            extrinsics.world_position.z());
+    d["optical_frame"] = std::string(ToString(extrinsics.optical_frame));
+    return d;
+}
+
+py::dict CapturedCameraPoseToPythonDict(const CapturedCameraPose& pose) {
+    py::dict d;
+    d["name"] = pose.name;
+    d["scene_path"] = pose.scene_path;
+    d["frame_id"] = pose.frame_id;
+    d["orthographic"] = pose.orthographic;
+    d["ortho_size"] = pose.ortho_size;
+    d["stereo_baseline_m"] = pose.stereo_baseline_m;
+    d["intrinsics"] = CameraIntrinsicsToPythonDict(pose.intrinsics);
+    d["extrinsics"] = CameraExtrinsicsToPythonDict(pose.extrinsics);
+    return d;
+}
+
+void RegisterManualCameraBindings(PyCamera3DClass& camera3d_class) {
+    camera3d_class
+            .def_property("fov_y",
+                          [](const PyCamera3DHandle& h) { return h.ResolveAs<Camera3D>()->GetFovy(); },
+                          [](PyCamera3DHandle& h, RealType v) {
+                              ExecuteSetNodeProperty(h.ResolveAs<Camera3D>(), "fov_y", Variant(v));
+                          })
+            .def_property("z_near",
+                          [](const PyCamera3DHandle& h) { return h.ResolveAs<Camera3D>()->GetNear(); },
+                          [](PyCamera3DHandle& h, RealType v) {
+                              ExecuteSetNodeProperty(h.ResolveAs<Camera3D>(), "z_near", Variant(v));
+                          })
+            .def_property("z_far",
+                          [](const PyCamera3DHandle& h) { return h.ResolveAs<Camera3D>()->GetFar(); },
+                          [](PyCamera3DHandle& h, RealType v) {
+                              ExecuteSetNodeProperty(h.ResolveAs<Camera3D>(), "z_far", Variant(v));
+                          })
+            .def_property("projection_type",
+                          [](const PyCamera3DHandle& h) { return h.ResolveAs<Camera3D>()->GetProjectionType(); },
+                          [](PyCamera3DHandle& h, Camera3D::ProjectionType v) {
+                              ExecuteSetNodeProperty(h.ResolveAs<Camera3D>(), "projection_type", Variant(v));
+                          })
+            .def_property("ortho_size",
+                          [](const PyCamera3DHandle& h) { return h.ResolveAs<Camera3D>()->GetOrthoSize(); },
+                          [](PyCamera3DHandle& h, RealType v) {
+                              ExecuteSetNodeProperty(h.ResolveAs<Camera3D>(), "ortho_size", Variant(v));
+                          })
+            .def_property("image_width",
+                          [](const PyCamera3DHandle& h) { return h.ResolveAs<Camera3D>()->GetImageWidth(); },
+                          [](PyCamera3DHandle& h, int v) {
+                              ExecuteSetNodeProperty(h.ResolveAs<Camera3D>(), "image_width", Variant(v));
+                          })
+            .def_property("image_height",
+                          [](const PyCamera3DHandle& h) { return h.ResolveAs<Camera3D>()->GetImageHeight(); },
+                          [](PyCamera3DHandle& h, int v) {
+                              ExecuteSetNodeProperty(h.ResolveAs<Camera3D>(), "image_height", Variant(v));
+                          })
+            .def_property("optical_frame",
+                          [](const PyCamera3DHandle& h) { return h.ResolveAs<Camera3D>()->GetOpticalFrame(); },
+                          [](PyCamera3DHandle& h, CameraOpticalFrame v) {
+                              ExecuteSetNodeProperty(h.ResolveAs<Camera3D>(), "optical_frame", Variant(v));
+                          })
+            .def_property("intrinsics_mode",
+                          [](const PyCamera3DHandle& h) { return h.ResolveAs<Camera3D>()->GetIntrinsicsMode(); },
+                          [](PyCamera3DHandle& h, CameraIntrinsicsMode v) {
+                              ExecuteSetNodeProperty(h.ResolveAs<Camera3D>(), "intrinsics_mode", Variant(v));
+                          })
+            .def_property("fx",
+                          [](const PyCamera3DHandle& h) { return h.ResolveAs<Camera3D>()->GetFx(); },
+                          [](PyCamera3DHandle& h, RealType v) {
+                              ExecuteSetNodeProperty(h.ResolveAs<Camera3D>(), "fx", Variant(v));
+                          })
+            .def_property("fy",
+                          [](const PyCamera3DHandle& h) { return h.ResolveAs<Camera3D>()->GetFy(); },
+                          [](PyCamera3DHandle& h, RealType v) {
+                              ExecuteSetNodeProperty(h.ResolveAs<Camera3D>(), "fy", Variant(v));
+                          })
+            .def_property("cx",
+                          [](const PyCamera3DHandle& h) { return h.ResolveAs<Camera3D>()->GetCx(); },
+                          [](PyCamera3DHandle& h, RealType v) {
+                              ExecuteSetNodeProperty(h.ResolveAs<Camera3D>(), "cx", Variant(v));
+                          })
+            .def_property("cy",
+                          [](const PyCamera3DHandle& h) { return h.ResolveAs<Camera3D>()->GetCy(); },
+                          [](PyCamera3DHandle& h, RealType v) {
+                              ExecuteSetNodeProperty(h.ResolveAs<Camera3D>(), "cy", Variant(v));
+                          })
+            .def_property("stereo_baseline",
+                          [](const PyCamera3DHandle& h) { return h.ResolveAs<Camera3D>()->GetStereoBaseline(); },
+                          [](PyCamera3DHandle& h, RealType v) {
+                              ExecuteSetNodeProperty(h.ResolveAs<Camera3D>(), "stereo_baseline", Variant(v));
+                          })
+            .def_property("frame_id",
+                          [](const PyCamera3DHandle& h) { return h.ResolveAs<Camera3D>()->GetFrameId(); },
+                          [](PyCamera3DHandle& h, const std::string& v) {
+                              ExecuteSetNodeProperty(h.ResolveAs<Camera3D>(), "frame_id", Variant(v));
+                          })
+            .def("set_pinhole_intrinsics",
+                 [](PyCamera3DHandle& h, int width, int height, RealType fx, RealType fy, RealType cx, RealType cy) {
+                     auto* cam = h.ResolveAs<Camera3D>();
+                     if (width < 1 || height < 1 ||
+                         !std::isfinite(fx) || fx <= static_cast<RealType>(0.0) ||
+                         !std::isfinite(fy) || fy <= static_cast<RealType>(0.0) ||
+                         !std::isfinite(cx) || !std::isfinite(cy)) {
+                         throw py::value_error("pinhole intrinsics require positive width/height/fx/fy and finite cx/cy");
+                     }
+                     ExecuteSetNodeProperty(cam, "image_width", Variant(width));
+                     ExecuteSetNodeProperty(cam, "image_height", Variant(height));
+                     ExecuteSetNodeProperty(cam, "fx", Variant(fx));
+                     ExecuteSetNodeProperty(cam, "fy", Variant(fy));
+                     ExecuteSetNodeProperty(cam, "cx", Variant(cx));
+                     ExecuteSetNodeProperty(cam, "cy", Variant(cy));
+                     ExecuteSetNodeProperty(cam, "intrinsics_mode", Variant(CameraIntrinsicsMode::Pinhole));
+                 },
+                 py::arg("width"), py::arg("height"),
+                 py::arg("fx"), py::arg("fy"), py::arg("cx"), py::arg("cy"))
+            .def("set_look_at",
+                 [](PyCamera3DHandle& h, const py::handle& eye, const py::handle& target, const py::handle& up) {
+                     auto* cam = h.ResolveAs<Camera3D>();
+                     cam->SetViewMatrix(PythonToVector3(eye), PythonToVector3(target), PythonToVector3(up));
+                 },
+                 py::arg("eye"), py::arg("target"), py::arg("up") = py::make_tuple(0.0, 0.0, 1.0))
+            .def("intrinsics",
+                 [](const PyCamera3DHandle& h, int width, int height) {
+                     return CameraIntrinsicsToPythonDict(
+                             h.ResolveAs<Camera3D>()->ComputeIntrinsics(width, height));
+                 },
+                 py::arg("width") = 0, py::arg("height") = 0)
+            .def("extrinsics",
+                 [](const PyCamera3DHandle& h) {
+                     return CameraExtrinsicsToPythonDict(h.ResolveAs<Camera3D>()->ComputeExtrinsics());
+                 });
+}
 
 void RegisterManualModuleFunctions(py::module_& module) {
     py::class_<RenderBuffer, std::shared_ptr<RenderBuffer>>(module, "RenderBuffer")
@@ -257,8 +436,62 @@ void RegisterManualModuleFunctions(py::module_& module) {
                 return array.attr("__dlpack__")(*args, **kwargs);
             });
 
+    py::class_<ObservationSceneSnapshot, std::shared_ptr<ObservationSceneSnapshot>>(
+            module, "ObservationSnapshot")
+            .def_property_readonly("simulation_time", [](const ObservationSceneSnapshot& s) {
+                return s.simulation_time;
+            })
+            .def_property_readonly("simulation_tick", [](const ObservationSceneSnapshot& s) {
+                return s.simulation_tick;
+            })
+            .def_property_readonly("simulation_epoch", [](const ObservationSceneSnapshot& s) {
+                return s.simulation_epoch;
+            })
+            .def_property_readonly("environment_epoch", [](const ObservationSceneSnapshot& s) {
+                return s.environment_epoch;
+            })
+            .def_property_readonly("environment_id", [](const ObservationSceneSnapshot& s) {
+                return s.environment_id;
+            })
+            .def_property_readonly("has_simulation_state", [](const ObservationSceneSnapshot& s) {
+                return s.has_simulation_state;
+            })
+            .def_property_readonly("cameras", [](const ObservationSceneSnapshot& s) {
+                py::list result;
+                for (const CapturedCameraPose& pose : s.cameras) {
+                    result.append(CapturedCameraPoseToPythonDict(pose));
+                }
+                return result;
+            })
+            .def("find_camera", [](const ObservationSceneSnapshot& s, const std::string& path_or_name) -> py::object {
+                if (const CapturedCameraPose* by_path = s.FindCameraByPath(path_or_name)) {
+                    return CapturedCameraPoseToPythonDict(*by_path);
+                }
+                if (const CapturedCameraPose* by_name = s.FindCameraByName(path_or_name)) {
+                    return CapturedCameraPoseToPythonDict(*by_name);
+                }
+                return py::none();
+            }, py::arg("path_or_name"));
+
     py::class_<RenderFrame, std::shared_ptr<RenderFrame>>(module, "RenderFrame")
             .def_property_readonly("frame_index", &RenderFrame::GetFrameIndex)
+            .def_property_readonly("simulation_time", &RenderFrame::GetSimulationTime)
+            .def_property_readonly("simulation_tick", &RenderFrame::GetSimulationTick)
+            .def_property_readonly("simulation_epoch", &RenderFrame::GetSimulationEpoch)
+            .def_property_readonly("environment_epoch", &RenderFrame::GetEnvironmentEpoch)
+            .def_property_readonly("environment_id", &RenderFrame::GetEnvironmentId)
+            .def_property_readonly("has_simulation_state", &RenderFrame::HasSimulationState)
+            .def_property_readonly("frame_id", &RenderFrame::GetFrameId)
+            .def_property_readonly("camera_name", &RenderFrame::GetCameraName)
+            .def_property_readonly("camera_path", &RenderFrame::GetCameraPath)
+            .def_property_readonly("stereo_baseline_m", &RenderFrame::GetStereoBaseline)
+            .def_property_readonly("stereo_pair_id", &RenderFrame::GetStereoPairId)
+            .def_property_readonly("intrinsics", [](const RenderFrame& frame) {
+                return CameraIntrinsicsToPythonDict(frame.GetIntrinsics());
+            })
+            .def_property_readonly("extrinsics", [](const RenderFrame& frame) {
+                return CameraExtrinsicsToPythonDict(frame.GetExtrinsics());
+            })
             .def_property_readonly("instance_id_to_path", [](const RenderFrame& frame) {
                 return IdMapToPython(frame.GetInstancePaths());
             })
@@ -340,10 +573,121 @@ void RegisterManualModuleFunctions(py::module_& module) {
             py::arg("mode") = "minimal",
             py::arg("frame_slots") = 3)
             .def_property_readonly("render_product", &CameraSensor::GetRenderProduct)
-            .def("capture", [](CameraSensor& sensor) {
+            .def("capture", [](CameraSensor& sensor,
+                               const std::shared_ptr<ObservationSceneSnapshot>& snapshot) {
                 EnsureRenderContext();
-                return sensor.Capture();
+                return snapshot ? sensor.Capture(*snapshot) : sensor.Capture();
+            }, py::arg("snapshot") = nullptr);
+
+    py::class_<StereoCameraFrame>(module, "StereoCameraFrame")
+            .def_readonly("left", &StereoCameraFrame::left)
+            .def_readonly("right", &StereoCameraFrame::right)
+            .def_readonly("simulation_time", &StereoCameraFrame::simulation_time)
+            .def_readonly("simulation_tick", &StereoCameraFrame::simulation_tick)
+            .def_readonly("simulation_epoch", &StereoCameraFrame::simulation_epoch)
+            .def_readonly("environment_epoch", &StereoCameraFrame::environment_epoch)
+            .def_readonly("environment_id", &StereoCameraFrame::environment_id)
+            .def_readonly("has_simulation_state", &StereoCameraFrame::has_simulation_state)
+            .def_readonly("pair_id", &StereoCameraFrame::pair_id)
+            .def_readonly("baseline_m", &StereoCameraFrame::baseline_m)
+            .def_property_readonly("left_from_right_optical", [](const StereoCameraFrame& frame) {
+                return Matrix4dToNumpy(frame.left_from_right_optical);
+            })
+            .def_property_readonly("left_from_right_opencv", [](const StereoCameraFrame& frame) {
+                return Matrix4dToNumpy(frame.left_from_right_opencv);
             });
+
+    py::class_<StereoCameraSensor, std::shared_ptr<StereoCameraSensor>>(module, "_StereoCameraSensor")
+            .def(py::init([](const PyNodeHandle& camera_handle,
+                             const py::object& right_camera_object,
+                             const py::object& root_object,
+                             int width,
+                             int height,
+                             double baseline_override,
+                             const std::vector<std::string>& output_names,
+                             const std::string& device,
+                             const std::string& mode,
+                             std::size_t frame_slots) {
+                EnsureRuntimeContext();
+                auto* left_cam = Object::PointerCastTo<Camera3D>(camera_handle.Resolve());
+                if (left_cam == nullptr) {
+                    throw py::type_error("StereoCameraSensor camera must reference a Camera3D node");
+                }
+                Node* root = root_object.is_none()
+                                     ? ActiveSceneRoot()
+                                     : py::cast<const PyNodeHandle&>(root_object).Resolve();
+                if (root == nullptr) {
+                    throw std::runtime_error("StereoCameraSensor requires a scene root");
+                }
+                RenderProductDesc desc;
+                desc.width = width;
+                desc.height = height;
+                desc.device = ParseRenderDevice(device);
+                desc.mode = ParseRenderProductMode(mode);
+                desc.frame_slots = frame_slots;
+                desc.outputs.clear();
+                for (const std::string& output_name : output_names) {
+                    desc.outputs.push_back(ParseRenderOutput(output_name));
+                }
+                if (!right_camera_object.is_none()) {
+                    auto* right_cam = Object::PointerCastTo<Camera3D>(
+                            py::cast<const PyNodeHandle&>(right_camera_object).Resolve());
+                    if (right_cam == nullptr) {
+                        throw py::type_error("StereoCameraSensor right_camera must reference a Camera3D node");
+                    }
+                    return std::make_shared<StereoCameraSensor>(left_cam, right_cam, root, std::move(desc));
+                }
+                return std::make_shared<StereoCameraSensor>(left_cam, root, std::move(desc), baseline_override);
+            }),
+            py::arg("camera"),
+            py::arg("right_camera") = py::none(),
+            py::arg("root") = py::none(),
+            py::arg("width") = 640,
+            py::arg("height") = 480,
+            py::arg("baseline") = -1.0,
+            py::arg("outputs") = std::vector<std::string>{"rgb"},
+            py::arg("device") = "auto",
+            py::arg("mode") = "minimal",
+            py::arg("frame_slots") = 3)
+            .def_property_readonly("left_render_product", &StereoCameraSensor::GetLeftRenderProduct)
+            .def_property_readonly("right_render_product", &StereoCameraSensor::GetRightRenderProduct)
+            .def("capture", [](StereoCameraSensor& sensor,
+                               const std::shared_ptr<ObservationSceneSnapshot>& snapshot) {
+                EnsureRenderContext();
+                return snapshot ? sensor.Capture(*snapshot) : sensor.Capture();
+            }, py::arg("snapshot") = nullptr);
+
+    module.def("_capture_observation_snapshot",
+               [](const py::object& root_object,
+                  double simulation_time,
+                  std::uint64_t simulation_tick,
+                  std::uint64_t simulation_epoch,
+                  std::uint32_t environment_id,
+                  bool has_simulation_state,
+                  std::uint64_t environment_epoch) {
+                   EnsureRuntimeContext();
+                   Node* root = root_object.is_none()
+                                        ? ActiveSceneRoot()
+                                        : py::cast<const PyNodeHandle&>(root_object).Resolve();
+                   if (root == nullptr) {
+                       throw std::runtime_error("capture_observation_snapshot requires a scene root");
+                   }
+                   return std::make_shared<ObservationSceneSnapshot>(
+                           CaptureObservationSnapshot(root,
+                                                      simulation_time,
+                                                      simulation_tick,
+                                                      simulation_epoch,
+                                                      environment_id,
+                                                      has_simulation_state,
+                                                      environment_epoch));
+               },
+               py::arg("root") = py::none(),
+               py::arg("simulation_time") = 0.0,
+               py::arg("simulation_tick") = 0,
+               py::arg("simulation_epoch") = 0,
+               py::arg("environment_id") = 0,
+               py::arg("has_simulation_state") = false,
+               py::arg("environment_epoch") = 0);
 
     module.def("_get_raster_settings", []() {
         EnsureRenderContext();
