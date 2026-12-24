@@ -168,6 +168,25 @@ public:
 
     void ClearDynamicAttachments(std::size_t environment_index = 0);
 
+    AttachmentPadEngagementResult QueryAttachmentPadEngagement(
+            const AttachmentPadRef& pad,
+            const AttachmentPadContactOptions& options = {},
+            std::size_t environment_index = 0) const;
+
+    DynamicAttachmentHandle AttachAttachmentPad(
+            const AttachmentPadRef& pad,
+            const AttachmentPadContactOptions& options = {},
+            std::size_t environment_index = 0,
+            AttachmentPadEngagementResult* out_engagement = nullptr);
+
+    bool ReleaseAttachmentPad(
+            const AttachmentPadRef& pad,
+            std::size_t environment_index = 0);
+
+    const AttachmentPadState* GetAttachmentPadState(
+            const AttachmentPadRef& pad,
+            std::size_t environment_index = 0) const;
+
     bool SetRobotJointPositionTargetsFromNormalizedAction(const std::string& robot_name,
                                                           const std::vector<RealType>& action);
 

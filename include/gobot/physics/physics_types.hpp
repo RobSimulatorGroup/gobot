@@ -283,6 +283,171 @@ struct DynamicAttachmentState {
     DynamicAttachmentCompliance compliance;
 };
 
+struct AttachmentPadRef {
+    std::string robot_name;
+    std::string pad_name;
+
+    bool operator==(const AttachmentPadRef& other) const = default;
+};
+
+enum class AttachmentPadRejectReason : std::uint8_t {
+    None = 0,
+    UnsupportedBackend = 1,
+    InvalidEnvironment = 2,
+    PadNotFound = 3,
+    PadDisabled = 4,
+    UnsupportedMechanism = 5,
+    AlreadyAttached = 6,
+    NotAttached = 7,
+    InvalidPadFrame = 8,
+    NoContactPoints = 9,
+    NoEligibleCandidate = 10,
+    InsufficientEngagedPoints = 11,
+    TargetFilterMismatch = 12,
+    SlotPoolExhausted = 13,
+    AttachmentCreateFailed = 14,
+};
+
+inline constexpr const char* AttachmentPadRejectReasonToString(
+        AttachmentPadRejectReason reason) noexcept {
+    switch (reason) {
+        case AttachmentPadRejectReason::None:
+            return "";
+        case AttachmentPadRejectReason::UnsupportedBackend:
+            return "unsupported_backend";
+        case AttachmentPadRejectReason::InvalidEnvironment:
+            return "invalid_environment";
+        case AttachmentPadRejectReason::PadNotFound:
+            return "pad_not_found";
+        case AttachmentPadRejectReason::PadDisabled:
+            return "pad_disabled";
+        case AttachmentPadRejectReason::UnsupportedMechanism:
+            return "unsupported_mechanism";
+        case AttachmentPadRejectReason::AlreadyAttached:
+            return "already_attached";
+        case AttachmentPadRejectReason::NotAttached:
+            return "not_attached";
+        case AttachmentPadRejectReason::InvalidPadFrame:
+            return "invalid_pad_frame";
+        case AttachmentPadRejectReason::NoContactPoints:
+            return "no_contact_points";
+        case AttachmentPadRejectReason::NoEligibleCandidate:
+            return "no_eligible_candidate";
+        case AttachmentPadRejectReason::InsufficientEngagedPoints:
+            return "insufficient_engaged_points";
+        case AttachmentPadRejectReason::TargetFilterMismatch:
+            return "target_filter_mismatch";
+        case AttachmentPadRejectReason::SlotPoolExhausted:
+            return "slot_pool_exhausted";
+        case AttachmentPadRejectReason::AttachmentCreateFailed:
+            return "attachment_create_failed";
+    }
+    return "unknown";
+}
+
+enum class AttachmentPadPointRejectReason : std::uint8_t {
+    None = 0,
+    NoHit = 1,
+    OutOfRange = 2,
+    MisalignedNormal = 3,
+    IneligibleStaticBody = 4,
+    IneligibleSelfRobot = 5,
+    TargetFilterMismatch = 6,
+    UnmappedBody = 7,
+};
+
+inline constexpr const char* AttachmentPadPointRejectReasonToString(
+        AttachmentPadPointRejectReason reason) noexcept {
+    switch (reason) {
+        case AttachmentPadPointRejectReason::None:
+            return "";
+        case AttachmentPadPointRejectReason::NoHit:
+            return "no_hit";
+        case AttachmentPadPointRejectReason::OutOfRange:
+            return "out_of_range";
+        case AttachmentPadPointRejectReason::MisalignedNormal:
+            return "misaligned_normal";
+        case AttachmentPadPointRejectReason::IneligibleStaticBody:
+            return "ineligible_static_body";
+        case AttachmentPadPointRejectReason::IneligibleSelfRobot:
+            return "ineligible_self_robot";
+        case AttachmentPadPointRejectReason::TargetFilterMismatch:
+            return "target_filter_mismatch";
+        case AttachmentPadPointRejectReason::UnmappedBody:
+            return "unmapped_body";
+    }
+    return "unknown";
+}
+
+struct AttachmentPadContactOptions {
+    // Optional restriction to a specific target rigid body/link.
+    // Solid occluders still block rays (no x-ray attachment through closer geometry).
+    std::optional<DynamicAttachmentBodyRef> target_filter;
+
+    // By default, disallow attaching to static world/terrain/world-welded bodies.
+    bool allow_static_targets{false};
+
+    // By default, disallow attaching to other links of the pad's own robot.
+    bool allow_self_robot_attachment{false};
+
+    // Optional attachment_id override for the created DynamicAttachment.
+    // Empty => deterministic default "pad:<robot_name>::<pad_name>".
+    std::string attachment_id;
+};
+
+struct AttachmentPadContactSample {
+    std::uint32_t point_index{0};
+    Vector3d sample_origin_world{Vector3d::Zero()};
+    bool hit{false};
+    bool engaged{false};
+    AttachmentPadPointRejectReason reject_reason{AttachmentPadPointRejectReason::NoHit};
+    double signed_distance_m{0.0};
+    double alignment_angle_deg{180.0};
+    Vector3d hit_point_world{Vector3d::Zero()};
+    Vector3d hit_normal_world{Vector3d::Zero()};
+    DynamicAttachmentBodyRef hit_body;
+    std::string hit_shape_name;
+};
+
+struct AttachmentPadEngagementResult {
+    AttachmentPadRef pad;
+    AttachmentPadMechanism mechanism{AttachmentPadMechanism::Vacuum};
+    DynamicAttachmentType constraint_type{DynamicAttachmentType::Weld};
+    bool enabled{false};
+    bool already_attached{false};
+    bool eligible{false};
+    AttachmentPadRejectReason reject_reason{AttachmentPadRejectReason::None};
+
+    Vector3d pad_origin_world{Vector3d::Zero()};
+    Vector3d pad_normal_world{Vector3d::Zero()};
+
+    std::uint32_t min_engaged_points{1};
+    std::uint32_t total_engaged_points{0};
+    std::uint32_t candidate_engaged_points{0};
+    std::uint32_t distinct_eligible_bodies{0};
+    double mean_candidate_distance_m{0.0};
+    double max_candidate_alignment_angle_deg{0.0};
+
+    bool has_candidate{false};
+    DynamicAttachmentBodyRef candidate_body;
+    DynamicAttachmentHandle active_handle;
+
+    std::vector<AttachmentPadContactSample> samples;
+    std::string message;
+};
+
+struct AttachmentPadState {
+    AttachmentPadRef pad;
+    std::string host_link_name;
+    AttachmentPadMechanism mechanism{AttachmentPadMechanism::Vacuum};
+    DynamicAttachmentType constraint_type{DynamicAttachmentType::Weld};
+    bool enabled{true};
+    bool attached{false};
+    DynamicAttachmentHandle active_handle;
+    DynamicAttachmentBodyRef attached_body;
+    double attached_at_time_s{0.0};
+};
+
 struct MuJoCoSolverSettings {
     PhysicsSolverType solver{PhysicsSolverType::Newton};
     PhysicsIntegratorType integrator{PhysicsIntegratorType::Euler};
@@ -652,8 +817,23 @@ inline bool ResolveDynamicAttachmentPoolCapacity(const PhysicsSceneSnapshot& sna
                                                  const PhysicsWorldSettings& settings,
                                                  DynamicAttachmentPoolCapacity* out_capacity,
                                                  std::string* out_error = nullptr) {
-    const std::size_t req_weld = snapshot.required_dynamic_weld_slots;
-    const std::size_t req_connect = snapshot.required_dynamic_connect_slots;
+    std::size_t declared_weld = 0;
+    std::size_t declared_connect = 0;
+    for (const PhysicsRobotSnapshot& robot : snapshot.robots) {
+        for (const PhysicsAttachmentPadSnapshot& pad : robot.attachment_pads) {
+            if (!pad.enabled) {
+                continue;
+            }
+            if (pad.constraint_type == DynamicAttachmentType::Connect) {
+                ++declared_connect;
+            } else {
+                ++declared_weld;
+            }
+        }
+    }
+    const std::size_t req_weld = std::max(snapshot.required_dynamic_weld_slots, declared_weld);
+    const std::size_t req_connect =
+            std::max(snapshot.required_dynamic_connect_slots, declared_connect);
     const auto& pool = settings.dynamic_attachment_pool;
     DynamicAttachmentPoolCapacity resolved{};
     switch (pool.mode) {
@@ -1017,6 +1197,7 @@ struct PhysicsSceneState {
     std::vector<PhysicsContactState> contacts;
     std::vector<PhysicsSensorState> loose_sensors;
     std::vector<DynamicAttachmentState> dynamic_attachments;
+    std::vector<AttachmentPadState> attachment_pads;
     std::size_t total_link_count{0};
     std::size_t total_joint_count{0};
     std::size_t total_sensor_count{0};
@@ -1034,6 +1215,13 @@ struct PhysicsDynamicAttachmentCheckpointSlot {
     DynamicAttachmentBodyRef body_b;
     double attached_at_time_s{0.0};
     DynamicAttachmentCompliance compliance;
+};
+
+struct PhysicsAttachmentPadCheckpointEntry {
+    bool attached{false};
+    std::uint32_t slot{DynamicAttachmentHandle::kInvalidSlot};
+    DynamicAttachmentBodyRef attached_body;
+    double attached_at_time_s{0.0};
 };
 
 class GOBOT_EXPORT PhysicsRuntimeCheckpoint : public RefCounted {
@@ -1062,6 +1250,7 @@ private:
     std::vector<std::vector<std::uint8_t>> backend_state_blobs_;
     std::vector<JointControllerRuntimeState> controller_states_;
     std::vector<std::vector<PhysicsDynamicAttachmentCheckpointSlot>> dynamic_attachment_slots_;
+    std::vector<std::vector<PhysicsAttachmentPadCheckpointEntry>> attachment_pad_states_;
 };
 
 } // namespace gobot

@@ -465,6 +465,51 @@ void QueuedPhysicsWorld::ClearDynamicAttachments(std::size_t environment_index) 
     }
 }
 
+AttachmentPadEngagementResult QueuedPhysicsWorld::QueryAttachmentPadEngagement(
+        const AttachmentPadRef& pad,
+        const AttachmentPadContactOptions& options,
+        std::size_t environment_index) const {
+    GOB_UNUSED(options);
+    GOB_UNUSED(environment_index);
+    AttachmentPadEngagementResult result;
+    result.pad = pad;
+    result.eligible = false;
+    result.reject_reason = AttachmentPadRejectReason::UnsupportedBackend;
+    result.message = "This operation requires the SimulationServer asynchronous request API or a synchronous headless world.";
+    return result;
+}
+
+DynamicAttachmentHandle QueuedPhysicsWorld::AttachAttachmentPad(
+        const AttachmentPadRef& pad,
+        const AttachmentPadContactOptions& options,
+        std::size_t environment_index,
+        AttachmentPadEngagementResult* out_engagement,
+        std::string* out_error) {
+    GOB_UNUSED(options);
+    GOB_UNUSED(environment_index);
+    RejectSynchronousOperation();
+    if (out_error != nullptr) *out_error = last_error_;
+    if (out_engagement != nullptr) {
+        *out_engagement = {};
+        out_engagement->pad = pad;
+        out_engagement->eligible = false;
+        out_engagement->reject_reason = AttachmentPadRejectReason::UnsupportedBackend;
+        out_engagement->message = last_error_;
+    }
+    return {};
+}
+
+bool QueuedPhysicsWorld::ReleaseAttachmentPad(
+        const AttachmentPadRef& pad,
+        std::size_t environment_index,
+        std::string* out_error) {
+    GOB_UNUSED(pad);
+    GOB_UNUSED(environment_index);
+    RejectSynchronousOperation();
+    if (out_error != nullptr) *out_error = last_error_;
+    return false;
+}
+
 bool QueuedPhysicsWorld::RejectSynchronousOperation() {
     last_error_ = "This operation requires the SimulationServer asynchronous request API or a synchronous headless world.";
     return false;

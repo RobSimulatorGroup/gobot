@@ -201,6 +201,27 @@ public:
             DynamicAttachmentHandle handle,
             std::size_t environment_index = 0) const;
 
+    virtual AttachmentPadEngagementResult QueryAttachmentPadEngagement(
+            const AttachmentPadRef& pad,
+            const AttachmentPadContactOptions& options = {},
+            std::size_t environment_index = 0) const;
+
+    virtual DynamicAttachmentHandle AttachAttachmentPad(
+            const AttachmentPadRef& pad,
+            const AttachmentPadContactOptions& options = {},
+            std::size_t environment_index = 0,
+            AttachmentPadEngagementResult* out_engagement = nullptr,
+            std::string* out_error = nullptr);
+
+    virtual bool ReleaseAttachmentPad(
+            const AttachmentPadRef& pad,
+            std::size_t environment_index = 0,
+            std::string* out_error = nullptr);
+
+    virtual const AttachmentPadState* GetAttachmentPadState(
+            const AttachmentPadRef& pad,
+            std::size_t environment_index = 0) const;
+
     const PhysicsSceneSnapshot& GetSceneSnapshot() const;
 
     const PhysicsSceneTopology& GetSceneTopology() const;

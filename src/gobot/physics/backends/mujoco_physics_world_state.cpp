@@ -1082,6 +1082,10 @@ void MuJoCoPhysicsWorld::SyncStateFromMuJoCo(std::size_t environment_index) {
         SyncDynamicAttachmentsFromMuJoCo(environment_index);
     }
     {
+        GOBOT_PROFILE_ZONE("MuJoCoPhysicsWorld::SyncAttachmentPadStatesFromMuJoCo");
+        SyncAttachmentPadStatesFromMuJoCo(environment_index);
+    }
+    {
         GOBOT_PROFILE_ZONE("MuJoCoPhysicsWorld::SyncSensorsFromMuJoCo");
         SyncSensorsFromMuJoCo(environment_index);
     }
@@ -1731,6 +1735,7 @@ void MuJoCoPhysicsWorld::InitializeDynamicAttachmentStatesForEnvironment(std::si
                                                     ? DynamicAttachmentType::Weld
                                                     : DynamicAttachmentType::Connect;
     }
+    InitializeAttachmentPadStatesForEnvironment(environment_index);
 }
 
 std::uint64_t MuJoCoPhysicsWorld::AllocateNextDynamicAttachmentGeneration(
@@ -2062,6 +2067,12 @@ bool MuJoCoPhysicsWorld::ApplyDynamicAttachmentRebindWithHandle(
         if (out_error != nullptr) *out_error = error;
         return false;
     }
+    NotifyDynamicAttachmentRebound(
+            environment_index,
+            old_handle,
+            new_handle,
+            spec,
+            slots[old_handle.slot].attached_at_time_s);
     last_error_.clear();
     if (out_error != nullptr) out_error->clear();
     return true;
@@ -2097,6 +2108,7 @@ bool MuJoCoPhysicsWorld::ReleaseDynamicAttachment(
         state.dynamic_attachments[handle.slot] = {};
         state.dynamic_attachments[handle.slot].type = slot_type;
     }
+    NotifyDynamicAttachmentReleasedOrCleared(environment_index, handle);
     last_error_.clear();
     if (out_error != nullptr) out_error->clear();
     return true;
@@ -2193,6 +2205,758 @@ const DynamicAttachmentState* MuJoCoPhysicsWorld::GetDynamicAttachmentState(
     }
     return &state.dynamic_attachments[handle.slot];
 }
+
+void MuJoCoPhysicsWorld::InitializeAttachmentPadStatesForEnvironment(std::size_t environment_index) {
+    if (environment_index < env_attachment_pads_.size()) {
+        auto& pad_slots = env_attachment_pads_[environment_index];
+        pad_slots.assign(attachment_pad_bindings_.size(), MuJoCoAttachmentPadRuntimeSlot{});
+    }
+    PhysicsSceneState& state = EnvironmentState(environment_index);
+    state.attachment_pads.resize(attachment_pad_bindings_.size());
+    for (std::size_t p = 0; p < attachment_pad_bindings_.size(); ++p) {
+        const MuJoCoAttachmentPadBinding& binding = attachment_pad_bindings_[p];
+        AttachmentPadState& pub = state.attachment_pads[p];
+        pub.pad.robot_name = binding.robot_name;
+        pub.pad.pad_name = binding.pad_name;
+        pub.host_link_name = binding.host_link_name;
+        pub.mechanism = binding.mechanism;
+        pub.constraint_type = binding.constraint_type;
+        pub.enabled = binding.enabled;
+        pub.attached = false;
+        pub.active_handle = {};
+        pub.attached_body.robot_name.clear();
+        pub.attached_body.link_name.clear();
+        pub.attached_at_time_s = 0.0;
+    }
+}
+
+void MuJoCoPhysicsWorld::SyncAttachmentPadStatesFromMuJoCo(std::size_t environment_index) {
+    if (attachment_pad_bindings_.empty() ||
+        environment_index >= env_attachment_pads_.size() ||
+        environment_index >= env_dynamic_attachments_.size()) {
+        return;
+    }
+    auto& pad_slots = env_attachment_pads_[environment_index];
+    const auto& dyn_slots = env_dynamic_attachments_[environment_index];
+    PhysicsSceneState& state = EnvironmentState(environment_index);
+    if (state.attachment_pads.size() != pad_slots.size()) {
+        InitializeAttachmentPadStatesForEnvironment(environment_index);
+    }
+    // Hot path: strictly in-place checks/updates on pre-allocated entries (zero heap allocs).
+    for (std::size_t p = 0; p < pad_slots.size(); ++p) {
+        MuJoCoAttachmentPadRuntimeSlot& runtime_pad = pad_slots[p];
+        AttachmentPadState& pub = state.attachment_pads[p];
+        if (runtime_pad.attached) {
+            const bool still_active =
+                    runtime_pad.active_handle.IsValid() &&
+                    runtime_pad.active_handle.slot < dyn_slots.size() &&
+                    dyn_slots[runtime_pad.active_handle.slot].active &&
+                    dyn_slots[runtime_pad.active_handle.slot].handle == runtime_pad.active_handle;
+            if (!still_active) {
+                runtime_pad.attached = false;
+                runtime_pad.active_handle = {};
+                runtime_pad.attached_body.robot_name.clear();
+                runtime_pad.attached_body.link_name.clear();
+                runtime_pad.attached_at_time_s = 0.0;
+            }
+        }
+        if (pub.attached != runtime_pad.attached || pub.active_handle != runtime_pad.active_handle) {
+            pub.attached = runtime_pad.attached;
+            pub.active_handle = runtime_pad.active_handle;
+            pub.attached_at_time_s = runtime_pad.attached_at_time_s;
+            if (!runtime_pad.attached) {
+                pub.attached_body.robot_name.clear();
+                pub.attached_body.link_name.clear();
+            }
+        }
+    }
+}
+
+void MuJoCoPhysicsWorld::NotifyDynamicAttachmentReleasedOrCleared(
+        std::size_t environment_index,
+        DynamicAttachmentHandle released_handle) {
+    if (environment_index >= env_attachment_pads_.size()) {
+        return;
+    }
+    auto& pad_slots = env_attachment_pads_[environment_index];
+    PhysicsSceneState& state = EnvironmentState(environment_index);
+    for (std::size_t p = 0; p < pad_slots.size(); ++p) {
+        auto& runtime_pad = pad_slots[p];
+        if (!runtime_pad.attached) {
+            continue;
+        }
+        if (!released_handle.IsValid() || runtime_pad.active_handle == released_handle) {
+            runtime_pad.attached = false;
+            runtime_pad.active_handle = {};
+            runtime_pad.attached_body.robot_name.clear();
+            runtime_pad.attached_body.link_name.clear();
+            runtime_pad.attached_at_time_s = 0.0;
+            if (p < state.attachment_pads.size()) {
+                auto& pub = state.attachment_pads[p];
+                pub.attached = false;
+                pub.active_handle = {};
+                pub.attached_body.robot_name.clear();
+                pub.attached_body.link_name.clear();
+                pub.attached_at_time_s = 0.0;
+            }
+        }
+    }
+}
+
+void MuJoCoPhysicsWorld::NotifyDynamicAttachmentRebound(
+        std::size_t environment_index,
+        DynamicAttachmentHandle old_handle,
+        DynamicAttachmentHandle new_handle,
+        const DynamicAttachmentSpec& spec,
+        double attached_at_time_s) {
+    if (environment_index >= env_attachment_pads_.size()) {
+        return;
+    }
+    auto& pad_slots = env_attachment_pads_[environment_index];
+    PhysicsSceneState& state = EnvironmentState(environment_index);
+    for (std::size_t p = 0; p < pad_slots.size(); ++p) {
+        auto& runtime_pad = pad_slots[p];
+        if (!runtime_pad.attached || runtime_pad.active_handle != old_handle) {
+            continue;
+        }
+        const MuJoCoAttachmentPadBinding& binding = attachment_pad_bindings_[p];
+        const bool same_host_link = !spec.body_a.IsWorld() &&
+                                    spec.body_a.robot_name == binding.robot_name &&
+                                    spec.body_a.link_name == binding.host_link_name;
+        if (same_host_link) {
+            runtime_pad.active_handle = new_handle;
+            runtime_pad.attached_body = spec.body_b;
+            runtime_pad.attached_at_time_s = attached_at_time_s;
+        } else {
+            runtime_pad.attached = false;
+            runtime_pad.active_handle = {};
+            runtime_pad.attached_body.robot_name.clear();
+            runtime_pad.attached_body.link_name.clear();
+            runtime_pad.attached_at_time_s = 0.0;
+        }
+        if (p < state.attachment_pads.size()) {
+            auto& pub = state.attachment_pads[p];
+            pub.attached = runtime_pad.attached;
+            pub.active_handle = runtime_pad.active_handle;
+            pub.attached_body = runtime_pad.attached_body;
+            pub.attached_at_time_s = runtime_pad.attached_at_time_s;
+        }
+    }
+}
+
+std::optional<std::size_t> MuJoCoPhysicsWorld::FindAttachmentPadBindingIndex(
+        const AttachmentPadRef& pad) const {
+    for (std::size_t i = 0; i < attachment_pad_bindings_.size(); ++i) {
+        if (attachment_pad_bindings_[i].robot_name == pad.robot_name &&
+            attachment_pad_bindings_[i].pad_name == pad.pad_name) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+AttachmentPadEngagementResult MuJoCoPhysicsWorld::QueryAttachmentPadEngagement(
+        const AttachmentPadRef& pad,
+        const AttachmentPadContactOptions& options,
+        std::size_t environment_index) const {
+    AttachmentPadEngagementResult result;
+    result.pad = pad;
+
+    if (!available_ || model_ == nullptr || !batch_runtime_) {
+        result.reject_reason = AttachmentPadRejectReason::UnsupportedBackend;
+        result.message = "MuJoCo world has not been built.";
+        return result;
+    }
+    if (!IsEnvironmentIndexValid(environment_index) ||
+        environment_index >= env_attachment_pads_.size() ||
+        environment_index >= env_dynamic_attachments_.size()) {
+        result.reject_reason = AttachmentPadRejectReason::InvalidEnvironment;
+        result.message = fmt::format("Environment index {} is out of range.", environment_index);
+        return result;
+    }
+
+    const std::optional<std::size_t> pad_idx_opt = FindAttachmentPadBindingIndex(pad);
+    if (!pad_idx_opt.has_value() || *pad_idx_opt >= attachment_pad_bindings_.size()) {
+        result.reject_reason = AttachmentPadRejectReason::PadNotFound;
+        result.message = fmt::format(
+                "AttachmentPad3D '{}::{}' was not found in compiled physics scene.",
+                pad.robot_name,
+                pad.pad_name);
+        return result;
+    }
+    const std::size_t pad_idx = *pad_idx_opt;
+    const MuJoCoAttachmentPadBinding& binding = attachment_pad_bindings_[pad_idx];
+    result.mechanism = binding.mechanism;
+    result.constraint_type = binding.constraint_type;
+    result.enabled = binding.enabled;
+    result.min_engaged_points = binding.min_engaged_points;
+
+    const MuJoCoAttachmentPadRuntimeSlot& runtime_pad = env_attachment_pads_[environment_index][pad_idx];
+    const auto& dyn_slots = env_dynamic_attachments_[environment_index];
+    const bool is_attached =
+            runtime_pad.attached &&
+            runtime_pad.active_handle.IsValid() &&
+            runtime_pad.active_handle.slot < dyn_slots.size() &&
+            dyn_slots[runtime_pad.active_handle.slot].active &&
+            dyn_slots[runtime_pad.active_handle.slot].handle == runtime_pad.active_handle;
+    result.already_attached = is_attached;
+    if (is_attached) {
+        result.active_handle = runtime_pad.active_handle;
+    }
+
+    mujoco_detail::MuJoCoBatch::Lease runtime_access(
+            batch_runtime_.get(), static_cast<int>(environment_index));
+    auto* model = static_cast<mjModel*>(ModelForEnvironment(environment_index));
+    auto* data = static_cast<mjData*>(DataForEnvironment(environment_index));
+    if (model == nullptr || data == nullptr) {
+        result.reject_reason = AttachmentPadRejectReason::UnsupportedBackend;
+        result.message = "MuJoCo environment model or data is unavailable.";
+        return result;
+    }
+
+    if (binding.host_body_id <= 0 || binding.host_body_id >= model->nbody) {
+        result.reject_reason = AttachmentPadRejectReason::InvalidPadFrame;
+        result.message = fmt::format(
+                "AttachmentPad3D '{}::{}' has invalid host MuJoCo body id {}.",
+                binding.robot_name,
+                binding.pad_name,
+                binding.host_body_id);
+        return result;
+    }
+
+    const mjtNum* host_xpos = data->xpos + 3 * binding.host_body_id;
+    const mjtNum* host_xmat = data->xmat + 9 * binding.host_body_id;
+    Eigen::Matrix3d rot_world_link;
+    rot_world_link << host_xmat[0], host_xmat[1], host_xmat[2],
+            host_xmat[3], host_xmat[4], host_xmat[5],
+            host_xmat[6], host_xmat[7], host_xmat[8];
+    const Vector3d pos_world_link(host_xpos[0], host_xpos[1], host_xpos[2]);
+    if (!pos_world_link.allFinite() || !rot_world_link.allFinite()) {
+        result.reject_reason = AttachmentPadRejectReason::InvalidPadFrame;
+        result.message = fmt::format(
+                "AttachmentPad3D '{}::{}' host link frame is non-finite.",
+                binding.robot_name,
+                binding.pad_name);
+        return result;
+    }
+
+    const Eigen::Matrix3d rot_world_pad =
+            rot_world_link * binding.pad_in_link_rotation.toRotationMatrix();
+    const Vector3d pad_origin_world = pos_world_link + rot_world_link * binding.pad_in_link_position;
+    Vector3d pad_normal_world = rot_world_pad * binding.pad_normal_local;
+    if (!pad_origin_world.allFinite() || !pad_normal_world.allFinite() ||
+        pad_normal_world.squaredNorm() <= 1.0e-18) {
+        result.reject_reason = AttachmentPadRejectReason::InvalidPadFrame;
+        result.message = fmt::format(
+                "AttachmentPad3D '{}::{}' world pad pose or normal is degenerate.",
+                binding.robot_name,
+                binding.pad_name);
+        return result;
+    }
+    pad_normal_world.normalize();
+    result.pad_origin_world = pad_origin_world;
+    result.pad_normal_world = pad_normal_world;
+
+    if (!binding.enabled) {
+        result.reject_reason = AttachmentPadRejectReason::PadDisabled;
+        result.message = fmt::format(
+                "AttachmentPad3D '{}::{}' is disabled.",
+                binding.robot_name,
+                binding.pad_name);
+        return result;
+    }
+    if (binding.mechanism != AttachmentPadMechanism::Vacuum) {
+        result.reject_reason = AttachmentPadRejectReason::UnsupportedMechanism;
+        result.message = fmt::format(
+                "AttachmentPad3D '{}::{}' uses mechanism 'Magnetic', which is not yet implemented "
+                "(only 'Vacuum' is currently supported).",
+                binding.robot_name,
+                binding.pad_name);
+        return result;
+    }
+    if (is_attached) {
+        result.reject_reason = AttachmentPadRejectReason::AlreadyAttached;
+        result.message = fmt::format(
+                "AttachmentPad3D '{}::{}' is already attached (slot {}, generation {}).",
+                binding.robot_name,
+                binding.pad_name,
+                runtime_pad.active_handle.slot,
+                runtime_pad.active_handle.generation);
+        return result;
+    }
+    if (binding.contact_point_offsets.empty() ||
+        binding.min_engaged_points == 0 ||
+        !std::isfinite(binding.engagement_distance) ||
+        binding.engagement_distance <= 0.0) {
+        result.reject_reason = AttachmentPadRejectReason::NoContactPoints;
+        result.message = fmt::format(
+                "AttachmentPad3D '{}::{}' has no valid contact points or engagement distance.",
+                binding.robot_name,
+                binding.pad_name);
+        return result;
+    }
+
+    constexpr double kRadToDeg = 180.0 / 3.14159265358979323846;
+    const double engagement_dist = binding.engagement_distance;
+    const double backoff = std::min(0.005, 0.5 * engagement_dist);
+    const double max_ray_dist = backoff + engagement_dist;
+
+    auto resolve_body_ref = [&](int body_id, DynamicAttachmentBodyRef* out_ref) -> bool {
+        if (body_id == 0) {
+            *out_ref = DynamicAttachmentBodyRef::World();
+            return true;
+        }
+        if (body_id < 0 || static_cast<std::size_t>(body_id) >= body_id_to_link_binding_.size()) {
+            return false;
+        }
+        const int link_bind_idx = body_id_to_link_binding_[static_cast<std::size_t>(body_id)];
+        if (link_bind_idx < 0 || static_cast<std::size_t>(link_bind_idx) >= link_bindings_.size()) {
+            return false;
+        }
+        const MuJoCoLinkBinding& lb = link_bindings_[static_cast<std::size_t>(link_bind_idx)];
+        if (lb.robot_index >= scene_snapshot_.robots.size() ||
+            lb.link_index >= scene_snapshot_.robots[lb.robot_index].links.size()) {
+            return false;
+        }
+        out_ref->robot_name = scene_snapshot_.robots[lb.robot_index].name;
+        out_ref->link_name = scene_snapshot_.robots[lb.robot_index].links[lb.link_index].name;
+        return true;
+    };
+
+    auto is_same_robot_body = [&](int body_id) -> bool {
+        if (body_id <= 0 || static_cast<std::size_t>(body_id) >= body_id_to_link_binding_.size()) {
+            return false;
+        }
+        const int link_bind_idx = body_id_to_link_binding_[static_cast<std::size_t>(body_id)];
+        if (link_bind_idx < 0 || static_cast<std::size_t>(link_bind_idx) >= link_bindings_.size()) {
+            return false;
+        }
+        return link_bindings_[static_cast<std::size_t>(link_bind_idx)].robot_index ==
+               binding.robot_index;
+    };
+
+    struct CandidateAcc {
+        int body_id{-1};
+        DynamicAttachmentBodyRef body_ref;
+        std::uint32_t count{0};
+        double sum_abs_dist{0.0};
+        double sum_signed_dist{0.0};
+        double max_angle_deg{0.0};
+    };
+    std::vector<CandidateAcc> candidates;
+    bool saw_target_filter_mismatch = false;
+
+    result.samples.reserve(binding.contact_point_offsets.size());
+    const mjtNum ray_vec[3] = {pad_normal_world.x(), pad_normal_world.y(), pad_normal_world.z()};
+
+    for (std::size_t i = 0; i < binding.contact_point_offsets.size(); ++i) {
+        AttachmentPadContactSample sample;
+        sample.point_index = static_cast<std::uint32_t>(i);
+        sample.sample_origin_world =
+                pad_origin_world + rot_world_pad * binding.contact_point_offsets[i];
+        const Vector3d ray_origin = sample.sample_origin_world - backoff * pad_normal_world;
+        const mjtNum ray_pnt[3] = {ray_origin.x(), ray_origin.y(), ray_origin.z()};
+
+        double best_t = std::numeric_limits<double>::infinity();
+        int best_geom = -1;
+        Vector3d best_nrm = Vector3d::Zero();
+
+        for (int g = 0; g < model->ngeom; ++g) {
+            if (model->geom_contype[g] == 0 && model->geom_conaffinity[g] == 0) {
+                continue;
+            }
+            const int body_id = model->geom_bodyid[g];
+            if (body_id == binding.host_body_id) {
+                continue;
+            }
+
+            const int geom_type = model->geom_type[g];
+            if (geom_type != mjGEOM_PLANE && model->geom_rbound[g] > 0.0) {
+                const mjtNum* gx = data->geom_xpos + 3 * g;
+                const double r = static_cast<double>(model->geom_rbound[g]) + 1.0e-6;
+                const Vector3d to_center(gx[0] - ray_origin.x(),
+                                         gx[1] - ray_origin.y(),
+                                         gx[2] - ray_origin.z());
+                const double proj = to_center.dot(pad_normal_world);
+                if (proj < -r || proj > max_ray_dist + r) {
+                    continue;
+                }
+                const double perp2 = to_center.squaredNorm() - proj * proj;
+                if (perp2 > r * r) {
+                    continue;
+                }
+            }
+
+            mjtNum nrm_raw[3] = {0.0, 0.0, 0.0};
+            mjtNum dist = -1.0;
+            if (geom_type == mjGEOM_MESH) {
+                dist = mj_rayMesh(model, data, g, ray_pnt, ray_vec, nrm_raw);
+            } else if (geom_type == mjGEOM_HFIELD) {
+                dist = mj_rayHfield(model, data, g, ray_pnt, ray_vec, nrm_raw);
+            } else if (geom_type == mjGEOM_PLANE || geom_type == mjGEOM_SPHERE ||
+                       geom_type == mjGEOM_CAPSULE || geom_type == mjGEOM_ELLIPSOID ||
+                       geom_type == mjGEOM_CYLINDER || geom_type == mjGEOM_BOX) {
+                dist = mju_rayGeom(data->geom_xpos + 3 * g,
+                                   data->geom_xmat + 9 * g,
+                                   model->geom_size + 3 * g,
+                                   ray_pnt,
+                                   ray_vec,
+                                   geom_type,
+                                   nrm_raw);
+            } else {
+                continue;
+            }
+
+            if (!(dist >= 0.0 && std::isfinite(dist) && dist <= max_ray_dist)) {
+                continue;
+            }
+
+            Vector3d hit_nrm(nrm_raw[0], nrm_raw[1], nrm_raw[2]);
+            if (hit_nrm.allFinite() && hit_nrm.squaredNorm() > 1.0e-18) {
+                hit_nrm.normalize();
+            } else {
+                hit_nrm.setZero();
+            }
+
+            // Skip backoff artifacts strictly behind the pad face:
+            // (a) exit faces of bodies enclosing ray_origin (dot >= 0), and
+            // (b) sibling mounting links of the same robot strictly behind the pad face.
+            if (dist < backoff) {
+                if (hit_nrm.dot(pad_normal_world) >= 0.0) {
+                    continue;
+                }
+                if (is_same_robot_body(body_id)) {
+                    continue;
+                }
+            }
+
+            if (dist < best_t || (dist == best_t && (best_geom < 0 || g < best_geom))) {
+                best_t = static_cast<double>(dist);
+                best_geom = g;
+                best_nrm = hit_nrm;
+            }
+        }
+
+        if (best_geom < 0) {
+            sample.hit = false;
+            sample.engaged = false;
+            sample.reject_reason = AttachmentPadPointRejectReason::NoHit;
+            result.samples.push_back(std::move(sample));
+            continue;
+        }
+
+        const int best_body_id = model->geom_bodyid[best_geom];
+        sample.hit = true;
+        sample.signed_distance_m = best_t - backoff;
+        sample.hit_point_world = ray_origin + best_t * pad_normal_world;
+        sample.hit_normal_world = best_nrm;
+        if (best_nrm.squaredNorm() > 1.0e-18) {
+            const double cos_align = std::clamp(-pad_normal_world.dot(best_nrm), -1.0, 1.0);
+            sample.alignment_angle_deg = std::acos(cos_align) * kRadToDeg;
+        } else {
+            sample.alignment_angle_deg = 180.0;
+        }
+        if (static_cast<std::size_t>(best_geom) < geom_id_to_shape_binding_.size()) {
+            const int shape_idx = geom_id_to_shape_binding_[static_cast<std::size_t>(best_geom)];
+            if (shape_idx >= 0 && static_cast<std::size_t>(shape_idx) < shape_bindings_.size()) {
+                sample.hit_shape_name = shape_bindings_[static_cast<std::size_t>(shape_idx)].name;
+            }
+        }
+        if (sample.hit_shape_name.empty()) {
+            const char* geom_name = mj_id2name(model, mjOBJ_GEOM, best_geom);
+            if (geom_name != nullptr) {
+                sample.hit_shape_name = geom_name;
+            }
+        }
+
+        const bool mapped = resolve_body_ref(best_body_id, &sample.hit_body);
+        const bool is_static =
+                (best_body_id == 0) ||
+                (best_body_id > 0 && best_body_id < model->nbody &&
+                 model->body_weldid[best_body_id] == 0) ||
+                (model->geom_group[best_geom] == kGobotTerrainGeomGroup);
+        const bool same_robot = is_same_robot_body(best_body_id);
+
+        if (!mapped) {
+            sample.reject_reason = AttachmentPadPointRejectReason::UnmappedBody;
+        } else if (is_static && !options.allow_static_targets) {
+            sample.reject_reason = AttachmentPadPointRejectReason::IneligibleStaticBody;
+        } else if (same_robot && !options.allow_self_robot_attachment) {
+            sample.reject_reason = AttachmentPadPointRejectReason::IneligibleSelfRobot;
+        } else if (best_nrm.squaredNorm() <= 1.0e-18 ||
+                   pad_normal_world.dot(best_nrm) >= 0.0 ||
+                   sample.alignment_angle_deg > binding.max_alignment_angle_deg + 1.0e-9) {
+            sample.reject_reason = AttachmentPadPointRejectReason::MisalignedNormal;
+        } else if (options.target_filter.has_value() && sample.hit_body != *options.target_filter) {
+            sample.reject_reason = AttachmentPadPointRejectReason::TargetFilterMismatch;
+            saw_target_filter_mismatch = true;
+        } else {
+            sample.engaged = true;
+            sample.reject_reason = AttachmentPadPointRejectReason::None;
+            ++result.total_engaged_points;
+
+            auto it = std::find_if(candidates.begin(), candidates.end(), [best_body_id](const CandidateAcc& acc) {
+                return acc.body_id == best_body_id;
+            });
+            if (it == candidates.end()) {
+                CandidateAcc acc;
+                acc.body_id = best_body_id;
+                acc.body_ref = sample.hit_body;
+                acc.count = 1;
+                acc.sum_abs_dist = std::abs(sample.signed_distance_m);
+                acc.sum_signed_dist = sample.signed_distance_m;
+                acc.max_angle_deg = sample.alignment_angle_deg;
+                candidates.push_back(std::move(acc));
+            } else {
+                ++it->count;
+                it->sum_abs_dist += std::abs(sample.signed_distance_m);
+                it->sum_signed_dist += sample.signed_distance_m;
+                it->max_angle_deg = std::max(it->max_angle_deg, sample.alignment_angle_deg);
+            }
+        }
+        result.samples.push_back(std::move(sample));
+    }
+
+    result.distinct_eligible_bodies = static_cast<std::uint32_t>(candidates.size());
+    if (candidates.empty()) {
+        result.eligible = false;
+        result.reject_reason = saw_target_filter_mismatch
+                                       ? AttachmentPadRejectReason::TargetFilterMismatch
+                                       : AttachmentPadRejectReason::NoEligibleCandidate;
+        result.message = saw_target_filter_mismatch
+                                 ? fmt::format(
+                                           "AttachmentPad3D '{}::{}' contacted surface(s), but none matched target_filter.",
+                                           binding.robot_name,
+                                           binding.pad_name)
+                                 : fmt::format(
+                                           "AttachmentPad3D '{}::{}' has no eligible target rigid-body contact within {:.4f} m and {:.1f} deg.",
+                                           binding.robot_name,
+                                           binding.pad_name,
+                                           binding.engagement_distance,
+                                           binding.max_alignment_angle_deg);
+        return result;
+    }
+
+    const auto best_it = std::min_element(
+            candidates.begin(),
+            candidates.end(),
+            [](const CandidateAcc& a, const CandidateAcc& b) {
+                if (a.count != b.count) {
+                    return a.count > b.count;
+                }
+                const double mean_abs_a = a.sum_abs_dist / static_cast<double>(a.count);
+                const double mean_abs_b = b.sum_abs_dist / static_cast<double>(b.count);
+                if (std::abs(mean_abs_a - mean_abs_b) > 1.0e-12) {
+                    return mean_abs_a < mean_abs_b;
+                }
+                return a.body_id < b.body_id;
+            });
+
+    result.has_candidate = true;
+    result.candidate_body = best_it->body_ref;
+    result.candidate_engaged_points = best_it->count;
+    result.mean_candidate_distance_m =
+            best_it->sum_signed_dist / static_cast<double>(best_it->count);
+    result.max_candidate_alignment_angle_deg = best_it->max_angle_deg;
+
+    if (best_it->count < binding.min_engaged_points) {
+        result.eligible = false;
+        result.reject_reason = AttachmentPadRejectReason::InsufficientEngagedPoints;
+        result.message = fmt::format(
+                "AttachmentPad3D '{}::{}' engaged {} of {} required point(s) on best single candidate '{}::{}' ({} distinct eligible body/bodies hit).",
+                binding.robot_name,
+                binding.pad_name,
+                best_it->count,
+                binding.min_engaged_points,
+                best_it->body_ref.robot_name,
+                best_it->body_ref.link_name,
+                result.distinct_eligible_bodies);
+        return result;
+    }
+
+    result.eligible = true;
+    result.reject_reason = AttachmentPadRejectReason::None;
+    return result;
+}
+
+DynamicAttachmentHandle MuJoCoPhysicsWorld::AttachAttachmentPad(
+        const AttachmentPadRef& pad,
+        const AttachmentPadContactOptions& options,
+        std::size_t environment_index,
+        AttachmentPadEngagementResult* out_engagement,
+        std::string* out_error) {
+    AttachmentPadEngagementResult engagement =
+            QueryAttachmentPadEngagement(pad, options, environment_index);
+    if (!engagement.eligible) {
+        SetLastError(engagement.message);
+        if (out_error != nullptr) *out_error = engagement.message;
+        if (out_engagement != nullptr) *out_engagement = std::move(engagement);
+        return {};
+    }
+
+    const std::optional<std::size_t> pad_idx_opt = FindAttachmentPadBindingIndex(pad);
+    if (!pad_idx_opt.has_value() || *pad_idx_opt >= attachment_pad_bindings_.size()) {
+        const std::string error = fmt::format(
+                "AttachmentPad3D '{}::{}' was not found in compiled physics scene.",
+                pad.robot_name,
+                pad.pad_name);
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        if (out_engagement != nullptr) {
+            engagement.eligible = false;
+            engagement.reject_reason = AttachmentPadRejectReason::PadNotFound;
+            engagement.message = error;
+            *out_engagement = std::move(engagement);
+        }
+        return {};
+    }
+    const std::size_t pad_idx = *pad_idx_opt;
+    const MuJoCoAttachmentPadBinding& binding = attachment_pad_bindings_[pad_idx];
+
+    DynamicAttachmentSpec spec;
+    spec.attachment_id = options.attachment_id.empty()
+                                 ? fmt::format("pad:{}::{}", binding.robot_name, binding.pad_name)
+                                 : options.attachment_id;
+    spec.type = binding.constraint_type;
+    spec.body_a = {binding.robot_name, binding.host_link_name};
+    spec.body_b = engagement.candidate_body;
+    spec.capture_current_relative_pose = true;
+    spec.anchor_a_local = binding.pad_in_link_position;
+    spec.compliance = binding.compliance;
+
+    std::string create_error;
+    const DynamicAttachmentHandle handle =
+            CreateDynamicAttachment(spec, environment_index, &create_error);
+    if (!handle.IsValid()) {
+        const std::size_t begin = spec.type == DynamicAttachmentType::Weld
+                                          ? 0
+                                          : dynamic_attachment_capacity_.weld_slots;
+        const std::size_t end = spec.type == DynamicAttachmentType::Weld
+                                        ? dynamic_attachment_capacity_.weld_slots
+                                        : dynamic_attachment_capacity_.TotalSlots();
+        bool pool_full = true;
+        if (environment_index < env_dynamic_attachments_.size()) {
+            const auto& slots = env_dynamic_attachments_[environment_index];
+            for (std::size_t s = begin; s < end && s < slots.size(); ++s) {
+                if (!slots[s].active) {
+                    pool_full = false;
+                    break;
+                }
+            }
+        }
+        engagement.eligible = false;
+        engagement.reject_reason = pool_full ? AttachmentPadRejectReason::SlotPoolExhausted
+                                             : AttachmentPadRejectReason::AttachmentCreateFailed;
+        engagement.message = create_error.empty() ? GetLastError() : create_error;
+        SetLastError(engagement.message);
+        if (out_error != nullptr) *out_error = engagement.message;
+        if (out_engagement != nullptr) *out_engagement = std::move(engagement);
+        return {};
+    }
+
+    double attached_at_time_s = 0.0;
+    if (const DynamicAttachmentState* created_state =
+                GetDynamicAttachmentState(handle, environment_index)) {
+        attached_at_time_s = created_state->attached_at_time_s;
+    }
+
+    MuJoCoAttachmentPadRuntimeSlot& runtime_pad = env_attachment_pads_[environment_index][pad_idx];
+    runtime_pad.attached = true;
+    runtime_pad.active_handle = handle;
+    runtime_pad.attached_body = spec.body_b;
+    runtime_pad.attached_at_time_s = attached_at_time_s;
+
+    PhysicsSceneState& state = EnvironmentState(environment_index);
+    if (pad_idx < state.attachment_pads.size()) {
+        AttachmentPadState& pub = state.attachment_pads[pad_idx];
+        pub.attached = true;
+        pub.active_handle = handle;
+        pub.attached_body = spec.body_b;
+        pub.attached_at_time_s = attached_at_time_s;
+    }
+
+    engagement.active_handle = handle;
+    if (out_engagement != nullptr) {
+        *out_engagement = std::move(engagement);
+    }
+    last_error_.clear();
+    if (out_error != nullptr) out_error->clear();
+    return handle;
+}
+
+bool MuJoCoPhysicsWorld::ReleaseAttachmentPad(
+        const AttachmentPadRef& pad,
+        std::size_t environment_index,
+        std::string* out_error) {
+    if (!available_ || model_ == nullptr || !batch_runtime_) {
+        const std::string error = "MuJoCo world has not been built.";
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    if (!IsEnvironmentIndexValid(environment_index) ||
+        environment_index >= env_attachment_pads_.size()) {
+        const std::string error = fmt::format("Environment index {} is out of range.", environment_index);
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    const std::optional<std::size_t> pad_idx_opt = FindAttachmentPadBindingIndex(pad);
+    if (!pad_idx_opt.has_value() || *pad_idx_opt >= attachment_pad_bindings_.size()) {
+        const std::string error = fmt::format(
+                "AttachmentPad3D '{}::{}' was not found in compiled physics scene.",
+                pad.robot_name,
+                pad.pad_name);
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    const std::size_t pad_idx = *pad_idx_opt;
+    auto& runtime_pad = env_attachment_pads_[environment_index][pad_idx];
+    const auto& dyn_slots = env_dynamic_attachments_[environment_index];
+    const bool is_attached =
+            runtime_pad.attached &&
+            runtime_pad.active_handle.IsValid() &&
+            runtime_pad.active_handle.slot < dyn_slots.size() &&
+            dyn_slots[runtime_pad.active_handle.slot].active &&
+            dyn_slots[runtime_pad.active_handle.slot].handle == runtime_pad.active_handle;
+    if (!is_attached) {
+        runtime_pad = {};
+        PhysicsSceneState& state = EnvironmentState(environment_index);
+        if (pad_idx < state.attachment_pads.size()) {
+            state.attachment_pads[pad_idx].attached = false;
+            state.attachment_pads[pad_idx].active_handle = {};
+            state.attachment_pads[pad_idx].attached_body = {};
+            state.attachment_pads[pad_idx].attached_at_time_s = 0.0;
+        }
+        const std::string error = fmt::format(
+                "AttachmentPad3D '{}::{}' is not currently attached in environment {}.",
+                pad.robot_name,
+                pad.pad_name,
+                environment_index);
+        SetLastError(error);
+        if (out_error != nullptr) *out_error = error;
+        return false;
+    }
+    return ReleaseDynamicAttachment(runtime_pad.active_handle, environment_index, out_error);
+}
+
+const AttachmentPadState* MuJoCoPhysicsWorld::GetAttachmentPadState(
+        const AttachmentPadRef& pad,
+        std::size_t environment_index) const {
+    if (!IsEnvironmentIndexValid(environment_index)) {
+        return nullptr;
+    }
+    const std::optional<std::size_t> pad_idx_opt = FindAttachmentPadBindingIndex(pad);
+    if (!pad_idx_opt.has_value()) {
+        return nullptr;
+    }
+    const PhysicsSceneState& state = EnvironmentState(environment_index);
+    if (*pad_idx_opt >= state.attachment_pads.size()) {
+        return nullptr;
+    }
+    return &state.attachment_pads[*pad_idx_opt];
+}
 #else
 DynamicAttachmentPoolCapacity MuJoCoPhysicsWorld::GetDynamicAttachmentPoolCapacity() const {
     return {};
@@ -2233,6 +2997,32 @@ const DynamicAttachmentState* MuJoCoPhysicsWorld::GetDynamicAttachmentState(
         DynamicAttachmentHandle handle,
         std::size_t environment_index) const {
     return PhysicsWorld::GetDynamicAttachmentState(handle, environment_index);
+}
+AttachmentPadEngagementResult MuJoCoPhysicsWorld::QueryAttachmentPadEngagement(
+        const AttachmentPadRef& pad,
+        const AttachmentPadContactOptions& options,
+        std::size_t environment_index) const {
+    return PhysicsWorld::QueryAttachmentPadEngagement(pad, options, environment_index);
+}
+DynamicAttachmentHandle MuJoCoPhysicsWorld::AttachAttachmentPad(
+        const AttachmentPadRef& pad,
+        const AttachmentPadContactOptions& options,
+        std::size_t environment_index,
+        AttachmentPadEngagementResult* out_engagement,
+        std::string* out_error) {
+    return PhysicsWorld::AttachAttachmentPad(
+            pad, options, environment_index, out_engagement, out_error);
+}
+bool MuJoCoPhysicsWorld::ReleaseAttachmentPad(
+        const AttachmentPadRef& pad,
+        std::size_t environment_index,
+        std::string* out_error) {
+    return PhysicsWorld::ReleaseAttachmentPad(pad, environment_index, out_error);
+}
+const AttachmentPadState* MuJoCoPhysicsWorld::GetAttachmentPadState(
+        const AttachmentPadRef& pad,
+        std::size_t environment_index) const {
+    return PhysicsWorld::GetAttachmentPadState(pad, environment_index);
 }
 bool MuJoCoPhysicsWorld::ApplyDynamicAttachmentCreateWithHandle(
         DynamicAttachmentHandle handle,

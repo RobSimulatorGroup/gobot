@@ -721,6 +721,95 @@ void RegisterManualAppContextBindings(py::module_& module) {
                 return out;
             },
             py::arg("environment_index") = 0)
+            .def("query_attachment_pad_engagement", [](EngineContext& context,
+                                                       const std::string& robot_name,
+                                                       const std::string& pad_name,
+                                                       const py::object& options,
+                                                       std::size_t environment_index) {
+                SimulationServer* simulation = context.GetSimulationServer();
+                Ref<PhysicsWorld> world =
+                        simulation != nullptr ? simulation->GetWorld() : Ref<PhysicsWorld>{};
+                if (!world.IsValid()) {
+                    throw std::runtime_error("simulation world has not been built from a scene");
+                }
+                const AttachmentPadEngagementResult result = world->QueryAttachmentPadEngagement(
+                        {robot_name, pad_name},
+                        AttachmentPadContactOptionsFromPython(options),
+                        environment_index);
+                return AttachmentPadEngagementResultToPythonDict(result);
+            },
+            py::arg("robot_name"),
+            py::arg("pad_name"),
+            py::arg("options") = py::none(),
+            py::arg("environment_index") = 0)
+            .def("attach_attachment_pad", [](EngineContext& context,
+                                             const std::string& robot_name,
+                                             const std::string& pad_name,
+                                             const py::object& options,
+                                             std::size_t environment_index) {
+                SimulationServer* simulation = context.GetSimulationServer();
+                Ref<PhysicsWorld> world =
+                        simulation != nullptr ? simulation->GetWorld() : Ref<PhysicsWorld>{};
+                if (!world.IsValid()) {
+                    throw std::runtime_error("simulation world has not been built from a scene");
+                }
+                AttachmentPadEngagementResult engagement;
+                std::string error;
+                const DynamicAttachmentHandle handle = world->AttachAttachmentPad(
+                        {robot_name, pad_name},
+                        AttachmentPadContactOptionsFromPython(options),
+                        environment_index,
+                        &engagement,
+                        &error);
+                if (!handle.IsValid()) {
+                    throw std::runtime_error(error.empty() ? world->GetLastError() : error);
+                }
+                py::dict out;
+                out["handle"] = DynamicAttachmentHandleToPythonDict(handle);
+                out["engagement"] = AttachmentPadEngagementResultToPythonDict(engagement);
+                return out;
+            },
+            py::arg("robot_name"),
+            py::arg("pad_name"),
+            py::arg("options") = py::none(),
+            py::arg("environment_index") = 0)
+            .def("release_attachment_pad", [](EngineContext& context,
+                                              const std::string& robot_name,
+                                              const std::string& pad_name,
+                                              std::size_t environment_index) {
+                SimulationServer* simulation = context.GetSimulationServer();
+                Ref<PhysicsWorld> world =
+                        simulation != nullptr ? simulation->GetWorld() : Ref<PhysicsWorld>{};
+                if (!world.IsValid()) {
+                    throw std::runtime_error("simulation world has not been built from a scene");
+                }
+                std::string error;
+                if (!world->ReleaseAttachmentPad({robot_name, pad_name}, environment_index, &error)) {
+                    throw std::runtime_error(error.empty() ? world->GetLastError() : error);
+                }
+            },
+            py::arg("robot_name"),
+            py::arg("pad_name"),
+            py::arg("environment_index") = 0)
+            .def("get_attachment_pads", [](EngineContext& context,
+                                           std::size_t environment_index) {
+                SimulationServer* simulation = context.GetSimulationServer();
+                Ref<PhysicsWorld> world =
+                        simulation != nullptr ? simulation->GetWorld() : Ref<PhysicsWorld>{};
+                if (!world.IsValid()) {
+                    throw std::runtime_error("simulation world has not been built from a scene");
+                }
+                const PhysicsSceneState* state = world->GetEnvironmentState(environment_index);
+                if (state == nullptr) {
+                    throw std::out_of_range("environment_index out of range");
+                }
+                py::list out;
+                for (const AttachmentPadState& pad : state->attachment_pads) {
+                    out.append(AttachmentPadStateToPythonDict(pad));
+                }
+                return out;
+            },
+            py::arg("environment_index") = 0)
             .def("get_physics_debug_settings", [](EngineContext& context) {
                 SimulationServer* simulation = context.GetSimulationServer();
                 if (simulation == nullptr) {

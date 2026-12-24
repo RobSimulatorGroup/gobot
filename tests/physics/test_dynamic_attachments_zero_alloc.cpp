@@ -347,4 +347,99 @@ TEST(TestDynamicAttachmentsZeroAlloc, S31_SteppingHotPathZeroAllocDistinguishedF
     }
 }
 
+TEST(TestDynamicAttachmentsZeroAlloc, S32b_AttachmentPadSteppingHotPathZeroAlloc) {
+    if (!MuJoCoPhysicsWorld::IsBackendAvailable()) GTEST_SKIP();
+
+    PhysicsSceneSnapshot snap;
+    snap.scene_name = "s32b_pad_zero_alloc_scene";
+
+    PhysicsRobotSnapshot tool;
+    tool.name = "gantry_tool_robot_long_identifier_name_01";
+    tool.scene_path = "/" + tool.name;
+    tool.standalone_rigid_body = false;
+    tool.global_transform = Affine3::Identity();
+    tool.global_transform.translation() = Vector3(0.0, 0.0, 1.0);
+
+    PhysicsLinkSnapshot tool_link;
+    tool_link.name = "tool_end_effector_link_long_identifier_01";
+    tool_link.scene_path = tool.scene_path + "/" + tool_link.name;
+    tool_link.role = PhysicsLinkRole::Physical;
+    tool_link.has_inertial = true;
+    tool_link.mass = 2.0;
+    tool_link.inertia_diagonal = Vector3(0.02, 0.02, 0.02);
+    tool_link.global_transform = tool.global_transform;
+    tool.links.push_back(std::move(tool_link));
+
+    PhysicsAttachmentPadSnapshot pad;
+    pad.name = "left_end_effector_vacuum_pad_long_identifier_01";
+    pad.scene_path = tool.scene_path + "/" + pad.name;
+    pad.robot_name = tool.name;
+    pad.link_name = "tool_end_effector_link_long_identifier_01";
+    pad.local_transform = Affine3::Identity();
+    pad.global_transform = tool.global_transform;
+    pad.enabled = true;
+    pad.mechanism = AttachmentPadMechanism::Vacuum;
+    pad.constraint_type = DynamicAttachmentType::Weld;
+    pad.pad_normal = Vector3d(0.0, 0.0, -1.0);
+    pad.contact_point_offsets = {Vector3d::Zero()};
+    pad.engagement_distance = 0.02;
+    pad.max_alignment_angle_deg = 25.0;
+    pad.min_engaged_points = 1;
+    tool.attachment_pads.push_back(std::move(pad));
+    snap.robots.push_back(std::move(tool));
+
+    snap.robots.push_back(MakeSuspendedPayload(
+            "pad_target_payload_long_identifier_name_01", Vector3(0.0, 0.0, 0.915), 1.25));
+
+    Ref<PhysicsWorld> world = PhysicsServer::CreateWorld(PhysicsBackendType::MuJoCoCpu);
+    ASSERT_TRUE(world.IsValid());
+    PhysicsWorldSettings settings;
+    settings.gravity = Vector3(0.0, 0.0, -9.81);
+    settings.fixed_time_step = 0.002;
+    settings.dynamic_attachment_pool = DynamicAttachmentPoolSettings::Auto();
+    world->SetSettings(settings);
+    ASSERT_TRUE(world->Build(snap)) << world->GetLastError();
+    ASSERT_TRUE(world->ConfigureEnvironmentBatch(4)) << world->GetLastError();
+
+    const AttachmentPadRef pad_ref{
+            "gantry_tool_robot_long_identifier_name_01",
+            "left_end_effector_vacuum_pad_long_identifier_01"};
+    std::string err;
+    for (std::size_t env = 0; env < 4; ++env) {
+        const auto h = world->AttachAttachmentPad(pad_ref, {}, env, nullptr, &err);
+        ASSERT_TRUE(h.IsValid()) << err;
+    }
+
+    // Warm-up ticks to settle caches before measurement.
+    ASSERT_TRUE(world->Step(0.002).completed);
+    ASSERT_TRUE(world->StepEnvironmentBatch(0.002, 2, 2));
+
+    {
+        ScopedAllocCounter counter;
+        for (int i = 0; i < 100; ++i) {
+            ASSERT_TRUE(world->Step(0.002).completed);
+            const auto* ps = world->GetAttachmentPadState(pad_ref, 0);
+            ASSERT_NE(ps, nullptr);
+            ASSERT_TRUE(ps->attached);
+        }
+        EXPECT_EQ(counter.Count(), 0u)
+                << "Single-env Step() with attached AttachmentPad3D allocated "
+                << counter.Count() << " time(s) (" << counter.Bytes() << " bytes).";
+    }
+    {
+        ScopedAllocCounter counter;
+        for (int i = 0; i < 40; ++i) {
+            ASSERT_TRUE(world->StepEnvironmentBatch(0.002, 4, 2));
+            for (std::size_t env = 0; env < 4; ++env) {
+                const auto* ps = world->GetAttachmentPadState(pad_ref, env);
+                ASSERT_NE(ps, nullptr);
+                ASSERT_TRUE(ps->attached);
+            }
+        }
+        EXPECT_EQ(counter.Count(), 0u)
+                << "Multi-env StepEnvironmentBatch() with attached AttachmentPad3D allocated "
+                << counter.Count() << " time(s) (" << counter.Bytes() << " bytes).";
+    }
+}
+
 } // namespace

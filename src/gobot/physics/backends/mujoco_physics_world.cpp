@@ -376,6 +376,7 @@ bool MuJoCoPhysicsWorld::Build(PhysicsSceneSnapshot scene_snapshot) {
     }
     BuildLinkBindings();
     BuildShapeBindings();
+    BuildAttachmentPadBindings();
     BuildJointBindings();
     BuildSensorBindings();
 
@@ -648,6 +649,9 @@ bool MuJoCoPhysicsWorld::ConfigureEnvironmentBatch(std::size_t environment_count
     env_dynamic_attachments_.assign(
             environment_count,
             std::vector<MuJoCoDynamicAttachmentSlot>(dynamic_attachment_eq_ids_.size()));
+    env_attachment_pads_.assign(
+            environment_count,
+            std::vector<MuJoCoAttachmentPadRuntimeSlot>(attachment_pad_bindings_.size()));
     {
         const std::size_t slot_count = dynamic_attachment_eq_ids_.size();
         std::vector<std::vector<std::uint64_t>> next_watermarks(
@@ -702,6 +706,7 @@ Ref<PhysicsRuntimeCheckpoint> MuJoCoPhysicsWorld::CaptureCheckpoint() const {
     const std::size_t environment_count = GetEnvironmentCount();
     checkpoint->backend_state_blobs_.resize(environment_count);
     checkpoint->dynamic_attachment_slots_.resize(environment_count);
+    checkpoint->attachment_pad_states_.resize(environment_count);
     for (std::size_t i = 0; i < environment_count; ++i) {
         checkpoint->backend_state_blobs_[i] = batch_runtime_->Capture(static_cast<int>(i));
         if (i < env_dynamic_attachments_.size()) {
@@ -720,6 +725,19 @@ Ref<PhysicsRuntimeCheckpoint> MuJoCoPhysicsWorld::CaptureCheckpoint() const {
                 entry.attached_at_time_s = slot.attached_at_time_s;
                 entry.compliance = slot.compliance;
                 saved_slots.push_back(std::move(entry));
+            }
+        }
+        if (i < env_attachment_pads_.size()) {
+            auto& saved_pads = checkpoint->attachment_pad_states_[i];
+            saved_pads.reserve(env_attachment_pads_[i].size());
+            for (const MuJoCoAttachmentPadRuntimeSlot& pad_slot : env_attachment_pads_[i]) {
+                PhysicsAttachmentPadCheckpointEntry entry;
+                entry.attached = pad_slot.attached && pad_slot.active_handle.IsValid();
+                entry.slot = entry.attached ? pad_slot.active_handle.slot
+                                            : DynamicAttachmentHandle::kInvalidSlot;
+                entry.attached_body = pad_slot.attached_body;
+                entry.attached_at_time_s = pad_slot.attached_at_time_s;
+                saved_pads.push_back(std::move(entry));
             }
         }
     }
@@ -752,7 +770,8 @@ bool MuJoCoPhysicsWorld::RestoreCheckpoint(
     const std::size_t environment_count = GetEnvironmentCount();
     if (checkpoint->backend_state_blobs_.size() != environment_count ||
         checkpoint->controller_states_.size() != joint_bindings_.size() * environment_count ||
-        checkpoint->dynamic_attachment_slots_.size() != environment_count) {
+        checkpoint->dynamic_attachment_slots_.size() != environment_count ||
+        checkpoint->attachment_pad_states_.size() != environment_count) {
         SetLastError("MuJoCo runtime checkpoint payload has incompatible dimensions.");
         return false;
     }
@@ -764,6 +783,11 @@ bool MuJoCoPhysicsWorld::RestoreCheckpoint(
         if (checkpoint->dynamic_attachment_slots_[environment_index].size() !=
             dynamic_attachment_eq_ids_.size()) {
             SetLastError("MuJoCo runtime checkpoint dynamic attachment pool dimensions do not match.");
+            return false;
+        }
+        if (checkpoint->attachment_pad_states_[environment_index].size() !=
+            attachment_pad_bindings_.size()) {
+            SetLastError("MuJoCo runtime checkpoint attachment pad dimensions do not match.");
             return false;
         }
     }
@@ -820,6 +844,37 @@ bool MuJoCoPhysicsWorld::RestoreCheckpoint(
                 pub.body_b = dst.body_b;
                 pub.attached_at_time_s = dst.attached_at_time_s;
                 pub.compliance = dst.compliance;
+            }
+        }
+        if (environment_index < env_attachment_pads_.size()) {
+            auto& pad_slots = env_attachment_pads_[environment_index];
+            const auto& saved_pads = checkpoint->attachment_pad_states_[environment_index];
+            const auto& dyn_slots = env_dynamic_attachments_[environment_index];
+            if (restored_state.attachment_pads.size() != pad_slots.size()) {
+                restored_state.attachment_pads.resize(pad_slots.size());
+            }
+            for (std::size_t p = 0; p < pad_slots.size(); ++p) {
+                const auto& src = saved_pads[p];
+                auto& dst = pad_slots[p];
+                if (src.attached && src.slot < dyn_slots.size() && dyn_slots[src.slot].active) {
+                    dst.attached = true;
+                    dst.active_handle = dyn_slots[src.slot].handle;
+                    dst.attached_body = src.attached_body;
+                    dst.attached_at_time_s = src.attached_at_time_s;
+                } else {
+                    dst = {};
+                }
+                const MuJoCoAttachmentPadBinding& binding = attachment_pad_bindings_[p];
+                auto& pub = restored_state.attachment_pads[p];
+                pub.pad = {binding.robot_name, binding.pad_name};
+                pub.host_link_name = binding.host_link_name;
+                pub.mechanism = binding.mechanism;
+                pub.constraint_type = binding.constraint_type;
+                pub.enabled = binding.enabled;
+                pub.attached = dst.attached;
+                pub.active_handle = dst.active_handle;
+                pub.attached_body = dst.attached_body;
+                pub.attached_at_time_s = dst.attached_at_time_s;
             }
         }
         for (std::size_t binding_index = 0; binding_index < joint_bindings_.size();
@@ -1139,12 +1194,14 @@ PhysicsRaycastHit MuJoCoPhysicsWorld::RaycastTerrainWithMuJoCo(const PhysicsRayc
 
 void MuJoCoPhysicsWorld::BuildLinkBindings() {
     link_bindings_.clear();
+    body_id_to_link_binding_.clear();
     link_body_id_lookup_.clear();
 
     auto* model = static_cast<mjModel*>(model_);
     if (!model) {
         return;
     }
+    body_id_to_link_binding_.assign(static_cast<std::size_t>(std::max<mjtSize>(0, model->nbody)), -1);
 
     for (std::size_t robot_index = 0; robot_index < scene_state_.robots.size(); ++robot_index) {
         PhysicsRobotState& robot_state = scene_state_.robots[robot_index];
@@ -1179,7 +1236,11 @@ void MuJoCoPhysicsWorld::BuildLinkBindings() {
             binding.robot_index = robot_index;
             binding.link_index = link_index;
             binding.body_id = body_id;
+            const int binding_index = static_cast<int>(link_bindings_.size());
             link_bindings_.emplace_back(binding);
+            if (body_id >= 0 && static_cast<std::size_t>(body_id) < body_id_to_link_binding_.size()) {
+                body_id_to_link_binding_[static_cast<std::size_t>(body_id)] = binding_index;
+            }
             std::string key;
             key.reserve(robot_state.name.size() + 1 + link_state.link_name.size());
             key.append(robot_state.name);
@@ -1196,21 +1257,27 @@ void MuJoCoPhysicsWorld::BuildLinkBindings() {
 
 void MuJoCoPhysicsWorld::BuildShapeBindings() {
     shape_bindings_.clear();
+    geom_id_to_shape_binding_.clear();
     auto* model = static_cast<mjModel*>(model_);
     if (model == nullptr) {
         return;
     }
+    geom_id_to_shape_binding_.assign(static_cast<std::size_t>(std::max<mjtSize>(0, model->ngeom)), -1);
     const auto add_binding = [this, model](const std::string& runtime_name,
                                            const std::string& authored_name,
                                            const std::string& scene_path,
                                            std::uint64_t stable_id) {
         const int geom_id = mj_name2id(model, mjOBJ_GEOM, runtime_name.c_str());
         if (geom_id >= 0) {
+            const int binding_index = static_cast<int>(shape_bindings_.size());
             shape_bindings_.push_back({
                     geom_id,
                     authored_name.empty() ? runtime_name : authored_name,
                     scene_path,
                     stable_id});
+            if (static_cast<std::size_t>(geom_id) < geom_id_to_shape_binding_.size()) {
+                geom_id_to_shape_binding_[static_cast<std::size_t>(geom_id)] = binding_index;
+            }
         }
     };
 
@@ -1269,6 +1336,64 @@ void MuJoCoPhysicsWorld::BuildShapeBindings() {
             const std::string runtime_name =
                     fmt::format("gobot_{}_mesh_{}_geom", terrain_name, mesh_index);
             add_binding(runtime_name, runtime_name, terrain.scene_path, terrain.stable_id);
+        }
+    }
+}
+
+void MuJoCoPhysicsWorld::BuildAttachmentPadBindings() {
+    attachment_pad_bindings_.clear();
+
+    for (std::size_t robot_index = 0; robot_index < scene_snapshot_.robots.size(); ++robot_index) {
+        const PhysicsRobotSnapshot& robot = scene_snapshot_.robots[robot_index];
+        for (std::size_t pad_index = 0; pad_index < robot.attachment_pads.size(); ++pad_index) {
+            const PhysicsAttachmentPadSnapshot& pad = robot.attachment_pads[pad_index];
+            MuJoCoAttachmentPadBinding binding;
+            binding.pad_state_index = attachment_pad_bindings_.size();
+            binding.robot_index = robot_index;
+            binding.pad_index = pad_index;
+            binding.robot_name = pad.robot_name.empty() ? robot.name : pad.robot_name;
+            binding.pad_name = pad.name;
+            binding.host_link_name = pad.link_name;
+            binding.pad_in_link_position = pad.local_transform.translation().cast<double>();
+            {
+                const Eigen::Matrix3d rot = pad.local_transform.rotation().cast<double>();
+                Quaterniond q(rot);
+                if (q.coeffs().allFinite() && q.norm() > 1.0e-12) {
+                    q.normalize();
+                    binding.pad_in_link_rotation = q;
+                } else {
+                    binding.pad_in_link_rotation = Quaterniond::Identity();
+                }
+            }
+            binding.pad_normal_local = pad.pad_normal;
+            if (binding.pad_normal_local.allFinite() &&
+                binding.pad_normal_local.squaredNorm() > 1.0e-18) {
+                binding.pad_normal_local.normalize();
+            } else {
+                binding.pad_normal_local = Vector3d(0.0, 0.0, 1.0);
+            }
+            binding.contact_point_offsets = pad.contact_point_offsets;
+            binding.mechanism = pad.mechanism;
+            binding.constraint_type = pad.constraint_type;
+            binding.enabled = pad.enabled;
+            binding.engagement_distance = pad.engagement_distance;
+            binding.max_alignment_angle_deg = pad.max_alignment_angle_deg;
+            binding.min_engaged_points = pad.min_engaged_points;
+            binding.compliance = pad.compliance;
+
+            int host_body_id = -1;
+            if (ResolveDynamicAttachmentBodyId({binding.robot_name, binding.host_link_name},
+                                               &host_body_id,
+                                               nullptr)) {
+                binding.host_body_id = host_body_id;
+            } else {
+                LOG_WARN("MuJoCo model does not contain host body '{}::{}' for AttachmentPad3D '{}'.",
+                         binding.robot_name,
+                         binding.host_link_name,
+                         binding.pad_name);
+            }
+
+            attachment_pad_bindings_.emplace_back(std::move(binding));
         }
     }
 }
@@ -1706,8 +1831,12 @@ void MuJoCoPhysicsWorld::FreeModel() {
 
     sensor_bindings_.clear();
     link_bindings_.clear();
+    body_id_to_link_binding_.clear();
     link_body_id_lookup_.clear();
     shape_bindings_.clear();
+    geom_id_to_shape_binding_.clear();
+    attachment_pad_bindings_.clear();
+    env_attachment_pads_.clear();
     joint_bindings_.clear();
     dynamic_attachment_capacity_ = {};
     dynamic_attachment_eq_ids_.clear();

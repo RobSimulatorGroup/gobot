@@ -221,6 +221,27 @@ public:
             DynamicAttachmentHandle handle,
             std::size_t environment_index = 0) const override;
 
+    AttachmentPadEngagementResult QueryAttachmentPadEngagement(
+            const AttachmentPadRef& pad,
+            const AttachmentPadContactOptions& options = {},
+            std::size_t environment_index = 0) const override;
+
+    DynamicAttachmentHandle AttachAttachmentPad(
+            const AttachmentPadRef& pad,
+            const AttachmentPadContactOptions& options = {},
+            std::size_t environment_index = 0,
+            AttachmentPadEngagementResult* out_engagement = nullptr,
+            std::string* out_error = nullptr) override;
+
+    bool ReleaseAttachmentPad(
+            const AttachmentPadRef& pad,
+            std::size_t environment_index = 0,
+            std::string* out_error = nullptr) override;
+
+    const AttachmentPadState* GetAttachmentPadState(
+            const AttachmentPadRef& pad,
+            std::size_t environment_index = 0) const override;
+
     PhysicsRaycastHit RaycastTerrain(const PhysicsRaycastQuery& query) const override;
 
     Diagnostics GetDiagnostics() const;
@@ -258,6 +279,8 @@ private:
 
     void BuildShapeBindings();
 
+    void BuildAttachmentPadBindings();
+
     std::string GetRobotPrefix(std::size_t robot_index) const;
 
     bool IsEnvironmentIndexValid(std::size_t environment_index) const;
@@ -287,6 +310,21 @@ private:
     void SyncSensorsFromMuJoCo(std::size_t environment_index);
 
     void SyncDynamicAttachmentsFromMuJoCo(std::size_t environment_index);
+
+    void SyncAttachmentPadStatesFromMuJoCo(std::size_t environment_index);
+
+    void InitializeAttachmentPadStatesForEnvironment(std::size_t environment_index);
+
+    void NotifyDynamicAttachmentReleasedOrCleared(std::size_t environment_index,
+                                                  DynamicAttachmentHandle released_handle);
+
+    void NotifyDynamicAttachmentRebound(std::size_t environment_index,
+                                        DynamicAttachmentHandle old_handle,
+                                        DynamicAttachmentHandle new_handle,
+                                        const DynamicAttachmentSpec& spec,
+                                        double attached_at_time_s);
+
+    std::optional<std::size_t> FindAttachmentPadBindingIndex(const AttachmentPadRef& pad) const;
 
     bool ResolveDynamicAttachmentBodyId(const DynamicAttachmentBodyRef& ref,
                                         int* out_body_id,
@@ -399,6 +437,34 @@ private:
         std::vector<MuJoCoSensorComponentBinding> components;
     };
 
+    struct MuJoCoAttachmentPadBinding {
+        std::size_t pad_state_index{0};
+        std::size_t robot_index{0};
+        std::size_t pad_index{0};
+        int host_body_id{-1};
+        Vector3d pad_in_link_position{Vector3d::Zero()};
+        Quaterniond pad_in_link_rotation{Quaterniond::Identity()};
+        Vector3d pad_normal_local{0.0, 0.0, 1.0};
+        std::vector<Vector3d> contact_point_offsets;
+        AttachmentPadMechanism mechanism{AttachmentPadMechanism::Vacuum};
+        DynamicAttachmentType constraint_type{DynamicAttachmentType::Weld};
+        bool enabled{true};
+        double engagement_distance{0.015};
+        double max_alignment_angle_deg{25.0};
+        std::uint32_t min_engaged_points{1};
+        DynamicAttachmentCompliance compliance;
+        std::string robot_name;
+        std::string pad_name;
+        std::string host_link_name;
+    };
+
+    struct MuJoCoAttachmentPadRuntimeSlot {
+        bool attached{false};
+        DynamicAttachmentHandle active_handle;
+        DynamicAttachmentBodyRef attached_body;
+        double attached_at_time_s{0.0};
+    };
+
     struct MuJoCoRobotBinding {
         std::size_t robot_index{0};
         std::string prefix;
@@ -428,9 +494,13 @@ private:
     std::vector<MuJoCoRobotBinding> robot_bindings_;
     std::vector<MuJoCoJointBinding> joint_bindings_;
     std::vector<MuJoCoLinkBinding> link_bindings_;
+    std::vector<int> body_id_to_link_binding_;
     std::vector<MuJoCoShapeBinding> shape_bindings_;
+    std::vector<int> geom_id_to_shape_binding_;
     std::vector<MuJoCoSensorBinding> sensor_bindings_;
     std::unordered_map<std::string, int> link_body_id_lookup_;
+    std::vector<MuJoCoAttachmentPadBinding> attachment_pad_bindings_;
+    std::vector<std::vector<MuJoCoAttachmentPadRuntimeSlot>> env_attachment_pads_;
     DynamicAttachmentPoolCapacity dynamic_attachment_capacity_{};
     std::vector<int> dynamic_attachment_eq_ids_;
     std::vector<std::vector<MuJoCoDynamicAttachmentSlot>> env_dynamic_attachments_;
