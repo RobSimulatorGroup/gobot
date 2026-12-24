@@ -1001,6 +1001,10 @@ bool SimulationServer::CaptureSimulationPoseSnapshot(
         }
         const auto frame = external_driver_->CaptureStateFrame();
         out_snapshot->scene_root = root;
+        if (frame) {
+            out_snapshot->physics_state =
+                    std::shared_ptr<const PhysicsSceneState>(frame, &frame->state);
+        }
         out_snapshot->simulation_time = frame ? static_cast<double>(frame->simulation_time)
                                               : static_cast<double>(simulation_time_);
         out_snapshot->simulation_tick = frame ? frame->tick : frame_count_;
@@ -1128,6 +1132,12 @@ bool SimulationServer::CaptureSimulationPoseSnapshot(
 
     out_snapshot->scene_root = root;
     out_snapshot->world_transform_overrides = std::move(overrides);
+    if (state_frame) {
+        out_snapshot->physics_state =
+                std::shared_ptr<const PhysicsSceneState>(state_frame, &state_frame->state);
+    } else if (scene_state != nullptr) {
+        out_snapshot->physics_state = std::make_shared<PhysicsSceneState>(*scene_state);
+    }
     out_snapshot->simulation_time = sim_time;
     out_snapshot->simulation_tick = sim_tick;
     out_snapshot->simulation_epoch = sim_epoch;

@@ -187,6 +187,44 @@ def test_python_dual_arm_pick_carry_release_and_sync_observations() -> None:
         assert snap0.environment_id == 0 and snap1.environment_id == 1
         assert snap0.simulation_tick > snap1.simulation_tick
 
+        # Release and retract BEFORE rendering snap0 -> proves historical snapshot freezes
+        # attachment status, 4-component pad wrenches, payload pose, and vision together!
+        ctx.release_attachment_pad("DualArmBot", "left_pad")
+        ctx.release_attachment_pad("DualArmBot", "right_pad")
+        drive(0, 0.0, 0.28, 0.0, 0.28, 180)
+        pads_live = {p["pad_name"]: p for p in ctx.get_attachment_pads()}
+        assert not pads_live["left_pad"]["attached"] and not pads_live["right_pad"]["attached"]
+        assert abs(pads_live["left_pad"]["wrench"]["force_world"][2]) < 1e-6
+        assert abs(pads_live["right_pad"]["wrench"]["force_world"][2]) < 1e-6
+
+        snap0_released = ctx.capture_observation_snapshot(environment_index=0)
+        assert snap0_released.simulation_tick > snap0.simulation_tick
+
+        # Historical snap0 MUST still report carried attachment status, exact carried wrench,
+        # and elevated payload pose even though live state has released and dropped the box.
+        assert len(snap0.attachment_pads) == 2
+        snap_l = snap0.find_attachment_pad("DualArmBot", "left_pad")
+        snap_r = snap0.find_attachment_pad("DualArmBot", "right_pad")
+        assert snap_l is not None and snap_r is not None
+        assert snap_l["attached"] and snap_r["attached"]
+        assert snap_l["wrench"]["wrench_validity"] == "valid"
+        assert snap_r["wrench"]["wrench_validity"] == "valid"
+        snap_down_n = -(snap_l["wrench"]["force_world"][2] + snap_r["wrench"]["force_world"][2])
+        assert math.isclose(snap_down_n, total_down_n, rel_tol=0.0, abs_tol=1e-12)
+        assert math.isclose(snap_l["wrench"]["peel_moment_nm"], w_l["peel_moment_nm"], abs_tol=1e-12)
+        assert math.isclose(snap_r["wrench"]["peel_moment_nm"], w_r["peel_moment_nm"], abs_tol=1e-12)
+
+        snap_payload = snap0.find_link_state("payload", "payload")
+        live_payload = snap0_released.find_link_state("payload", "payload")
+        assert snap_payload is not None and live_payload is not None
+        assert snap_payload["global_transform"]["position"][2] > 1.14
+        assert live_payload["global_transform"]["position"][2] < 1.00
+
+        # Environment 1 snapshot stayed cleanly unattached (multi-env isolation).
+        env1_l = snap1.find_attachment_pad("DualArmBot", "left_pad")
+        assert env1_l is not None and not env1_l["attached"]
+
+        # Deferred rendering of historical snap0 after release.
         stereo_sensor = gobot.render.StereoCameraSensor(
             head_stereo, root=root, outputs=("rgb", "linear_depth", "instance_id"), device="cpu"
         )
@@ -196,30 +234,35 @@ def test_python_dual_arm_pick_carry_release_and_sync_observations() -> None:
         try:
             stereo_frame = stereo_sensor.capture(snap0)
             wrist_frame = wrist_sensor.capture(snap0)
+            released_stereo = stereo_sensor.capture(snap0_released)
         except RuntimeError as error:
             if "EGL" in str(error) or "egl" in str(error):
                 stereo_frame = None
                 wrist_frame = None
+                released_stereo = None
             else:
                 raise
 
-        if stereo_frame is not None and wrist_frame is not None:
+        if stereo_frame is not None and wrist_frame is not None and released_stereo is not None:
             assert stereo_frame.simulation_tick == snap0.simulation_tick
             assert stereo_frame.environment_epoch == snap0.environment_epoch
             assert wrist_frame.simulation_tick == snap0.simulation_tick
             assert wrist_frame.environment_epoch == snap0.environment_epoch
             assert stereo_frame.left.simulation_time == stereo_frame.right.simulation_time
             assert stereo_frame.left.simulation_time == wrist_frame.simulation_time
+            assert released_stereo.simulation_tick == snap0_released.simulation_tick
             assert math.isclose(stereo_frame.baseline_m, 0.08, rel_tol=1e-5)
             assert stereo_frame.left["rgb"].numpy().shape == (120, 160, 3)
             assert wrist_frame["rgb"].numpy().shape == (72, 96, 3)
+            # Deferred historical carried render must visually show payload higher (-v) than released render.
+            def payload_mean_v(frame) -> float:
+                pids = [k for k, v in frame.instance_id_to_path.items() if "payload" in v]
+                assert pids
+                ys, _ = np.where(np.isin(frame["instance_id"].numpy(), pids))
+                assert len(ys) > 50
+                return float((ys + 0.5).mean())
 
-        # Release and retract -> payload drops cleanly back onto pickup_table.
-        ctx.release_attachment_pad("DualArmBot", "left_pad")
-        ctx.release_attachment_pad("DualArmBot", "right_pad")
-        drive(0, 0.0, 0.28, 0.0, 0.28, 180)
-        pads = {p["pad_name"]: p for p in ctx.get_attachment_pads()}
-        assert not pads["left_pad"]["attached"] and not pads["right_pad"]["attached"]
+            assert payload_mean_v(stereo_frame.left) < payload_mean_v(released_stereo.left) - 12.0
 
 
 def main() -> int:

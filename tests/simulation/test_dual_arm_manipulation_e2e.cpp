@@ -32,11 +32,13 @@
 #include <gobot/scene/scene_tree.hpp>
 #include <gobot/simulation/simulation_server.hpp>
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace gobot {
@@ -481,7 +483,8 @@ ObservationSceneSnapshot CaptureObs(const SimulationServer& sim, std::size_t env
             pose.simulation_epoch,
             pose.environment_id,
             pose.has_simulation_state,
-            pose.environment_epoch);
+            pose.environment_epoch,
+            pose.physics_state);
 }
 
 } // namespace
@@ -925,7 +928,7 @@ TEST(TestDualArmManipulationE2E, SynchronizedWristStereoVisionPhysicsAndPadWrenc
     RenderProductDesc stereo_desc;
     stereo_desc.width = 160;
     stereo_desc.height = 120;
-    stereo_desc.frame_slots = 4;
+    stereo_desc.frame_slots = 6;
     stereo_desc.outputs = {RenderOutputType::Rgb, RenderOutputType::LinearDepth, RenderOutputType::InstanceId};
     stereo_desc.device = RenderDevice::Cpu;
     StereoCameraSensor head_stereo_sensor(ws.head_stereo, ws.world_root, stereo_desc);
@@ -933,6 +936,7 @@ TEST(TestDualArmManipulationE2E, SynchronizedWristStereoVisionPhysicsAndPadWrenc
     RenderProductDesc wrist_desc;
     wrist_desc.width = 96;
     wrist_desc.height = 72;
+    wrist_desc.frame_slots = 6;
     wrist_desc.outputs = {RenderOutputType::Rgb, RenderOutputType::LinearDepth, RenderOutputType::InstanceId};
     wrist_desc.device = RenderDevice::Cpu;
     CameraSensor left_wrist_sensor(ws.left_wrist_cam, ws.world_root, wrist_desc);
@@ -982,60 +986,68 @@ TEST(TestDualArmManipulationE2E, SynchronizedWristStereoVisionPhysicsAndPadWrenc
         return count;
     };
 
-    struct PhaseBundle {
-        ObservationSceneSnapshot obs;
+    struct MaterializedObservation {
         StereoCameraFrame stereo;
         std::shared_ptr<RenderFrame> left_wrist;
         std::shared_ptr<RenderFrame> right_wrist;
-        Vector3d payload_pos;
+        Vector3d payload_pos{Vector3d::Zero()};
         double combined_downward_force_n{0.0};
+        double left_peel_nm{0.0};
+        double right_peel_nm{0.0};
         bool both_attached{false};
     };
 
-    auto capture_synchronized_bundle = [&]() -> PhaseBundle {
-        PhaseBundle b;
-        b.obs = CaptureObs(sim, 0);
-        b.stereo = head_stereo_sensor.Capture(b.obs);
-        b.left_wrist = left_wrist_sensor.Capture(b.obs);
-        b.right_wrist = right_wrist_sensor.Capture(b.obs);
-        b.payload_pos = GetPayloadWorldPosition(sim, 0);
+    // Materializes ALL modalities (stereo RGB/depth/ID, dual wrist RGB/depth/ID, payload pose,
+    // and per-pad attachment status + 4-component wrench) EXCLUSIVELY from the frozen
+    // ObservationSceneSnapshot — never touching live simulation state!
+    auto materialize_from_snapshot = [&](const ObservationSceneSnapshot& obs) -> MaterializedObservation {
+        MaterializedObservation m;
+        m.stereo = head_stereo_sensor.Capture(obs);
+        m.left_wrist = left_wrist_sensor.Capture(obs);
+        m.right_wrist = right_wrist_sensor.Capture(obs);
 
-        const AttachmentPadState* lp =
-                sim.GetRuntimeScene()->GetAttachmentPadState(DualArmWorkstation::LeftPad(), 0);
-        const AttachmentPadState* rp =
-                sim.GetRuntimeScene()->GetAttachmentPadState(DualArmWorkstation::RightPad(), 0);
+        const PhysicsLinkState* payload_link = obs.FindLinkState("payload", "payload");
+        EXPECT_NE(payload_link, nullptr);
+        if (payload_link != nullptr) {
+            m.payload_pos = payload_link->global_transform.translation().cast<double>();
+        }
+
+        const AttachmentPadState* lp = obs.FindAttachmentPad(DualArmWorkstation::LeftPad());
+        const AttachmentPadState* rp = obs.FindAttachmentPad(DualArmWorkstation::RightPad());
         EXPECT_NE(lp, nullptr);
         EXPECT_NE(rp, nullptr);
-        b.both_attached = lp->attached && rp->attached;
-        b.combined_downward_force_n =
-                -(lp->wrench.force_world.z() + rp->wrench.force_world.z());
+        if (lp != nullptr && rp != nullptr) {
+            m.both_attached = lp->attached && rp->attached;
+            m.combined_downward_force_n =
+                    -(lp->wrench.force_world.z() + rp->wrench.force_world.z());
+            m.left_peel_nm = lp->wrench.peel_moment_nm;
+            m.right_peel_nm = rp->wrench.peel_moment_nm;
+        }
 
         // Strict cross-modality temporal consistency: every camera stream shares the EXACT same
         // (simulation_epoch, environment_epoch, environment_id, simulation_tick, simulation_time).
-        EXPECT_EQ(b.stereo.simulation_tick, b.obs.simulation_tick);
-        EXPECT_EQ(b.stereo.simulation_epoch, b.obs.simulation_epoch);
-        EXPECT_EQ(b.stereo.environment_epoch, b.obs.environment_epoch);
-        EXPECT_EQ(b.stereo.environment_id, b.obs.environment_id);
-        EXPECT_DOUBLE_EQ(b.stereo.simulation_time, b.obs.simulation_time);
+        EXPECT_EQ(m.stereo.simulation_tick, obs.simulation_tick);
+        EXPECT_EQ(m.stereo.simulation_epoch, obs.simulation_epoch);
+        EXPECT_EQ(m.stereo.environment_epoch, obs.environment_epoch);
+        EXPECT_EQ(m.stereo.environment_id, obs.environment_id);
+        EXPECT_DOUBLE_EQ(m.stereo.simulation_time, obs.simulation_time);
 
-        for (const auto& frame : {b.stereo.left, b.stereo.right, b.left_wrist, b.right_wrist}) {
+        for (const auto& frame : {m.stereo.left, m.stereo.right, m.left_wrist, m.right_wrist}) {
             EXPECT_NE(frame, nullptr);
-            EXPECT_EQ(frame->GetSimulationTick(), b.obs.simulation_tick);
-            EXPECT_EQ(frame->GetSimulationEpoch(), b.obs.simulation_epoch);
-            EXPECT_EQ(frame->GetEnvironmentEpoch(), b.obs.environment_epoch);
-            EXPECT_EQ(frame->GetEnvironmentId(), b.obs.environment_id);
-            EXPECT_DOUBLE_EQ(frame->GetSimulationTime(), b.obs.simulation_time);
+            EXPECT_EQ(frame->GetSimulationTick(), obs.simulation_tick);
+            EXPECT_EQ(frame->GetSimulationEpoch(), obs.simulation_epoch);
+            EXPECT_EQ(frame->GetEnvironmentEpoch(), obs.environment_epoch);
+            EXPECT_EQ(frame->GetEnvironmentId(), obs.environment_id);
+            EXPECT_DOUBLE_EQ(frame->GetSimulationTime(), obs.simulation_time);
         }
-        return b;
+        return m;
     };
 
-    // Phase A: Pre-grasp rest on pickup_table (unattached, ~0 N pad wrench).
+    // Phase A: Pre-grasp rest on pickup_table -> capture frozen snapshot ONLY (defer rendering!).
     DriveEnvSteps(sim, 0, 200, kLeftEngageX, 0.0, 0.0, kRightEngageX, 0.0, 0.0);
-    const PhaseBundle pre_grasp = capture_synchronized_bundle();
-    EXPECT_FALSE(pre_grasp.both_attached);
-    EXPECT_NEAR(pre_grasp.combined_downward_force_n, 0.0, 1.0e-6);
+    const ObservationSceneSnapshot pre_grasp_obs = CaptureObs(sim, 0);
 
-    // Phase B: Engage, lift +0.30 m, and carry +0.40 m toward drop_table.
+    // Phase B: Engage, lift +0.30 m, and carry +0.40 m -> capture frozen snapshot ONLY (defer rendering!).
     ASSERT_TRUE(sim.GetRuntimeScene()->AttachAttachmentPad(DualArmWorkstation::LeftPad()).IsValid());
     ASSERT_TRUE(sim.GetRuntimeScene()->AttachAttachmentPad(DualArmWorkstation::RightPad()).IsValid());
     for (int s = 1; s <= 12; ++s) {
@@ -1047,12 +1059,32 @@ TEST(TestDualArmManipulationE2E, SynchronizedWristStereoVisionPhysicsAndPadWrenc
         DriveEnvSteps(sim, 0, 16, kLeftEngageX + dx, 0.30f, 0.0, kRightEngageX + dx, 0.30f, 0.0);
     }
     DriveEnvSteps(sim, 0, 80, kLeftEngageX + 0.40f, 0.30f, 0.0, kRightEngageX + 0.40f, 0.30f, 0.0);
-    const PhaseBundle carried = capture_synchronized_bundle();
-    EXPECT_TRUE(carried.both_attached);
-    EXPECT_NEAR(carried.combined_downward_force_n, kPayloadMassKg * kGravity, 0.6);
-    EXPECT_GT(carried.obs.simulation_tick, pre_grasp.obs.simulation_tick);
+    const ObservationSceneSnapshot carried_obs = CaptureObs(sim, 0);
 
-    // Phase C: Release while elevated? No, lower onto drop_table at x=0.56, release & retract.
+    // Record exact live scalar reference at carried_obs capture time to verify bit-for-bit freeze later.
+    const AttachmentPadState* lp_at_carry =
+            sim.GetRuntimeScene()->GetAttachmentPadState(DualArmWorkstation::LeftPad(), 0);
+    const AttachmentPadState* rp_at_carry =
+            sim.GetRuntimeScene()->GetAttachmentPadState(DualArmWorkstation::RightPad(), 0);
+    ASSERT_NE(lp_at_carry, nullptr);
+    ASSERT_NE(rp_at_carry, nullptr);
+    ASSERT_TRUE(lp_at_carry->attached && rp_at_carry->attached);
+    const double carry_ref_down_n =
+            -(lp_at_carry->wrench.force_world.z() + rp_at_carry->wrench.force_world.z());
+    const double carry_ref_left_peel_nm = lp_at_carry->wrench.peel_moment_nm;
+    const double carry_ref_right_peel_nm = rp_at_carry->wrench.peel_moment_nm;
+    const Vector3d carry_ref_payload_pos = GetPayloadWorldPosition(sim, 0);
+    EXPECT_NEAR(carry_ref_down_n, kPayloadMassKg * kGravity, 0.6);
+
+    // Phase B2: Advance simulation & apply a safe asymmetric wrist offset (below 1.6 N*m break limit)
+    // to measurably shift left/right load sharing while holding pre_grasp_obs & carried_obs unrendered!
+    DriveEnvSteps(sim, 0, 80,
+                  kLeftEngageX + 0.40f, 0.305f, 0.0,
+                  kRightEngageX + 0.40f, 0.295f, 0.0);
+    const ObservationSceneSnapshot tilted_obs = CaptureObs(sim, 0);
+
+    // Phase C: Move to drop_table (+0.56 m), lower, RELEASE BOTH PADS, retract arms, and let
+    // payload settle so live state completely diverges from pre_grasp_obs, carried_obs, and tilted_obs!
     for (int s = 1; s <= 8; ++s) {
         const RealType dx = static_cast<RealType>(0.40 + 0.16 * static_cast<double>(s) / 8.0);
         DriveEnvSteps(sim, 0, 16, kLeftEngageX + dx, 0.30f, 0.0, kRightEngageX + dx, 0.30f, 0.0);
@@ -1068,11 +1100,57 @@ TEST(TestDualArmManipulationE2E, SynchronizedWristStereoVisionPhysicsAndPadWrenc
     DriveEnvSteps(sim, 0, 160,
                   static_cast<RealType>(kDropTableCenterX - 0.06), 0.25f, 0.0,
                   static_cast<RealType>(kDropTableCenterX + 0.06), 0.25f, 0.0);
-    const PhaseBundle post_release = capture_synchronized_bundle();
+    const ObservationSceneSnapshot post_release_obs = CaptureObs(sim, 0);
+
+    // Confirm LIVE world is now completely detached, zero-load, and payload sits on drop_table.
+    const AttachmentPadState* lp_live_after =
+            sim.GetRuntimeScene()->GetAttachmentPadState(DualArmWorkstation::LeftPad(), 0);
+    const AttachmentPadState* rp_live_after =
+            sim.GetRuntimeScene()->GetAttachmentPadState(DualArmWorkstation::RightPad(), 0);
+    ASSERT_NE(lp_live_after, nullptr);
+    ASSERT_NE(rp_live_after, nullptr);
+    EXPECT_FALSE(lp_live_after->attached);
+    EXPECT_FALSE(rp_live_after->attached);
+    EXPECT_NEAR(lp_live_after->wrench.force_world.norm(), 0.0, 1.0e-6);
+    EXPECT_NEAR(rp_live_after->wrench.force_world.norm(), 0.0, 1.0e-6);
+    EXPECT_GT(GetPayloadWorldPosition(sim, 0).x(), kDropTableCenterX - 0.06);
+
+    // NOW materialize ALL historical snapshots AFTER live state has moved on and released!
+    const MaterializedObservation pre_grasp = materialize_from_snapshot(pre_grasp_obs);
+    const MaterializedObservation carried = materialize_from_snapshot(carried_obs);
+    const MaterializedObservation tilted = materialize_from_snapshot(tilted_obs);
+    const MaterializedObservation post_release = materialize_from_snapshot(post_release_obs);
+
+    EXPECT_LT(pre_grasp_obs.simulation_tick, carried_obs.simulation_tick);
+    EXPECT_LT(carried_obs.simulation_tick, tilted_obs.simulation_tick);
+    EXPECT_LT(tilted_obs.simulation_tick, post_release_obs.simulation_tick);
+
+    // Historical pre_grasp snapshot stays unattached & ~0 N at pickup_table.
+    EXPECT_FALSE(pre_grasp.both_attached);
+    EXPECT_NEAR(pre_grasp.combined_downward_force_n, 0.0, 1.0e-6);
+    EXPECT_NEAR(pre_grasp.payload_pos.x(), 0.0, 0.03);
+
+    // Historical carried snapshot preserves EXACT bit-for-bit carried wrench, attachment status,
+    // and elevated payload pose even though live pads are now detached and payload is on drop_table!
+    EXPECT_TRUE(carried.both_attached);
+    EXPECT_DOUBLE_EQ(carried.combined_downward_force_n, carry_ref_down_n);
+    EXPECT_DOUBLE_EQ(carried.left_peel_nm, carry_ref_left_peel_nm);
+    EXPECT_DOUBLE_EQ(carried.right_peel_nm, carry_ref_right_peel_nm);
+    EXPECT_NEAR((carried.payload_pos - carry_ref_payload_pos).norm(), 0.0, 1.0e-6);
+    EXPECT_GT(carried.payload_pos.z(), kTableTopZ + kPayloadHalfZ + 0.24);
+
+    // Intermediate tilted snapshot froze a distinctly shifted load distribution while still attached!
+    EXPECT_TRUE(tilted.both_attached);
+    EXPECT_GT(std::abs(tilted.left_peel_nm - carried.left_peel_nm) +
+                      std::abs(tilted.right_peel_nm - carried.right_peel_nm),
+              0.02);
+
+    // Post-release snapshot reflects detached 0 N state on drop_table.
     EXPECT_FALSE(post_release.both_attached);
     EXPECT_NEAR(post_release.combined_downward_force_n, 0.0, 1.0e-6);
+    EXPECT_GT(post_release.payload_pos.x(), kDropTableCenterX - 0.06);
 
-    // Verify rendered pixel geometry & stereo disparity match exact SAME-TICK physics payload poses!
+    // Verify deferred-rendered pixel geometry & stereo disparity match exact SAME-TICK frozen poses!
     double u_l_pre = 0, v_l_pre = 0, d_l_pre = 0;
     double u_r_pre = 0, v_r_pre = 0, d_r_pre = 0;
     double u_l_car = 0, v_l_car = 0, d_l_car = 0;
@@ -1089,7 +1167,7 @@ TEST(TestDualArmManipulationE2E, SynchronizedWristStereoVisionPhysicsAndPadWrenc
     ASSERT_GT(find_payload_pixels(*carried.left_wrist, &u_lw_car, &v_lw_car, &d_lw_car), 40);
     ASSERT_GT(find_payload_pixels(*carried.right_wrist, &u_rw_car, &v_rw_car, &d_rw_car), 40);
 
-    // 1. Head stereo left/right disparity matches analytical fx * B / Z_front_face from same-tick physics pose.
+    // 1. Head stereo left/right disparity matches analytical fx * B / Z_front_face from frozen carried pose.
     const double head_y = carried.stereo.left->GetExtrinsics().world_position.y();
     const double z_front_car = (carried.payload_pos.y() - kPayloadHalfY) - head_y;
     const double expected_disp_car = 110.0 * 0.08 / z_front_car;
@@ -1108,14 +1186,203 @@ TEST(TestDualArmManipulationE2E, SynchronizedWristStereoVisionPhysicsAndPadWrenc
     EXPECT_LT(d_lw_car, 0.40);
     EXPECT_LT(d_rw_car, 0.40);
 
-    // 4. Re-rendering the frozen pre_grasp snapshot AFTER post_release produces identical pre_grasp metadata & pixels.
-    const StereoCameraFrame pre_grasp_replay = head_stereo_sensor.Capture(pre_grasp.obs);
-    EXPECT_EQ(pre_grasp_replay.simulation_tick, pre_grasp.obs.simulation_tick);
+    // 4. Even after a full simulation Reset() (advancing simulation_epoch and wiping live attachments),
+    //    re-materializing the historical carried_obs snapshot still reproduces bit-for-bit identical
+    //    pixels, timestamps, attachment status, and 4-component pad wrenches!
+    ASSERT_TRUE(sim.Reset());
+    const MaterializedObservation carried_after_reset = materialize_from_snapshot(carried_obs);
+    EXPECT_EQ(carried_after_reset.stereo.simulation_tick, carried_obs.simulation_tick);
+    EXPECT_EQ(carried_after_reset.stereo.simulation_epoch, carried_obs.simulation_epoch);
+    EXPECT_TRUE(carried_after_reset.both_attached);
+    EXPECT_DOUBLE_EQ(carried_after_reset.combined_downward_force_n, carry_ref_down_n);
+    EXPECT_DOUBLE_EQ(carried_after_reset.left_peel_nm, carry_ref_left_peel_nm);
+    EXPECT_DOUBLE_EQ(carried_after_reset.right_peel_nm, carry_ref_right_peel_nm);
     double u_replay = 0, v_replay = 0, d_replay = 0;
-    ASSERT_GT(find_payload_pixels(*pre_grasp_replay.left, &u_replay, &v_replay, &d_replay), 80);
-    EXPECT_NEAR(u_replay, u_l_pre, 1.0e-6);
-    EXPECT_NEAR(v_replay, v_l_pre, 1.0e-6);
+    ASSERT_GT(find_payload_pixels(*carried_after_reset.stereo.left, &u_replay, &v_replay, &d_replay), 80);
+    EXPECT_NEAR(u_replay, u_l_car, 1.0e-6);
+    EXPECT_NEAR(v_replay, v_l_car, 1.0e-6);
 
+    ws.Destroy();
+}
+
+TEST(TestDualArmManipulationE2E, AsyncWorkerHistoricalSnapshotFreezesVisionAndAttachmentWrench) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+    HeadlessRenderContext context;
+    if (!context.Initialize()) {
+        GTEST_SKIP() << "Headless EGL unavailable: " << context.GetLastError();
+    }
+
+    DualArmWorkstation ws = BuildDualArmWorkstation("async_snapshot_freeze");
+    ASSERT_NE(ws.world_root, nullptr);
+
+    SimulationServer sim(PhysicsBackendType::MuJoCoCpu, false);
+    PhysicsWorldSettings settings;
+    settings.fixed_time_step = static_cast<RealType>(kFixedDt);
+    sim.SetPhysicsWorldSettings(settings);
+    ASSERT_TRUE(sim.SetAsyncSteppingEnabled(true)) << sim.GetLastError();
+    ASSERT_TRUE(sim.BuildWorldFromScene(ws.world_root)) << sim.GetLastError();
+
+    auto wait_until = [&](auto&& predicate) -> bool {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (std::chrono::steady_clock::now() < deadline) {
+            sim.AdvanceRealtime(0);
+            if (predicate()) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        sim.AdvanceRealtime(0);
+        return predicate();
+    };
+    ASSERT_TRUE(wait_until([&] { return !sim.IsAsyncOperationPending(); }));
+    ASSERT_TRUE(sim.IsWorldReady()) << sim.GetLastError();
+
+    auto set_async_arm_targets = [&](RealType lx, RealType lz, RealType rx, RealType rz) {
+        auto* rt = sim.GetRuntimeScene();
+        ASSERT_NE(rt, nullptr);
+        ASSERT_TRUE(rt->SetJointPositionTarget("DualArmBot", "head_yaw", 0.0));
+        ASSERT_TRUE(rt->SetJointPositionTarget("DualArmBot", "left_x", lx));
+        ASSERT_TRUE(rt->SetJointPositionTarget("DualArmBot", "left_z", lz));
+        ASSERT_TRUE(rt->SetJointPositionTarget("DualArmBot", "left_pitch", 0.0));
+        ASSERT_TRUE(rt->SetJointPositionTarget("DualArmBot", "right_x", rx));
+        ASSERT_TRUE(rt->SetJointPositionTarget("DualArmBot", "right_z", rz));
+        ASSERT_TRUE(rt->SetJointPositionTarget("DualArmBot", "right_pitch", 0.0));
+    };
+
+    auto async_drive = [&](int steps,
+                           RealType lx, RealType lz,
+                           RealType rx, RealType rz) {
+        for (int i = 0; i < steps; ++i) {
+            ASSERT_TRUE(sim.RequestStep([&](RealType) {
+                if (i == 0) {
+                    set_async_arm_targets(lx, lz, rx, rz);
+                }
+            })) << sim.GetLastError();
+            ASSERT_TRUE(wait_until([&] { return !sim.IsAsyncOperationPending(); }));
+            ASSERT_FALSE(sim.IsFaulted()) << sim.GetLastError();
+        }
+    };
+
+    // 1. Approach payload on the background async worker.
+    async_drive(180, kLeftEngageX, 0.0, kRightEngageX, 0.0);
+
+    // 2. Create dual Weld attachments via QueuedPhysicsWorld on the async worker, then lift +0.25 m.
+    DynamicAttachmentHandle left_h;
+    DynamicAttachmentHandle right_h;
+    ASSERT_TRUE(sim.RequestStep([&](RealType) {
+        DynamicAttachmentSpec left_spec;
+        left_spec.attachment_id = "async_left_weld";
+        left_spec.type = DynamicAttachmentType::Weld;
+        left_spec.body_a = {"DualArmBot", "left_tool/tool_palm"};
+        left_spec.body_b = {"payload", "payload"};
+        left_spec.capture_current_relative_pose = true;
+        left_spec.compliance.solref = {0.004, 1.0};
+        left_h = sim.GetRuntimeScene()->CreateDynamicAttachment(left_spec);
+
+        DynamicAttachmentSpec right_spec;
+        right_spec.attachment_id = "async_right_weld";
+        right_spec.type = DynamicAttachmentType::Weld;
+        right_spec.body_a = {"DualArmBot", "right_tool/tool_palm"};
+        right_spec.body_b = {"payload", "payload"};
+        right_spec.capture_current_relative_pose = true;
+        right_spec.compliance.solref = {0.004, 1.0};
+        right_h = sim.GetRuntimeScene()->CreateDynamicAttachment(right_spec);
+    })) << sim.GetLastError();
+    ASSERT_TRUE(wait_until([&] { return !sim.IsAsyncOperationPending(); }));
+    ASSERT_TRUE(left_h.IsValid());
+    ASSERT_TRUE(right_h.IsValid());
+
+    for (int s = 1; s <= 10; ++s) {
+        const RealType z_cmd = static_cast<RealType>(0.25 * static_cast<double>(s) / 10.0);
+        async_drive(16, kLeftEngageX, z_cmd, kRightEngageX, z_cmd);
+    }
+    async_drive(160, kLeftEngageX, 0.25f, kRightEngageX, 0.25f);
+
+    // 3. Capture historical observation snapshot at carried Tick T_carried (DO NOT render yet!).
+    const ObservationSceneSnapshot carried_obs = CaptureObs(sim, 0);
+    ASSERT_TRUE(carried_obs.has_simulation_state);
+    ASSERT_NE(carried_obs.GetPhysicsState(), nullptr);
+
+    // 4. Release BOTH attachments on the async worker & retract arms so payload falls onto table.
+    ASSERT_TRUE(sim.RequestStep([&](RealType) {
+        EXPECT_TRUE(sim.GetRuntimeScene()->ReleaseDynamicAttachment(left_h));
+        EXPECT_TRUE(sim.GetRuntimeScene()->ReleaseDynamicAttachment(right_h));
+        set_async_arm_targets(0.0, 0.25f, 0.0, 0.25f);
+    })) << sim.GetLastError();
+    ASSERT_TRUE(wait_until([&] { return !sim.IsAsyncOperationPending(); }));
+    async_drive(180, 0.0, 0.25f, 0.0, 0.25f);
+
+    const ObservationSceneSnapshot released_obs = CaptureObs(sim, 0);
+    EXPECT_GT(released_obs.simulation_tick, carried_obs.simulation_tick);
+
+    // 5. Render BOTH historical carried_obs AND released_obs AFTER live async worker has dropped box.
+    RenderProductDesc stereo_desc;
+    stereo_desc.width = 160;
+    stereo_desc.height = 120;
+    stereo_desc.outputs = {RenderOutputType::Rgb, RenderOutputType::LinearDepth, RenderOutputType::InstanceId};
+    stereo_desc.device = RenderDevice::Cpu;
+    StereoCameraSensor head_stereo_sensor(ws.head_stereo, ws.world_root, stereo_desc);
+
+    const StereoCameraFrame carried_stereo = head_stereo_sensor.Capture(carried_obs);
+    const StereoCameraFrame released_stereo = head_stereo_sensor.Capture(released_obs);
+    EXPECT_EQ(carried_stereo.simulation_tick, carried_obs.simulation_tick);
+    EXPECT_EQ(released_stereo.simulation_tick, released_obs.simulation_tick);
+
+    // Historical carried_obs still exposes active attachments carrying ~9.81 N and elevated payload!
+    const DynamicAttachmentState* hist_left = carried_obs.FindDynamicAttachment(left_h);
+    const DynamicAttachmentState* hist_right = carried_obs.FindDynamicAttachment(right_h);
+    ASSERT_NE(hist_left, nullptr);
+    ASSERT_NE(hist_right, nullptr);
+    EXPECT_TRUE(hist_left->active && hist_right->active);
+    EXPECT_EQ(hist_left->wrench_validity, AttachmentWrenchValidity::Valid);
+    EXPECT_EQ(hist_right->wrench_validity, AttachmentWrenchValidity::Valid);
+    const double hist_down_n = -(hist_left->force_world.z() + hist_right->force_world.z());
+    EXPECT_NEAR(hist_down_n, kPayloadMassKg * kGravity, 0.6);
+
+    const PhysicsLinkState* hist_payload = carried_obs.FindLinkState("payload", "payload");
+    const PhysicsLinkState* live_payload = released_obs.FindLinkState("payload", "payload");
+    ASSERT_NE(hist_payload, nullptr);
+    ASSERT_NE(live_payload, nullptr);
+    EXPECT_GT(hist_payload->global_transform.translation().z(), kTableTopZ + kPayloadHalfZ + 0.18);
+    EXPECT_NEAR(live_payload->global_transform.translation().z(), kTableTopZ + kPayloadHalfZ, 0.03);
+
+    // Released snapshot has NO active attachments anymore.
+    EXPECT_EQ(released_obs.FindDynamicAttachment(left_h), nullptr);
+    EXPECT_EQ(released_obs.FindDynamicAttachment(right_h), nullptr);
+
+    // Visual cross-check: carried historical render shows payload higher (-v) than released render.
+    auto mean_payload_v = [](const RenderFrame& frame) -> double {
+        const auto inst_buf = frame.Get(RenderOutputType::InstanceId);
+        EXPECT_NE(inst_buf, nullptr);
+        std::uint32_t payload_id = 0;
+        for (const auto& [id, path] : frame.GetInstancePaths()) {
+            if (path.find("payload") != std::string::npos) {
+                payload_id = id;
+                break;
+            }
+        }
+        const int w = inst_buf->GetWidth();
+        const int h = inst_buf->GetHeight();
+        const auto* ids = static_cast<const std::uint32_t*>(inst_buf->GetData());
+        double sum_v = 0.0;
+        int count = 0;
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                if (ids[y * w + x] == payload_id) {
+                    sum_v += static_cast<double>(y) + 0.5;
+                    ++count;
+                }
+            }
+        }
+        EXPECT_GT(count, 80);
+        return count > 0 ? sum_v / static_cast<double>(count) : 0.0;
+    };
+    EXPECT_LT(mean_payload_v(*carried_stereo.left), mean_payload_v(*released_stereo.left) - 12.0);
+
+    sim.ClearWorld();
+    ASSERT_TRUE(wait_until([&] { return !sim.IsWorkerRetiring(); }));
     ws.Destroy();
 }
 

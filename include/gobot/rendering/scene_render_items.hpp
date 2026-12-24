@@ -13,6 +13,7 @@
 #include "gobot/core/math/aabb.hpp"
 #include "gobot/core/math/matrix.hpp"
 #include "gobot/core/object_id.hpp"
+#include "gobot/physics/physics_types.hpp"
 #include "gobot/scene/resources/material.hpp"
 #include "gobot/scene/resources/mesh.hpp"
 #include "gobot/scene/resources/gaussian_splat.hpp"
@@ -241,11 +242,14 @@ struct GOBOT_EXPORT CapturedCameraPose {
             double baseline_override_m = -1.0) const;
 };
 
-// Immutable single-snapshot bundle sharing one RenderSceneSnapshot and all captured
-// Camera3D poses for synchronized multi-camera and stereo rendering decoupled from stepping.
+// Immutable single-snapshot bundle sharing one RenderSceneSnapshot, all captured
+// Camera3D poses, and the matching frozen PhysicsSceneState (link poses, joint states,
+// dynamic attachments, and AttachmentPad3D wrenches/overload states) for synchronized
+// multi-camera and physics/tactile observations decoupled from live stepping.
 struct GOBOT_EXPORT ObservationSceneSnapshot {
     RenderSceneSnapshot render_scene;
     std::vector<CapturedCameraPose> cameras;
+    std::shared_ptr<const PhysicsSceneState> physics_state;
     double simulation_time = 0.0;
     std::uint64_t simulation_tick = 0;
     std::uint64_t simulation_epoch = 0;
@@ -256,6 +260,18 @@ struct GOBOT_EXPORT ObservationSceneSnapshot {
     [[nodiscard]] const CapturedCameraPose* FindCameraById(ObjectID id) const;
     [[nodiscard]] const CapturedCameraPose* FindCameraByPath(std::string_view path) const;
     [[nodiscard]] const CapturedCameraPose* FindCameraByName(std::string_view name) const;
+    [[nodiscard]] const PhysicsSceneState* GetPhysicsState() const { return physics_state.get(); }
+    [[nodiscard]] const AttachmentPadState* FindAttachmentPad(const AttachmentPadRef& pad) const;
+    [[nodiscard]] const AttachmentPadState* FindAttachmentPad(
+            std::string_view robot_name,
+            std::string_view pad_name) const;
+    [[nodiscard]] const DynamicAttachmentState* FindDynamicAttachment(
+            DynamicAttachmentHandle handle) const;
+    [[nodiscard]] const DynamicAttachmentState* FindDynamicAttachmentById(
+            std::string_view attachment_id) const;
+    [[nodiscard]] const PhysicsLinkState* FindLinkState(
+            std::string_view robot_name,
+            std::string_view link_name) const;
 };
 
 GOBOT_EXPORT SceneRenderItems CollectSceneRenderItems(const Node* scene_root);
@@ -276,7 +292,8 @@ GOBOT_EXPORT ObservationSceneSnapshot CaptureObservationSnapshotWithOverrides(
         std::uint64_t simulation_epoch = 0,
         std::uint32_t environment_id = 0,
         bool has_simulation_state = false,
-        std::uint64_t environment_epoch = 0);
+        std::uint64_t environment_epoch = 0,
+        std::shared_ptr<const PhysicsSceneState> physics_state = nullptr);
 GOBOT_EXPORT RenderViewSnapshot CaptureRenderViewSnapshot(const Camera3D& camera,
                                                           RenderViewMode mode = RenderViewMode::Viewport);
 GOBOT_EXPORT RenderViewSnapshot CaptureRenderViewSnapshot(const Camera3D& camera,
