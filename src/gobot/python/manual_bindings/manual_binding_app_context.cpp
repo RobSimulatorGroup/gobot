@@ -227,9 +227,15 @@ void RegisterManualAppContextBindings(py::module_& module) {
                                   throw std::runtime_error(context.GetLastError());
                               }
                           })
-            .def_property_readonly("gravity", [](const EngineContext& context) {
-                return Vector3ToPython(context.GetGravity());
-            })
+            .def_property("gravity",
+                          [](const EngineContext& context) {
+                              return Vector3ToPython(context.GetGravity());
+                          },
+                          [](EngineContext& context, const py::handle& value) {
+                              if (!context.SetGravity(PythonToVector3(value))) {
+                                  throw std::runtime_error(context.GetLastError());
+                              }
+                          })
             .def("set_project_path", [](EngineContext& context, const std::string& project_path) {
                 if (IsSceneScriptRuntimeMutation() || context.IsScenePlayActive()) {
                     throw std::runtime_error("cannot change project path while a scene play session is active");
@@ -572,16 +578,88 @@ void RegisterManualAppContextBindings(py::module_& module) {
                 if (simulation == nullptr) {
                     throw std::runtime_error("active Gobot app context has no SimulationServer");
                 }
-                PhysicsWorldSettings world_settings = simulation->GetPhysicsWorldSettings();
-                world_settings.mujoco_solver = DictToReflected<MuJoCoSolverSettings>(settings);
-                simulation->SetPhysicsWorldSettings(world_settings);
+                const MuJoCoSolverSettings merged = MergeDictIntoReflected<MuJoCoSolverSettings>(
+                        simulation->GetEffectivePhysicsSettings().mujoco_solver, settings);
+                PhysicsWorldSettingsOverrideMask mask;
+                for (const auto& item : settings) {
+                    const std::string key = py::cast<std::string>(item.first);
+                    if (key == "solver") mask.solver = true;
+                    else if (key == "integrator") mask.integrator = true;
+                    else if (key == "cone") mask.cone = true;
+                    else if (key == "jacobian") mask.jacobian = true;
+                    else if (key == "iterations") mask.iterations = true;
+                    else if (key == "line_search_iterations") mask.line_search_iterations = true;
+                    else if (key == "no_slip_iterations") mask.no_slip_iterations = true;
+                    else if (key == "convex_collision_iterations") mask.convex_collision_iterations = true;
+                    else if (key == "tolerance") mask.tolerance = true;
+                    else if (key == "line_search_tolerance") mask.line_search_tolerance = true;
+                    else if (key == "no_slip_tolerance") mask.no_slip_tolerance = true;
+                    else if (key == "convex_collision_tolerance") mask.convex_collision_tolerance = true;
+                    else if (key == "impedance_ratio") mask.impedance_ratio = true;
+                    else if (key == "enable_multiccd") mask.enable_multiccd = true;
+                    else if (key == "disable_nativeccd") mask.disable_nativeccd = true;
+                    else if (key == "enable_sleep") mask.enable_sleep = true;
+                    else if (key == "enable_contact_override") mask.enable_contact_override = true;
+                    else if (key == "override_margin") mask.override_margin = true;
+                    else if (key == "override_solref") mask.override_solref = true;
+                    else if (key == "override_solimp") mask.override_solimp = true;
+                    else if (key == "override_friction") mask.override_friction = true;
+                    else if (key == "memory_size_mb") mask.memory_size_mb = true;
+                }
+                simulation->SetMuJoCoSolverSettingsMasked(merged, mask);
+                if (!simulation->GetLastError().empty()) {
+                    throw std::invalid_argument(simulation->GetLastError());
+                }
             }, py::arg("settings"))
             .def("get_mujoco_solver_settings", [](EngineContext& context) {
                 SimulationServer* simulation = context.GetSimulationServer();
                 if (simulation == nullptr) {
                     throw std::runtime_error("active Gobot app context has no SimulationServer");
                 }
-                return ReflectedToPythonDict(simulation->GetPhysicsWorldSettings().mujoco_solver);
+                return ReflectedToPythonDict(simulation->GetEffectivePhysicsSettings().mujoco_solver);
+            })
+            .def("get_effective_physics_settings", [](EngineContext& context) {
+                SimulationServer* simulation = context.GetSimulationServer();
+                if (simulation == nullptr) {
+                    throw std::runtime_error("active Gobot app context has no SimulationServer");
+                }
+                const PhysicsWorldSettings& effective = simulation->GetEffectivePhysicsSettings();
+                py::dict out;
+                out["gravity"] = Vector3ToPython(effective.gravity);
+                out["fixed_time_step"] = effective.fixed_time_step;
+                out["default_joint_gains"] = ReflectedToPythonDict(effective.default_joint_gains);
+                out["mujoco_solver"] = ReflectedToPythonDict(effective.mujoco_solver);
+                py::dict pool_dict;
+                switch (effective.dynamic_attachment_pool.mode) {
+                    case DynamicAttachmentPoolMode::Auto:
+                        pool_dict["mode"] = "auto";
+                        break;
+                    case DynamicAttachmentPoolMode::Disabled:
+                        pool_dict["mode"] = "disabled";
+                        break;
+                    case DynamicAttachmentPoolMode::Explicit:
+                        pool_dict["mode"] = "explicit";
+                        break;
+                }
+                pool_dict["weld_slot_capacity"] =
+                        effective.dynamic_attachment_pool.weld_slot_capacity;
+                pool_dict["connect_slot_capacity"] =
+                        effective.dynamic_attachment_pool.connect_slot_capacity;
+                Ref<PhysicsWorld> world = simulation->GetWorld();
+                if (world.IsValid()) {
+                    const auto cap = world->GetDynamicAttachmentPoolCapacity();
+                    pool_dict["allocated_weld_slots"] = cap.weld_slots;
+                    pool_dict["allocated_connect_slots"] = cap.connect_slots;
+                }
+                out["dynamic_attachment_pool"] = std::move(pool_dict);
+                out["has_scene_authored_settings"] = simulation->HasSceneAuthoredPhysicsSettings();
+                out["source_scene_path"] = simulation->GetSceneAuthoredPhysicsSettingsPath();
+                out["imperative_overrides"] =
+                        simulation->GetPhysicsSettingsOverrideMask().ListActiveNames();
+                return out;
+            })
+            .def("clear_physics_settings_overrides", [](EngineContext& context) {
+                context.ClearPhysicsSettingsOverrides();
             })
             .def("set_dynamic_attachment_pool", [](EngineContext& context,
                                                    const std::string& mode,
@@ -591,19 +669,19 @@ void RegisterManualAppContextBindings(py::module_& module) {
                 if (simulation == nullptr) {
                     throw std::runtime_error("active Gobot app context has no SimulationServer");
                 }
-                PhysicsWorldSettings world_settings = simulation->GetPhysicsWorldSettings();
+                DynamicAttachmentPoolSettings pool;
                 if (mode == "auto" || mode == "Auto") {
-                    world_settings.dynamic_attachment_pool = DynamicAttachmentPoolSettings::Auto();
+                    pool = DynamicAttachmentPoolSettings::Auto();
                 } else if (mode == "disabled" || mode == "Disabled") {
-                    world_settings.dynamic_attachment_pool = DynamicAttachmentPoolSettings::Disabled();
+                    pool = DynamicAttachmentPoolSettings::Disabled();
                 } else if (mode == "explicit" || mode == "Explicit") {
-                    world_settings.dynamic_attachment_pool = DynamicAttachmentPoolSettings::Explicit(
+                    pool = DynamicAttachmentPoolSettings::Explicit(
                             weld_slot_capacity, connect_slot_capacity);
                 } else {
                     throw std::invalid_argument(
                             "dynamic attachment pool mode must be 'auto', 'disabled', or 'explicit'");
                 }
-                simulation->SetPhysicsWorldSettings(world_settings);
+                simulation->SetDynamicAttachmentPoolSettings(pool);
             },
             py::arg("mode") = "auto",
             py::arg("weld_slot_capacity") = 0,

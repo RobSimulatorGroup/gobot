@@ -121,6 +121,12 @@ class PhysicsJacobianType(Enum):
     Auto: ClassVar[PhysicsJacobianType]
 
 
+class DynamicAttachmentPoolMode(Enum):
+    Auto: ClassVar[DynamicAttachmentPoolMode]
+    Disabled: ClassVar[DynamicAttachmentPoolMode]
+    Explicit: ClassVar[DynamicAttachmentPoolMode]
+
+
 class JointType(Enum):
     Fixed: ClassVar[JointType]
     Revolute: ClassVar[JointType]
@@ -393,6 +399,8 @@ class AppContext:
     def get_default_joint_gains(self) -> dict[str, Any]: ...
     def set_mujoco_solver_settings(self, settings: dict[str, Any]) -> None: ...
     def get_mujoco_solver_settings(self) -> dict[str, Any]: ...
+    def get_effective_physics_settings(self) -> dict[str, Any]: ...
+    def clear_physics_settings_overrides(self) -> None: ...
     def set_dynamic_attachment_pool(
         self,
         mode: str = "auto",
@@ -585,6 +593,37 @@ class PhysicsCoupling(Node):
     mode: PhysicsCouplingMode
     force_scale: float
     torque_scale: float
+
+
+class PhysicsSettings(Node):
+    enabled: bool
+    gravity: Vector3
+    fixed_time_step: float
+    solver: PhysicsSolverType
+    integrator: PhysicsIntegratorType
+    cone: PhysicsFrictionConeType
+    jacobian: PhysicsJacobianType
+    iterations: int
+    line_search_iterations: int
+    no_slip_iterations: int
+    convex_collision_iterations: int
+    tolerance: float
+    line_search_tolerance: float
+    no_slip_tolerance: float
+    convex_collision_tolerance: float
+    impedance_ratio: float
+    enable_multiccd: bool
+    disable_nativeccd: bool
+    enable_sleep: bool
+    enable_contact_override: bool
+    override_margin: float
+    override_solref: list[float]
+    override_solimp: list[float]
+    override_friction: list[float]
+    memory_size_mb: int
+    dynamic_attachment_pool_mode: DynamicAttachmentPoolMode
+    weld_slot_capacity: int
+    connect_slot_capacity: int
 
 
 class DeformableAttachment3D(Node):

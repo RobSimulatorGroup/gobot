@@ -367,11 +367,15 @@ bool EngineContext::CompileSnapshotArtifacts(const Node* scene_root,
         SetLastError(std::move(error));
         return false;
     }
-    if (physics != nullptr && !PhysicsServer::CompileSceneArtifact(
-            backend_type, std::move(compiled_scene.snapshot),
-            simulation_server_->GetPhysicsWorldSettings(), &physics_result, &error)) {
-        SetLastError(std::move(error));
-        return false;
+    if (physics != nullptr) {
+        const PhysicsWorldSettings effective_settings =
+                simulation_server_->ResolveEffectiveSettingsForSnapshot(compiled_scene.snapshot);
+        if (!PhysicsServer::CompileSceneArtifact(
+                    backend_type, std::move(compiled_scene.snapshot),
+                    effective_settings, &physics_result, &error)) {
+            SetLastError(std::move(error));
+            return false;
+        }
     }
     if (physics != nullptr) *physics = std::move(physics_result);
     if (ipc != nullptr) *ipc = std::move(ipc_result);
@@ -506,7 +510,32 @@ void EngineContext::ClearDebugArrows() {
 
 Vector3 EngineContext::GetGravity() const {
     return simulation_server_ == nullptr ? Vector3{0.0, 0.0, -9.81}
-                                         : simulation_server_->GetPhysicsWorldSettings().gravity;
+                                         : simulation_server_->GetEffectivePhysicsSettings().gravity;
+}
+
+bool EngineContext::SetGravity(const Vector3& gravity) {
+    if (simulation_server_ == nullptr) {
+        SetLastError("SimulationServer service is not available.");
+        return false;
+    }
+    simulation_server_->SetGravity(gravity);
+    if (!simulation_server_->GetLastError().empty()) {
+        SetLastError(simulation_server_->GetLastError());
+        return false;
+    }
+    last_error_.clear();
+    return true;
+}
+
+PhysicsWorldSettings EngineContext::GetEffectivePhysicsSettings() const {
+    return simulation_server_ == nullptr ? PhysicsWorldSettings{}
+                                         : simulation_server_->GetEffectivePhysicsSettings();
+}
+
+void EngineContext::ClearPhysicsSettingsOverrides() {
+    if (simulation_server_ != nullptr) {
+        simulation_server_->ClearPhysicsWorldSettingsOverrides();
+    }
 }
 
 SimulationServer* EngineContext::GetSimulationServer() const {

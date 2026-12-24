@@ -32,7 +32,7 @@ public:
 
     const PhysicsWorldSettings& GetSettings() const;
 
-    void SetSettings(const PhysicsWorldSettings& settings);
+    virtual void SetSettings(const PhysicsWorldSettings& settings);
 
     virtual bool Build(PhysicsSceneSnapshot scene_snapshot);
 

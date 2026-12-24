@@ -153,6 +153,7 @@ void RegisterManualIpcSceneBindings(
         PySurfaceMeshClass& surface_mesh_class,
         PyTactileSensorConfigClass& tactile_config_class,
         PyPhysicsCouplingClass& physics_coupling_class,
+        PyPhysicsSettingsClass& physics_settings_class,
         PyDeformableAttachment3DClass& deformable_attachment_class,
         PyDeformableBody3DClass& deformable_body_class,
         PyTactileSensor3DClass& tactile_sensor_class) {
@@ -208,6 +209,232 @@ void RegisterManualIpcSceneBindings(
                     },
                     [](PyPhysicsCouplingHandle& handle, RealType value) {
                         SetNodeValue(handle, "torque_scale", value);
+                    });
+
+    physics_settings_class
+            .def_property(
+                    "enabled",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->IsEnabled();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, bool value) {
+                        SetNodeValue(handle, "enabled", value);
+                    })
+            .def_property(
+                    "gravity",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return Vector3ToPython(handle.ResolveAs<PhysicsSettings>()->GetGravity());
+                    },
+                    [](PyPhysicsSettingsHandle& handle, const py::handle& value) {
+                        SetNodeValue(handle, "gravity", PythonToVector3(value));
+                    })
+            .def_property(
+                    "fixed_time_step",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetFixedTimeStep();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, RealType value) {
+                        SetNodeValue(handle, "fixed_time_step", value);
+                    })
+            .def_property(
+                    "solver",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetSolver();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, PhysicsSolverType value) {
+                        SetNodeValue(handle, "solver", value);
+                    })
+            .def_property(
+                    "integrator",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetIntegrator();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, PhysicsIntegratorType value) {
+                        SetNodeValue(handle, "integrator", value);
+                    })
+            .def_property(
+                    "cone",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetCone();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, PhysicsFrictionConeType value) {
+                        SetNodeValue(handle, "cone", value);
+                    })
+            .def_property(
+                    "jacobian",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetJacobian();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, PhysicsJacobianType value) {
+                        SetNodeValue(handle, "jacobian", value);
+                    })
+            .def_property(
+                    "iterations",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetIterations();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, int value) {
+                        SetNodeValue(handle, "iterations", value);
+                    })
+            .def_property(
+                    "line_search_iterations",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetLineSearchIterations();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, int value) {
+                        SetNodeValue(handle, "line_search_iterations", value);
+                    })
+            .def_property(
+                    "no_slip_iterations",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetNoSlipIterations();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, int value) {
+                        SetNodeValue(handle, "no_slip_iterations", value);
+                    })
+            .def_property(
+                    "convex_collision_iterations",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetConvexCollisionIterations();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, int value) {
+                        SetNodeValue(handle, "convex_collision_iterations", value);
+                    })
+            .def_property(
+                    "tolerance",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetTolerance();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, RealType value) {
+                        SetNodeValue(handle, "tolerance", value);
+                    })
+            .def_property(
+                    "line_search_tolerance",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetLineSearchTolerance();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, RealType value) {
+                        SetNodeValue(handle, "line_search_tolerance", value);
+                    })
+            .def_property(
+                    "no_slip_tolerance",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetNoSlipTolerance();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, RealType value) {
+                        SetNodeValue(handle, "no_slip_tolerance", value);
+                    })
+            .def_property(
+                    "convex_collision_tolerance",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetConvexCollisionTolerance();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, RealType value) {
+                        SetNodeValue(handle, "convex_collision_tolerance", value);
+                    })
+            .def_property(
+                    "impedance_ratio",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetImpedanceRatio();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, RealType value) {
+                        SetNodeValue(handle, "impedance_ratio", value);
+                    })
+            .def_property(
+                    "enable_multiccd",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetEnableMultiCcd();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, bool value) {
+                        SetNodeValue(handle, "enable_multiccd", value);
+                    })
+            .def_property(
+                    "disable_nativeccd",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetDisableNativeCcd();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, bool value) {
+                        SetNodeValue(handle, "disable_nativeccd", value);
+                    })
+            .def_property(
+                    "enable_sleep",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetEnableSleep();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, bool value) {
+                        SetNodeValue(handle, "enable_sleep", value);
+                    })
+            .def_property(
+                    "enable_contact_override",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetEnableContactOverride();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, bool value) {
+                        SetNodeValue(handle, "enable_contact_override", value);
+                    })
+            .def_property(
+                    "override_margin",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetOverrideMargin();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, RealType value) {
+                        SetNodeValue(handle, "override_margin", value);
+                    })
+            .def_property(
+                    "override_solref",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetOverrideSolref();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, const std::vector<RealType>& value) {
+                        SetNodeValue(handle, "override_solref", value);
+                    })
+            .def_property(
+                    "override_solimp",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetOverrideSolimp();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, const std::vector<RealType>& value) {
+                        SetNodeValue(handle, "override_solimp", value);
+                    })
+            .def_property(
+                    "override_friction",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetOverrideFriction();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, const std::vector<RealType>& value) {
+                        SetNodeValue(handle, "override_friction", value);
+                    })
+            .def_property(
+                    "memory_size_mb",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetMemorySizeMb();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, int value) {
+                        SetNodeValue(handle, "memory_size_mb", value);
+                    })
+            .def_property(
+                    "dynamic_attachment_pool_mode",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetDynamicAttachmentPoolMode();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, DynamicAttachmentPoolMode value) {
+                        SetNodeValue(handle, "dynamic_attachment_pool_mode", value);
+                    })
+            .def_property(
+                    "weld_slot_capacity",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetWeldSlotCapacity();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, int value) {
+                        SetNodeValue(handle, "weld_slot_capacity", value);
+                    })
+            .def_property(
+                    "connect_slot_capacity",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetConnectSlotCapacity();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, int value) {
+                        SetNodeValue(handle, "connect_slot_capacity", value);
                     });
 
     deformable_attachment_class

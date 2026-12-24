@@ -28,6 +28,7 @@ class GOBOT_EXPORT MuJoCoPhysicsWorld : public PhysicsWorld {
 public:
     struct Diagnostics {
         RealType timestep{0.0};
+        Vector3 gravity{Vector3::Zero()};
         PhysicsSolverType solver{PhysicsSolverType::ProjectedGaussSeidel};
         PhysicsIntegratorType integrator{PhysicsIntegratorType::Euler};
         PhysicsFrictionConeType cone{PhysicsFrictionConeType::Pyramidal};
@@ -41,6 +42,15 @@ public:
         RealType no_slip_tolerance{0.0};
         RealType convex_collision_tolerance{0.0};
         RealType impedance_ratio{0.0};
+        bool enable_multiccd{true};
+        bool disable_nativeccd{false};
+        bool enable_sleep{false};
+        bool enable_contact_override{false};
+        RealType override_margin{0.0};
+        Vector2 override_solref{0.0, 0.0};
+        std::vector<RealType> override_solimp;
+        std::vector<RealType> override_friction;
+        std::uint64_t arena_memory_bytes{0};
         int actuator_count{0};
         RealType first_position_actuator_stiffness{0.0};
         int first_position_actuator_control_limited{0};
@@ -72,6 +82,8 @@ public:
     PhysicsBackendCapabilities GetCapabilities() const override;
 
     const PhysicsSceneArtifact* GetSceneArtifact() const override;
+
+    void SetSettings(const PhysicsWorldSettings& settings) override;
 
     bool Build(PhysicsSceneSnapshot scene_snapshot) override;
 

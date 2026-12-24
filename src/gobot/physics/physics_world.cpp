@@ -1616,7 +1616,16 @@ GOBOT_REGISTRATION {
             .property("line_search_tolerance", &MuJoCoSolverSettings::line_search_tolerance)
             .property("no_slip_tolerance", &MuJoCoSolverSettings::no_slip_tolerance)
             .property("convex_collision_tolerance", &MuJoCoSolverSettings::convex_collision_tolerance)
-            .property("impedance_ratio", &MuJoCoSolverSettings::impedance_ratio);
+            .property("impedance_ratio", &MuJoCoSolverSettings::impedance_ratio)
+            .property("enable_multiccd", &MuJoCoSolverSettings::enable_multiccd)
+            .property("disable_nativeccd", &MuJoCoSolverSettings::disable_nativeccd)
+            .property("enable_sleep", &MuJoCoSolverSettings::enable_sleep)
+            .property("enable_contact_override", &MuJoCoSolverSettings::enable_contact_override)
+            .property("override_margin", &MuJoCoSolverSettings::override_margin)
+            .property("override_solref", &MuJoCoSolverSettings::override_solref)
+            .property("override_solimp", &MuJoCoSolverSettings::override_solimp)
+            .property("override_friction", &MuJoCoSolverSettings::override_friction)
+            .property("memory_size_mb", &MuJoCoSolverSettings::memory_size_mb);
 
     Class_<PhysicsWorldSettings>("PhysicsWorldSettings")
             .constructor()

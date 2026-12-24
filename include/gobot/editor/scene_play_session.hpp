@@ -129,6 +129,9 @@ private:
     std::uint64_t session_generation_{0};
     bool context_play_locked_{false};
     std::optional<PhysicsBackendType> restored_backend_type_;
+    bool saved_physics_settings_state_{false};
+    PhysicsWorldSettings saved_imperative_physics_settings_;
+    PhysicsWorldSettingsOverrideMask saved_imperative_override_mask_;
     Node* edited_scene_root_{nullptr};
     Node* runtime_root_{nullptr};
     SceneTree* runtime_tree_{nullptr};

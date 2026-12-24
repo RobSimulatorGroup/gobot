@@ -87,6 +87,7 @@ void RegisterReflectedTypes(py::module_& module) {
     RegisterReflectedEnum<PhysicsFrictionConeType>(module, "physics");
     RegisterReflectedEnum<PhysicsJacobianType>(module, "physics");
     RegisterReflectedEnum<PhysicsSolverConvergenceStatus>(module, "physics");
+    RegisterReflectedEnum<DynamicAttachmentPoolMode>(module, "physics");
     RegisterReflectedEnum<PhysicsJointControlMode>(module, "sim");
     RegisterReflectedEnum<TerrainSubTerrainType>(module, "scene");
     RegisterReflectedValueType<JointControllerGains>(module, "sim");

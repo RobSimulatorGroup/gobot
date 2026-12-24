@@ -77,7 +77,36 @@ public:
 
     const PhysicsWorldSettings& GetPhysicsWorldSettings() const;
 
+    const PhysicsWorldSettings& GetEffectivePhysicsSettings() const;
+
+    bool HasSceneAuthoredPhysicsSettings() const;
+
+    const std::string& GetSceneAuthoredPhysicsSettingsPath() const;
+
+    const PhysicsWorldSettings& GetImperativePhysicsWorldSettings() const;
+
+    const PhysicsWorldSettingsOverrideMask& GetPhysicsSettingsOverrideMask() const;
+
+    void RestoreImperativePhysicsSettingsState(
+            const PhysicsWorldSettings& imperative_settings,
+            const PhysicsWorldSettingsOverrideMask& override_mask);
+
+    PhysicsWorldSettings ResolveEffectiveSettingsForSnapshot(
+            const PhysicsSceneSnapshot& snapshot) const;
+
     void SetPhysicsWorldSettings(const PhysicsWorldSettings& settings);
+
+    void SetGravity(const Vector3& gravity);
+
+    void SetMuJoCoSolverSettings(const MuJoCoSolverSettings& settings);
+
+    void SetMuJoCoSolverSettingsMasked(
+            const MuJoCoSolverSettings& settings,
+            const PhysicsWorldSettingsOverrideMask& mask);
+
+    void SetDynamicAttachmentPoolSettings(const DynamicAttachmentPoolSettings& pool);
+
+    void ClearPhysicsWorldSettingsOverrides();
 
     const JointControllerGains& GetDefaultJointGains() const;
 
@@ -269,6 +298,8 @@ private:
     int PollWorker();
     int PollExternalWorker();
 
+    void RecomputeEffectivePhysicsWorldSettings();
+
     void ResetClock();
 
     std::uint64_t AllocateNextEnvironmentEpoch(std::size_t environment_index);
@@ -285,6 +316,10 @@ private:
 
     PhysicsBackendType backend_type_{PhysicsBackendType::Null};
     bool registered_singleton_{false};
+    PhysicsWorldSettings imperative_world_settings_;
+    PhysicsWorldSettingsOverrideMask imperative_override_mask_;
+    std::optional<PhysicsWorldSettings> scene_authored_world_settings_;
+    std::string scene_authored_world_settings_path_;
     PhysicsWorldSettings physics_world_settings_;
     Ref<PhysicsWorld> world_;
     Ref<ExternalSimulationDriver> external_driver_;

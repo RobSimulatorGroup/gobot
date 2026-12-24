@@ -197,6 +197,12 @@ bool ScenePlaySession::Start(Node* edited_scene_root,
     }
 
     AcquireContextPlayLock();
+    if (context_ != nullptr && context_->GetSimulationServer() != nullptr) {
+        SimulationServer* sim = context_->GetSimulationServer();
+        saved_imperative_physics_settings_ = sim->GetImperativePhysicsWorldSettings();
+        saved_imperative_override_mask_ = sim->GetPhysicsSettingsOverrideMask();
+        saved_physics_settings_state_ = true;
+    }
     python::PythonScriptRunner::SetSceneScriptContext(context_);
     python::PythonScriptRunner::SetSceneScriptRoot(runtime_root_, runtime_scene_epoch_);
 
@@ -331,6 +337,14 @@ void ScenePlaySession::TeardownSession(bool call_exit_tree) {
     }
 
     ReleaseContextPlayLock();
+    if (saved_physics_settings_state_) {
+        if (context_ != nullptr && context_->GetSimulationServer() != nullptr) {
+            context_->GetSimulationServer()->RestoreImperativePhysicsSettingsState(
+                    saved_imperative_physics_settings_,
+                    saved_imperative_override_mask_);
+        }
+        saved_physics_settings_state_ = false;
+    }
     RestoreDeclaredPlayBackend();
     if (before_runtime_destroy_callback_) {
         before_runtime_destroy_callback_();

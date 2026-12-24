@@ -22,6 +22,7 @@
 #include "gobot/scene/mesh_instance_3d.hpp"
 #include "gobot/scene/node_3d.hpp"
 #include "gobot/scene/physics_coupling.hpp"
+#include "gobot/scene/physics_settings.hpp"
 #include "gobot/scene/resources/primitive_mesh.hpp"
 #include "gobot/scene/rigid_body_3d.hpp"
 #include "gobot/scene/robot_3d.hpp"
@@ -126,6 +127,14 @@ void NodeCreationRegistry::EnsureBuiltInNodeTypesRegistered() {
         "Node",
         "Explicit rigid-body interface between rigid and deformable physics solvers.",
         []() -> Node* { return CreateNodeInstance<PhysicsCoupling>(); }
+    });
+
+    RegisterNodeType({
+        "PhysicsSettings",
+        "Physics Settings",
+        "Node",
+        "Scene-level physics world configuration (gravity, time step, solver, flags, dynamic attachment pool).",
+        []() -> Node* { return CreateNodeInstance<PhysicsSettings>(); }
     });
 
     RegisterNodeType({

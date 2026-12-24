@@ -926,6 +926,10 @@ bool ModelBuilder::Compile() {
     std::unique_ptr<mjSpec, decltype(&mj_deleteSpec)> parent_spec_guard(parent_spec, mj_deleteSpec);
     parent_spec->compiler.degree = 0;
     ApplyMuJoCoOptions(&parent_spec->option, settings_);
+    if (settings_.mujoco_solver.memory_size_mb > 0) {
+        parent_spec->memory = static_cast<mjtSize>(settings_.mujoco_solver.memory_size_mb) *
+                              static_cast<mjtSize>(1024) * static_cast<mjtSize>(1024);
+    }
 
     AddLooseSceneGeomsToSpec(parent_spec);
     AddTerrainGeomsToSpec(parent_spec);

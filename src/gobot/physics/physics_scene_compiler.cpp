@@ -30,6 +30,7 @@
 #include "gobot/scene/mesh_instance_3d.hpp"
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/physics_coupling.hpp"
+#include "gobot/scene/physics_settings.hpp"
 #include "gobot/scene/resources/box_shape_3d.hpp"
 #include "gobot/scene/resources/capsule_shape_3d.hpp"
 #include "gobot/scene/resources/convex_mesh_shape_3d.hpp"
@@ -659,6 +660,44 @@ void CaptureAuxiliaryNode(const Node* node, PhysicsSceneSnapshot* snapshot,
         value.vertex_indices = attachment->GetVertexIndices();
         value.strength_rate = attachment->GetStrengthRate();
         snapshot->deformable_attachments.push_back(std::move(value));
+    } else if (const auto* physics_settings = Object::PointerCastTo<PhysicsSettings>(node)) {
+        PhysicsSettingsSnapshot settings_snapshot;
+        settings_snapshot.name = physics_settings->GetName();
+        settings_snapshot.scene_path = CanonicalScenePath(physics_settings);
+        settings_snapshot.enabled = physics_settings->IsEnabled();
+        PhysicsWorldSettings& ws = settings_snapshot.settings;
+        ws.gravity = physics_settings->GetGravity();
+        ws.fixed_time_step = physics_settings->GetFixedTimeStep();
+        ws.mujoco_solver.solver = physics_settings->GetSolver();
+        ws.mujoco_solver.integrator = physics_settings->GetIntegrator();
+        ws.mujoco_solver.cone = physics_settings->GetCone();
+        ws.mujoco_solver.jacobian = physics_settings->GetJacobian();
+        ws.mujoco_solver.iterations = physics_settings->GetIterations();
+        ws.mujoco_solver.line_search_iterations = physics_settings->GetLineSearchIterations();
+        ws.mujoco_solver.no_slip_iterations = physics_settings->GetNoSlipIterations();
+        ws.mujoco_solver.convex_collision_iterations =
+                physics_settings->GetConvexCollisionIterations();
+        ws.mujoco_solver.tolerance = physics_settings->GetTolerance();
+        ws.mujoco_solver.line_search_tolerance = physics_settings->GetLineSearchTolerance();
+        ws.mujoco_solver.no_slip_tolerance = physics_settings->GetNoSlipTolerance();
+        ws.mujoco_solver.convex_collision_tolerance =
+                physics_settings->GetConvexCollisionTolerance();
+        ws.mujoco_solver.impedance_ratio = physics_settings->GetImpedanceRatio();
+        ws.mujoco_solver.enable_multiccd = physics_settings->GetEnableMultiCcd();
+        ws.mujoco_solver.disable_nativeccd = physics_settings->GetDisableNativeCcd();
+        ws.mujoco_solver.enable_sleep = physics_settings->GetEnableSleep();
+        ws.mujoco_solver.enable_contact_override = physics_settings->GetEnableContactOverride();
+        ws.mujoco_solver.override_margin = physics_settings->GetOverrideMargin();
+        ws.mujoco_solver.override_solref = physics_settings->GetOverrideSolref();
+        ws.mujoco_solver.override_solimp = physics_settings->GetOverrideSolimp();
+        ws.mujoco_solver.override_friction = physics_settings->GetOverrideFriction();
+        ws.mujoco_solver.memory_size_mb = physics_settings->GetMemorySizeMb();
+        ws.dynamic_attachment_pool.mode = physics_settings->GetDynamicAttachmentPoolMode();
+        ws.dynamic_attachment_pool.weld_slot_capacity =
+                static_cast<std::size_t>(std::max(0, physics_settings->GetWeldSlotCapacity()));
+        ws.dynamic_attachment_pool.connect_slot_capacity =
+                static_cast<std::size_t>(std::max(0, physics_settings->GetConnectSlotCapacity()));
+        snapshot->physics_settings.push_back(std::move(settings_snapshot));
     }
 
 }
@@ -1740,6 +1779,43 @@ bool ValidateCompiledScene(CompiledPhysicsScene* compiled_scene) {
                           coupling.scene_path,
                           "Multiple enabled PhysicsCoupling nodes target the same rigid body.");
             valid = false;
+        }
+    }
+
+    compiled_scene->snapshot.authored_world_settings.reset();
+    compiled_scene->snapshot.authored_world_settings_path.clear();
+    std::vector<const PhysicsSettingsSnapshot*> enabled_physics_settings;
+    for (const PhysicsSettingsSnapshot& entry : compiled_scene->snapshot.physics_settings) {
+        if (entry.enabled) {
+            enabled_physics_settings.push_back(&entry);
+        }
+    }
+    if (enabled_physics_settings.size() > 1) {
+        std::string paths;
+        for (std::size_t i = 0; i < enabled_physics_settings.size(); ++i) {
+            if (i > 0) paths += ", ";
+            paths += enabled_physics_settings[i]->scene_path;
+        }
+        AddDiagnostic(compiled_scene,
+                      PhysicsSceneCompileSeverity::Error,
+                      enabled_physics_settings[1]->scene_path,
+                      fmt::format("Scene contains {} enabled PhysicsSettings nodes ({}); "
+                                  "at most one enabled PhysicsSettings node is permitted per physics world.",
+                                  enabled_physics_settings.size(),
+                                  paths));
+        valid = false;
+    } else if (enabled_physics_settings.size() == 1) {
+        const PhysicsSettingsSnapshot& active = *enabled_physics_settings.front();
+        std::string settings_error;
+        if (!ValidatePhysicsWorldSettings(active.settings, &settings_error)) {
+            AddDiagnostic(compiled_scene,
+                          PhysicsSceneCompileSeverity::Error,
+                          active.scene_path,
+                          fmt::format("Invalid PhysicsSettings '{}': {}", active.scene_path, settings_error));
+            valid = false;
+        } else {
+            compiled_scene->snapshot.authored_world_settings = active.settings;
+            compiled_scene->snapshot.authored_world_settings_path = active.scene_path;
         }
     }
 

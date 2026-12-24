@@ -333,9 +333,56 @@ const PhysicsWorldSettings& SimulationServer::GetPhysicsWorldSettings() const {
     return physics_world_settings_;
 }
 
+const PhysicsWorldSettings& SimulationServer::GetEffectivePhysicsSettings() const {
+    return physics_world_settings_;
+}
+
+bool SimulationServer::HasSceneAuthoredPhysicsSettings() const {
+    return scene_authored_world_settings_.has_value();
+}
+
+const std::string& SimulationServer::GetSceneAuthoredPhysicsSettingsPath() const {
+    return scene_authored_world_settings_path_;
+}
+
+const PhysicsWorldSettings& SimulationServer::GetImperativePhysicsWorldSettings() const {
+    return imperative_world_settings_;
+}
+
+const PhysicsWorldSettingsOverrideMask& SimulationServer::GetPhysicsSettingsOverrideMask() const {
+    return imperative_override_mask_;
+}
+
+void SimulationServer::RestoreImperativePhysicsSettingsState(
+        const PhysicsWorldSettings& imperative_settings,
+        const PhysicsWorldSettingsOverrideMask& override_mask) {
+    imperative_world_settings_ = imperative_settings;
+    imperative_override_mask_ = override_mask;
+    RecomputeEffectivePhysicsWorldSettings();
+}
+
+PhysicsWorldSettings SimulationServer::ResolveEffectiveSettingsForSnapshot(
+        const PhysicsSceneSnapshot& snapshot) const {
+    return ResolveEffectivePhysicsWorldSettings(
+            imperative_world_settings_,
+            imperative_override_mask_,
+            snapshot.authored_world_settings);
+}
+
+void SimulationServer::RecomputeEffectivePhysicsWorldSettings() {
+    physics_world_settings_ = ResolveEffectivePhysicsWorldSettings(
+            imperative_world_settings_,
+            imperative_override_mask_,
+            scene_authored_world_settings_);
+    if (world_.IsValid()) {
+        world_->SetSettings(physics_world_settings_);
+    }
+}
+
 void SimulationServer::SetPhysicsWorldSettings(const PhysicsWorldSettings& settings) {
-    if (!std::isfinite(settings.fixed_time_step) || settings.fixed_time_step <= 0.0) {
-        SetLastError("Simulation fixed time step must be finite and greater than zero.");
+    std::string validation_error;
+    if (!ValidatePhysicsWorldSettings(settings, &validation_error)) {
+        SetLastError(std::move(validation_error));
         return;
     }
     if (external_driver_.IsValid() &&
@@ -343,10 +390,154 @@ void SimulationServer::SetPhysicsWorldSettings(const PhysicsWorldSettings& setti
         SetLastError("Cannot change the fixed time step while an external simulation session is active.");
         return;
     }
-    physics_world_settings_ = settings;
-    if (world_.IsValid()) {
-        world_->SetSettings(physics_world_settings_);
+
+    // Always propagate non-scene-authored runtime settings.
+    imperative_world_settings_.default_joint_gains = settings.default_joint_gains;
+    imperative_world_settings_.debug_draw_contacts = settings.debug_draw_contacts;
+    imperative_world_settings_.debug_draw_contact_forces = settings.debug_draw_contact_forces;
+    imperative_world_settings_.debug_contact_force_scale = settings.debug_contact_force_scale;
+    imperative_world_settings_.debug_contact_force_max_length = settings.debug_contact_force_max_length;
+
+    // Diff overridable fields against the currently effective settings so callers that read
+    // GetPhysicsWorldSettings(), tweak one field (e.g. debug flags), and write it back do not
+    // inadvertently lock unrelated scene-authored PhysicsSettings fields as imperative overrides.
+    if (settings.gravity != physics_world_settings_.gravity) {
+        imperative_world_settings_.gravity = settings.gravity;
+        imperative_override_mask_.gravity = true;
     }
+    if (settings.fixed_time_step != physics_world_settings_.fixed_time_step) {
+        imperative_world_settings_.fixed_time_step = settings.fixed_time_step;
+        imperative_override_mask_.fixed_time_step = true;
+    }
+    if (settings.dynamic_attachment_pool.mode != physics_world_settings_.dynamic_attachment_pool.mode ||
+        settings.dynamic_attachment_pool.weld_slot_capacity !=
+                physics_world_settings_.dynamic_attachment_pool.weld_slot_capacity ||
+        settings.dynamic_attachment_pool.connect_slot_capacity !=
+                physics_world_settings_.dynamic_attachment_pool.connect_slot_capacity) {
+        imperative_world_settings_.dynamic_attachment_pool = settings.dynamic_attachment_pool;
+        imperative_override_mask_.dynamic_attachment_pool = true;
+    }
+
+    const auto& src = settings.mujoco_solver;
+    const auto& cur = physics_world_settings_.mujoco_solver;
+    auto& dst = imperative_world_settings_.mujoco_solver;
+    auto& mask = imperative_override_mask_;
+    auto sync_field = [&](const auto& new_val, const auto& cur_val, auto& dst_val, bool& flag) {
+        if (new_val != cur_val) {
+            dst_val = new_val;
+            flag = true;
+        }
+    };
+    sync_field(src.solver, cur.solver, dst.solver, mask.solver);
+    sync_field(src.integrator, cur.integrator, dst.integrator, mask.integrator);
+    sync_field(src.cone, cur.cone, dst.cone, mask.cone);
+    sync_field(src.jacobian, cur.jacobian, dst.jacobian, mask.jacobian);
+    sync_field(src.iterations, cur.iterations, dst.iterations, mask.iterations);
+    sync_field(src.line_search_iterations, cur.line_search_iterations, dst.line_search_iterations, mask.line_search_iterations);
+    sync_field(src.no_slip_iterations, cur.no_slip_iterations, dst.no_slip_iterations, mask.no_slip_iterations);
+    sync_field(src.convex_collision_iterations, cur.convex_collision_iterations, dst.convex_collision_iterations, mask.convex_collision_iterations);
+    sync_field(src.tolerance, cur.tolerance, dst.tolerance, mask.tolerance);
+    sync_field(src.line_search_tolerance, cur.line_search_tolerance, dst.line_search_tolerance, mask.line_search_tolerance);
+    sync_field(src.no_slip_tolerance, cur.no_slip_tolerance, dst.no_slip_tolerance, mask.no_slip_tolerance);
+    sync_field(src.convex_collision_tolerance, cur.convex_collision_tolerance, dst.convex_collision_tolerance, mask.convex_collision_tolerance);
+    sync_field(src.impedance_ratio, cur.impedance_ratio, dst.impedance_ratio, mask.impedance_ratio);
+    sync_field(src.enable_multiccd, cur.enable_multiccd, dst.enable_multiccd, mask.enable_multiccd);
+    sync_field(src.disable_nativeccd, cur.disable_nativeccd, dst.disable_nativeccd, mask.disable_nativeccd);
+    sync_field(src.enable_sleep, cur.enable_sleep, dst.enable_sleep, mask.enable_sleep);
+    sync_field(src.enable_contact_override, cur.enable_contact_override, dst.enable_contact_override, mask.enable_contact_override);
+    sync_field(src.override_margin, cur.override_margin, dst.override_margin, mask.override_margin);
+    sync_field(src.override_solref, cur.override_solref, dst.override_solref, mask.override_solref);
+    sync_field(src.override_solimp, cur.override_solimp, dst.override_solimp, mask.override_solimp);
+    sync_field(src.override_friction, cur.override_friction, dst.override_friction, mask.override_friction);
+    sync_field(src.memory_size_mb, cur.memory_size_mb, dst.memory_size_mb, mask.memory_size_mb);
+
+    RecomputeEffectivePhysicsWorldSettings();
+    if (!faulted_) {
+        last_error_.clear();
+    }
+}
+
+void SimulationServer::SetGravity(const Vector3& gravity) {
+    if (!gravity.allFinite()) {
+        SetLastError("Simulation gravity must be finite.");
+        return;
+    }
+    imperative_world_settings_.gravity = gravity;
+    imperative_override_mask_.gravity = true;
+    RecomputeEffectivePhysicsWorldSettings();
+    if (!faulted_) {
+        last_error_.clear();
+    }
+}
+
+void SimulationServer::SetMuJoCoSolverSettings(const MuJoCoSolverSettings& settings) {
+    PhysicsWorldSettingsOverrideMask mask;
+    mask.SetAllMuJoCoSolver(true);
+    SetMuJoCoSolverSettingsMasked(settings, mask);
+}
+
+void SimulationServer::SetMuJoCoSolverSettingsMasked(
+        const MuJoCoSolverSettings& settings,
+        const PhysicsWorldSettingsOverrideMask& mask) {
+    std::string validation_error;
+    if (!ValidateMuJoCoSolverSettings(settings, &validation_error)) {
+        SetLastError(std::move(validation_error));
+        return;
+    }
+    auto& dst = imperative_world_settings_.mujoco_solver;
+    auto& dst_mask = imperative_override_mask_;
+    auto apply_field = [&](bool set, const auto& val, auto& dst_val, bool& flag) {
+        if (set) {
+            dst_val = val;
+            flag = true;
+        }
+    };
+    apply_field(mask.solver, settings.solver, dst.solver, dst_mask.solver);
+    apply_field(mask.integrator, settings.integrator, dst.integrator, dst_mask.integrator);
+    apply_field(mask.cone, settings.cone, dst.cone, dst_mask.cone);
+    apply_field(mask.jacobian, settings.jacobian, dst.jacobian, dst_mask.jacobian);
+    apply_field(mask.iterations, settings.iterations, dst.iterations, dst_mask.iterations);
+    apply_field(mask.line_search_iterations, settings.line_search_iterations, dst.line_search_iterations, dst_mask.line_search_iterations);
+    apply_field(mask.no_slip_iterations, settings.no_slip_iterations, dst.no_slip_iterations, dst_mask.no_slip_iterations);
+    apply_field(mask.convex_collision_iterations, settings.convex_collision_iterations, dst.convex_collision_iterations, dst_mask.convex_collision_iterations);
+    apply_field(mask.tolerance, settings.tolerance, dst.tolerance, dst_mask.tolerance);
+    apply_field(mask.line_search_tolerance, settings.line_search_tolerance, dst.line_search_tolerance, dst_mask.line_search_tolerance);
+    apply_field(mask.no_slip_tolerance, settings.no_slip_tolerance, dst.no_slip_tolerance, dst_mask.no_slip_tolerance);
+    apply_field(mask.convex_collision_tolerance, settings.convex_collision_tolerance, dst.convex_collision_tolerance, dst_mask.convex_collision_tolerance);
+    apply_field(mask.impedance_ratio, settings.impedance_ratio, dst.impedance_ratio, dst_mask.impedance_ratio);
+    apply_field(mask.enable_multiccd, settings.enable_multiccd, dst.enable_multiccd, dst_mask.enable_multiccd);
+    apply_field(mask.disable_nativeccd, settings.disable_nativeccd, dst.disable_nativeccd, dst_mask.disable_nativeccd);
+    apply_field(mask.enable_sleep, settings.enable_sleep, dst.enable_sleep, dst_mask.enable_sleep);
+    apply_field(mask.enable_contact_override, settings.enable_contact_override, dst.enable_contact_override, dst_mask.enable_contact_override);
+    apply_field(mask.override_margin, settings.override_margin, dst.override_margin, dst_mask.override_margin);
+    apply_field(mask.override_solref, settings.override_solref, dst.override_solref, dst_mask.override_solref);
+    apply_field(mask.override_solimp, settings.override_solimp, dst.override_solimp, dst_mask.override_solimp);
+    apply_field(mask.override_friction, settings.override_friction, dst.override_friction, dst_mask.override_friction);
+    apply_field(mask.memory_size_mb, settings.memory_size_mb, dst.memory_size_mb, dst_mask.memory_size_mb);
+
+    RecomputeEffectivePhysicsWorldSettings();
+    if (!faulted_) {
+        last_error_.clear();
+    }
+}
+
+void SimulationServer::SetDynamicAttachmentPoolSettings(const DynamicAttachmentPoolSettings& pool) {
+    imperative_world_settings_.dynamic_attachment_pool = pool;
+    imperative_override_mask_.dynamic_attachment_pool = true;
+    RecomputeEffectivePhysicsWorldSettings();
+    if (!faulted_) {
+        last_error_.clear();
+    }
+}
+
+void SimulationServer::ClearPhysicsWorldSettingsOverrides() {
+    const PhysicsWorldSettings defaults;
+    imperative_world_settings_.gravity = defaults.gravity;
+    imperative_world_settings_.fixed_time_step = defaults.fixed_time_step;
+    imperative_world_settings_.mujoco_solver = defaults.mujoco_solver;
+    imperative_world_settings_.dynamic_attachment_pool = defaults.dynamic_attachment_pool;
+    imperative_override_mask_.Clear();
+    RecomputeEffectivePhysicsWorldSettings();
     if (!faulted_) {
         last_error_.clear();
     }
@@ -357,10 +548,8 @@ const JointControllerGains& SimulationServer::GetDefaultJointGains() const {
 }
 
 void SimulationServer::SetDefaultJointGains(const JointControllerGains& gains) {
-    physics_world_settings_.default_joint_gains = gains;
-    if (world_.IsValid()) {
-        world_->SetSettings(physics_world_settings_);
-    }
+    imperative_world_settings_.default_joint_gains = gains;
+    RecomputeEffectivePhysicsWorldSettings();
     if (!faulted_) {
         last_error_.clear();
     }
@@ -386,10 +575,9 @@ void SimulationServer::SetFixedTimeStep(RealType fixed_time_step) {
         return;
     }
 
-    physics_world_settings_.fixed_time_step = fixed_time_step;
-    if (world_.IsValid()) {
-        world_->SetSettings(physics_world_settings_);
-    }
+    imperative_world_settings_.fixed_time_step = fixed_time_step;
+    imperative_override_mask_.fixed_time_step = true;
+    RecomputeEffectivePhysicsWorldSettings();
     if (!faulted_) {
         last_error_.clear();
     }
@@ -646,33 +834,55 @@ bool SimulationServer::BuildWorldFromScene(const Node* scene_root) {
     if (!PhysicsServer::IsBackendAvailable(backend_type_)) {
         SetLastError(fmt::format("Requested physics backend '{}' is not available or implemented.",
                                  BackendName(backend_type_)));
+        scene_authored_world_settings_.reset();
+        scene_authored_world_settings_path_.clear();
+        RecomputeEffectivePhysicsWorldSettings();
         world_.Reset();
         return false;
     }
+
+    CompiledPhysicsScene compiled_scene;
+    std::string compile_error;
+    if (!PhysicsSceneCompiler::Compile(scene_root, &compiled_scene, &compile_error)) {
+        SetLastError(std::move(compile_error));
+        scene_authored_world_settings_.reset();
+        scene_authored_world_settings_path_.clear();
+        RecomputeEffectivePhysicsWorldSettings();
+        world_.Reset();
+        return false;
+    }
+
+    scene_authored_world_settings_ = compiled_scene.snapshot.authored_world_settings;
+    scene_authored_world_settings_path_ = compiled_scene.snapshot.authored_world_settings_path;
+    physics_world_settings_ = ResolveEffectivePhysicsWorldSettings(
+            imperative_world_settings_, imperative_override_mask_, scene_authored_world_settings_);
+
     world_ = async_stepping_enabled_ ? Ref<PhysicsWorld>(MakeRef<NullPhysicsWorld>())
                                     : PhysicsServer::CreateWorld(backend_type_, physics_world_settings_);
     if (!world_.IsValid()) {
         SetLastError("Failed to create physics world.");
+        scene_authored_world_settings_.reset();
+        scene_authored_world_settings_path_.clear();
+        RecomputeEffectivePhysicsWorldSettings();
         return false;
     }
     if (!async_stepping_enabled_ && world_->GetBackendType() != backend_type_) {
         SetLastError(fmt::format("Requested physics backend '{}' is not available or implemented.",
                                  BackendName(backend_type_)));
         world_.Reset();
+        scene_authored_world_settings_.reset();
+        scene_authored_world_settings_path_.clear();
+        RecomputeEffectivePhysicsWorldSettings();
         return false;
     }
     world_->SetSettings(physics_world_settings_);
 
-    CompiledPhysicsScene compiled_scene;
-    std::string compile_error;
-    if (!PhysicsSceneCompiler::Compile(scene_root, &compiled_scene, &compile_error)) {
-        SetLastError(std::move(compile_error));
-        world_.Reset();
-        return false;
-    }
     if (!world_->Build(std::move(compiled_scene.snapshot))) {
         SetLastError(world_->GetLastError());
         world_.Reset();
+        scene_authored_world_settings_.reset();
+        scene_authored_world_settings_path_.clear();
+        RecomputeEffectivePhysicsWorldSettings();
         return false;
     }
     scene_bindings_ = std::move(compiled_scene.bindings);
@@ -680,6 +890,9 @@ bool SimulationServer::BuildWorldFromScene(const Node* scene_root) {
     ResetClock();
     if (!AttachWorker()) {
         world_.Reset();
+        scene_authored_world_settings_.reset();
+        scene_authored_world_settings_path_.clear();
+        RecomputeEffectivePhysicsWorldSettings();
         return false;
     }
 
@@ -718,28 +931,46 @@ bool SimulationServer::RebuildWorldFromScene(const Node* scene_root, bool preser
     ClearDeformableRuntimeVertices(scene_bindings_);
     runtime_scene_.Clear();
     scene_bindings_ = {};
+
+    CompiledPhysicsScene compiled_scene;
+    std::string compile_error;
+    if (!PhysicsSceneCompiler::Compile(scene_root, &compiled_scene, &compile_error)) {
+        SetLastError(std::move(compile_error));
+        scene_authored_world_settings_.reset();
+        scene_authored_world_settings_path_.clear();
+        RecomputeEffectivePhysicsWorldSettings();
+        world_.Reset();
+        return false;
+    }
+
+    scene_authored_world_settings_ = compiled_scene.snapshot.authored_world_settings;
+    scene_authored_world_settings_path_ = compiled_scene.snapshot.authored_world_settings_path;
+    physics_world_settings_ = ResolveEffectivePhysicsWorldSettings(
+            imperative_world_settings_, imperative_override_mask_, scene_authored_world_settings_);
+
     world_ = PhysicsServer::CreateWorld(backend_type_, physics_world_settings_);
     if (!world_.IsValid()) {
         SetLastError("Failed to create physics world.");
+        scene_authored_world_settings_.reset();
+        scene_authored_world_settings_path_.clear();
+        RecomputeEffectivePhysicsWorldSettings();
         return false;
     }
     if (world_->GetBackendType() != backend_type_) {
         SetLastError(fmt::format("Requested physics backend '{}' is not available or implemented.",
                                  BackendName(backend_type_)));
         world_.Reset();
-        return false;
-    }
-
-    CompiledPhysicsScene compiled_scene;
-    std::string compile_error;
-    if (!PhysicsSceneCompiler::Compile(scene_root, &compiled_scene, &compile_error)) {
-        SetLastError(std::move(compile_error));
-        world_.Reset();
+        scene_authored_world_settings_.reset();
+        scene_authored_world_settings_path_.clear();
+        RecomputeEffectivePhysicsWorldSettings();
         return false;
     }
     if (!world_->Build(std::move(compiled_scene.snapshot))) {
         SetLastError(world_->GetLastError());
         world_.Reset();
+        scene_authored_world_settings_.reset();
+        scene_authored_world_settings_path_.clear();
+        RecomputeEffectivePhysicsWorldSettings();
         return false;
     }
     scene_bindings_ = std::move(compiled_scene.bindings);
@@ -747,12 +978,18 @@ bool SimulationServer::RebuildWorldFromScene(const Node* scene_root, bool preser
     if (preserve_state && !world_->RestoreCompatibleState(previous_state)) {
         SetLastError(world_->GetLastError());
         world_.Reset();
+        scene_authored_world_settings_.reset();
+        scene_authored_world_settings_path_.clear();
+        RecomputeEffectivePhysicsWorldSettings();
         return false;
     }
 
     if (!runtime_scene_.Initialize(world_, scene_root)) {
         SetLastError(runtime_scene_.GetLastError());
         world_.Reset();
+        scene_authored_world_settings_.reset();
+        scene_authored_world_settings_path_.clear();
+        RecomputeEffectivePhysicsWorldSettings();
         return false;
     }
 
@@ -780,6 +1017,9 @@ void SimulationServer::ClearWorld() {
     runtime_scene_.Clear();
     scene_bindings_ = {};
     world_.Reset();
+    scene_authored_world_settings_.reset();
+    scene_authored_world_settings_path_.clear();
+    RecomputeEffectivePhysicsWorldSettings();
     ResetClock();
 }
 
