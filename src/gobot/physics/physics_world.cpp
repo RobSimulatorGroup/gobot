@@ -1075,6 +1075,49 @@ const AttachmentPadState* PhysicsWorld::GetAttachmentPadState(
     return nullptr;
 }
 
+AttachmentPadWrench PhysicsWorld::QueryAttachmentPadWrench(
+        const AttachmentPadRef& pad,
+        const std::optional<Vector3d>& reference_point_world,
+        std::size_t environment_index) const {
+    const AttachmentPadState* pad_state = GetAttachmentPadState(pad, environment_index);
+    if (pad_state == nullptr) {
+        AttachmentPadWrench invalid;
+        invalid.wrench_validity = AttachmentWrenchValidity::Invalid;
+        invalid.invalid_reason = AttachmentWrenchInvalidReason::InvalidBodyId;
+        return invalid;
+    }
+    if (reference_point_world.has_value() && !reference_point_world->allFinite()) {
+        AttachmentPadWrench invalid;
+        invalid.constraint_type = pad_state->constraint_type;
+        invalid.wrench_validity = AttachmentWrenchValidity::Invalid;
+        invalid.invalid_reason = AttachmentWrenchInvalidReason::InvalidBodyFrame;
+        return invalid;
+    }
+    AttachmentPadWrench result = pad_state->wrench;
+    if (reference_point_world.has_value()) {
+        result.reference_point_world = *reference_point_world;
+        result.moment_arm_world = result.anchor_a_world - result.reference_point_world;
+    }
+    return result;
+}
+
+bool PhysicsWorld::SetAttachmentPadObservationFault(
+        const AttachmentPadRef& pad,
+        bool faulted,
+        AttachmentWrenchInvalidReason reason,
+        std::size_t environment_index,
+        std::string* out_error) {
+    GOB_UNUSED(pad);
+    GOB_UNUSED(faulted);
+    GOB_UNUSED(reason);
+    GOB_UNUSED(environment_index);
+    SetLastError("Attachment pad observation fault control is not supported by this physics backend.");
+    if (out_error != nullptr) {
+        *out_error = last_error_;
+    }
+    return false;
+}
+
 bool PhysicsWorld::ApplyDynamicAttachmentCreateWithHandle(
         DynamicAttachmentHandle handle,
         const DynamicAttachmentSpec& spec,
@@ -1418,6 +1461,10 @@ PhysicsSceneState PhysicsWorld::MakeSceneStateFromSnapshot() const {
             pad_state.mechanism = pad_snapshot.mechanism;
             pad_state.constraint_type = pad_snapshot.constraint_type;
             pad_state.enabled = pad_snapshot.enabled;
+            pad_state.wrench.constraint_type = pad_snapshot.constraint_type;
+            pad_state.wrench.wrench_validity = AttachmentWrenchValidity::Unattached;
+            pad_state.overload.status = AttachmentPadLoadStatus::Unattached;
+            pad_state.overload.overload_break_time_s = pad_snapshot.overload_break_time_s;
             scene_state.attachment_pads.emplace_back(std::move(pad_state));
         }
 

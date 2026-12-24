@@ -732,6 +732,66 @@ py::dict AttachmentPadEngagementResultToPythonDict(const AttachmentPadEngagement
     return out;
 }
 
+py::dict AttachmentPadWrenchToPythonDict(const AttachmentPadWrench& wrench) {
+    py::dict out;
+    switch (wrench.wrench_validity) {
+        case AttachmentWrenchValidity::Unattached:
+            out["wrench_validity"] = "unattached";
+            break;
+        case AttachmentWrenchValidity::PendingFirstStep:
+            out["wrench_validity"] = "pending_first_step";
+            break;
+        case AttachmentWrenchValidity::Valid:
+            out["wrench_validity"] = "valid";
+            break;
+        case AttachmentWrenchValidity::Invalid:
+            out["wrench_validity"] = "invalid";
+            break;
+    }
+    out["invalid_reason"] = AttachmentWrenchInvalidReasonToString(wrench.invalid_reason);
+    out["constraint_type"] =
+            wrench.constraint_type == DynamicAttachmentType::Connect ? "connect" : "weld";
+    out["measured_time_s"] = wrench.measured_time_s;
+    out["linear_forces_observable"] = wrench.linear_forces_observable;
+    out["rotational_moments_observable"] = wrench.rotational_moments_observable;
+    out["pad_origin_world"] = Vector3dToPythonList(wrench.pad_origin_world);
+    out["pad_normal_world"] = Vector3dToPythonList(wrench.pad_normal_world);
+    out["anchor_a_world"] = Vector3dToPythonList(wrench.anchor_a_world);
+    out["reference_point_world"] = Vector3dToPythonList(wrench.reference_point_world);
+    out["moment_arm_world"] = Vector3dToPythonList(wrench.moment_arm_world);
+    out["force_world"] = Vector3dToPythonList(wrench.force_world);
+    out["force_pad"] = Vector3dToPythonList(wrench.force_pad);
+    out["lever_arm_torque_world"] = Vector3dToPythonList(wrench.lever_arm_torque_world);
+    out["direct_constraint_torque_world"] =
+            Vector3dToPythonList(wrench.direct_constraint_torque_world);
+    out["total_torque_at_ref_world"] = Vector3dToPythonList(wrench.total_torque_at_ref_world);
+    out["torque_pad"] = Vector3dToPythonList(wrench.torque_pad);
+    out["normal_force_signed_n"] = wrench.normal_force_signed_n;
+    out["normal_tension_n"] = wrench.normal_tension_n;
+    out["tangential_shear_n"] = wrench.tangential_shear_n;
+    out["twist_moment_signed_nm"] = wrench.twist_moment_signed_nm;
+    out["twist_moment_nm"] = wrench.twist_moment_nm;
+    out["peel_moment_nm"] = wrench.peel_moment_nm;
+    return out;
+}
+
+py::dict AttachmentPadOverloadStateToPythonDict(const AttachmentPadOverloadState& overload) {
+    py::dict out;
+    out["status"] = AttachmentPadLoadStatusToString(overload.status);
+    out["overload_elapsed_s"] = overload.overload_elapsed_s;
+    out["overload_break_time_s"] = overload.overload_break_time_s;
+    out["normal_tension_exceeded"] = overload.normal_tension_exceeded;
+    out["tangential_shear_exceeded"] = overload.tangential_shear_exceeded;
+    out["peel_moment_exceeded"] = overload.peel_moment_exceeded;
+    out["twist_moment_exceeded"] = overload.twist_moment_exceeded;
+    out["overload_break_count"] = overload.overload_break_count;
+    out["last_overload_break_time_s"] = overload.last_overload_break_time_s;
+    out["observation_fault_active"] = overload.observation_fault_active;
+    out["observation_fault_reason"] =
+            AttachmentWrenchInvalidReasonToString(overload.observation_fault_reason);
+    return out;
+}
+
 py::dict AttachmentPadStateToPythonDict(const AttachmentPadState& state) {
     py::dict out;
     out["robot_name"] = state.pad.robot_name;
@@ -749,6 +809,8 @@ py::dict AttachmentPadStateToPythonDict(const AttachmentPadState& state) {
     attached_body["is_world"] = state.attached_body.IsWorld();
     out["attached_body"] = state.attached ? py::object(std::move(attached_body)) : py::none();
     out["attached_at_time_s"] = state.attached_at_time_s;
+    out["wrench"] = AttachmentPadWrenchToPythonDict(state.wrench);
+    out["overload"] = AttachmentPadOverloadStateToPythonDict(state.overload);
     return out;
 }
 

@@ -597,6 +597,7 @@ PhysicsStepResult MuJoCoPhysicsWorld::Step(RealType delta_time) {
         return result;
     }
     MarkDynamicAttachmentsStepped(0);
+    EvaluateAttachmentPadsAfterStep(0, static_cast<double>(result.advanced_time));
     try {
         mujoco_detail::MuJoCoBatch::RefreshKinematics(model, data);
     } catch (const std::exception& error) {
@@ -737,6 +738,11 @@ Ref<PhysicsRuntimeCheckpoint> MuJoCoPhysicsWorld::CaptureCheckpoint() const {
                                             : DynamicAttachmentHandle::kInvalidSlot;
                 entry.attached_body = pad_slot.attached_body;
                 entry.attached_at_time_s = pad_slot.attached_at_time_s;
+                entry.has_measured_pad_frame = pad_slot.has_measured_pad_frame;
+                entry.last_pad_origin_world = pad_slot.last_pad_origin_world;
+                entry.last_pad_rotation_world = pad_slot.last_pad_rotation_world;
+                entry.wrench = pad_slot.wrench;
+                entry.overload = pad_slot.overload;
                 saved_pads.push_back(std::move(entry));
             }
         }
@@ -861,8 +867,16 @@ bool MuJoCoPhysicsWorld::RestoreCheckpoint(
                     dst.active_handle = dyn_slots[src.slot].handle;
                     dst.attached_body = src.attached_body;
                     dst.attached_at_time_s = src.attached_at_time_s;
+                    dst.has_measured_pad_frame = src.has_measured_pad_frame;
+                    dst.last_pad_origin_world = src.last_pad_origin_world;
+                    dst.last_pad_rotation_world = src.last_pad_rotation_world;
+                    dst.wrench = src.wrench;
+                    dst.overload = src.overload;
                 } else {
                     dst = {};
+                    dst.wrench.constraint_type = attachment_pad_bindings_[p].constraint_type;
+                    dst.wrench.wrench_validity = AttachmentWrenchValidity::Unattached;
+                    dst.overload = src.overload;
                 }
                 const MuJoCoAttachmentPadBinding& binding = attachment_pad_bindings_[p];
                 auto& pub = restored_state.attachment_pads[p];
@@ -875,6 +889,8 @@ bool MuJoCoPhysicsWorld::RestoreCheckpoint(
                 pub.active_handle = dst.active_handle;
                 pub.attached_body = dst.attached_body;
                 pub.attached_at_time_s = dst.attached_at_time_s;
+                pub.wrench = dst.wrench;
+                pub.overload = dst.overload;
             }
         }
         for (std::size_t binding_index = 0; binding_index < joint_bindings_.size();
@@ -987,6 +1003,7 @@ bool MuJoCoPhysicsWorld::StepEnvironment(std::size_t environment_index, RealType
         return false;
     }
     MarkDynamicAttachmentsStepped(environment_index);
+    EvaluateAttachmentPadsAfterStep(environment_index, static_cast<double>(result.advanced_time));
     try {
         mujoco_detail::MuJoCoBatch::RefreshKinematics(model, data);
     } catch (const std::exception& error) {
@@ -1091,9 +1108,14 @@ bool MuJoCoPhysicsWorld::StepEnvironmentBatchInternal(RealType delta_time,
                     model->opt.timestep = delta_time;
                     ApplyControlsToMuJoCo(environment_index, delta_time);
                     ApplyExternalForcesToMuJoCo(environment_index);
-                }, {}, {});
+                },
+                [this, delta_time](int environment_index) {
+                    const auto env = static_cast<std::size_t>(environment_index);
+                    MarkDynamicAttachmentsStepped(env);
+                    EvaluateAttachmentPadsAfterStep(env, static_cast<double>(delta_time));
+                },
+                {});
         for (std::size_t i = 0; i < environment_count; ++i) {
-            MarkDynamicAttachmentsStepped(i);
             auto access = batch_runtime_->Access(static_cast<int>(i));
             mujoco_detail::MuJoCoBatch::RefreshKinematics(batch_runtime_->Model(i), batch_runtime_->Data(i));
             SyncStateFromMuJoCo(i);
@@ -1379,6 +1401,11 @@ void MuJoCoPhysicsWorld::BuildAttachmentPadBindings() {
             binding.engagement_distance = pad.engagement_distance;
             binding.max_alignment_angle_deg = pad.max_alignment_angle_deg;
             binding.min_engaged_points = pad.min_engaged_points;
+            binding.overload_limits.max_normal_tension_n = pad.max_normal_tension_n;
+            binding.overload_limits.max_tangential_shear_n = pad.max_tangential_shear_n;
+            binding.overload_limits.max_peel_moment_nm = pad.max_peel_moment_nm;
+            binding.overload_limits.max_twist_moment_nm = pad.max_twist_moment_nm;
+            binding.overload_limits.overload_break_time_s = pad.overload_break_time_s;
             binding.compliance = pad.compliance;
 
             int host_body_id = -1;

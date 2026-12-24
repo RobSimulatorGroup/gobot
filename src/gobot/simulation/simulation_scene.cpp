@@ -617,6 +617,36 @@ const AttachmentPadState* SimulationScene::GetAttachmentPadState(
     return world_.IsValid() ? world_->GetAttachmentPadState(pad, environment_index) : nullptr;
 }
 
+AttachmentPadWrench SimulationScene::QueryAttachmentPadWrench(
+        const AttachmentPadRef& pad,
+        const std::optional<Vector3d>& reference_point_world,
+        std::size_t environment_index) const {
+    if (!world_.IsValid()) {
+        AttachmentPadWrench invalid;
+        invalid.wrench_validity = AttachmentWrenchValidity::Invalid;
+        invalid.invalid_reason = AttachmentWrenchInvalidReason::InvalidBodyId;
+        return invalid;
+    }
+    return world_->QueryAttachmentPadWrench(pad, reference_point_world, environment_index);
+}
+
+bool SimulationScene::SetAttachmentPadObservationFault(
+        const AttachmentPadRef& pad,
+        bool faulted,
+        AttachmentWrenchInvalidReason reason,
+        std::size_t environment_index) {
+    if (!EnsureReady()) {
+        return false;
+    }
+    std::string error;
+    if (!world_->SetAttachmentPadObservationFault(pad, faulted, reason, environment_index, &error)) {
+        SetLastError(error.empty() ? world_->GetLastError() : std::move(error));
+        return false;
+    }
+    last_error_.clear();
+    return true;
+}
+
 bool SimulationScene::SetRobotJointPositionTargetsFromNormalizedAction(const std::string& robot_name,
                                                                        const std::vector<RealType>& action) {
     RobotController controller = GetRequiredRobotController(robot_name);

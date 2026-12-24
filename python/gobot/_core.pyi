@@ -444,6 +444,21 @@ class AppContext:
         environment_index: int = 0,
     ) -> None: ...
     def get_attachment_pads(self, environment_index: int = 0) -> list[dict[str, Any]]: ...
+    def query_attachment_pad_wrench(
+        self,
+        robot_name: str,
+        pad_name: str,
+        reference_point_world: Sequence[float] | None = None,
+        environment_index: int = 0,
+    ) -> dict[str, Any]: ...
+    def set_attachment_pad_observation_fault(
+        self,
+        robot_name: str,
+        pad_name: str,
+        faulted: bool,
+        reason: str = "missing_equality_rows",
+        environment_index: int = 0,
+    ) -> None: ...
     def get_physics_debug_settings(self) -> dict[str, bool | float]: ...
     def get_batch_runtime_state(self, env_id: int) -> dict[str, Any]: ...
     def get_batch_robot_state(
