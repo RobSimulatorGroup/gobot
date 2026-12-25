@@ -85,6 +85,30 @@ RealType Link3D::GetGravityCompensation() const {
     return gravity_compensation_;
 }
 
+void Link3D::SetInitialLinearVelocity(const Vector3& linear_velocity) {
+    if (!linear_velocity.allFinite()) {
+        LOG_ERROR("Link3D initial_linear_velocity must be finite.");
+        return;
+    }
+    initial_linear_velocity_ = linear_velocity;
+}
+
+const Vector3& Link3D::GetInitialLinearVelocity() const {
+    return initial_linear_velocity_;
+}
+
+void Link3D::SetInitialAngularVelocity(const Vector3& angular_velocity) {
+    if (!angular_velocity.allFinite()) {
+        LOG_ERROR("Link3D initial_angular_velocity must be finite.");
+        return;
+    }
+    initial_angular_velocity_ = angular_velocity;
+}
+
+const Vector3& Link3D::GetInitialAngularVelocity() const {
+    return initial_angular_velocity_;
+}
+
 void Link3D::SetRole(LinkRole role) {
     role_ = role;
 }
@@ -152,6 +176,19 @@ bool Link3D::ValidatePropertyValue(
         return true;
     }
 
+    if (property_name == "initial_linear_velocity" ||
+        property_name == "initial_angular_velocity") {
+        bool ok = false;
+        const Vector3 velocity = value.convert<Vector3>(&ok);
+        if (!ok || !velocity.allFinite()) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(velocity);
+        }
+        return true;
+    }
+
     return Node3D::ValidatePropertyValue(property_name, value, out_accepted_value);
 }
 
@@ -160,6 +197,14 @@ PropertySerializationAction Link3D::ResolveSerializedProperty(
         Variant* out_value) const {
     if (property_name == "gravity_compensation" &&
         gravity_compensation_ == static_cast<RealType>(0.0)) {
+        return PropertySerializationAction::Skip;
+    }
+    if (property_name == "initial_linear_velocity" &&
+        initial_linear_velocity_ == Vector3::Zero()) {
+        return PropertySerializationAction::Skip;
+    }
+    if (property_name == "initial_angular_velocity" &&
+        initial_angular_velocity_ == Vector3::Zero()) {
         return PropertySerializationAction::Skip;
     }
     return Node3D::ResolveSerializedProperty(property_name, out_value);
@@ -208,6 +253,20 @@ GOBOT_REGISTRATION {
                             PropertyInfo()
                                 .SetGroup("Inertial")
                                 .SetRange(0.0, std::nullopt, 0.0, false, true)))
+            .property("initial_linear_velocity",
+                      &Link3D::GetInitialLinearVelocity,
+                      &Link3D::SetInitialLinearVelocity)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Initial State")
+                                .SetUnit("m/s")))
+            .property("initial_angular_velocity",
+                      &Link3D::GetInitialAngularVelocity,
+                      &Link3D::SetInitialAngularVelocity)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Initial State")
+                                .SetUnit("rad/s")))
             .property("role", &Link3D::GetRole, &Link3D::SetRole)(
                     AddMetaPropertyInfo(PropertyInfo().SetGroup("Semantics")));
 

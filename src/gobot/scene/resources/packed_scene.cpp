@@ -37,6 +37,7 @@ struct PackedScene::InheritedPropertyCache {
         std::string type;
         std::string name;
         std::unordered_map<std::string, Variant> authored_properties;
+        std::unordered_set<std::string> explicitly_authored_properties;
         std::unordered_map<std::string, Variant> effective_properties;
         bool effective_coupled_resolved = false;
     };
@@ -581,6 +582,7 @@ void PackedScene::InheritedPropertyCache::Build(
                 merged_entry.type = sub_entry.type;
                 merged_entry.name = sub_entry.name;
                 merged_entry.authored_properties = sub_entry.authored_properties;
+                merged_entry.explicitly_authored_properties = sub_entry.explicitly_authored_properties;
                 merged_entry.effective_properties = sub_entry.effective_properties;
                 merged_entry.effective_coupled_resolved = sub_entry.effective_coupled_resolved;
                 const std::string combined = CombineRelativePaths(node_path, sub_path);
@@ -772,6 +774,7 @@ void PackedScene::InheritedPropertyCache::Build(
                                 continue;
                             }
                             target_it->second.authored_properties[item.property] = std::move(item.value);
+                            target_it->second.explicitly_authored_properties.insert(item.property);
                             if (effective_value.is_valid()) {
                                 target_it->second.effective_properties[item.property] =
                                         std::move(effective_value);
@@ -805,9 +808,11 @@ void PackedScene::InheritedPropertyCache::Build(
                         continue;
                     }
                     entry.authored_properties[property.name] = Variant(std::move(canonical));
+                    entry.explicitly_authored_properties.insert(property.name);
                     continue;
                 }
                 entry.authored_properties[property.name] = property.value;
+                entry.explicitly_authored_properties.insert(property.name);
             }
             reserved_paths.insert(node_path);
             cache.nodes_by_path[node_path] = std::move(entry);
@@ -2107,6 +2112,27 @@ bool PackedScene::TryGetAuthoredInheritedProperty(
         *out_value = std::move(default_value);
     }
     return true;
+}
+
+bool PackedScene::HasExplicitlyAuthoredInheritedProperty(
+        const NodePath& target,
+        const std::string& property) const {
+    if (property.empty()) {
+        return false;
+    }
+    NodePath normalized_target;
+    if (!NormalizeOverrideTarget(target, &normalized_target)) {
+        return false;
+    }
+    const auto& cache = EnsureInheritedPropertyCache();
+    const auto node_it = cache.nodes_by_path.find(static_cast<std::string>(normalized_target));
+    if (node_it == cache.nodes_by_path.end()) {
+        return false;
+    }
+    if (property == "name") {
+        return true;
+    }
+    return node_it->second.explicitly_authored_properties.contains(property);
 }
 
 bool PackedScene::TryGetInheritedProperty(

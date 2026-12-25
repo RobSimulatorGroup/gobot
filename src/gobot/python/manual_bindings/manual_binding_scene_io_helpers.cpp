@@ -1,5 +1,7 @@
 #include "manual_bindings_internal.hpp"
+#include "gobot/core/io/resource_format_mjcf.hpp"
 #include "gobot/core/io/resource_import_files.hpp"
+#include "gobot/scene/physics_settings.hpp"
 #include "gobot/scene/resources/array_mesh.hpp"
 #include "gobot/scene/resources/convex_mesh_shape_3d.hpp"
 #include "gobot/scene/resources/triangle_mesh_shape_3d.hpp"
@@ -543,6 +545,8 @@ void CopyMJCFDynamicProperties(Node* target, const Node* source) {
         const auto* source_link = Object::PointerCastTo<Link3D>(source);
         if (source_link != nullptr) {
             target_link->SetGravityCompensation(source_link->GetGravityCompensation());
+            target_link->SetInitialLinearVelocity(source_link->GetInitialLinearVelocity());
+            target_link->SetInitialAngularVelocity(source_link->GetInitialAngularVelocity());
         }
     }
 
@@ -551,6 +555,7 @@ void CopyMJCFDynamicProperties(Node* target, const Node* source) {
         if (source_joint != nullptr) {
             target_joint->SetJointPosition(source_joint->GetJointPosition());
             target_joint->SetInitialPosition(source_joint->GetInitialPosition());
+            target_joint->SetInitialVelocity(source_joint->GetInitialVelocity());
             target_joint->SetJointReferencePosition(source_joint->GetJointReferencePosition());
             target_joint->SetDamping(source_joint->GetDamping());
             target_joint->SetArmature(source_joint->GetArmature());
@@ -605,11 +610,17 @@ void CopyMJCFDynamicProperties(Node* target, const Node* source) {
     }
 }
 
-Node* InstantiateMJCFRoot(const std::string& xml_path) {
+Node* InstantiateMJCFRoot(const std::string& xml_path, bool import_physics_settings = false) {
     ProjectSettings::Scope project_scope(GetActiveAppContext().GetProjectSettings());
     ResourceImportFiles import_files;
-    Ref<Resource> resource =
-            ResourceLoader::LoadForImport(xml_path, "PackedScene", import_files);
+    Ref<Resource> resource;
+    if (import_physics_settings) {
+        Ref<ResourceFormatLoaderMJCF> loader = MakeRef<ResourceFormatLoaderMJCF>();
+        loader->SetImportPhysicsSettings(true);
+        resource = loader->LoadForImport(xml_path, import_files);
+    } else {
+        resource = ResourceLoader::LoadForImport(xml_path, "PackedScene", import_files);
+    }
     Ref<PackedScene> packed_scene = dynamic_pointer_cast<PackedScene>(resource);
     if (!packed_scene.IsValid()) {
         throw std::runtime_error("failed to import MJCF scene from '" + xml_path + "'");
@@ -636,8 +647,9 @@ Node* InstantiateMJCFRoot(const std::string& xml_path) {
 void SaveSingleMJCFScene(const std::string& xml_path,
                          const std::string& scene_path,
                          const std::optional<std::string>& name,
-                         const std::optional<std::string>& script_path) {
-    Node* root = InstantiateMJCFRoot(xml_path);
+                         const std::optional<std::string>& script_path,
+                         bool import_physics_settings) {
+    Node* root = InstantiateMJCFRoot(xml_path, import_physics_settings);
 
     try {
         if (name.has_value() && !name->empty()) {
@@ -660,7 +672,8 @@ void SaveSingleMJCFScene(const std::string& xml_path,
 bool TrySaveSplitMJCFScene(const std::string& xml_path,
                            const std::string& scene_path,
                            const std::optional<std::string>& name,
-                           const std::optional<std::string>& script_path) {
+                           const std::optional<std::string>& script_path,
+                           bool import_physics_settings) {
     ProjectSettings::Scope project_scope(GetActiveAppContext().GetProjectSettings());
     std::optional<std::string> included_xml_path = ResolveFirstMJCFIncludeResourcePath(xml_path);
     if (!included_xml_path.has_value()) {
@@ -672,11 +685,23 @@ bool TrySaveSplitMJCFScene(const std::string& xml_path,
         return false;
     }
 
-    Node* robot_root = InstantiateMJCFRoot(*included_xml_path);
-    Node* compiled_scene_root = InstantiateMJCFRoot(xml_path);
+    // Reusable included robot asset stays pure (never embeds world PhysicsSettings).
+    Node* robot_root = InstantiateMJCFRoot(*included_xml_path, false);
+    Node* compiled_scene_root = InstantiateMJCFRoot(xml_path, import_physics_settings);
+    Node* imported_physics_settings = nullptr;
     std::string robot_name = robot_root->GetName().empty() ? ResourcePathStem(*included_xml_path) : robot_root->GetName();
 
     try {
+        if (import_physics_settings) {
+            for (std::size_t i = 0; i < compiled_scene_root->GetChildCount(); ++i) {
+                Node* child = compiled_scene_root->GetChild(static_cast<int>(i));
+                if (Object::PointerCastTo<PhysicsSettings>(child) != nullptr) {
+                    compiled_scene_root->RemoveChild(child);
+                    imported_physics_settings = child;
+                    break;
+                }
+            }
+        }
         CopyMJCFDynamicProperties(robot_root, compiled_scene_root);
         if (robot_root->GetName().empty()) {
             robot_root->SetName(robot_name);
@@ -685,6 +710,7 @@ bool TrySaveSplitMJCFScene(const std::string& xml_path,
             throw std::runtime_error("failed to save Gobot robot asset to '" + robot_scene_path + "'");
         }
     } catch (...) {
+        Object::Delete(imported_physics_settings);
         Object::Delete(robot_root);
         Object::Delete(compiled_scene_root);
         throw;
@@ -695,9 +721,11 @@ bool TrySaveSplitMJCFScene(const std::string& xml_path,
     Ref<PackedScene> robot_scene = dynamic_pointer_cast<PackedScene>(
             ResourceLoader::Load(robot_scene_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
     if (!robot_scene.IsValid()) {
+        Object::Delete(imported_physics_settings);
         throw std::runtime_error("failed to load generated Gobot robot asset '" + robot_scene_path + "'");
     }
     if (robot_scene->GetPath().empty()) {
+        Object::Delete(imported_physics_settings);
         throw std::runtime_error("generated Gobot robot asset has no resource path '" + robot_scene_path + "'");
     }
 
@@ -705,6 +733,10 @@ bool TrySaveSplitMJCFScene(const std::string& xml_path,
     try {
         scene_root->SetName(name.has_value() && !name->empty() ? *name : ResourcePathStem(scene_path));
         SetOptionalNodeScript(scene_root, script_path);
+        if (imported_physics_settings != nullptr) {
+            scene_root->AddChild(imported_physics_settings);
+            imported_physics_settings = nullptr;
+        }
         AddMJCFScenePlaneGeoms(scene_root, xml_path);
 
         Node* robot_instance = robot_scene->Instantiate();
@@ -719,6 +751,7 @@ bool TrySaveSplitMJCFScene(const std::string& xml_path,
             throw std::runtime_error("failed to save Gobot scene to '" + scene_path + "'");
         }
     } catch (...) {
+        Object::Delete(imported_physics_settings);
         Object::Delete(scene_root);
         throw;
     }
@@ -730,12 +763,13 @@ bool TrySaveSplitMJCFScene(const std::string& xml_path,
 void ImportMJCFScene(const std::string& xml_path,
                      const std::string& scene_path,
                      const std::optional<std::string>& name,
-                     const std::optional<std::string>& script_path) {
-    if (TrySaveSplitMJCFScene(xml_path, scene_path, name, script_path)) {
+                     const std::optional<std::string>& script_path,
+                     bool import_physics_settings) {
+    if (TrySaveSplitMJCFScene(xml_path, scene_path, name, script_path, import_physics_settings)) {
         return;
     }
 
-    SaveSingleMJCFScene(xml_path, scene_path, name, script_path);
+    SaveSingleMJCFScene(xml_path, scene_path, name, script_path, import_physics_settings);
 }
 
 PhysicsBackendType ParseBackend(const std::string& backend) {

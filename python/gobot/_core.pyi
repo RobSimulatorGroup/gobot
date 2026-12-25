@@ -689,6 +689,8 @@ class Link3D(Node3D):
     inertia_off_diagonal: Vector3
     inertia_orientation: Quaternion
     gravity_compensation: float
+    initial_linear_velocity: Vector3
+    initial_angular_velocity: Vector3
     role: LinkRole
 
     def reset_runtime_state(
@@ -721,6 +723,7 @@ class Joint3D(Node3D):
     damping: float
     joint_position: float
     initial_position: float
+    initial_velocity: float
     joint_reference_position: float
     mimic_joint: str
     mimic_multiplier: float
@@ -1130,7 +1133,13 @@ def create_sphere_visual(name: str, radius: float, position: Vector3 = (0.0, 0.0
 def create_plane_collision(name: str, position: Vector3 = (0.0, 0.0, 0.0)) -> CollisionShape3D: ...
 def create_plane_visual(name: str, size: Vector2, position: Vector3 = (0.0, 0.0, 0.0)) -> MeshInstance3D: ...
 def save_scene(root: Node, path: str, flatten: bool = False) -> None: ...
-def import_mjcf_scene(xml_path: str, scene_path: str, name: str | None = None, script: str | None = None) -> None: ...
+def import_mjcf_scene(
+    xml_path: str,
+    scene_path: str,
+    name: str | None = None,
+    script: str | None = None,
+    import_physics_settings: bool = False,
+) -> None: ...
 def load_resource(path: str, type_hint: str = "") -> dict[str, Any]: ...
 def _node_from_id(id: int, context: AppContext | None = None) -> Node | None: ...
 def create_test_scene() -> Scene: ...

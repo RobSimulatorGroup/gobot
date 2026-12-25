@@ -130,6 +130,22 @@ void RegisterManualRobotBindings(PyRobot3DClass& robot3d_class,
                               Link3D* link = handle.ResolveAs<Link3D>();
                               ExecuteSetNodeProperty(link, "gravity_compensation", Variant(gravity_compensation));
                           })
+            .def_property("initial_linear_velocity",
+                          [](const PyLink3DHandle& handle) {
+                              return Vector3ToPython(handle.ResolveAs<Link3D>()->GetInitialLinearVelocity());
+                          },
+                          [](PyLink3DHandle& handle, const py::handle& value) {
+                              Link3D* link = handle.ResolveAs<Link3D>();
+                              ExecuteSetNodeProperty(link, "initial_linear_velocity", Variant(PythonToVector3(value)));
+                          })
+            .def_property("initial_angular_velocity",
+                          [](const PyLink3DHandle& handle) {
+                              return Vector3ToPython(handle.ResolveAs<Link3D>()->GetInitialAngularVelocity());
+                          },
+                          [](PyLink3DHandle& handle, const py::handle& value) {
+                              Link3D* link = handle.ResolveAs<Link3D>();
+                              ExecuteSetNodeProperty(link, "initial_angular_velocity", Variant(PythonToVector3(value)));
+                          })
             .def_property("role",
                           [](const PyLink3DHandle& handle) {
                               return handle.ResolveAs<Link3D>()->GetRole();
@@ -362,6 +378,14 @@ void RegisterManualRobotBindings(PyRobot3DClass& robot3d_class,
                           [](PyJoint3DHandle& handle, RealType initial_position) {
                               Joint3D* joint = handle.ResolveAs<Joint3D>();
                               ExecuteSetNodeProperty(joint, "initial_position", Variant(initial_position));
+                          })
+            .def_property("initial_velocity",
+                          [](const PyJoint3DHandle& handle) {
+                              return handle.ResolveAs<Joint3D>()->GetInitialVelocity();
+                          },
+                          [](PyJoint3DHandle& handle, RealType initial_velocity) {
+                              Joint3D* joint = handle.ResolveAs<Joint3D>();
+                              ExecuteSetNodeProperty(joint, "initial_velocity", Variant(initial_velocity));
                           })
             .def_property("joint_reference_position",
                           [](const PyJoint3DHandle& handle) {

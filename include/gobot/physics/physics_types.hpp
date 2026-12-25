@@ -1171,6 +1171,8 @@ struct PhysicsLinkSnapshot {
     Vector3 inertia_diagonal{Vector3::Zero()};
     Vector3 inertia_off_diagonal{Vector3::Zero()};
     RealType gravity_compensation{0.0};
+    Vector3 initial_linear_velocity{Vector3::Zero()};
+    Vector3 initial_angular_velocity{Vector3::Zero()};
     std::vector<PhysicsShapeSnapshot> collision_shapes;
 };
 
@@ -1253,6 +1255,8 @@ struct PhysicsJointSnapshot {
     RealType joint_position{0.0};
     RealType joint_reference_position{0.0};
     RealType initial_position{0.0};
+    bool has_authored_initial_position{false};
+    RealType initial_velocity{0.0};
     int drive_mode{0};
     RealType drive_stiffness{0.0};
     RealType drive_damping{0.0};

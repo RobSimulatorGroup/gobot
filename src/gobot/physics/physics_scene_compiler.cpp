@@ -132,6 +132,39 @@ Affine3 ResolveNodeGlobalTransform(const Node3D* node, const Affine3& parent_glo
     return node->IsInsideTree() ? node->GetGlobalTransform() : parent_global_transform * node->GetTransform();
 }
 
+// Physics compilation must always use authored assembly transforms, never
+// RobotMode::Motion editor preview deltas baked into live Node3D transforms.
+Affine3 ResolveNodeLocalTransformForCompile(const Node3D* node) {
+    if (node == nullptr) {
+        return Affine3::Identity();
+    }
+    if (const auto* parent_joint = Object::PointerCastTo<Joint3D>(node->GetParent());
+        parent_joint != nullptr && parent_joint->IsMotionModeEnabled()) {
+        Affine3 assembly_local = Affine3::Identity();
+        if (parent_joint->GetAssemblyChildTransform(node, &assembly_local)) {
+            return assembly_local;
+        }
+    }
+    return node->GetTransform();
+}
+
+Affine3 ResolveParentGlobalTransformForCompile(const Node* node) {
+    if (node == nullptr || !node->IsInsideTree()) {
+        return Affine3::Identity();
+    }
+    std::vector<const Node3D*> ancestors;
+    for (const Node* cursor = node->GetParent(); cursor != nullptr; cursor = cursor->GetParent()) {
+        if (const auto* node_3d = Object::PointerCastTo<Node3D>(cursor)) {
+            ancestors.push_back(node_3d);
+        }
+    }
+    Affine3 transform = Affine3::Identity();
+    for (auto it = ancestors.rbegin(); it != ancestors.rend(); ++it) {
+        transform = transform * ResolveNodeLocalTransformForCompile(*it);
+    }
+    return transform;
+}
+
 bool HasVisualMeshDescendant(const Node* node, const Node* root_node) {
     if (node == nullptr) {
         return false;
@@ -377,7 +410,7 @@ PhysicsSensorSnapshot CaptureSensorSnapshot(const Sensor3D* sensor,
     snapshot.scene_path = CanonicalScenePath(sensor);
     snapshot.link_name = link_name;
     snapshot.global_transform = global_transform;
-    snapshot.local_transform = sensor->GetTransform();
+    snapshot.local_transform = ResolveNodeLocalTransformForCompile(sensor);
     snapshot.enabled = sensor->IsEnabled();
     snapshot.sensor_period = sensor->GetSensorPeriod();
     snapshot.noise_stddev = sensor->GetNoiseStddev();
@@ -721,7 +754,9 @@ void CollectRobotNodes(const Node* node,
     }
 
     const Node3D* node_3d = Object::PointerCastTo<Node3D>(node);
-    const Affine3 global_transform = ResolveNodeGlobalTransform(node_3d, parent_global_transform);
+    const Affine3 local_transform = ResolveNodeLocalTransformForCompile(node_3d);
+    const Affine3 global_transform =
+            node_3d != nullptr ? parent_global_transform * local_transform : parent_global_transform;
 
     if (const auto* sub_robot = Object::PointerCastTo<Robot3D>(node);
         sub_robot != nullptr && node->GetInstanceId() != scene_binding->robot_id) {
@@ -1004,7 +1039,7 @@ void CollectRobotNodes(const Node* node,
                                 : PhysicsLinkRole::Physical;
         snapshot.authored_role = static_cast<PhysicsLinkRole>(link->GetRole());
         snapshot.has_inertial = link->HasInertial();
-        snapshot.local_transform = link->GetTransform();
+        snapshot.local_transform = local_transform;
         snapshot.global_transform = global_transform;
         snapshot.mass = link->GetMass();
         snapshot.center_of_mass = link->GetCenterOfMass();
@@ -1012,6 +1047,8 @@ void CollectRobotNodes(const Node* node,
         snapshot.inertia_diagonal = link->GetInertiaDiagonal();
         snapshot.inertia_off_diagonal = link->GetInertiaOffDiagonal();
         snapshot.gravity_compensation = link->GetGravityCompensation();
+        snapshot.initial_linear_velocity = link->GetInitialLinearVelocity();
+        snapshot.initial_angular_velocity = link->GetInitialAngularVelocity();
         link_index = robot_snapshot->links.size();
         robot_snapshot->links.push_back(std::move(snapshot));
         scene_binding->link_ids.push_back(link->GetInstanceId());
@@ -1021,7 +1058,7 @@ void CollectRobotNodes(const Node* node,
         snapshot.scene_path = CanonicalScenePath(joint);
         snapshot.parent_link = ScopeIdentifier(scope_prefix, joint->GetParentLink());
         snapshot.child_link = ScopeIdentifier(scope_prefix, joint->GetChildLink());
-        snapshot.local_transform = joint->GetTransform();
+        snapshot.local_transform = local_transform;
         if (const auto* parent = Object::PointerCastTo<Link3D>(joint->GetParent())) {
             snapshot.structural_parent_link_path = CanonicalScenePath(parent);
         }
@@ -1055,6 +1092,8 @@ void CollectRobotNodes(const Node* node,
         snapshot.joint_position = joint->GetJointPosition();
         snapshot.joint_reference_position = joint->GetJointReferencePosition();
         snapshot.initial_position = joint->GetInitialPosition();
+        snapshot.has_authored_initial_position = joint->HasAuthoredInitialPosition();
+        snapshot.initial_velocity = joint->GetInitialVelocity();
         snapshot.drive_mode = static_cast<int>(joint->GetDriveMode());
         snapshot.drive_stiffness = joint->GetDriveStiffness();
         snapshot.drive_damping = joint->GetDriveDamping();
@@ -1105,7 +1144,7 @@ void CollectRobotNodes(const Node* node,
         const Affine3 pad_in_link = link_index.has_value()
                                             ? robot_snapshot->links[*link_index].global_transform.inverse() *
                                                       global_transform
-                                            : pad->GetTransform();
+                                            : local_transform;
         auto value = CaptureAttachmentPadSnapshot(
                 pad, robot_snapshot->name, link_name, pad_in_link, global_transform);
         value.name = ScopeIdentifier(scope_prefix, value.name);
@@ -1133,7 +1172,9 @@ void CollectSceneNodes(const Node* node,
                        PhysicsSceneBindings* bindings,
                        const Affine3& parent_global_transform) {
     const Node3D* node_3d = Object::PointerCastTo<Node3D>(node);
-    const Affine3 global_transform = ResolveNodeGlobalTransform(node_3d, parent_global_transform);
+    const Affine3 local_transform = ResolveNodeLocalTransformForCompile(node_3d);
+    const Affine3 global_transform =
+            node_3d != nullptr ? parent_global_transform * local_transform : parent_global_transform;
 
     if (const auto* rigid_body = Object::PointerCastTo<RigidBody3D>(node)) {
         PhysicsRobotSnapshot rigid_snapshot;
@@ -1206,7 +1247,7 @@ void CollectSceneNodes(const Node* node,
         snapshot->loose_sensors.back().scene_order = snapshot->total_sensor_count++;
     } else if (const auto* pad = Object::PointerCastTo<AttachmentPad3D>(node)) {
         snapshot->loose_attachment_pads.push_back(
-                CaptureAttachmentPadSnapshot(pad, {}, {}, pad->GetTransform(), global_transform));
+                CaptureAttachmentPadSnapshot(pad, {}, {}, local_transform, global_transform));
         ++snapshot->total_attachment_pad_count;
     }
     CaptureAuxiliaryNode(node, snapshot, bindings, global_transform);
@@ -1460,6 +1501,13 @@ bool ValidateCompiledScene(CompiledPhysicsScene* compiled_scene) {
                               "Link3D gravity_compensation must be finite and non-negative.");
                 valid = false;
             }
+            if (!link.initial_linear_velocity.allFinite() || !link.initial_angular_velocity.allFinite()) {
+                AddDiagnostic(compiled_scene,
+                              PhysicsSceneCompileSeverity::Error,
+                              link.scene_path,
+                              "Link3D initial_linear_velocity and initial_angular_velocity must be finite.");
+                valid = false;
+            }
             for (const PhysicsShapeSnapshot& shape : link.collision_shapes) {
                 valid = ValidateContactParameters(shape.material,
                                                   shape.contact_offset,
@@ -1506,6 +1554,13 @@ bool ValidateCompiledScene(CompiledPhysicsScene* compiled_scene) {
                               PhysicsSceneCompileSeverity::Error,
                               joint.scene_path,
                               "Joint3D joint_reference_position must be finite.");
+                valid = false;
+            }
+            if (!std::isfinite(joint.initial_position) || !std::isfinite(joint.initial_velocity)) {
+                AddDiagnostic(compiled_scene,
+                              PhysicsSceneCompileSeverity::Error,
+                              joint.scene_path,
+                              "Joint3D initial_position and initial_velocity must be finite.");
                 valid = false;
             }
             const std::array<RealType, 4> mimic_response{
@@ -1941,8 +1996,9 @@ bool PhysicsSceneCompiler::Compile(const Node* scene_root,
     compiled_scene->bindings.scene_root_id = scene_root->GetInstanceId();
     compiled_scene->snapshot.scene_name = scene_root->GetName();
     try {
+        const Affine3 initial_parent_transform = ResolveParentGlobalTransformForCompile(scene_root);
         CollectSceneNodes(scene_root, &compiled_scene->snapshot,
-                          &compiled_scene->bindings, Affine3::Identity());
+                          &compiled_scene->bindings, initial_parent_transform);
     } catch (const CaptureError& failure) {
         AddDiagnostic(compiled_scene, PhysicsSceneCompileSeverity::Error, failure.path, failure.what());
         if (error) *error = failure.path + ": " + failure.what();

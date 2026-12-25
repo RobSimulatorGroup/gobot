@@ -420,6 +420,9 @@ package_add_test(test_dual_arm_manipulation_e2e simulation/test_dual_arm_manipul
 package_add_test(test_physics_settings_and_initial_state
         simulation/test_physics_settings_and_initial_state.cpp
         ${PROJECT_SOURCE_DIR}/src/gobot/editor/scene_play_session.cpp)
+if(GOB_BUILD_MUJOCO AND GOBOT_MUJOCO_TARGET)
+    target_link_libraries(test_physics_settings_and_initial_state ${GOBOT_MUJOCO_TARGET})
+endif()
 package_add_test(test_simulation_scene_sync simulation/test_simulation_scene_sync.cpp)
 package_add_test(test_locomotion_command_runtime simulation/test_locomotion_command_runtime.cpp)
 package_add_test(test_locomotion_batch_runtime simulation/test_locomotion_batch_runtime.cpp)

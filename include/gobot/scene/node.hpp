@@ -493,6 +493,8 @@ public:
 
     virtual void OnAfterBulkPropertyRestore();
 
+    virtual void OnPropertyRestoredAsUnauthoredDefault(const std::string& property_name);
+
     static void NotifySubtreeBeforeBulkPropertyRestore(Node* root);
 
     static void NotifySubtreeAfterBulkPropertyRestore(Node* root);
@@ -576,6 +578,7 @@ private:
         std::string property;
         Variant value;
         PropertyInfo info;
+        bool restored_from_unauthored_default{false};
     };
 
     void ReapplyTargetProperties(

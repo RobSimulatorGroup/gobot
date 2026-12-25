@@ -127,8 +127,10 @@ bool IsJointKinematicsProperty(const std::string& prop) {
            prop == "axis" ||
            prop == "lower_limit" ||
            prop == "upper_limit" ||
+           prop == "joint_reference_position" ||
            prop == "joint_position" ||
            prop == "initial_position" ||
+           prop == "initial_velocity" ||
            prop == "motion_reference_position";
 }
 

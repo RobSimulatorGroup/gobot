@@ -8,10 +8,18 @@
 
 #include <cmath>
 #include <filesystem>
+#include <fstream>
+#include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
+#ifdef GOBOT_HAS_MUJOCO
+#include <mujoco/mujoco.h>
+#endif
+
 #include "gobot/core/config/project_setting.hpp"
+#include "gobot/core/io/resource_format_mjcf.hpp"
 #include "gobot/core/io/resource_format_scene.hpp"
 #include "gobot/core/io/resource_loader.hpp"
 #include "gobot/core/io/resource_saver.hpp"
@@ -29,6 +37,8 @@
 #include "gobot/scene/resources/packed_scene.hpp"
 #include "gobot/scene/rigid_body_3d.hpp"
 #include "gobot/scene/robot_3d.hpp"
+#include "gobot/scene/scene_command.hpp"
+#include "gobot/scene/scene_tree.hpp"
 #include "gobot/simulation/simulation_server.hpp"
 
 namespace {
@@ -437,6 +447,838 @@ TEST(TestPhysicsSettingsAndInitialState, scene_play_session_restores_imperative_
     EXPECT_EQ(sim.GetEffectivePhysicsSettings().mujoco_solver.integrator, PhysicsIntegratorType::Euler);
 
     Object::Delete(edited_root);
+}
+
+#ifdef GOBOT_HAS_MUJOCO
+struct MjModelDeleter {
+    void operator()(mjModel* model) const {
+        if (model != nullptr) {
+            mj_deleteModel(model);
+        }
+    }
+};
+using UniqueMjModel = std::unique_ptr<mjModel, MjModelDeleter>;
+
+UniqueMjModel CompileMuJoCoXml(const std::string& xml, std::string* out_error) {
+    char error[1024] = {};
+    std::unique_ptr<mjSpec, decltype(&mj_deleteSpec)> spec(
+            mj_parseXMLString(xml.c_str(), nullptr, error, sizeof(error)), mj_deleteSpec);
+    if (!spec) {
+        if (out_error != nullptr) {
+            *out_error = error;
+        }
+        return nullptr;
+    }
+    UniqueMjModel model(mj_compile(spec.get(), nullptr));
+    if (!model && out_error != nullptr) {
+        const char* compile_err = mjs_getError(spec.get());
+        *out_error = compile_err != nullptr ? compile_err : "mj_compile failed";
+    }
+    return model;
+}
+#endif
+
+Node* FindNodeRecursive(Node* root, const std::string& name) {
+    if (root == nullptr) {
+        return nullptr;
+    }
+    if (root->GetName() == name) {
+        return root;
+    }
+    for (std::size_t i = 0; i < root->GetChildCount(); ++i) {
+        if (Node* found = FindNodeRecursive(root->GetChild(static_cast<int>(i)), name)) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+Robot3D* CreateTwoLinkArmRobot(const std::string& name = "two_link_arm") {
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName(name);
+
+    auto* base = Object::New<Link3D>();
+    base->SetName("base");
+    robot->AddChild(base);
+
+    auto* j1 = Object::New<Joint3D>();
+    j1->SetName("j1");
+    j1->SetJointType(JointType::Revolute);
+    j1->SetParentLink("base");
+    j1->SetChildLink("arm1");
+    j1->SetAxis(Vector3::UnitY());
+    j1->SetLowerLimit(static_cast<RealType>(-3.14));
+    j1->SetUpperLimit(static_cast<RealType>(3.14));
+    j1->SetDriveMode(JointDriveMode::Position);
+    j1->SetDriveStiffness(static_cast<RealType>(200.0));
+    j1->SetDriveDamping(static_cast<RealType>(15.0));
+    j1->SetEffortLimit(static_cast<RealType>(50.0));
+    base->AddChild(j1);
+
+    auto* arm1 = Object::New<Link3D>();
+    arm1->SetName("arm1");
+    arm1->SetPosition(Vector3{static_cast<RealType>(0.4), static_cast<RealType>(0.0), static_cast<RealType>(0.0)});
+    arm1->SetHasInertial(true);
+    arm1->SetMass(static_cast<RealType>(1.2));
+    arm1->SetInertiaDiagonal(
+            Vector3{static_cast<RealType>(0.04), static_cast<RealType>(0.04), static_cast<RealType>(0.04)});
+    auto* arm1_col = Object::New<CollisionShape3D>();
+    arm1_col->SetName("arm1_col");
+    auto arm1_box = MakeRef<BoxShape3D>();
+    arm1_box->SetSize(Vector3{static_cast<RealType>(0.3), static_cast<RealType>(0.08), static_cast<RealType>(0.08)});
+    arm1_col->SetShape(arm1_box);
+    arm1->AddChild(arm1_col);
+    j1->AddChild(arm1);
+
+    auto* j2 = Object::New<Joint3D>();
+    j2->SetName("j2");
+    j2->SetJointType(JointType::Revolute);
+    j2->SetParentLink("arm1");
+    j2->SetChildLink("arm2");
+    j2->SetPosition(Vector3{static_cast<RealType>(0.4), static_cast<RealType>(0.0), static_cast<RealType>(0.0)});
+    j2->SetAxis(Vector3::UnitZ());
+    j2->SetLowerLimit(static_cast<RealType>(-3.14));
+    j2->SetUpperLimit(static_cast<RealType>(3.14));
+    j2->SetDriveMode(JointDriveMode::Position);
+    j2->SetDriveStiffness(static_cast<RealType>(150.0));
+    j2->SetDriveDamping(static_cast<RealType>(12.0));
+    j2->SetEffortLimit(static_cast<RealType>(40.0));
+    arm1->AddChild(j2);
+
+    auto* arm2 = Object::New<Link3D>();
+    arm2->SetName("arm2");
+    arm2->SetPosition(Vector3{static_cast<RealType>(0.3), static_cast<RealType>(0.0), static_cast<RealType>(0.0)});
+    arm2->SetHasInertial(true);
+    arm2->SetMass(static_cast<RealType>(0.8));
+    arm2->SetInertiaDiagonal(
+            Vector3{static_cast<RealType>(0.02), static_cast<RealType>(0.02), static_cast<RealType>(0.02)});
+    auto* arm2_col = Object::New<CollisionShape3D>();
+    arm2_col->SetName("arm2_col");
+    auto arm2_box = MakeRef<BoxShape3D>();
+    arm2_box->SetSize(Vector3{static_cast<RealType>(0.2), static_cast<RealType>(0.06), static_cast<RealType>(0.06)});
+    arm2_col->SetShape(arm2_box);
+    arm2->AddChild(arm2_col);
+    j2->AddChild(arm2);
+
+    return robot;
+}
+
+TEST(TestPhysicsSettingsAndInitialState, explicit_zero_initial_position_override_survives_roundtrip_and_expand_instances) {
+    TempProjectGuard project("explicit_zero_override");
+    ProjectSettings::Scope scope(&project.settings);
+
+    const PhysicsBackendType backend =
+#ifdef GOBOT_HAS_MUJOCO
+            PhysicsBackendType::MuJoCoCpu;
+#else
+            PhysicsBackendType::Null;
+#endif
+
+    // Variant A: source robot has joint_position=0.0, initial_position=0.5 (authored);
+    // instance overrides initial_position=0.0 -> must stay 0.0 across PreserveInstances AND ExpandInstances.
+    {
+        auto* source_robot = CreateSimplePendulumRobot("pendulum_a");
+        auto* source_joint = Object::PointerCastTo<Joint3D>(FindNodeRecursive(source_robot, "hinge"));
+        ASSERT_NE(source_joint, nullptr);
+        source_joint->SetInitialPosition(static_cast<RealType>(0.5));
+        EXPECT_TRUE(source_joint->HasAuthoredInitialPosition());
+
+        Ref<PackedScene> source_packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(source_packed->Pack(source_robot));
+        ASSERT_TRUE(ResourceSaver::Save(source_packed, "res://robot_authored_05.jscn", ResourceSaverFlags::None));
+        Object::Delete(source_robot);
+
+        Ref<PackedScene> loaded_source = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load("res://robot_authored_05.jscn", "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+        ASSERT_TRUE(loaded_source.IsValid());
+
+        auto* world = Object::New<Node3D>();
+        world->SetName("world_a");
+        Node* instance = loaded_source->Instantiate();
+        ASSERT_NE(instance, nullptr);
+        instance->SetSceneInstance(loaded_source);
+        world->AddChild(instance);
+
+        ASSERT_TRUE(instance->SetPropertyOverride(
+                NodePath("base/hinge"), "initial_position", Variant(static_cast<RealType>(0.0))));
+        auto* inst_joint = Object::PointerCastTo<Joint3D>(FindNodeRecursive(instance, "hinge"));
+        ASSERT_NE(inst_joint, nullptr);
+        EXPECT_NEAR(inst_joint->GetInitialPosition(), 0.0, 1e-6);
+        EXPECT_TRUE(inst_joint->HasAuthoredInitialPosition());
+
+        // Save with PreserveInstances, reload, instantiate, verify start qpos == 0.0.
+        Ref<PackedScene> ws_packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(ws_packed->Pack(world));
+        ASSERT_TRUE(ResourceSaver::Save(ws_packed, "res://ws_preserve_a.jscn", ResourceSaverFlags::None));
+
+        Ref<PackedScene> ws_reloaded = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load("res://ws_preserve_a.jscn", "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(ws_reloaded.IsValid());
+        Node* ws_node = ws_reloaded->Instantiate();
+        ASSERT_NE(ws_node, nullptr);
+        auto* reloaded_joint = Object::PointerCastTo<Joint3D>(FindNodeRecursive(ws_node, "hinge"));
+        ASSERT_NE(reloaded_joint, nullptr);
+        EXPECT_NEAR(reloaded_joint->GetInitialPosition(), 0.0, 1e-6);
+        EXPECT_TRUE(reloaded_joint->HasAuthoredInitialPosition());
+
+        SimulationServer sim(backend, false);
+        ASSERT_TRUE(sim.BuildWorldFromScene(ws_node)) << sim.GetLastError();
+        EXPECT_NEAR(sim.GetWorld()->GetSceneState().robots[0].joints[0].position, 0.0, 1e-6);
+        sim.ClearWorld();
+
+        // Pack with ExpandInstances (as ScenePlaySession does on Play!), reload, verify start qpos == 0.0.
+        Ref<PackedScene> expanded_packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(expanded_packed->Pack(ws_node, PackedScene::PackMode::ExpandInstances));
+        ASSERT_TRUE(ResourceSaver::Save(expanded_packed, "res://ws_expanded_a.jscn", ResourceSaverFlags::None));
+        Ref<PackedScene> expanded_reloaded = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load("res://ws_expanded_a.jscn", "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(expanded_reloaded.IsValid());
+        Node* expanded_node = expanded_reloaded->Instantiate();
+        ASSERT_NE(expanded_node, nullptr);
+        auto* expanded_joint = Object::PointerCastTo<Joint3D>(FindNodeRecursive(expanded_node, "hinge"));
+        ASSERT_NE(expanded_joint, nullptr);
+        EXPECT_NEAR(expanded_joint->GetInitialPosition(), 0.0, 1e-6);
+        EXPECT_TRUE(expanded_joint->HasAuthoredInitialPosition());
+        ASSERT_TRUE(sim.BuildWorldFromScene(expanded_node)) << sim.GetLastError();
+        EXPECT_NEAR(sim.GetWorld()->GetSceneState().robots[0].joints[0].position, 0.0, 1e-6);
+        sim.ClearWorld();
+
+        Object::Delete(expanded_node);
+        Object::Delete(ws_node);
+        Object::Delete(world);
+    }
+
+    // Variant B: source robot has legacy joint_position=0.5 with UNAUTHORED initial_position;
+    // plain instance starts at 0.5, overridden instance starts at 0.0 (even after ExpandInstances),
+    // and ClearPropertyOverride restores legacy 0.5 fallback.
+    {
+        auto* legacy_robot = CreateSimplePendulumRobot("pendulum_legacy");
+        auto* legacy_joint = Object::PointerCastTo<Joint3D>(FindNodeRecursive(legacy_robot, "hinge"));
+        ASSERT_NE(legacy_joint, nullptr);
+        legacy_joint->SetJointPosition(static_cast<RealType>(0.5));
+        EXPECT_FALSE(legacy_joint->HasAuthoredInitialPosition());
+
+        Ref<PackedScene> legacy_packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(legacy_packed->Pack(legacy_robot));
+        ASSERT_TRUE(ResourceSaver::Save(legacy_packed, "res://robot_legacy_05.jscn", ResourceSaverFlags::None));
+        Object::Delete(legacy_robot);
+
+        Ref<PackedScene> loaded_legacy = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load("res://robot_legacy_05.jscn", "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+        ASSERT_TRUE(loaded_legacy.IsValid());
+
+        // Plain legacy load starts at 0.5.
+        Node* plain_inst = loaded_legacy->Instantiate();
+        ASSERT_NE(plain_inst, nullptr);
+        auto* plain_joint = Object::PointerCastTo<Joint3D>(FindNodeRecursive(plain_inst, "hinge"));
+        ASSERT_NE(plain_joint, nullptr);
+        EXPECT_FALSE(plain_joint->HasAuthoredInitialPosition());
+        SimulationServer sim(backend, false);
+        ASSERT_TRUE(sim.BuildWorldFromScene(plain_inst)) << sim.GetLastError();
+        EXPECT_NEAR(sim.GetWorld()->GetSceneState().robots[0].joints[0].position, 0.5, 1e-6);
+        sim.ClearWorld();
+        Object::Delete(plain_inst);
+
+        // Instance overriding initial_position=0.0 starts at 0.0 across PreserveInstances AND ExpandInstances.
+        auto* world = Object::New<Node3D>();
+        world->SetName("world_b");
+        Node* instance = loaded_legacy->Instantiate();
+        ASSERT_NE(instance, nullptr);
+        instance->SetSceneInstance(loaded_legacy);
+        world->AddChild(instance);
+
+        ASSERT_TRUE(instance->SetPropertyOverride(
+                NodePath("base/hinge"), "initial_position", Variant(static_cast<RealType>(0.0))));
+
+        Ref<PackedScene> ws_packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(ws_packed->Pack(world));
+        ASSERT_TRUE(ResourceSaver::Save(ws_packed, "res://ws_preserve_b.jscn", ResourceSaverFlags::None));
+        Ref<PackedScene> ws_reloaded = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load("res://ws_preserve_b.jscn", "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(ws_reloaded.IsValid());
+        Node* ws_node = ws_reloaded->Instantiate();
+        ASSERT_NE(ws_node, nullptr);
+
+        ASSERT_TRUE(sim.BuildWorldFromScene(ws_node)) << sim.GetLastError();
+        EXPECT_NEAR(sim.GetWorld()->GetSceneState().robots[0].joints[0].position, 0.0, 1e-6);
+        sim.ClearWorld();
+
+        Ref<PackedScene> expanded_packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(expanded_packed->Pack(ws_node, PackedScene::PackMode::ExpandInstances));
+        Node* expanded_node = expanded_packed->Instantiate();
+        ASSERT_NE(expanded_node, nullptr);
+        ASSERT_TRUE(sim.BuildWorldFromScene(expanded_node)) << sim.GetLastError();
+        EXPECT_NEAR(sim.GetWorld()->GetSceneState().robots[0].joints[0].position, 0.0, 1e-6);
+        sim.ClearWorld();
+        Object::Delete(expanded_node);
+
+        // Clearing the instance override reverts to unauthored initial_position -> legacy 0.5 fallback!
+        Node* ws_inst = ws_node->GetChild(0);
+        ASSERT_NE(ws_inst, nullptr);
+        ASSERT_TRUE(ws_inst->ClearPropertyOverride(NodePath("base/hinge"), "initial_position"));
+        auto* cleared_joint = Object::PointerCastTo<Joint3D>(FindNodeRecursive(ws_inst, "hinge"));
+        ASSERT_NE(cleared_joint, nullptr);
+        EXPECT_FALSE(cleared_joint->HasAuthoredInitialPosition());
+        ASSERT_TRUE(sim.BuildWorldFromScene(ws_node)) << sim.GetLastError();
+        EXPECT_NEAR(sim.GetWorld()->GetSceneState().robots[0].joints[0].position, 0.5, 1e-6);
+        sim.ClearWorld();
+
+        Object::Delete(ws_node);
+        Object::Delete(world);
+    }
+
+    // Variant C & D: Standalone Joint3D with joint_position=0.5, SetNodePropertyCommand initial_position=0.0,
+    // verify roundtrip == 0.0 and Undo restores unauthored fallback to 0.5.
+    {
+        auto* robot = CreateSimplePendulumRobot("pendulum_undo");
+        auto* joint = Object::PointerCastTo<Joint3D>(FindNodeRecursive(robot, "hinge"));
+        ASSERT_NE(joint, nullptr);
+        joint->SetJointPosition(static_cast<RealType>(0.5));
+        EXPECT_FALSE(joint->HasAuthoredInitialPosition());
+
+        SceneCommandStack stack;
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                joint->GetInstanceId(), "initial_position", Variant(static_cast<RealType>(0.0)), false)));
+        EXPECT_TRUE(joint->HasAuthoredInitialPosition());
+        EXPECT_NEAR(joint->GetInitialPosition(), 0.0, 1e-6);
+
+        Ref<PackedScene> packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(robot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, "res://standalone_zero.jscn", ResourceSaverFlags::None));
+        Ref<PackedScene> reloaded = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load("res://standalone_zero.jscn", "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(reloaded.IsValid());
+        Node* reloaded_robot = reloaded->Instantiate();
+        ASSERT_NE(reloaded_robot, nullptr);
+
+        SimulationServer sim(backend, false);
+        ASSERT_TRUE(sim.BuildWorldFromScene(reloaded_robot)) << sim.GetLastError();
+        EXPECT_NEAR(sim.GetWorld()->GetSceneState().robots[0].joints[0].position, 0.0, 1e-6);
+        sim.ClearWorld();
+        Object::Delete(reloaded_robot);
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_FALSE(joint->HasAuthoredInitialPosition());
+        ASSERT_TRUE(sim.BuildWorldFromScene(robot)) << sim.GetLastError();
+        EXPECT_NEAR(sim.GetWorld()->GetSceneState().robots[0].joints[0].position, 0.5, 1e-6);
+        sim.ClearWorld();
+
+        Object::Delete(robot);
+    }
+}
+
+TEST(TestPhysicsSettingsAndInitialState, pose_separation_qpos0_invweight0_and_motion_mode_no_double_displacement) {
+#ifdef GOBOT_HAS_MUJOCO
+    TempProjectGuard project("pose_separation");
+    ProjectSettings::Scope scope(&project.settings);
+
+    // 1. Save clean source robot at joint_reference_position=0.0 and capture baseline mjModel qpos0/body_invweight0.
+    auto* source_robot = CreateTwoLinkArmRobot("arm_bot");
+    Ref<PackedScene> source_packed = MakeRef<PackedScene>();
+    ASSERT_TRUE(source_packed->Pack(source_robot));
+    ASSERT_TRUE(ResourceSaver::Save(source_packed, "res://arm_bot.jscn", ResourceSaverFlags::None));
+
+    CompiledPhysicsScene base_compiled;
+    std::string err;
+    ASSERT_TRUE(PhysicsSceneCompiler::Compile(source_robot, &base_compiled, &err)) << err;
+    PhysicsWorldSettings zero_g;
+    zero_g.gravity = Vector3::Zero();
+    zero_g.fixed_time_step = static_cast<RealType>(0.002);
+    PhysicsSceneArtifact base_artifact;
+    ASSERT_TRUE(PhysicsServer::CompileSceneArtifact(
+            PhysicsBackendType::MuJoCoCpu, base_compiled.snapshot, zero_g, &base_artifact, &err))
+            << err;
+    UniqueMjModel base_model = CompileMuJoCoXml(base_artifact.content, &err);
+    ASSERT_NE(base_model, nullptr) << err;
+    Object::Delete(source_robot);
+
+    // 2. Build a workstation INSIDE a real SceneTree (IsInsideTree() == true), override initial_position/velocity,
+    //    switch RobotMode::Motion, and actively displace joint_position for editor preview!
+    Ref<PackedScene> loaded_source = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load("res://arm_bot.jscn", "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(loaded_source.IsValid());
+
+    SceneTree tree;
+    tree.Initialize();
+    auto* world = Object::New<Node3D>();
+    world->SetName("workstation");
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetGravity(Vector3::Zero());
+    world->AddChild(ps);
+
+    Node* robot_inst = loaded_source->Instantiate();
+    ASSERT_NE(robot_inst, nullptr);
+    robot_inst->SetSceneInstance(loaded_source);
+    world->AddChild(robot_inst);
+    tree.GetRoot()->AddChild(world);
+    ASSERT_TRUE(robot_inst->IsInsideTree());
+
+    ASSERT_TRUE(robot_inst->SetPropertyOverride(
+            NodePath("base/j1"), "initial_position", Variant(static_cast<RealType>(0.6))));
+    ASSERT_TRUE(robot_inst->SetPropertyOverride(
+            NodePath("base/j1"), "initial_velocity", Variant(static_cast<RealType>(-0.3))));
+    ASSERT_TRUE(robot_inst->SetPropertyOverride(
+            NodePath("base/j1/arm1/j2"), "initial_position", Variant(static_cast<RealType>(-0.45))));
+    ASSERT_TRUE(robot_inst->SetPropertyOverride(
+            NodePath("base/j1/arm1/j2"), "initial_velocity", Variant(static_cast<RealType>(0.25))));
+
+    auto* robot_node = Object::PointerCastTo<Robot3D>(robot_inst);
+    auto* j1 = Object::PointerCastTo<Joint3D>(FindNodeRecursive(robot_inst, "j1"));
+    auto* j2 = Object::PointerCastTo<Joint3D>(FindNodeRecursive(robot_inst, "j2"));
+    auto* arm1 = Object::PointerCastTo<Link3D>(FindNodeRecursive(robot_inst, "arm1"));
+    ASSERT_NE(robot_node, nullptr);
+    ASSERT_NE(j1, nullptr);
+    ASSERT_NE(j2, nullptr);
+    ASSERT_NE(arm1, nullptr);
+
+    // Enable Motion mode and displace preview poses aggressively so live Node3D transforms diverge from assembly pose.
+    robot_node->SetMode(RobotMode::Motion);
+    j1->SetJointPosition(static_cast<RealType>(-0.9));
+    j2->SetJointPosition(static_cast<RealType>(0.8));
+    // Confirm live Node3D transform really moved in the tree (precondition for testing the IsInsideTree fix!).
+    EXPECT_GT(std::abs(arm1->GetGlobalTransform().translation().z()), 0.2);
+
+    // 3. Compile from live Motion-mode SceneTree -> qpos0 & body_invweight0 must match unposed source robot bit-for-bit!
+    CompiledPhysicsScene posed_compiled;
+    ASSERT_TRUE(PhysicsSceneCompiler::Compile(world, &posed_compiled, &err)) << err;
+    PhysicsSceneArtifact posed_artifact;
+    ASSERT_TRUE(PhysicsServer::CompileSceneArtifact(
+            PhysicsBackendType::MuJoCoCpu, posed_compiled.snapshot, zero_g, &posed_artifact, &err))
+            << err;
+    UniqueMjModel posed_model = CompileMuJoCoXml(posed_artifact.content, &err);
+    ASSERT_NE(posed_model, nullptr) << err;
+
+    ASSERT_EQ(posed_model->nq, base_model->nq);
+    ASSERT_EQ(posed_model->nbody, base_model->nbody);
+    for (int i = 0; i < posed_model->nq; ++i) {
+        EXPECT_NEAR(posed_model->qpos0[i], 0.0, 1e-12) << "qpos0[" << i << "]";
+        EXPECT_NEAR(posed_model->qpos0[i], base_model->qpos0[i], 1e-12) << "qpos0[" << i << "]";
+    }
+    for (int b = 0; b < posed_model->nbody; ++b) {
+        EXPECT_NEAR(posed_model->body_invweight0[2 * b + 0],
+                    base_model->body_invweight0[2 * b + 0], 1e-12) << "body " << b << " trans";
+        EXPECT_NEAR(posed_model->body_invweight0[2 * b + 1],
+                    base_model->body_invweight0[2 * b + 1], 1e-12) << "body " << b << " rot";
+    }
+
+    // 4. Build, Reset, and ResetEnvironment must start at initial_position / initial_velocity (never joint_position)
+    //    and FK must match single-applied initial_position (no double displacement!).
+    SimulationServer sim(PhysicsBackendType::MuJoCoCpu, false);
+    ASSERT_TRUE(sim.BuildWorldFromScene(world)) << sim.GetLastError();
+    ASSERT_TRUE(sim.ConfigureEnvironmentBatch(2)) << sim.GetLastError();
+
+    const Vector3 expected_arm1_pos(
+            static_cast<RealType>(0.4 * std::cos(0.6)),
+            static_cast<RealType>(0.0),
+            static_cast<RealType>(-0.4 * std::sin(0.6)));
+
+    auto verify_state = [&](const PhysicsSceneState& st, const char* stage) {
+        ASSERT_EQ(st.robots.size(), 1u) << stage;
+        EXPECT_NEAR(st.robots[0].joints[0].position, 0.6, 1e-5) << stage;
+        EXPECT_NEAR(st.robots[0].joints[0].velocity, -0.3, 1e-5) << stage;
+        EXPECT_NEAR(st.robots[0].joints[1].position, -0.45, 1e-5) << stage;
+        EXPECT_NEAR(st.robots[0].joints[1].velocity, 0.25, 1e-5) << stage;
+        const Vector3 actual_arm1 = st.robots[0].links[1].global_transform.translation();
+        EXPECT_NEAR(actual_arm1.x(), expected_arm1_pos.x(), 1e-4) << stage;
+        EXPECT_NEAR(actual_arm1.y(), expected_arm1_pos.y(), 1e-4) << stage;
+        EXPECT_NEAR(actual_arm1.z(), expected_arm1_pos.z(), 1e-4) << stage;
+    };
+
+    verify_state(*sim.GetWorld()->GetEnvironmentState(0), "after Build env0");
+    verify_state(*sim.GetWorld()->GetEnvironmentState(1), "after Build env1");
+
+    ASSERT_TRUE(sim.StepEnvironmentBatch(5)) << sim.GetLastError();
+    sim.Reset();
+    verify_state(*sim.GetWorld()->GetEnvironmentState(0), "after Reset");
+    ASSERT_TRUE(sim.ResetEnvironment(1)) << sim.GetLastError();
+    verify_state(*sim.GetWorld()->GetEnvironmentState(1), "after ResetEnvironment(1)");
+
+    // 5. Verify non-zero joint_reference_position stays completely independent of initial_position & joint_position.
+    sim.ClearWorld();
+    auto* ref_robot = CreateSimplePendulumRobot("ref_bot");
+    auto* ref_joint = Object::PointerCastTo<Joint3D>(FindNodeRecursive(ref_robot, "hinge"));
+    ASSERT_NE(ref_joint, nullptr);
+    ref_joint->SetJointReferencePosition(static_cast<RealType>(0.25));
+    ref_joint->SetInitialPosition(static_cast<RealType>(0.6));
+    ref_joint->SetJointPosition(static_cast<RealType>(-0.3));
+
+    CompiledPhysicsScene ref_compiled;
+    ASSERT_TRUE(PhysicsSceneCompiler::Compile(ref_robot, &ref_compiled, &err)) << err;
+    PhysicsSceneArtifact ref_artifact;
+    ASSERT_TRUE(PhysicsServer::CompileSceneArtifact(
+            PhysicsBackendType::MuJoCoCpu, ref_compiled.snapshot, zero_g, &ref_artifact, &err))
+            << err;
+    UniqueMjModel ref_model = CompileMuJoCoXml(ref_artifact.content, &err);
+    ASSERT_NE(ref_model, nullptr) << err;
+    EXPECT_NEAR(ref_model->qpos0[0], 0.25, 1e-6);
+
+    ASSERT_TRUE(sim.BuildWorldFromScene(ref_robot)) << sim.GetLastError();
+    EXPECT_NEAR(sim.GetWorld()->GetSceneState().robots[0].joints[0].position, 0.6, 1e-5);
+
+    sim.ClearWorld();
+    Object::Delete(ref_robot);
+    tree.Finalize();
+#else
+    GTEST_SKIP() << "MuJoCo backend disabled in this build.";
+#endif
+}
+
+TEST(TestPhysicsSettingsAndInitialState, pre_step1_ctrl_semantics_and_reset_command_hygiene) {
+#ifdef GOBOT_HAS_MUJOCO
+    auto* world = Object::New<Node3D>();
+    world->SetName("ctrl_world");
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetGravity(Vector3::Zero());
+    ps->SetFixedTimeStep(static_cast<RealType>(0.002));
+    world->AddChild(ps);
+
+    auto* robot = CreateSimplePendulumRobot("ctrl_bot");
+    auto* joint = Object::PointerCastTo<Joint3D>(FindNodeRecursive(robot, "hinge"));
+    ASSERT_NE(joint, nullptr);
+    joint->SetJointReferencePosition(static_cast<RealType>(0.0));
+    joint->SetInitialPosition(static_cast<RealType>(0.6));
+    joint->SetDriveMode(JointDriveMode::Position);
+    joint->SetDriveStiffness(static_cast<RealType>(200.0));
+    joint->SetDriveDamping(static_cast<RealType>(15.0));
+    joint->SetEffortLimit(static_cast<RealType>(50.0));
+    world->AddChild(robot);
+
+    SimulationServer sim(PhysicsBackendType::MuJoCoCpu, false);
+    sim.SetPaused(false);
+    ASSERT_TRUE(sim.BuildWorldFromScene(world)) << sim.GetLastError();
+    ASSERT_TRUE(sim.ConfigureEnvironmentBatch(2)) << sim.GetLastError();
+
+    // (a) Initial state & pre-step-1 effort observation contract (d->ctrl syncs on step 1, matching test_physics_server).
+    const PhysicsJointState& pre_step_env0 = sim.GetWorld()->GetEnvironmentState(0)->robots[0].joints[0];
+    EXPECT_NEAR(pre_step_env0.position, 0.6, 1e-6);
+    EXPECT_NEAR(pre_step_env0.velocity, 0.0, 1e-6);
+    EXPECT_NEAR(pre_step_env0.target_position, 0.6, 1e-6);
+    EXPECT_NEAR(pre_step_env0.effort, -50.0, 1e-3);
+
+    // (b) Step 1 syncs d->ctrl to target_position=0.6 -> zero springback!
+    ASSERT_TRUE(sim.StepEnvironmentBatch(1)) << sim.GetLastError();
+    const PhysicsJointState& post_step1 = sim.GetWorld()->GetEnvironmentState(0)->robots[0].joints[0];
+    EXPECT_NEAR(post_step1.position, 0.6, 1e-4);
+    EXPECT_NEAR(post_step1.velocity, 0.0, 1e-3);
+    EXPECT_NEAR(post_step1.effort, 0.0, 1e-3);
+
+    // (c) Issue aggressive command on both envs, step, then verify Reset & ResetEnvironment clear stale command state.
+    JointControllerCommand cmd;
+    cmd.mode = PhysicsJointControlMode::Position;
+    cmd.target_position = static_cast<RealType>(-1.2);
+    cmd.target_effort = static_cast<RealType>(15.0);
+    cmd.compensate_bias = true;
+    ASSERT_TRUE(sim.GetWorld()->SetEnvironmentJointCommand(0, "ctrl_bot", "hinge", cmd));
+    ASSERT_TRUE(sim.GetWorld()->SetEnvironmentJointCommand(1, "ctrl_bot", "hinge", cmd));
+    ASSERT_TRUE(sim.StepEnvironmentBatch(3)) << sim.GetLastError();
+    EXPECT_GT(std::abs(sim.GetWorld()->GetEnvironmentState(0)->robots[0].joints[0].position - 0.6), 1e-3);
+    EXPECT_GT(std::abs(sim.GetWorld()->GetEnvironmentState(1)->robots[0].joints[0].position - 0.6), 1e-3);
+
+    sim.Reset();
+    ASSERT_TRUE(sim.ResetEnvironment(1)) << sim.GetLastError();
+
+    for (std::size_t env = 0; env < 2; ++env) {
+        const PhysicsJointState& j = sim.GetWorld()->GetEnvironmentState(env)->robots[0].joints[0];
+        EXPECT_NEAR(j.position, 0.6, 1e-6) << "env " << env;
+        EXPECT_NEAR(j.velocity, 0.0, 1e-6) << "env " << env;
+        EXPECT_NEAR(j.target_position, 0.6, 1e-6) << "env " << env;
+        EXPECT_NEAR(j.target_effort, 0.0, 1e-6) << "env " << env;
+        EXPECT_FALSE(j.compensate_bias) << "env " << env;
+    }
+
+    // Subsequent step holds 0.6 with no lingering kick from stale command.
+    ASSERT_TRUE(sim.StepEnvironmentBatch(2)) << sim.GetLastError();
+    for (std::size_t env = 0; env < 2; ++env) {
+        const PhysicsJointState& j = sim.GetWorld()->GetEnvironmentState(env)->robots[0].joints[0];
+        EXPECT_NEAR(j.position, 0.6, 1e-4) << "env " << env;
+        EXPECT_NEAR(j.effort, 0.0, 1e-3) << "env " << env;
+    }
+
+    sim.ClearWorld();
+    Object::Delete(world);
+#else
+    GTEST_SKIP() << "MuJoCo backend disabled in this build.";
+#endif
+}
+
+TEST(TestPhysicsSettingsAndInitialState, link_and_rigid_body_initial_velocities_roundtrip_and_reset) {
+    TempProjectGuard project("link_initial_vel");
+    ProjectSettings::Scope scope(&project.settings);
+
+    auto* world = Object::New<Node3D>();
+    world->SetName("vel_world");
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetGravity(Vector3::Zero());
+    ps->SetFixedTimeStep(static_cast<RealType>(0.002));
+    world->AddChild(ps);
+
+    // Standalone RigidBody3D with non-zero initial linear & angular velocity.
+    auto* body = Object::New<RigidBody3D>();
+    body->SetName("free_box");
+    body->SetPosition(Vector3{static_cast<RealType>(0.0), static_cast<RealType>(0.0), static_cast<RealType>(1.0)});
+    body->SetHasInertial(true);
+    body->SetMass(static_cast<RealType>(1.5));
+    body->SetInertiaDiagonal(
+            Vector3{static_cast<RealType>(0.05), static_cast<RealType>(0.05), static_cast<RealType>(0.05)});
+    body->SetInitialLinearVelocity(
+            Vector3{static_cast<RealType>(1.5), static_cast<RealType>(-0.5), static_cast<RealType>(0.25)});
+    body->SetInitialAngularVelocity(
+            Vector3{static_cast<RealType>(0.0), static_cast<RealType>(0.0), static_cast<RealType>(2.0)});
+    auto* box_col = Object::New<CollisionShape3D>();
+    box_col->SetName("box_col");
+    auto box_shape = MakeRef<BoxShape3D>();
+    box_shape->SetSize(Vector3{static_cast<RealType>(0.2), static_cast<RealType>(0.2), static_cast<RealType>(0.2)});
+    box_col->SetShape(box_shape);
+    body->AddChild(box_col);
+    world->AddChild(body);
+
+    // Floating-base Robot3D with initial velocity on base link, and a zero-velocity link to verify default omission.
+    auto* floating_robot = Object::New<Robot3D>();
+    floating_robot->SetName("floater");
+    auto* free_joint = Object::New<Joint3D>();
+    free_joint->SetName("root_free");
+    free_joint->SetJointType(JointType::Floating);
+    free_joint->SetChildLink("trunk");
+    free_joint->SetPosition(Vector3{static_cast<RealType>(2.0), static_cast<RealType>(0.0), static_cast<RealType>(1.0)});
+    floating_robot->AddChild(free_joint);
+
+    auto* trunk = Object::New<Link3D>();
+    trunk->SetName("trunk");
+    trunk->SetHasInertial(true);
+    trunk->SetMass(static_cast<RealType>(2.0));
+    trunk->SetInertiaDiagonal(
+            Vector3{static_cast<RealType>(0.08), static_cast<RealType>(0.08), static_cast<RealType>(0.08)});
+    trunk->SetInitialLinearVelocity(
+            Vector3{static_cast<RealType>(-0.4), static_cast<RealType>(0.8), static_cast<RealType>(0.0)});
+    trunk->SetInitialAngularVelocity(
+            Vector3{static_cast<RealType>(0.5), static_cast<RealType>(0.0), static_cast<RealType>(-1.0)});
+    auto* trunk_col = Object::New<CollisionShape3D>();
+    trunk_col->SetName("trunk_col");
+    trunk_col->SetShape(box_shape);
+    trunk->AddChild(trunk_col);
+    free_joint->AddChild(trunk);
+    world->AddChild(floating_robot);
+
+    // Zero-velocity standalone body should omit initial velocity keys from .jscn.
+    auto* still_body = Object::New<RigidBody3D>();
+    still_body->SetName("still_box");
+    still_body->SetPosition(Vector3{static_cast<RealType>(-2.0), static_cast<RealType>(0.0), static_cast<RealType>(1.0)});
+    still_body->SetHasInertial(true);
+    still_body->SetMass(static_cast<RealType>(1.0));
+    still_body->SetInertiaDiagonal(
+            Vector3{static_cast<RealType>(0.05), static_cast<RealType>(0.05), static_cast<RealType>(0.05)});
+    auto* still_col = Object::New<CollisionShape3D>();
+    still_col->SetName("still_col");
+    still_col->SetShape(box_shape);
+    still_body->AddChild(still_col);
+    world->AddChild(still_body);
+
+    Ref<PackedScene> packed = MakeRef<PackedScene>();
+    ASSERT_TRUE(packed->Pack(world));
+    ASSERT_TRUE(ResourceSaver::Save(packed, "res://vel_world.jscn", ResourceSaverFlags::None));
+    Object::Delete(world);
+
+    // Check serialized JSON omits initial velocity keys on still_box.
+    std::ifstream ifs(project.dir / "vel_world.jscn");
+    std::stringstream ss;
+    ss << ifs.rdbuf();
+    const std::string jscn_text = ss.str();
+    const std::size_t still_pos = jscn_text.find("\"still_box\"");
+    ASSERT_NE(still_pos, std::string::npos);
+    EXPECT_EQ(jscn_text.find("initial_linear_velocity", still_pos), std::string::npos);
+    EXPECT_EQ(jscn_text.find("initial_angular_velocity", still_pos), std::string::npos);
+
+    Ref<PackedScene> reloaded = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load("res://vel_world.jscn", "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(reloaded.IsValid());
+    Node* reloaded_world = reloaded->Instantiate();
+    ASSERT_NE(reloaded_world, nullptr);
+
+    auto* reloaded_box = Object::PointerCastTo<RigidBody3D>(FindNodeRecursive(reloaded_world, "free_box"));
+    ASSERT_NE(reloaded_box, nullptr);
+    EXPECT_TRUE(reloaded_box->GetInitialLinearVelocity().isApprox(
+            Vector3{static_cast<RealType>(1.5), static_cast<RealType>(-0.5), static_cast<RealType>(0.25)}, 1e-5));
+    EXPECT_TRUE(reloaded_box->GetInitialAngularVelocity().isApprox(
+            Vector3{static_cast<RealType>(0.0), static_cast<RealType>(0.0), static_cast<RealType>(2.0)}, 1e-5));
+
+#ifdef GOBOT_HAS_MUJOCO
+    SimulationServer sim(PhysicsBackendType::MuJoCoCpu, false);
+    sim.SetPaused(false);
+    ASSERT_TRUE(sim.BuildWorldFromScene(reloaded_world)) << sim.GetLastError();
+    ASSERT_TRUE(sim.ConfigureEnvironmentBatch(2)) << sim.GetLastError();
+
+    auto find_link = [](const PhysicsSceneState& st, const std::string& robot_name, const std::string& link_name)
+            -> const PhysicsLinkState* {
+        for (const auto& r : st.robots) {
+            if (r.name == robot_name) {
+                for (const auto& l : r.links) {
+                    if (l.link_name == link_name) {
+                        return &l;
+                    }
+                }
+            }
+        }
+        return nullptr;
+    };
+
+    const auto check_initial_vels = [&](std::size_t env, const char* stage) {
+        const PhysicsSceneState* st = sim.GetWorld()->GetEnvironmentState(env);
+        ASSERT_NE(st, nullptr) << stage;
+        const PhysicsLinkState* box_l = find_link(*st, "free_box", "free_box");
+        ASSERT_NE(box_l, nullptr) << stage;
+        EXPECT_NEAR(box_l->linear_velocity.x(), 1.5, 1e-5) << stage;
+        EXPECT_NEAR(box_l->linear_velocity.y(), -0.5, 1e-5) << stage;
+        EXPECT_NEAR(box_l->linear_velocity.z(), 0.25, 1e-5) << stage;
+        EXPECT_NEAR(box_l->angular_velocity.z(), 2.0, 1e-5) << stage;
+
+        const PhysicsLinkState* trunk_l = find_link(*st, "floater", "trunk");
+        ASSERT_NE(trunk_l, nullptr) << stage;
+        EXPECT_NEAR(trunk_l->linear_velocity.x(), -0.4, 1e-5) << stage;
+        EXPECT_NEAR(trunk_l->linear_velocity.y(), 0.8, 1e-5) << stage;
+        EXPECT_NEAR(trunk_l->angular_velocity.x(), 0.5, 1e-5) << stage;
+        EXPECT_NEAR(trunk_l->angular_velocity.z(), -1.0, 1e-5) << stage;
+    };
+
+    check_initial_vels(0, "after Build env0");
+    check_initial_vels(1, "after Build env1");
+
+    // Step 5 * 0.002s = 0.01s in zero gravity -> free_box translates by v * 0.01s!
+    ASSERT_TRUE(sim.StepEnvironmentBatch(5)) << sim.GetLastError();
+    const PhysicsLinkState* stepped_box = find_link(*sim.GetWorld()->GetEnvironmentState(0), "free_box", "free_box");
+    ASSERT_NE(stepped_box, nullptr);
+    EXPECT_NEAR(stepped_box->global_transform.translation().x(), 0.015, 1e-4);
+    EXPECT_NEAR(stepped_box->global_transform.translation().y(), -0.005, 1e-4);
+    EXPECT_NEAR(stepped_box->global_transform.translation().z(), 1.0025, 1e-4);
+
+    // Reset & ResetEnvironment restore initial position and initial velocity identically.
+    sim.Reset();
+    ASSERT_TRUE(sim.ResetEnvironment(1)) << sim.GetLastError();
+    check_initial_vels(0, "after Reset");
+    check_initial_vels(1, "after ResetEnvironment(1)");
+    EXPECT_NEAR(find_link(*sim.GetWorld()->GetEnvironmentState(0), "free_box", "free_box")
+                        ->global_transform.translation()
+                        .x(),
+                0.0, 1e-5);
+    sim.ClearWorld();
+#endif
+
+    Object::Delete(reloaded_world);
+}
+
+TEST(TestPhysicsSettingsAndInitialState, mjcf_import_physics_settings_opt_in_and_qpos0_fidelity) {
+#ifdef GOBOT_HAS_MUJOCO
+    TempProjectGuard project("mjcf_import_s41");
+    ProjectSettings::Scope scope(&project.settings);
+
+    const std::filesystem::path xml_path = project.dir / "world_opts.xml";
+    const std::string orig_xml = R"(<mujoco model="opts_bot">
+  <compiler angle="radian"/>
+  <option timestep="0.004" integrator="implicitfast" cone="elliptic" impratio="8" gravity="0 0 -3.71">
+    <flag multiccd="disable" override="enable"/>
+  </option>
+  <size memory="32M"/>
+  <worldbody>
+    <body name="base" pos="0 0 0.5">
+      <body name="link1" pos="0.3 0 0">
+        <joint name="j1" type="hinge" axis="0 1 0" ref="0" limited="true" range="-2 2"/>
+        <geom name="g1" type="box" size="0.1 0.04 0.04" mass="1.0"/>
+        <body name="link2" pos="0.3 0 0">
+          <joint name="j2" type="hinge" axis="0 1 0" ref="0.2" limited="true" range="-2 2"/>
+          <geom name="g2" type="box" size="0.1 0.04 0.04" mass="0.8"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <keyframe>
+    <key name="stand" qpos="0.6 -0.4"/>
+  </keyframe>
+</mujoco>
+)";
+    {
+        std::ofstream ofs(xml_path);
+        ofs << orig_xml;
+    }
+
+    // 1. Default loader (import_physics_settings == false): NO PhysicsSettings node, qpos0 preserved cleanly.
+    Ref<ResourceFormatLoaderMJCF> default_loader = MakeRef<ResourceFormatLoaderMJCF>();
+    EXPECT_FALSE(default_loader->GetImportPhysicsSettings());
+    Ref<PackedScene> default_scene = dynamic_pointer_cast<PackedScene>(
+            default_loader->Load(xml_path.string(), xml_path.string(), ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(default_scene.IsValid()) << default_loader->GetLastError();
+    Node* default_root = default_scene->Instantiate();
+    ASSERT_NE(default_root, nullptr);
+
+    EXPECT_EQ(FindNodeRecursive(default_root, "PhysicsSettings"), nullptr);
+    auto* j1 = Object::PointerCastTo<Joint3D>(FindNodeRecursive(default_root, "j1"));
+    auto* j2 = Object::PointerCastTo<Joint3D>(FindNodeRecursive(default_root, "j2"));
+    ASSERT_NE(j1, nullptr);
+    ASSERT_NE(j2, nullptr);
+    EXPECT_NEAR(j1->GetJointReferencePosition(), 0.0, 1e-6);
+    EXPECT_NEAR(j1->GetMotionReferencePosition(), 0.0, 1e-6);
+    EXPECT_NEAR(j1->GetInitialPosition(), 0.6, 1e-6);
+    EXPECT_NEAR(j1->GetJointPosition(), 0.6, 1e-6);
+    EXPECT_NEAR(j2->GetJointReferencePosition(), 0.2, 1e-6);
+    EXPECT_NEAR(j2->GetMotionReferencePosition(), 0.2, 1e-6);
+    EXPECT_NEAR(j2->GetInitialPosition(), -0.4, 1e-6);
+    EXPECT_NEAR(j2->GetJointPosition(), -0.4, 1e-6);
+
+    // Recompiled mjModel must match original MJCF qpos0 (0.0 and 0.2), while runtime starts at stand (0.6, -0.4)!
+    CompiledPhysicsScene compiled;
+    std::string err;
+    ASSERT_TRUE(PhysicsSceneCompiler::Compile(default_root, &compiled, &err)) << err;
+    PhysicsSceneArtifact artifact;
+    ASSERT_TRUE(PhysicsServer::CompileSceneArtifact(
+            PhysicsBackendType::MuJoCoCpu, compiled.snapshot, PhysicsWorldSettings{}, &artifact, &err))
+            << err;
+    UniqueMjModel orig_model = CompileMuJoCoXml(orig_xml, &err);
+    ASSERT_NE(orig_model, nullptr) << err;
+    UniqueMjModel recomp_model = CompileMuJoCoXml(artifact.content, &err);
+    ASSERT_NE(recomp_model, nullptr) << err;
+    EXPECT_NEAR(recomp_model->qpos0[0], orig_model->qpos0[0], 1e-6);
+    EXPECT_NEAR(recomp_model->qpos0[1], orig_model->qpos0[1], 1e-6);
+
+    SimulationServer sim(PhysicsBackendType::MuJoCoCpu, false);
+    ASSERT_TRUE(sim.BuildWorldFromScene(default_root)) << sim.GetLastError();
+    EXPECT_FALSE(sim.HasSceneAuthoredPhysicsSettings());
+    EXPECT_NEAR(sim.GetWorld()->GetSceneState().robots[0].joints[0].position, 0.6, 1e-5);
+    EXPECT_NEAR(sim.GetWorld()->GetSceneState().robots[0].joints[1].position, -0.4, 1e-5);
+    sim.ClearWorld();
+    Object::Delete(default_root);
+
+    // 2. Explicit import_physics_settings == true: emits PhysicsSettings matching <option> and <size memory>.
+    Ref<ResourceFormatLoaderMJCF> opt_loader = MakeRef<ResourceFormatLoaderMJCF>();
+    opt_loader->SetImportPhysicsSettings(true);
+    EXPECT_TRUE(opt_loader->GetImportPhysicsSettings());
+    Ref<PackedScene> opt_scene = dynamic_pointer_cast<PackedScene>(
+            opt_loader->Load(xml_path.string(), xml_path.string(), ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(opt_scene.IsValid()) << opt_loader->GetLastError();
+    Node* opt_root = opt_scene->Instantiate();
+    ASSERT_NE(opt_root, nullptr);
+
+    auto* ps_node = Object::PointerCastTo<PhysicsSettings>(FindNodeRecursive(opt_root, "PhysicsSettings"));
+    ASSERT_NE(ps_node, nullptr);
+    EXPECT_NEAR(ps_node->GetFixedTimeStep(), 0.004, 1e-7);
+    EXPECT_EQ(ps_node->GetIntegrator(), PhysicsIntegratorType::ImplicitFast);
+    EXPECT_EQ(ps_node->GetCone(), PhysicsFrictionConeType::Elliptic);
+    EXPECT_NEAR(ps_node->GetImpedanceRatio(), 8.0, 1e-5);
+    EXPECT_NEAR(ps_node->GetGravity().z(), -3.71, 1e-5);
+    EXPECT_FALSE(ps_node->GetEnableMultiCcd());
+    EXPECT_TRUE(ps_node->GetEnableContactOverride());
+    EXPECT_EQ(ps_node->GetMemorySizeMb(), 32);
+
+    ASSERT_TRUE(sim.BuildWorldFromScene(opt_root)) << sim.GetLastError();
+    EXPECT_TRUE(sim.HasSceneAuthoredPhysicsSettings());
+    EXPECT_NEAR(sim.GetEffectivePhysicsSettings().fixed_time_step, 0.004, 1e-7);
+    EXPECT_EQ(sim.GetEffectivePhysicsSettings().mujoco_solver.integrator, PhysicsIntegratorType::ImplicitFast);
+    EXPECT_EQ(sim.GetEffectivePhysicsSettings().mujoco_solver.memory_size_mb, 32);
+    sim.ClearWorld();
+    Object::Delete(opt_root);
+#else
+    GTEST_SKIP() << "MuJoCo backend disabled in this build.";
+#endif
 }
 
 } // namespace

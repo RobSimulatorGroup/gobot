@@ -516,7 +516,8 @@ Ref<PythonScript> LoadPythonScriptResource(const std::string& script_path);
 void ImportMJCFScene(const std::string& xml_path,
                      const std::string& scene_path,
                      const std::optional<std::string>& name,
-                     const std::optional<std::string>& script_path);
+                     const std::optional<std::string>& script_path,
+                     bool import_physics_settings = false);
 PhysicsBackendType ParseBackend(const std::string& backend);
 std::vector<double> PythonToFixedDoubleArray(const py::handle& object,
                                              py::ssize_t expected_size,

@@ -50,6 +50,14 @@ public:
 
     RealType GetGravityCompensation() const;
 
+    void SetInitialLinearVelocity(const Vector3& linear_velocity);
+
+    const Vector3& GetInitialLinearVelocity() const;
+
+    void SetInitialAngularVelocity(const Vector3& angular_velocity);
+
+    const Vector3& GetInitialAngularVelocity() const;
+
     void SetRole(LinkRole role);
 
     LinkRole GetRole() const;
@@ -71,6 +79,8 @@ private:
     Vector3 inertia_diagonal_{Vector3::Zero()};
     Vector3 inertia_off_diagonal_{Vector3::Zero()};
     RealType gravity_compensation_{0.0};
+    Vector3 initial_linear_velocity_{Vector3::Zero()};
+    Vector3 initial_angular_velocity_{Vector3::Zero()};
     LinkRole role_{LinkRole::Physical};
 };
 
