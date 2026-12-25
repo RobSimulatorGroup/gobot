@@ -182,6 +182,12 @@ public:
                            SaveBranchAsSceneReport* out_report = nullptr,
                            std::string* out_error = nullptr);
 
+    struct SaveBranchTestHooksForTesting {
+        std::function<void(const std::string& target_global_path)> after_target_saved;
+        std::function<std::string(const std::string& file_global_path)> inject_rollback_failure;
+    };
+    static void SetSaveBranchTestHooksForTesting(SaveBranchTestHooksForTesting hooks);
+
     // Non-destructively assign deterministic stable_id slugs to physical/semantic entities missing
     // a stable_id under scope_root (defaults to edited scene root), wrapped in a single Undo command.
     bool AssignMissingStableIds(Node* scope_root = nullptr,

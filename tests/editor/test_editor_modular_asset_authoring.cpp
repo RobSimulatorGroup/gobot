@@ -601,6 +601,314 @@ TEST(TestEditorModularAssetAuthoring, S44c_1_SaveBranchPrechecksExternalRefsAndR
                                  perm_ec);
 }
 
+TEST(TestEditorModularAssetAuthoring, S44c_1b_SaveBranchRollbackExclusiveTempBackupAndConcurrencyGuards) {
+    ModularAuthoringFixture f("gobot_s44c_1b_rollback_safety");
+    ASSERT_NE(f.Root(), nullptr);
+    ASSERT_NE(f.Context(), nullptr);
+
+    struct ScopedHooksAndPerms {
+        std::vector<std::filesystem::path> restore_dirs;
+        std::vector<std::filesystem::path> restore_files;
+        std::vector<std::filesystem::path> cleanup_backups;
+        ~ScopedHooksAndPerms() {
+            Editor::SetSaveBranchTestHooksForTesting({});
+            std::error_code ec;
+            for (const auto& d : restore_dirs) {
+                std::filesystem::permissions(
+                        d, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace, ec);
+            }
+            for (const auto& p : restore_files) {
+                std::filesystem::permissions(
+                        p,
+                        std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+                        std::filesystem::perm_options::replace,
+                        ec);
+            }
+            for (const auto& b : cleanup_backups) {
+                std::filesystem::remove(b, ec);
+            }
+        }
+    } guard;
+
+    auto* prop = Object::New<Node3D>();
+    prop->SetName("SafeProp");
+    prop->SetStableId("safe_prop");
+    prop->SetPosition(Vector3(0.5, -0.25, 0.75));
+    f.Root()->AddChild(prop);
+
+    const std::string parent_scene_path = "res://locked_parent/parent_scene.jscn";
+    const std::filesystem::path locked_parent_dir = f.temp_dir / "locked_parent";
+    const std::filesystem::path parent_fs = locked_parent_dir / "parent_scene.jscn";
+    std::filesystem::create_directories(locked_parent_dir);
+    ASSERT_TRUE(f.editor->SaveEditedScene(parent_scene_path));
+    ASSERT_TRUE(f.editor->OpenSceneFromPath(parent_scene_path));
+    prop = Object::PointerCastTo<Node3D>(f.Root()->GetNodeOrNull(NodePath("SafeProp")));
+    ASSERT_NE(prop, nullptr);
+
+    // Lock parent scene directory so Stage 4 parent save deterministically fails and triggers rollback.
+    guard.restore_dirs.push_back(locked_parent_dir);
+    guard.restore_files.push_back(parent_fs);
+    std::error_code perm_ec;
+    std::filesystem::permissions(
+            parent_fs, std::filesystem::perms::owner_read, std::filesystem::perm_options::replace, perm_ec);
+    std::filesystem::permissions(
+            locked_parent_dir,
+            std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+            std::filesystem::perm_options::replace,
+            perm_ec);
+    ASSERT_FALSE(perm_ec);
+
+    // Case 1: Pre-existing fixed-name temp file (.gobot-rollback-<name>) must NEVER be overwritten!
+    {
+        const std::string target_path = "res://assets/collision_check.jscn";
+        const std::filesystem::path target_dir = f.temp_dir / "assets";
+        const std::filesystem::path target_fs = target_dir / "collision_check.jscn";
+        const std::filesystem::path colliding_name = target_dir / ".gobot-rollback-collision_check.jscn";
+        const std::string original_target = "{\"sentinel\":\"original_collision_check\"}";
+        const std::string user_dotfile = "USER_SENTINEL_DO_NOT_OVERWRITE_ROLLBACK_DOTFILE";
+        {
+            std::ofstream out(target_fs, std::ios::binary);
+            out << original_target;
+        }
+        {
+            std::ofstream out(colliding_name, std::ios::binary);
+            out << user_dotfile;
+        }
+
+        SaveBranchAsSceneOptions opts;
+        opts.replace_with_instance = true;
+        opts.allow_overwrite = true;
+        opts.save_parent_scene = true;
+        SaveBranchAsSceneReport report;
+        std::string err;
+        EXPECT_FALSE(f.editor->SaveBranchAsScene(prop, target_path, opts, &report, &err));
+        EXPECT_TRUE(report.rollback_attempted);
+        EXPECT_TRUE(report.rollback_succeeded);
+        EXPECT_TRUE(report.rollback_errors.empty());
+        EXPECT_TRUE(report.recovery_backup_paths.empty());
+        EXPECT_EQ(ReadWholeFile(target_fs), original_target);
+        EXPECT_EQ(ReadWholeFile(colliding_name), user_dotfile);
+        // No stray rollback temp files left behind.
+        for (const auto& entry : std::filesystem::directory_iterator(target_dir)) {
+            const std::string fname = entry.path().filename().string();
+            EXPECT_FALSE(fname.starts_with(".gobot-rollback-collision_check.jscn-")) << fname;
+        }
+        prop = Object::PointerCastTo<Node3D>(f.Root()->GetNodeOrNull(NodePath("SafeProp")));
+        ASSERT_NE(prop, nullptr);
+    }
+
+    // Case 2a: Rollback write failure via OS directory lock (target dir becomes read-only after save)
+    //          must report rollback failure AND preserve a recoverable backup in fallback temp_dir!
+    {
+        const std::filesystem::path lockable_dir = f.temp_dir / "lockable_target";
+        std::filesystem::create_directories(lockable_dir);
+        guard.restore_dirs.push_back(lockable_dir);
+        const std::string target_path = "res://lockable_target/tool.jscn";
+        const std::filesystem::path target_fs = lockable_dir / "tool.jscn";
+        const std::string original_target = "{\"sentinel\":\"original_locked_dir_tool\"}";
+        {
+            std::ofstream out(target_fs, std::ios::binary);
+            out << original_target;
+        }
+
+        Editor::SaveBranchTestHooksForTesting hooks;
+        hooks.after_target_saved = [&](const std::string& saved_path) {
+            EXPECT_EQ(std::filesystem::path(saved_path), target_fs);
+            std::error_code ec;
+            std::filesystem::permissions(
+                    lockable_dir,
+                    std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+                    std::filesystem::perm_options::replace,
+                    ec);
+        };
+        Editor::SetSaveBranchTestHooksForTesting(hooks);
+
+        SaveBranchAsSceneOptions opts;
+        opts.replace_with_instance = true;
+        opts.allow_overwrite = true;
+        opts.save_parent_scene = true;
+        SaveBranchAsSceneReport report;
+        std::string err;
+        EXPECT_FALSE(f.editor->SaveBranchAsScene(prop, target_path, opts, &report, &err));
+        Editor::SetSaveBranchTestHooksForTesting({});
+
+        EXPECT_TRUE(report.rollback_attempted);
+        EXPECT_FALSE(report.rollback_succeeded);
+        ASSERT_FALSE(report.rollback_errors.empty());
+        ASSERT_EQ(report.recovery_backup_paths.size(), 1u);
+        const std::filesystem::path backup_path(report.recovery_backup_paths.front());
+        guard.cleanup_backups.push_back(backup_path);
+        ASSERT_TRUE(std::filesystem::exists(backup_path)) << backup_path.string();
+        EXPECT_EQ(ReadWholeFile(backup_path), original_target);
+        EXPECT_NE(err.find("ROLLBACK FAILED"), std::string::npos) << err;
+        EXPECT_NE(err.find(backup_path.string()), std::string::npos) << err;
+        EXPECT_TRUE(f.editor->GetAuthoringStatusNotice().is_error);
+        EXPECT_NE(f.editor->GetAuthoringStatusNotice().message.find(backup_path.string()), std::string::npos);
+
+        std::filesystem::permissions(
+                lockable_dir, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace, perm_ec);
+        prop = Object::PointerCastTo<Node3D>(f.Root()->GetNodeOrNull(NodePath("SafeProp")));
+        ASSERT_NE(prop, nullptr);
+    }
+
+    // Case 2b: Injected rollback write failure while target dir is writable preserves unique sibling backup.
+    {
+        const std::string target_path = "res://assets/injected_fail.jscn";
+        const std::filesystem::path target_fs = f.temp_dir / "assets/injected_fail.jscn";
+        const std::string original_target = "{\"sentinel\":\"original_injected_fail\"}";
+        {
+            std::ofstream out(target_fs, std::ios::binary);
+            out << original_target;
+        }
+
+        Editor::SaveBranchTestHooksForTesting hooks;
+        hooks.inject_rollback_failure = [&](const std::string& p) -> std::string {
+            if (std::filesystem::path(p) == target_fs) {
+                return "simulated disk full during rollback";
+            }
+            return {};
+        };
+        Editor::SetSaveBranchTestHooksForTesting(hooks);
+
+        SaveBranchAsSceneOptions opts;
+        opts.replace_with_instance = true;
+        opts.allow_overwrite = true;
+        opts.save_parent_scene = true;
+        SaveBranchAsSceneReport report;
+        std::string err;
+        EXPECT_FALSE(f.editor->SaveBranchAsScene(prop, target_path, opts, &report, &err));
+        Editor::SetSaveBranchTestHooksForTesting({});
+
+        EXPECT_TRUE(report.rollback_attempted);
+        EXPECT_FALSE(report.rollback_succeeded);
+        ASSERT_EQ(report.recovery_backup_paths.size(), 1u);
+        const std::filesystem::path backup_path(report.recovery_backup_paths.front());
+        guard.cleanup_backups.push_back(backup_path);
+        EXPECT_EQ(backup_path.parent_path(), target_fs.parent_path());
+        EXPECT_EQ(ReadWholeFile(backup_path), original_target);
+        EXPECT_NE(err.find("simulated disk full during rollback"), std::string::npos) << err;
+        EXPECT_NE(err.find(backup_path.string()), std::string::npos) << err;
+        prop = Object::PointerCastTo<Node3D>(f.Root()->GetNodeOrNull(NodePath("SafeProp")));
+        ASSERT_NE(prop, nullptr);
+    }
+
+    // Case 3a: Concurrent modification of newly created target during transaction (even with valid JSON
+    //          so Stage 3 succeeds and Stage 4 parent save triggers rollback!) must NOT delete user's file!
+    {
+        const std::string target_path = "res://assets/concurrent_new.jscn";
+        const std::filesystem::path target_fs = f.temp_dir / "assets/concurrent_new.jscn";
+        std::string expected_concurrent_bytes;
+
+        Editor::SaveBranchTestHooksForTesting hooks;
+        hooks.after_target_saved = [&](const std::string& saved_path) {
+            std::string existing = ReadWholeFile(saved_path);
+            existing += "\n   \n";  // Valid JSON trailing whitespace -> Stage 3 succeeds, Stage 4 fails!
+            expected_concurrent_bytes = existing;
+            std::ofstream out(saved_path, std::ios::binary | std::ios::trunc);
+            out << existing;
+        };
+        Editor::SetSaveBranchTestHooksForTesting(hooks);
+
+        SaveBranchAsSceneOptions opts;
+        opts.replace_with_instance = true;
+        opts.allow_overwrite = false;
+        opts.save_parent_scene = true;
+        SaveBranchAsSceneReport report;
+        std::string err;
+        EXPECT_FALSE(f.editor->SaveBranchAsScene(prop, target_path, opts, &report, &err));
+        Editor::SetSaveBranchTestHooksForTesting({});
+
+        EXPECT_TRUE(report.rollback_attempted);
+        EXPECT_FALSE(report.rollback_succeeded);
+        ASSERT_FALSE(report.rollback_errors.empty());
+        ASSERT_TRUE(std::filesystem::exists(target_fs));
+        EXPECT_EQ(ReadWholeFile(target_fs), expected_concurrent_bytes);
+        EXPECT_NE(err.find("Failed to save parent scene"), std::string::npos) << err;
+        EXPECT_NE(err.find("ROLLBACK FAILED"), std::string::npos) << err;
+        EXPECT_NE(err.find("concurrently"), std::string::npos) << err;
+        EXPECT_FALSE(f.Context()->CanRedoSceneCommand());
+        prop = Object::PointerCastTo<Node3D>(f.Root()->GetNodeOrNull(NodePath("SafeProp")));
+        ASSERT_NE(prop, nullptr);
+        EXPECT_FALSE(prop->GetSceneInstance().IsValid());
+    }
+
+    // Case 3b: Concurrent modification of overwritten pre-existing target must preserve BOTH
+    //          the concurrent edit on disk AND a recoverable backup of the original bytes!
+    {
+        const std::string target_path = "res://assets/concurrent_overwrite.jscn";
+        const std::filesystem::path target_fs = f.temp_dir / "assets/concurrent_overwrite.jscn";
+        const std::string original_target = "{\"sentinel\":\"original_before_concurrent_overwrite\"}";
+        const std::string concurrent_bytes = "{\"concurrent_external_overwrite\":42}";
+        {
+            std::ofstream out(target_fs, std::ios::binary);
+            out << original_target;
+        }
+
+        Editor::SaveBranchTestHooksForTesting hooks;
+        hooks.after_target_saved = [&](const std::string& saved_path) {
+            std::ofstream out(saved_path, std::ios::binary | std::ios::trunc);
+            out << concurrent_bytes;
+        };
+        Editor::SetSaveBranchTestHooksForTesting(hooks);
+
+        SaveBranchAsSceneOptions opts;
+        opts.replace_with_instance = true;
+        opts.allow_overwrite = true;
+        opts.save_parent_scene = true;
+        SaveBranchAsSceneReport report;
+        std::string err;
+        EXPECT_FALSE(f.editor->SaveBranchAsScene(prop, target_path, opts, &report, &err));
+        Editor::SetSaveBranchTestHooksForTesting({});
+
+        EXPECT_TRUE(report.rollback_attempted);
+        EXPECT_FALSE(report.rollback_succeeded);
+        EXPECT_EQ(ReadWholeFile(target_fs), concurrent_bytes);
+        ASSERT_EQ(report.recovery_backup_paths.size(), 1u);
+        const std::filesystem::path backup_path(report.recovery_backup_paths.front());
+        guard.cleanup_backups.push_back(backup_path);
+        EXPECT_EQ(ReadWholeFile(backup_path), original_target);
+        EXPECT_NE(err.find("concurrently modified"), std::string::npos) << err;
+        EXPECT_NE(err.find(backup_path.string()), std::string::npos) << err;
+        prop = Object::PointerCastTo<Node3D>(f.Root()->GetNodeOrNull(NodePath("SafeProp")));
+        ASSERT_NE(prop, nullptr);
+    }
+
+    // Case 3c: Concurrent replacement of newly created target with a symlink must NOT follow/delete symlink or victim.
+    {
+        const std::string target_path = "res://assets/concurrent_symlink.jscn";
+        const std::filesystem::path target_fs = f.temp_dir / "assets/concurrent_symlink.jscn";
+        const std::filesystem::path victim_fs = f.temp_dir / "assets/victim_keep.txt";
+        const std::string victim_bytes = "VICTIM_MUST_SURVIVE";
+        {
+            std::ofstream out(victim_fs, std::ios::binary);
+            out << victim_bytes;
+        }
+
+        Editor::SaveBranchTestHooksForTesting hooks;
+        hooks.after_target_saved = [&](const std::string& saved_path) {
+            std::error_code ec;
+            std::filesystem::remove(saved_path, ec);
+            std::filesystem::create_symlink(victim_fs, saved_path, ec);
+        };
+        Editor::SetSaveBranchTestHooksForTesting(hooks);
+
+        SaveBranchAsSceneOptions opts;
+        opts.replace_with_instance = true;
+        opts.allow_overwrite = false;
+        opts.save_parent_scene = true;
+        SaveBranchAsSceneReport report;
+        std::string err;
+        EXPECT_FALSE(f.editor->SaveBranchAsScene(prop, target_path, opts, &report, &err));
+        Editor::SetSaveBranchTestHooksForTesting({});
+
+        EXPECT_TRUE(report.rollback_attempted);
+        EXPECT_FALSE(report.rollback_succeeded);
+        EXPECT_TRUE(std::filesystem::is_symlink(target_fs));
+        EXPECT_EQ(ReadWholeFile(victim_fs), victim_bytes);
+        EXPECT_NE(err.find("non-regular"), std::string::npos) << err;
+    }
+}
+
 TEST(TestEditorModularAssetAuthoring, S44c_2_ResolvedIdentityScopeValidationDuplicateDetectionAndBatchAssign) {
     ModularAuthoringFixture f("gobot_s44c_2_resolved_identity");
     ASSERT_NE(f.Root(), nullptr);

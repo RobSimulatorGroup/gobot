@@ -177,6 +177,10 @@ struct GOBOT_EXPORT SaveBranchAsSceneReport {
     std::vector<SaveBranchIdentityChange> identity_changes;
     bool updated_mount_child_link{false};
     std::string resolved_mount_child_link;
+    bool rollback_attempted{false};
+    bool rollback_succeeded{true};
+    std::vector<std::string> rollback_errors;
+    std::vector<std::string> recovery_backup_paths;
 };
 
 struct GOBOT_EXPORT AssignStableIdEntry {

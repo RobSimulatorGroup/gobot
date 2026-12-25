@@ -9,7 +9,9 @@
 #include "imgui/default_dock_layout.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -19,6 +21,18 @@
 #include <string>
 #include <unordered_set>
 #include <utility>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <process.h>
+#include <sys/stat.h>
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/io/python_script.hpp"
@@ -83,6 +97,539 @@ std::string ToLower(std::string value) {
         return static_cast<char>(std::tolower(c));
     });
     return value;
+}
+
+thread_local Editor::SaveBranchTestHooksForTesting g_save_branch_test_hooks;
+
+std::uint64_t CurrentProcessIdValue() {
+#ifdef _WIN32
+    return static_cast<std::uint64_t>(::_getpid());
+#else
+    return static_cast<std::uint64_t>(::getpid());
+#endif
+}
+
+bool ResolveSymlinkChainForRollback(const std::filesystem::path& initial_path,
+                                    std::filesystem::path* out_resolved,
+                                    std::string* out_error) {
+    if (out_resolved == nullptr) {
+        return false;
+    }
+    std::filesystem::path current = initial_path;
+    for (unsigned hops = 0; hops <= 40; ++hops) {
+        std::error_code ec;
+        const std::filesystem::file_status st = std::filesystem::symlink_status(current, ec);
+        if (st.type() == std::filesystem::file_type::not_found ||
+            ec == std::errc::no_such_file_or_directory) {
+            *out_resolved = current;
+            return true;
+        }
+        if (ec) {
+            if (out_error != nullptr) {
+                *out_error = "Cannot inspect path '" + current.string() + "': " + ec.message();
+            }
+            return false;
+        }
+        if (st.type() != std::filesystem::file_type::symlink) {
+            *out_resolved = current;
+            return true;
+        }
+        if (hops == 40) {
+            if (out_error != nullptr) {
+                *out_error = "Too many symbolic link hops resolving '" + initial_path.string() + "'.";
+            }
+            return false;
+        }
+        const std::filesystem::path link_target = std::filesystem::read_symlink(current, ec);
+        if (ec) {
+            if (out_error != nullptr) {
+                *out_error = "Cannot read symbolic link '" + current.string() + "': " + ec.message();
+            }
+            return false;
+        }
+        current = link_target.is_absolute() ? link_target : (current.parent_path() / link_target);
+    }
+    return false;
+}
+
+bool ReadRegularFileBytesNoFollow(const std::filesystem::path& file_path,
+                                  std::string* out_bytes,
+                                  bool* out_not_found,
+                                  bool* out_not_regular,
+                                  std::optional<std::filesystem::perms>* out_perms,
+                                  std::string* out_error) {
+    if (out_bytes != nullptr) {
+        out_bytes->clear();
+    }
+    if (out_not_found != nullptr) {
+        *out_not_found = false;
+    }
+    if (out_not_regular != nullptr) {
+        *out_not_regular = false;
+    }
+    if (out_perms != nullptr) {
+        out_perms->reset();
+    }
+#ifdef _WIN32
+    std::error_code ec;
+    const std::filesystem::file_status st = std::filesystem::symlink_status(file_path, ec);
+    if (st.type() == std::filesystem::file_type::not_found ||
+        ec == std::errc::no_such_file_or_directory) {
+        if (out_not_found != nullptr) {
+            *out_not_found = true;
+        }
+        return false;
+    }
+    if (ec) {
+        if (out_error != nullptr) {
+            *out_error = ec.message();
+        }
+        return false;
+    }
+    if (st.type() != std::filesystem::file_type::regular) {
+        if (out_not_regular != nullptr) {
+            *out_not_regular = true;
+        }
+        if (out_error != nullptr) {
+            *out_error = "Target is not a regular file.";
+        }
+        return false;
+    }
+    if (out_perms != nullptr) {
+        *out_perms = st.permissions();
+    }
+    std::ifstream in(file_path, std::ios::binary);
+    if (!in.is_open()) {
+        if (out_error != nullptr) {
+            *out_error = "Failed to open file for reading.";
+        }
+        return false;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    if (in.bad()) {
+        if (out_error != nullptr) {
+            *out_error = "I/O error while reading file.";
+        }
+        return false;
+    }
+    if (out_bytes != nullptr) {
+        *out_bytes = ss.str();
+    }
+    return true;
+#else
+    const int fd = ::open(file_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        const int err = errno;
+        if (err == ENOENT) {
+            if (out_not_found != nullptr) {
+                *out_not_found = true;
+            }
+        } else if (err == ELOOP) {
+            if (out_not_regular != nullptr) {
+                *out_not_regular = true;
+            }
+            if (out_error != nullptr) {
+                *out_error = "Target is a symbolic link rather than a regular file.";
+            }
+        } else if (out_error != nullptr) {
+            *out_error = std::generic_category().message(err);
+        }
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        const int err = errno;
+        ::close(fd);
+        if (out_error != nullptr) {
+            *out_error = std::generic_category().message(err);
+        }
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        ::close(fd);
+        if (out_not_regular != nullptr) {
+            *out_not_regular = true;
+        }
+        if (out_error != nullptr) {
+            *out_error = "Target is not a regular file.";
+        }
+        return false;
+    }
+    if (out_perms != nullptr) {
+        *out_perms = static_cast<std::filesystem::perms>(st.st_mode & 0777);
+    }
+    std::string buffer;
+    if (st.st_size > 0) {
+        buffer.reserve(static_cast<std::size_t>(st.st_size));
+    }
+    char chunk[16384];
+    for (;;) {
+        const ssize_t n = ::read(fd, chunk, sizeof(chunk));
+        if (n > 0) {
+            buffer.append(chunk, static_cast<std::size_t>(n));
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            const int err = errno;
+            ::close(fd);
+            if (out_error != nullptr) {
+                *out_error = std::generic_category().message(err);
+            }
+            return false;
+        }
+    }
+    if (::close(fd) != 0) {
+        const int err = errno;
+        if (out_error != nullptr) {
+            *out_error = std::generic_category().message(err);
+        }
+        return false;
+    }
+    if (out_bytes != nullptr) {
+        *out_bytes = std::move(buffer);
+    }
+    return true;
+#endif
+}
+
+struct ExclusiveTempWriteResult {
+    bool ok{false};
+    std::filesystem::path path;
+    std::string error;
+};
+
+ExclusiveTempWriteResult WriteBytesToUniqueExclusiveFile(
+        const std::filesystem::path& dir,
+        std::string_view prefix,
+        std::string_view suffix,
+        const std::string& bytes,
+        std::optional<std::filesystem::perms> desired_perms) {
+    ExclusiveTempWriteResult result;
+    if (dir.empty()) {
+        result.error = "Target directory path is empty.";
+        return result;
+    }
+    static std::atomic<std::uint64_t> s_exclusive_file_seq{0};
+    const std::uint64_t pid = CurrentProcessIdValue();
+    constexpr std::size_t kMaxAttempts = 4096;
+
+    int fd = -1;
+    std::filesystem::path candidate;
+    int last_errno = 0;
+    for (std::size_t attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        const std::uint64_t seq = s_exclusive_file_seq.fetch_add(1, std::memory_order_relaxed);
+        candidate = dir / (std::string(prefix) + std::to_string(pid) + "-" + std::to_string(seq) +
+                           std::string(suffix));
+#ifdef _WIN32
+        fd = ::_wopen(candidate.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+        fd = ::open(candidate.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+#endif
+        if (fd >= 0) {
+            break;
+        }
+        last_errno = errno;
+        if (last_errno != EEXIST) {
+            break;
+        }
+    }
+    if (fd < 0) {
+        result.error = "Cannot exclusively create temp file in '" + dir.string() + "': " +
+                       (last_errno != 0 ? std::generic_category().message(last_errno)
+                                        : "exhausted unique candidate names");
+        return result;
+    }
+
+    int write_error = 0;
+#ifdef _WIN32
+    std::FILE* file = ::_fdopen(fd, "wb");
+    if (file == nullptr) {
+        write_error = errno != 0 ? errno : EIO;
+        ::_close(fd);
+    } else {
+        if (!bytes.empty() &&
+            std::fwrite(bytes.data(), 1, bytes.size(), file) != bytes.size()) {
+            write_error = errno != 0 ? errno : EIO;
+        }
+        if (write_error == 0 && std::fflush(file) != 0) {
+            write_error = errno != 0 ? errno : EIO;
+        }
+        if (std::fclose(file) != 0 && write_error == 0) {
+            write_error = errno != 0 ? errno : EIO;
+        }
+    }
+    if (write_error == 0 && desired_perms.has_value()) {
+        std::error_code perm_ec;
+        std::filesystem::permissions(candidate, *desired_perms, std::filesystem::perm_options::replace, perm_ec);
+    }
+#else
+    std::FILE* file = ::fdopen(fd, "wb");
+    if (file == nullptr) {
+        write_error = errno != 0 ? errno : EIO;
+        ::close(fd);
+    } else {
+        if (!bytes.empty() &&
+            std::fwrite(bytes.data(), 1, bytes.size(), file) != bytes.size()) {
+            write_error = errno != 0 ? errno : EIO;
+        }
+        if (write_error == 0 && std::fflush(file) != 0) {
+            write_error = errno != 0 ? errno : EIO;
+        }
+        if (write_error == 0 && ::fsync(fd) != 0 &&
+            errno != EINVAL && errno != EROFS && errno != ENOTSUP) {
+            write_error = errno != 0 ? errno : EIO;
+        }
+        if (write_error == 0 && desired_perms.has_value()) {
+            const mode_t mode = static_cast<mode_t>(*desired_perms) & 0777;
+            if (::fchmod(fd, mode) != 0) {
+                write_error = errno != 0 ? errno : EIO;
+            }
+        }
+        if (std::fclose(file) != 0 && write_error == 0) {
+            write_error = errno != 0 ? errno : EIO;
+        }
+    }
+#endif
+    if (write_error != 0) {
+        std::error_code rm_ec;
+        std::filesystem::remove(candidate, rm_ec);
+        result.error = "Failed writing exclusive temp file '" + candidate.string() + "': " +
+                       std::generic_category().message(write_error);
+        return result;
+    }
+
+    result.ok = true;
+    result.path = std::move(candidate);
+    return result;
+}
+
+bool AtomicReplaceFile(const std::filesystem::path& temp_path,
+                       const std::filesystem::path& target_path,
+                       std::string* out_error) {
+#ifdef _WIN32
+    if (::MoveFileExW(temp_path.c_str(), target_path.c_str(),
+                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+        return true;
+    }
+    if (out_error != nullptr) {
+        *out_error = "MoveFileExW failed with error code " + std::to_string(::GetLastError());
+    }
+    return false;
+#else
+    if (::rename(temp_path.c_str(), target_path.c_str()) == 0) {
+        return true;
+    }
+    if (out_error != nullptr) {
+        *out_error = std::generic_category().message(errno);
+    }
+    return false;
+#endif
+}
+
+std::string PreserveRecoverableBackup(const std::filesystem::path& target_path,
+                                      const std::string& original_bytes,
+                                      std::string* out_backup_error) {
+    const std::string base_name = target_path.filename().string();
+    const ExclusiveTempWriteResult sibling_res = WriteBytesToUniqueExclusiveFile(
+            target_path.parent_path(),
+            ".gobot-recovery-" + base_name + "-",
+            ".bak",
+            original_bytes,
+            std::nullopt);
+    if (sibling_res.ok) {
+        return sibling_res.path.string();
+    }
+
+    std::error_code tmp_ec;
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path(tmp_ec);
+    if (!tmp_ec && !tmp_dir.empty()) {
+        const ExclusiveTempWriteResult tmp_res = WriteBytesToUniqueExclusiveFile(
+                tmp_dir,
+                "gobot-recovery-" + base_name + "-",
+                ".bak",
+                original_bytes,
+                std::nullopt);
+        if (tmp_res.ok) {
+            return tmp_res.path.string();
+        }
+        if (out_backup_error != nullptr) {
+            *out_backup_error = "sibling backup failed (" + sibling_res.error +
+                                "); temp-dir backup failed (" + tmp_res.error + ")";
+        }
+        return {};
+    }
+
+    if (out_backup_error != nullptr) {
+        *out_backup_error = sibling_res.error;
+    }
+    return {};
+}
+
+struct ManagedDiskFileSnapshot {
+    std::filesystem::path path;
+    bool existed_before{false};
+    std::string original_bytes;
+    std::optional<std::filesystem::perms> original_perms;
+    bool written_by_transaction{false};
+    std::string transaction_written_bytes;
+};
+
+struct FileRollbackResult {
+    bool ok{false};
+    bool ownership_conflict{false};
+    std::string error;
+    std::string recovery_backup_path;
+};
+
+FileRollbackResult RollbackManagedDiskFile(
+        const ManagedDiskFileSnapshot& snap,
+        const Editor::SaveBranchTestHooksForTesting& hooks) {
+    FileRollbackResult res;
+    if (snap.path.empty()) {
+        res.ok = true;
+        return res;
+    }
+
+    auto format_with_backup = [&](const std::string& reason, const std::string& existing_backup_path) {
+        std::string backup_path = existing_backup_path;
+        std::string backup_err;
+        if (backup_path.empty() && snap.existed_before) {
+            backup_path = PreserveRecoverableBackup(snap.path, snap.original_bytes, &backup_err);
+        }
+        res.recovery_backup_path = backup_path;
+        if (!backup_path.empty()) {
+            res.error = reason + " Recoverable backup of original contents preserved at '" + backup_path + "'.";
+        } else if (snap.existed_before) {
+            res.error = reason + " Additionally failed to write recoverable backup (" + backup_err + ").";
+        } else {
+            res.error = reason;
+        }
+    };
+
+    std::string current_bytes;
+    bool not_found = false;
+    bool not_regular = false;
+    std::string read_err;
+    const bool read_ok = ReadRegularFileBytesNoFollow(
+            snap.path, &current_bytes, &not_found, &not_regular, nullptr, &read_err);
+
+    if (!snap.existed_before) {
+        if (not_found) {
+            res.ok = true;
+            return res;
+        }
+        if (!snap.written_by_transaction) {
+            res.ownership_conflict = true;
+            res.error = "Rollback refused to delete '" + snap.path.string() +
+                        "': file was not confirmed written by this save transaction.";
+            return res;
+        }
+        if (not_regular) {
+            res.ownership_conflict = true;
+            res.error = "Rollback refused to delete '" + snap.path.string() +
+                        "': path was concurrently replaced by a non-regular entry (symlink or directory).";
+            return res;
+        }
+        if (!read_ok) {
+            res.error = "Rollback could not verify transaction ownership of '" + snap.path.string() +
+                        "': " + read_err;
+            return res;
+        }
+        if (current_bytes != snap.transaction_written_bytes) {
+            res.ownership_conflict = true;
+            res.error = "Rollback refused to delete '" + snap.path.string() +
+                        "': file contents changed concurrently outside this save transaction.";
+            return res;
+        }
+        if (hooks.inject_rollback_failure) {
+            const std::string injected = hooks.inject_rollback_failure(snap.path.string());
+            if (!injected.empty()) {
+                res.error = "Rollback failed to remove newly created '" + snap.path.string() + "': " + injected;
+                return res;
+            }
+        }
+        std::error_code rm_ec;
+        const bool removed = std::filesystem::remove(snap.path, rm_ec);
+        if (rm_ec || !removed) {
+            res.error = "Rollback failed to remove newly created '" + snap.path.string() + "': " +
+                        (rm_ec ? rm_ec.message() : "file could not be removed");
+            return res;
+        }
+        res.ok = true;
+        return res;
+    }
+
+    // Pre-existing file rollback: verify current disk state before overwriting anything.
+    if (read_ok && current_bytes == snap.original_bytes) {
+        res.ok = true;
+        return res;
+    }
+    if (not_found) {
+        res.ownership_conflict = true;
+        format_with_backup(
+                "Rollback refused to recreate '" + snap.path.string() +
+                        "': file disappeared concurrently during save transaction.",
+                {});
+        return res;
+    }
+    if (not_regular) {
+        res.ownership_conflict = true;
+        format_with_backup(
+                "Rollback refused to overwrite '" + snap.path.string() +
+                        "': target was concurrently replaced by a non-regular entry (symlink or directory).",
+                {});
+        return res;
+    }
+    if (!read_ok) {
+        format_with_backup(
+                "Rollback could not verify transaction ownership of '" + snap.path.string() + "': " + read_err + ".",
+                {});
+        return res;
+    }
+    if (!snap.written_by_transaction || current_bytes != snap.transaction_written_bytes) {
+        res.ownership_conflict = true;
+        format_with_backup(
+                "Rollback refused to overwrite concurrently modified '" + snap.path.string() +
+                        "': on-disk bytes no longer match this save transaction.",
+                {});
+        return res;
+    }
+
+    if (hooks.inject_rollback_failure) {
+        const std::string injected = hooks.inject_rollback_failure(snap.path.string());
+        if (!injected.empty()) {
+            format_with_backup(
+                    "Rollback failed to restore '" + snap.path.string() + "': " + injected + ".",
+                    {});
+            return res;
+        }
+    }
+
+    const ExclusiveTempWriteResult temp_res = WriteBytesToUniqueExclusiveFile(
+            snap.path.parent_path(),
+            ".gobot-rollback-" + snap.path.filename().string() + "-",
+            ".tmp",
+            snap.original_bytes,
+            snap.original_perms);
+    if (!temp_res.ok) {
+        format_with_backup(
+                "Rollback failed to stage restoration of '" + snap.path.string() + "': " + temp_res.error + ".",
+                {});
+        return res;
+    }
+
+    std::string rename_err;
+    if (!AtomicReplaceFile(temp_res.path, snap.path, &rename_err)) {
+        // Keep the already verified exclusive temp file on disk as the recoverable backup!
+        format_with_backup(
+                "Rollback failed to replace '" + snap.path.string() + "': " + rename_err + ".",
+                temp_res.path.string());
+        return res;
+    }
+
+    res.ok = true;
+    return res;
 }
 
 std::string NativeScenePathForImport(const std::filesystem::path& selected_path) {
@@ -1042,12 +1589,20 @@ bool Editor::ReplaceSceneInstance(Node* instance_root,
     return true;
 }
 
+void Editor::SetSaveBranchTestHooksForTesting(SaveBranchTestHooksForTesting hooks) {
+    g_save_branch_test_hooks = std::move(hooks);
+}
+
 bool Editor::SaveBranchAsScene(Node* branch_root,
                                const std::string& target_scene_path,
                                const SaveBranchAsSceneOptions& options,
                                SaveBranchAsSceneReport* out_report,
                                std::string* out_error) {
+    SaveBranchAsSceneReport local_report;
     auto fail = [&](const std::string& msg) {
+        if (out_report != nullptr) {
+            *out_report = local_report;
+        }
         if (out_error != nullptr) {
             *out_error = msg;
         }
@@ -1122,85 +1677,135 @@ bool Editor::SaveBranchAsScene(Node* branch_root,
         collect_ids(branch_root, collect_ids);
     }
 
-    // Helper: read/write raw file bytes atomically via temp file + rename for deterministic failure recovery.
-    auto read_file_bytes = [](const std::filesystem::path& file_path,
-                              std::string* out_bytes) -> bool {
-        std::ifstream in(file_path, std::ios::binary);
-        if (!in.is_open()) {
-            return false;
+    // Stage 2: Snapshot existing target (and parent if saving parent), save target .jscn, verify round-trip reload.
+    ManagedDiskFileSnapshot target_snap;
+    {
+        std::string resolve_err;
+        if (!ResolveSymlinkChainForRollback(std::filesystem::path(preview.global_target_path),
+                                            &target_snap.path,
+                                            &resolve_err)) {
+            return fail("Failed to inspect target scene '" + preview.normalized_target_path + "': " + resolve_err);
         }
-        std::ostringstream ss;
-        ss << in.rdbuf();
-        if (in.bad()) {
-            return false;
+        bool not_found = false;
+        bool not_regular = false;
+        std::string read_err;
+        if (ReadRegularFileBytesNoFollow(target_snap.path,
+                                         &target_snap.original_bytes,
+                                         &not_found,
+                                         &not_regular,
+                                         &target_snap.original_perms,
+                                         &read_err)) {
+            target_snap.existed_before = true;
+        } else if (!not_found) {
+            return fail("Failed to back up existing target scene '" + preview.normalized_target_path +
+                        "' before overwrite: " + read_err);
         }
-        *out_bytes = ss.str();
-        return true;
-    };
-    auto restore_file_bytes = [](const std::filesystem::path& file_path,
-                                 bool had_original,
-                                 const std::string& original_bytes) {
-        std::error_code ec;
-        if (!had_original) {
-            std::filesystem::remove(file_path, ec);
-            return;
-        }
-        const std::filesystem::path temp_path =
-                file_path.parent_path() / (".gobot-rollback-" + file_path.filename().string());
-        {
-            std::ofstream out(temp_path, std::ios::binary | std::ios::trunc);
-            if (!out.is_open()) {
-                return;
-            }
-            out.write(original_bytes.data(), static_cast<std::streamsize>(original_bytes.size()));
-            out.flush();
-            if (!out.good()) {
-                std::filesystem::remove(temp_path, ec);
-                return;
-            }
-        }
-        std::filesystem::rename(temp_path, file_path, ec);
-        if (ec) {
-            std::filesystem::remove(temp_path, ec);
-        }
-    };
-
-    // Stage 2: Backup existing target (and parent if saving parent), save target .jscn, verify round-trip reload.
-    const std::filesystem::path target_fs(preview.global_target_path);
-    std::error_code fs_ec;
-    const bool target_existed_before = std::filesystem::exists(target_fs, fs_ec) && !fs_ec;
-    std::string target_backup_bytes;
-    if (target_existed_before && !read_file_bytes(target_fs, &target_backup_bytes)) {
-        return fail("Failed to back up existing target scene '" + preview.normalized_target_path + "' before overwrite.");
     }
 
-    std::filesystem::path parent_fs;
-    bool parent_existed_before = false;
-    std::string parent_backup_bytes;
+    ManagedDiskFileSnapshot parent_snap;
     if (options.save_parent_scene) {
-        parent_fs = std::filesystem::path(ResolveAbsoluteResourcePath(current_scene_path_));
-        parent_existed_before = !parent_fs.empty() && std::filesystem::exists(parent_fs, fs_ec) && !fs_ec;
-        if (parent_existed_before && !read_file_bytes(parent_fs, &parent_backup_bytes)) {
-            return fail("Failed to back up parent scene '" + current_scene_path_ + "' before multi-file save.");
+        const std::string parent_abs = ResolveAbsoluteResourcePath(current_scene_path_);
+        if (!parent_abs.empty()) {
+            std::string resolve_err;
+            if (!ResolveSymlinkChainForRollback(std::filesystem::path(parent_abs),
+                                                &parent_snap.path,
+                                                &resolve_err)) {
+                return fail("Failed to inspect parent scene '" + current_scene_path_ +
+                            "' before multi-file save: " + resolve_err);
+            }
+            bool not_found = false;
+            bool not_regular = false;
+            std::string read_err;
+            if (ReadRegularFileBytesNoFollow(parent_snap.path,
+                                             &parent_snap.original_bytes,
+                                             &not_found,
+                                             &not_regular,
+                                             &parent_snap.original_perms,
+                                             &read_err)) {
+                parent_snap.existed_before = true;
+            } else if (!not_found) {
+                return fail("Failed to back up parent scene '" + current_scene_path_ +
+                            "' before multi-file save: " + read_err);
+            }
         }
     }
 
-    auto rollback_target_disk = [&]() {
-        restore_file_bytes(target_fs, target_existed_before, target_backup_bytes);
-        if (target_existed_before) {
+    local_report.saved_scene_path = preview.normalized_target_path;
+    local_report.old_node_id = branch_root->GetInstanceId();
+    local_report.new_node_id = branch_root->GetInstanceId();
+
+    auto rollback_disk_and_fail = [&](const std::string& base_reason, bool include_parent) {
+        local_report.rollback_attempted = true;
+        local_report.rollback_succeeded = true;
+        local_report.rollback_errors.clear();
+        local_report.recovery_backup_paths.clear();
+
+        const FileRollbackResult target_rb = RollbackManagedDiskFile(target_snap, g_save_branch_test_hooks);
+        if (!target_rb.ok) {
+            local_report.rollback_succeeded = false;
+            local_report.rollback_errors.push_back(target_rb.error);
+            if (!target_rb.recovery_backup_path.empty()) {
+                local_report.recovery_backup_paths.push_back(target_rb.recovery_backup_path);
+            }
+        } else if (target_snap.existed_before) {
             // Re-sync cache with restored original file if it was cached.
             ResourceLoader::Load(
                     preview.normalized_target_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace);
         }
+
+        if (include_parent && !parent_snap.path.empty()) {
+            const FileRollbackResult parent_rb = RollbackManagedDiskFile(parent_snap, g_save_branch_test_hooks);
+            if (!parent_rb.ok) {
+                local_report.rollback_succeeded = false;
+                local_report.rollback_errors.push_back(parent_rb.error);
+                if (!parent_rb.recovery_backup_path.empty()) {
+                    local_report.recovery_backup_paths.push_back(parent_rb.recovery_backup_path);
+                }
+            }
+        }
+
         SceneAuthoring::InvalidateAssetCache();
+        if (resource_panel_ != nullptr) {
+            resource_panel_->Refresh();
+        }
+
+        std::string full_msg = base_reason;
+        if (local_report.rollback_succeeded) {
+            full_msg += "; rolled back extracted scene and live edits.";
+        } else {
+            full_msg += "; ROLLBACK FAILED:";
+            for (const std::string& rb_err : local_report.rollback_errors) {
+                full_msg += " " + rb_err;
+            }
+        }
+        return fail(full_msg);
     };
 
     USING_ENUM_BITWISE_OPERATORS;
     if (!ResourceSaver::Save(branch_packed,
                              preview.normalized_target_path,
                              ResourceSaverFlags::ReplaceSubResourcePaths | ResourceSaverFlags::ChangePath)) {
-        rollback_target_disk();
-        return fail("Failed to save extracted scene to '" + preview.normalized_target_path + "'.");
+        return rollback_disk_and_fail(
+                "Failed to save extracted scene to '" + preview.normalized_target_path + "'", false);
+    }
+
+    // Record exact bytes written by this save transaction so any rollback can verify ownership.
+    {
+        bool not_found = false;
+        bool not_regular = false;
+        std::string read_err;
+        if (!ReadRegularFileBytesNoFollow(target_snap.path,
+                                          &target_snap.transaction_written_bytes,
+                                          &not_found,
+                                          &not_regular,
+                                          nullptr,
+                                          &read_err)) {
+            return rollback_disk_and_fail(
+                    "Failed to record transaction ownership of saved scene '" +
+                            preview.normalized_target_path + "': " + read_err,
+                    false);
+        }
+        target_snap.written_by_transaction = true;
     }
 
     // Verify saved .jscn round-trips cleanly from disk before mutating live scene or cache.
@@ -1209,23 +1814,24 @@ bool Editor::SaveBranchAsScene(Node* branch_root,
                 preview.normalized_target_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore);
         Ref<PackedScene> verify_packed = dynamic_pointer_cast<PackedScene>(verify_res);
         if (!verify_packed.IsValid()) {
-            rollback_target_disk();
-            return fail("Round-trip verification failed: saved scene '" +
-                        preview.normalized_target_path + "' could not be reloaded.");
+            return rollback_disk_and_fail(
+                    "Round-trip verification failed: saved scene '" +
+                            preview.normalized_target_path + "' could not be reloaded",
+                    false);
         }
         Node* verify_inst = verify_packed->InstantiateDeferred(nullptr);
         if (verify_inst == nullptr) {
-            rollback_target_disk();
-            return fail("Round-trip verification failed: saved scene '" +
-                        preview.normalized_target_path + "' could not be instantiated.");
+            return rollback_disk_and_fail(
+                    "Round-trip verification failed: saved scene '" +
+                            preview.normalized_target_path + "' could not be instantiated",
+                    false);
         }
         Object::Delete(verify_inst);
     }
 
-    SaveBranchAsSceneReport local_report;
-    local_report.saved_scene_path = preview.normalized_target_path;
-    local_report.old_node_id = branch_root->GetInstanceId();
-    local_report.new_node_id = branch_root->GetInstanceId();
+    if (g_save_branch_test_hooks.after_target_saved) {
+        g_save_branch_test_hooks.after_target_saved(target_snap.path.string());
+    }
 
     // Stage 3: Optionally replace live branch with a linked instance via atomic SceneCommand.
     if (options.replace_with_instance) {
@@ -1233,8 +1839,8 @@ bool Editor::SaveBranchAsScene(Node* branch_root,
                 preview.normalized_target_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace);
         Ref<PackedScene> loaded_packed = dynamic_pointer_cast<PackedScene>(loaded_res);
         if (!loaded_packed.IsValid()) {
-            rollback_target_disk();
-            return fail("Failed to load cached extracted PackedScene '" + preview.normalized_target_path + "'.");
+            return rollback_disk_and_fail(
+                    "Failed to load cached extracted PackedScene '" + preview.normalized_target_path + "'", false);
         }
         if (loaded_packed->GetPath().empty()) {
             loaded_packed->SetPath(preview.normalized_target_path, false);
@@ -1259,8 +1865,7 @@ bool Editor::SaveBranchAsScene(Node* branch_root,
         const bool needs_transaction =
                 (preview.update_mount_child_link && parent != nullptr) || options.save_parent_scene;
         if (needs_transaction && !engine_context_->BeginSceneTransaction("Save Branch as Scene")) {
-            rollback_target_disk();
-            return fail("Failed to begin branch extraction transaction.");
+            return rollback_disk_and_fail("Failed to begin branch extraction transaction", false);
         }
 
         auto cmd_report = std::make_shared<ReplaceSceneInstanceReport>();
@@ -1274,8 +1879,7 @@ bool Editor::SaveBranchAsScene(Node* branch_root,
             if (needs_transaction) {
                 engine_context_->CancelSceneTransaction();
             }
-            rollback_target_disk();
-            return fail("Failed to replace branch with linked scene instance.");
+            return rollback_disk_and_fail("Failed to replace branch with linked scene instance", false);
         }
 
         if (preview.update_mount_child_link && parent != nullptr && !preview.resolved_mount_child_link.empty()) {
@@ -1286,8 +1890,8 @@ bool Editor::SaveBranchAsScene(Node* branch_root,
                         /*allow_merge=*/false,
                         "Update Mount Joint Child Link"))) {
                 engine_context_->CancelSceneTransaction();
-                rollback_target_disk();
-                return fail("Failed to update mount Joint3D child_link during branch extraction.");
+                return rollback_disk_and_fail(
+                        "Failed to update mount Joint3D child_link during branch extraction", false);
             }
             local_report.updated_mount_child_link = true;
             local_report.resolved_mount_child_link = preview.resolved_mount_child_link;
@@ -1298,29 +1902,32 @@ bool Editor::SaveBranchAsScene(Node* branch_root,
         if (options.save_parent_scene) {
             if (!SaveEditedScene(current_scene_path_)) {
                 engine_context_->CancelSceneTransaction();
-                rollback_target_disk();
-                if (!parent_fs.empty()) {
-                    restore_file_bytes(parent_fs, parent_existed_before, parent_backup_bytes);
-                }
                 if (auto* restored = Object::PointerCastTo<Node>(ObjectDB::GetInstance(local_report.old_node_id))) {
                     SetSelected(restored);
                 }
-                if (resource_panel_ != nullptr) {
-                    resource_panel_->Refresh();
+                return rollback_disk_and_fail(
+                        "Failed to save parent scene '" + current_scene_path_ + "'", true);
+            }
+            if (!parent_snap.path.empty()) {
+                bool not_found = false;
+                bool not_regular = false;
+                std::string read_err;
+                if (ReadRegularFileBytesNoFollow(parent_snap.path,
+                                                 &parent_snap.transaction_written_bytes,
+                                                 &not_found,
+                                                 &not_regular,
+                                                 nullptr,
+                                                 &read_err)) {
+                    parent_snap.written_by_transaction = true;
                 }
-                return fail("Failed to save parent scene '" + current_scene_path_ +
-                            "'; rolled back extracted scene and live edits.");
             }
             local_report.saved_parent_scene = true;
         }
 
         if (needs_transaction && !engine_context_->CommitSceneTransaction()) {
             engine_context_->CancelSceneTransaction();
-            rollback_target_disk();
-            if (options.save_parent_scene && !parent_fs.empty()) {
-                restore_file_bytes(parent_fs, parent_existed_before, parent_backup_bytes);
-            }
-            return fail("Failed to commit branch extraction transaction.");
+            return rollback_disk_and_fail(
+                    "Failed to commit branch extraction transaction", options.save_parent_scene);
         }
         if (local_report.saved_parent_scene) {
             ClearSceneDirty();
@@ -1364,15 +1971,8 @@ bool Editor::SaveBranchAsScene(Node* branch_root,
     // Stage 4 (when replace_with_instance is false): save parent scene with disk rollback on failure.
     if (options.save_parent_scene && !local_report.saved_parent_scene) {
         if (!SaveEditedScene(current_scene_path_)) {
-            rollback_target_disk();
-            if (!parent_fs.empty()) {
-                restore_file_bytes(parent_fs, parent_existed_before, parent_backup_bytes);
-            }
-            if (resource_panel_ != nullptr) {
-                resource_panel_->Refresh();
-            }
-            return fail("Failed to save parent scene '" + current_scene_path_ +
-                        "'; rolled back extracted scene and live edits.");
+            return rollback_disk_and_fail(
+                    "Failed to save parent scene '" + current_scene_path_ + "'", true);
         }
         ClearSceneDirty();
         local_report.saved_parent_scene = true;
