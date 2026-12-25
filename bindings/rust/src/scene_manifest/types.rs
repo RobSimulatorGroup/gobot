@@ -74,6 +74,203 @@ pub struct Pose {
     pub quaternion_wxyz: [f64; 4],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EntityKind {
+    Robot,
+    Link,
+    Joint,
+    LinkCollisionShape,
+    AttachmentPad,
+    Sensor,
+    Camera,
+    Terrain,
+    LooseCollisionShape,
+}
+
+impl EntityKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EntityKind::Robot => "robot",
+            EntityKind::Link => "link",
+            EntityKind::Joint => "joint",
+            EntityKind::LinkCollisionShape => "link_collision_shape",
+            EntityKind::AttachmentPad => "attachment_pad",
+            EntityKind::Sensor => "sensor",
+            EntityKind::Camera => "camera",
+            EntityKind::Terrain => "terrain",
+            EntityKind::LooseCollisionShape => "loose_collision_shape",
+        }
+    }
+}
+
+impl fmt::Display for EntityKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Lightweight borrowed reference to any typed scene entity inside a [`SceneDescriptor`].
+#[derive(Debug, Clone, Copy)]
+pub enum EntityRef<'a> {
+    Robot(&'a RobotDescriptor),
+    Link {
+        robot: &'a RobotDescriptor,
+        link: &'a LinkDescriptor,
+    },
+    Joint {
+        robot: &'a RobotDescriptor,
+        joint: &'a JointDescriptor,
+    },
+    LinkCollisionShape {
+        robot: &'a RobotDescriptor,
+        link: &'a LinkDescriptor,
+        shape: &'a CollisionShape,
+    },
+    AttachmentPad {
+        robot: &'a RobotDescriptor,
+        pad: &'a AttachmentPadDescriptor,
+    },
+    Sensor {
+        robot: &'a RobotDescriptor,
+        sensor: &'a SensorDescriptor,
+    },
+    Camera(&'a CameraDescriptor),
+    Terrain(&'a TerrainDescriptor),
+    LooseCollisionShape(&'a CollisionShape),
+}
+
+impl<'a> EntityRef<'a> {
+    pub fn kind(&self) -> EntityKind {
+        match self {
+            EntityRef::Robot(_) => EntityKind::Robot,
+            EntityRef::Link { .. } => EntityKind::Link,
+            EntityRef::Joint { .. } => EntityKind::Joint,
+            EntityRef::LinkCollisionShape { .. } => EntityKind::LinkCollisionShape,
+            EntityRef::AttachmentPad { .. } => EntityKind::AttachmentPad,
+            EntityRef::Sensor { .. } => EntityKind::Sensor,
+            EntityRef::Camera(_) => EntityKind::Camera,
+            EntityRef::Terrain(_) => EntityKind::Terrain,
+            EntityRef::LooseCollisionShape(_) => EntityKind::LooseCollisionShape,
+        }
+    }
+
+    pub fn identity(&self) -> &'a EntityIdentity {
+        match self {
+            EntityRef::Robot(r) => &r.identity,
+            EntityRef::Link { link, .. } => &link.identity,
+            EntityRef::Joint { joint, .. } => &joint.identity,
+            EntityRef::LinkCollisionShape { shape, .. } => &shape.identity,
+            EntityRef::AttachmentPad { pad, .. } => &pad.identity,
+            EntityRef::Sensor { sensor, .. } => &sensor.identity,
+            EntityRef::Camera(c) => &c.identity,
+            EntityRef::Terrain(t) => &t.identity,
+            EntityRef::LooseCollisionShape(s) => &s.identity,
+        }
+    }
+
+    pub fn stable_id(&self) -> u64 {
+        self.identity().stable_id
+    }
+
+    pub fn stable_key(&self) -> &'a str {
+        &self.identity().stable_key
+    }
+
+    pub fn name(&self) -> &'a str {
+        &self.identity().name
+    }
+
+    pub fn scene_path(&self) -> &'a str {
+        &self.identity().scene_path
+    }
+
+    pub fn semantic_label(&self) -> &'a str {
+        &self.identity().semantic_label
+    }
+
+    pub fn persistent_groups(&self) -> &'a [String] {
+        &self.identity().persistent_groups
+    }
+
+    pub fn owning_robot(&self) -> Option<&'a RobotDescriptor> {
+        match self {
+            EntityRef::Robot(r) => Some(r),
+            EntityRef::Link { robot, .. }
+            | EntityRef::Joint { robot, .. }
+            | EntityRef::LinkCollisionShape { robot, .. }
+            | EntityRef::AttachmentPad { robot, .. }
+            | EntityRef::Sensor { robot, .. } => Some(robot),
+            EntityRef::Camera(_)
+            | EntityRef::Terrain(_)
+            | EntityRef::LooseCollisionShape(_) => None,
+        }
+    }
+
+    pub fn as_robot(&self) -> Option<&'a RobotDescriptor> {
+        match self {
+            EntityRef::Robot(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    pub fn as_link(&self) -> Option<(&'a RobotDescriptor, &'a LinkDescriptor)> {
+        match self {
+            EntityRef::Link { robot, link } => Some((robot, link)),
+            _ => None,
+        }
+    }
+
+    pub fn as_joint(&self) -> Option<(&'a RobotDescriptor, &'a JointDescriptor)> {
+        match self {
+            EntityRef::Joint { robot, joint } => Some((robot, joint)),
+            _ => None,
+        }
+    }
+
+    pub fn as_attachment_pad(&self) -> Option<(&'a RobotDescriptor, &'a AttachmentPadDescriptor)> {
+        match self {
+            EntityRef::AttachmentPad { robot, pad } => Some((robot, pad)),
+            _ => None,
+        }
+    }
+
+    pub fn as_sensor(&self) -> Option<(&'a RobotDescriptor, &'a SensorDescriptor)> {
+        match self {
+            EntityRef::Sensor { robot, sensor } => Some((robot, sensor)),
+            _ => None,
+        }
+    }
+
+    pub fn as_camera(&self) -> Option<&'a CameraDescriptor> {
+        match self {
+            EntityRef::Camera(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    pub fn as_terrain(&self) -> Option<&'a TerrainDescriptor> {
+        match self {
+            EntityRef::Terrain(t) => Some(t),
+            _ => None,
+        }
+    }
+
+    pub fn as_loose_collision_shape(&self) -> Option<&'a CollisionShape> {
+        match self {
+            EntityRef::LooseCollisionShape(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_collision_shape(&self) -> Option<&'a CollisionShape> {
+        match self {
+            EntityRef::LinkCollisionShape { shape, .. }
+            | EntityRef::LooseCollisionShape(shape) => Some(shape),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntityIdentity {
     pub stable_id: u64,
@@ -481,6 +678,25 @@ pub struct StagedAssetProvenance {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReferencedResourceProvenance {
+    pub path: String,
+    pub resource_type: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SceneInstanceProvenance {
+    pub name: String,
+    pub scene_path: String,
+    pub parent_scene_path: String,
+    pub source_scene_path: String,
+    pub stable_id: u64,
+    pub stable_key: String,
+    pub stable_id_source: StableIdentitySource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SceneProvenance {
     pub schema_version: u32,
     pub gobot_version: String,
@@ -489,6 +705,8 @@ pub struct SceneProvenance {
     pub allow_f32_preview: bool,
     pub source_scene_path: String,
     pub referenced_scenes: Vec<ReferencedSceneProvenance>,
+    pub referenced_resources: Vec<ReferencedResourceProvenance>,
+    pub scene_instances: Vec<SceneInstanceProvenance>,
     pub staged_assets: Vec<StagedAssetProvenance>,
 }
 

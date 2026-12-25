@@ -12,14 +12,16 @@
 //!     `compiled_model.xml` / staged `assets/*`, non-unit quaternions, non-SO(3) camera
 //!     extrinsics, invalid pad limits, and duplicate `stable_id` / `stable_key`.
 
+mod contracts;
 mod json;
 mod sha256;
 mod types;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+pub use crate::scene_manifest::contracts::*;
 use crate::scene_manifest::json::{parse_json_strict, JsonValue};
 pub use crate::scene_manifest::sha256::{sha256_file_hex, sha256_hex};
 pub use crate::scene_manifest::types::*;
@@ -223,6 +225,86 @@ impl SceneBundle {
         &self.descriptor
     }
 
+    // --- Collection slices & ergonomic iterators ---
+
+    pub fn robots(&self) -> &[RobotDescriptor] {
+        &self.descriptor.robots
+    }
+
+    pub fn cameras(&self) -> &[CameraDescriptor] {
+        &self.descriptor.cameras
+    }
+
+    pub fn terrains(&self) -> &[TerrainDescriptor] {
+        &self.descriptor.terrains
+    }
+
+    pub fn loose_collision_shapes(&self) -> &[CollisionShape] {
+        &self.descriptor.loose_collision_shapes
+    }
+
+    pub fn attachment_pads(&self) -> Vec<(&RobotDescriptor, &AttachmentPadDescriptor)> {
+        let mut out = Vec::new();
+        for r in &self.descriptor.robots {
+            for p in &r.attachment_pads {
+                out.push((r, p));
+            }
+        }
+        out
+    }
+
+    pub fn attachment_pads_for_robot(&self, robot_name: &str) -> &[AttachmentPadDescriptor] {
+        self.find_robot(robot_name)
+            .map(|r| r.attachment_pads.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn sensors(&self) -> Vec<(&RobotDescriptor, &SensorDescriptor)> {
+        let mut out = Vec::new();
+        for r in &self.descriptor.robots {
+            for s in &r.sensors {
+                out.push((r, s));
+            }
+        }
+        out
+    }
+
+    pub fn sensors_for_robot(&self, robot_name: &str) -> &[SensorDescriptor] {
+        self.find_robot(robot_name)
+            .map(|r| r.sensors.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn cameras_for_robot(&self, robot_name: &str) -> Vec<&CameraDescriptor> {
+        self.descriptor
+            .cameras
+            .iter()
+            .filter(|c| c.parent_robot_name == robot_name)
+            .collect()
+    }
+
+    pub fn cameras_on_link(&self, robot_name: &str, link_name: &str) -> Vec<&CameraDescriptor> {
+        self.descriptor
+            .cameras
+            .iter()
+            .filter(|c| c.parent_robot_name == robot_name && c.parent_link_name == link_name)
+            .collect()
+    }
+
+    // --- Robot lookups ---
+
+    pub fn robot(&self, name: &str) -> Option<&RobotDescriptor> {
+        self.find_robot(name)
+    }
+
+    pub fn robot_by_stable_id(&self, stable_id: u64) -> Option<&RobotDescriptor> {
+        self.find_robot_by_stable_id(stable_id)
+    }
+
+    pub fn robot_by_stable_key(&self, stable_key: &str) -> Option<&RobotDescriptor> {
+        self.find_robot_by_stable_key(stable_key)
+    }
+
     pub fn find_robot(&self, name: &str) -> Option<&RobotDescriptor> {
         self.descriptor
             .robots
@@ -242,6 +324,140 @@ impl SceneBundle {
             .robots
             .iter()
             .find(|r| r.identity.stable_key == stable_key)
+    }
+
+    // --- Link lookups ---
+
+    pub fn link(&self, robot_name: &str, link_name: &str) -> Option<(&RobotDescriptor, &LinkDescriptor)> {
+        let r = self.find_robot(robot_name)?;
+        r.links
+            .iter()
+            .find(|l| l.identity.name == link_name)
+            .map(|l| (r, l))
+    }
+
+    pub fn link_by_stable_id(&self, stable_id: u64) -> Option<(&RobotDescriptor, &LinkDescriptor)> {
+        for r in &self.descriptor.robots {
+            if let Some(l) = r.links.iter().find(|l| l.identity.stable_id == stable_id) {
+                return Some((r, l));
+            }
+        }
+        None
+    }
+
+    pub fn link_by_stable_key(
+        &self,
+        stable_key: &str,
+    ) -> Option<(&RobotDescriptor, &LinkDescriptor)> {
+        for r in &self.descriptor.robots {
+            if let Some(l) = r.links.iter().find(|l| l.identity.stable_key == stable_key) {
+                return Some((r, l));
+            }
+        }
+        None
+    }
+
+    pub fn find_link(
+        &self,
+        robot_name: &str,
+        link_name: &str,
+    ) -> Option<(&RobotDescriptor, &LinkDescriptor)> {
+        self.link(robot_name, link_name)
+    }
+
+    pub fn find_link_by_stable_id(
+        &self,
+        stable_id: u64,
+    ) -> Option<(&RobotDescriptor, &LinkDescriptor)> {
+        self.link_by_stable_id(stable_id)
+    }
+
+    pub fn find_link_by_stable_key(
+        &self,
+        stable_key: &str,
+    ) -> Option<(&RobotDescriptor, &LinkDescriptor)> {
+        self.link_by_stable_key(stable_key)
+    }
+
+    // --- Joint lookups ---
+
+    pub fn joint(
+        &self,
+        robot_name: &str,
+        joint_name: &str,
+    ) -> Option<(&RobotDescriptor, &JointDescriptor)> {
+        let r = self.find_robot(robot_name)?;
+        r.joints
+            .iter()
+            .find(|j| j.identity.name == joint_name)
+            .map(|j| (r, j))
+    }
+
+    pub fn joint_by_stable_id(&self, stable_id: u64) -> Option<(&RobotDescriptor, &JointDescriptor)> {
+        for r in &self.descriptor.robots {
+            if let Some(j) = r.joints.iter().find(|j| j.identity.stable_id == stable_id) {
+                return Some((r, j));
+            }
+        }
+        None
+    }
+
+    pub fn joint_by_stable_key(
+        &self,
+        stable_key: &str,
+    ) -> Option<(&RobotDescriptor, &JointDescriptor)> {
+        for r in &self.descriptor.robots {
+            if let Some(j) = r.joints.iter().find(|j| j.identity.stable_key == stable_key) {
+                return Some((r, j));
+            }
+        }
+        None
+    }
+
+    pub fn find_joint(
+        &self,
+        robot_name: &str,
+        joint_name: &str,
+    ) -> Option<(&RobotDescriptor, &JointDescriptor)> {
+        self.joint(robot_name, joint_name)
+    }
+
+    pub fn find_joint_by_stable_id(
+        &self,
+        stable_id: u64,
+    ) -> Option<(&RobotDescriptor, &JointDescriptor)> {
+        self.joint_by_stable_id(stable_id)
+    }
+
+    pub fn find_joint_by_stable_key(
+        &self,
+        stable_key: &str,
+    ) -> Option<(&RobotDescriptor, &JointDescriptor)> {
+        self.joint_by_stable_key(stable_key)
+    }
+
+    // --- Attachment pad lookups ---
+
+    pub fn attachment_pad(
+        &self,
+        robot_name: &str,
+        pad_name: &str,
+    ) -> Option<&AttachmentPadDescriptor> {
+        self.find_attachment_pad(robot_name, pad_name)
+    }
+
+    pub fn attachment_pad_by_stable_id(
+        &self,
+        stable_id: u64,
+    ) -> Option<(&RobotDescriptor, &AttachmentPadDescriptor)> {
+        self.find_attachment_pad_by_stable_id(stable_id)
+    }
+
+    pub fn attachment_pad_by_stable_key(
+        &self,
+        stable_key: &str,
+    ) -> Option<(&RobotDescriptor, &AttachmentPadDescriptor)> {
+        self.find_attachment_pad_by_stable_key(stable_key)
     }
 
     pub fn find_attachment_pad(
@@ -287,6 +503,57 @@ impl SceneBundle {
         None
     }
 
+    // --- Sensor lookups ---
+
+    pub fn sensor(&self, robot_name: &str, sensor_name: &str) -> Option<&SensorDescriptor> {
+        self.find_robot(robot_name)?
+            .sensors
+            .iter()
+            .find(|s| s.identity.name == sensor_name)
+    }
+
+    pub fn sensor_by_stable_id(
+        &self,
+        stable_id: u64,
+    ) -> Option<(&RobotDescriptor, &SensorDescriptor)> {
+        for r in &self.descriptor.robots {
+            if let Some(s) = r.sensors.iter().find(|s| s.identity.stable_id == stable_id) {
+                return Some((r, s));
+            }
+        }
+        None
+    }
+
+    pub fn sensor_by_stable_key(
+        &self,
+        stable_key: &str,
+    ) -> Option<(&RobotDescriptor, &SensorDescriptor)> {
+        for r in &self.descriptor.robots {
+            if let Some(s) = r
+                .sensors
+                .iter()
+                .find(|s| s.identity.stable_key == stable_key)
+            {
+                return Some((r, s));
+            }
+        }
+        None
+    }
+
+    // --- Camera lookups ---
+
+    pub fn camera(&self, name_or_path: &str) -> Option<&CameraDescriptor> {
+        self.find_camera(name_or_path)
+    }
+
+    pub fn camera_by_stable_id(&self, stable_id: u64) -> Option<&CameraDescriptor> {
+        self.find_camera_by_stable_id(stable_id)
+    }
+
+    pub fn camera_by_stable_key(&self, stable_key: &str) -> Option<&CameraDescriptor> {
+        self.find_camera_by_stable_key(stable_key)
+    }
+
     pub fn find_camera(&self, name_or_path: &str) -> Option<&CameraDescriptor> {
         self.descriptor.cameras.iter().find(|c| {
             c.identity.name == name_or_path
@@ -309,6 +576,38 @@ impl SceneBundle {
             .find(|c| c.identity.stable_key == stable_key)
     }
 
+    // --- Collision shape & terrain lookups ---
+
+    pub fn collision_shape_by_stable_id(&self, stable_id: u64) -> Option<&CollisionShape> {
+        for r in &self.descriptor.robots {
+            for l in &r.links {
+                if let Some(s) = l
+                    .collision_shapes
+                    .iter()
+                    .find(|s| s.identity.stable_id == stable_id)
+                {
+                    return Some(s);
+                }
+            }
+        }
+        self.find_loose_collision_shape_by_stable_id(stable_id)
+    }
+
+    pub fn collision_shape_by_stable_key(&self, stable_key: &str) -> Option<&CollisionShape> {
+        for r in &self.descriptor.robots {
+            for l in &r.links {
+                if let Some(s) = l
+                    .collision_shapes
+                    .iter()
+                    .find(|s| s.identity.stable_key == stable_key)
+                {
+                    return Some(s);
+                }
+            }
+        }
+        self.find_loose_collision_shape_by_stable_key(stable_key)
+    }
+
     pub fn find_loose_collision_shape_by_stable_id(
         &self,
         stable_id: u64,
@@ -327,6 +626,334 @@ impl SceneBundle {
             .loose_collision_shapes
             .iter()
             .find(|s| s.identity.stable_key == stable_key)
+    }
+
+    pub fn terrain(&self, name: &str) -> Option<&TerrainDescriptor> {
+        self.descriptor
+            .terrains
+            .iter()
+            .find(|t| t.identity.name == name)
+    }
+
+    pub fn terrain_by_stable_id(&self, stable_id: u64) -> Option<&TerrainDescriptor> {
+        self.descriptor
+            .terrains
+            .iter()
+            .find(|t| t.identity.stable_id == stable_id)
+    }
+
+    pub fn terrain_by_stable_key(&self, stable_key: &str) -> Option<&TerrainDescriptor> {
+        self.descriptor
+            .terrains
+            .iter()
+            .find(|t| t.identity.stable_key == stable_key)
+    }
+
+    // --- Initial state & compiled artifact lookups ---
+
+    pub fn initial_joint_state(
+        &self,
+        robot_name: &str,
+        joint_name: &str,
+    ) -> Option<&InitialJointState> {
+        self.descriptor
+            .initial_state
+            .joints
+            .iter()
+            .find(|j| j.robot_name == robot_name && j.joint_name == joint_name)
+    }
+
+    pub fn initial_joint_state_by_stable_id(&self, stable_id: u64) -> Option<&InitialJointState> {
+        self.descriptor
+            .initial_state
+            .joints
+            .iter()
+            .find(|j| j.stable_id == stable_id)
+    }
+
+    pub fn initial_floating_base_state(
+        &self,
+        robot_name: &str,
+        link_name: &str,
+    ) -> Option<&InitialFloatingBaseState> {
+        self.descriptor
+            .initial_state
+            .floating_bases
+            .iter()
+            .find(|fb| fb.robot_name == robot_name && fb.link_name == link_name)
+    }
+
+    pub fn initial_floating_base_state_by_stable_id(
+        &self,
+        stable_id: u64,
+    ) -> Option<&InitialFloatingBaseState> {
+        self.descriptor
+            .initial_state
+            .floating_bases
+            .iter()
+            .find(|fb| fb.stable_id == stable_id)
+    }
+
+    pub fn initial_actuator_state(
+        &self,
+        robot_name: &str,
+        joint_name: &str,
+    ) -> Option<&InitialActuatorState> {
+        self.descriptor
+            .initial_state
+            .actuators
+            .iter()
+            .find(|a| a.robot_name == robot_name && a.joint_name == joint_name)
+    }
+
+    /// Alias for [`Self::compiled_mujoco_xml_path`].
+    pub fn mujoco_artifact_path(&self) -> Result<Option<PathBuf>, SceneManifestError> {
+        self.compiled_mujoco_xml_path()
+    }
+
+    pub fn artifact_robot_topology(&self, robot_name: &str) -> Option<&ArtifactRobotTopology> {
+        self.descriptor
+            .compiled_physics_artifact
+            .as_ref()?
+            .robots
+            .iter()
+            .find(|r| r.name == robot_name)
+    }
+
+    pub fn artifact_controls_for_robot(&self, robot_name: &str) -> Vec<&ArtifactControlTopology> {
+        let Some(ref art) = self.descriptor.compiled_physics_artifact else {
+            return Vec::new();
+        };
+        art.controls
+            .iter()
+            .filter(|c| c.robot == robot_name)
+            .collect()
+    }
+
+    // --- Universal identity, persistent-group, and semantic-label queries ---
+
+    /// Returns every unique scene entity in deterministic descriptor order.
+    ///
+    /// For a standalone `RigidBody3D` (`robot.standalone_rigid_body == true`) whose single
+    /// link shares the robot's `stable_id`, the entity is yielded once as [`EntityRef::Robot`]
+    /// (preventing duplicate entries in group/label scans), while its child collision shapes
+    /// are still yielded individually and [`Self::link_by_stable_id`] / [`Self::links_in_group`]
+    /// still resolve its link descriptor directly.
+    pub fn all_entities(&self) -> Vec<EntityRef<'_>> {
+        let mut out = Vec::new();
+        for r in &self.descriptor.robots {
+            out.push(EntityRef::Robot(r));
+            for l in &r.links {
+                let mirrored_standalone_link =
+                    r.standalone_rigid_body && l.identity.stable_id == r.identity.stable_id;
+                if !mirrored_standalone_link {
+                    out.push(EntityRef::Link { robot: r, link: l });
+                }
+                for s in &l.collision_shapes {
+                    out.push(EntityRef::LinkCollisionShape {
+                        robot: r,
+                        link: l,
+                        shape: s,
+                    });
+                }
+            }
+            for j in &r.joints {
+                out.push(EntityRef::Joint { robot: r, joint: j });
+            }
+            for p in &r.attachment_pads {
+                out.push(EntityRef::AttachmentPad { robot: r, pad: p });
+            }
+            for s in &r.sensors {
+                out.push(EntityRef::Sensor {
+                    robot: r,
+                    sensor: s,
+                });
+            }
+        }
+        for c in &self.descriptor.cameras {
+            out.push(EntityRef::Camera(c));
+        }
+        for t in &self.descriptor.terrains {
+            out.push(EntityRef::Terrain(t));
+        }
+        for s in &self.descriptor.loose_collision_shapes {
+            out.push(EntityRef::LooseCollisionShape(s));
+        }
+        out
+    }
+
+    pub fn resolve_stable_id(&self, stable_id: u64) -> Option<EntityRef<'_>> {
+        self.all_entities()
+            .into_iter()
+            .find(|e| e.stable_id() == stable_id)
+    }
+
+    pub fn resolve_stable_key(&self, stable_key: &str) -> Option<EntityRef<'_>> {
+        self.all_entities()
+            .into_iter()
+            .find(|e| e.stable_key() == stable_key)
+    }
+
+    pub fn members_of_group(&self, group: &str) -> Vec<EntityRef<'_>> {
+        self.all_entities()
+            .into_iter()
+            .filter(|e| e.persistent_groups().iter().any(|g| g == group))
+            .collect()
+    }
+
+    pub fn members_of_group_with_kind(&self, group: &str, kind: EntityKind) -> Vec<EntityRef<'_>> {
+        match kind {
+            EntityKind::Link => self
+                .links_in_group(group)
+                .into_iter()
+                .map(|(robot, link)| EntityRef::Link { robot, link })
+                .collect(),
+            _ => self
+                .all_entities()
+                .into_iter()
+                .filter(|e| e.kind() == kind && e.persistent_groups().iter().any(|g| g == group))
+                .collect(),
+        }
+    }
+
+    pub fn robots_in_group(&self, group: &str) -> Vec<&RobotDescriptor> {
+        self.descriptor
+            .robots
+            .iter()
+            .filter(|r| r.identity.persistent_groups.iter().any(|g| g == group))
+            .collect()
+    }
+
+    pub fn links_in_group(&self, group: &str) -> Vec<(&RobotDescriptor, &LinkDescriptor)> {
+        let mut out = Vec::new();
+        for r in &self.descriptor.robots {
+            for l in &r.links {
+                if l.identity.persistent_groups.iter().any(|g| g == group) {
+                    out.push((r, l));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn joints_in_group(&self, group: &str) -> Vec<(&RobotDescriptor, &JointDescriptor)> {
+        let mut out = Vec::new();
+        for r in &self.descriptor.robots {
+            for j in &r.joints {
+                if j.identity.persistent_groups.iter().any(|g| g == group) {
+                    out.push((r, j));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn attachment_pads_in_group(
+        &self,
+        group: &str,
+    ) -> Vec<(&RobotDescriptor, &AttachmentPadDescriptor)> {
+        let mut out = Vec::new();
+        for r in &self.descriptor.robots {
+            for p in &r.attachment_pads {
+                if p.identity.persistent_groups.iter().any(|g| g == group) {
+                    out.push((r, p));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn cameras_in_group(&self, group: &str) -> Vec<&CameraDescriptor> {
+        self.descriptor
+            .cameras
+            .iter()
+            .filter(|c| c.identity.persistent_groups.iter().any(|g| g == group))
+            .collect()
+    }
+
+    pub fn loose_collision_shapes_in_group(&self, group: &str) -> Vec<&CollisionShape> {
+        self.descriptor
+            .loose_collision_shapes
+            .iter()
+            .filter(|s| s.identity.persistent_groups.iter().any(|g| g == group))
+            .collect()
+    }
+
+    pub fn entities_by_semantic_label(&self, label: &str) -> Vec<EntityRef<'_>> {
+        self.all_entities()
+            .into_iter()
+            .filter(|e| e.semantic_label() == label)
+            .collect()
+    }
+
+    pub fn entities_by_semantic_label_with_kind(
+        &self,
+        label: &str,
+        kind: EntityKind,
+    ) -> Vec<EntityRef<'_>> {
+        match kind {
+            EntityKind::Link => {
+                let mut out = Vec::new();
+                for r in &self.descriptor.robots {
+                    for l in &r.links {
+                        if l.identity.semantic_label == label {
+                            out.push(EntityRef::Link { robot: r, link: l });
+                        }
+                    }
+                }
+                out
+            }
+            _ => self
+                .all_entities()
+                .into_iter()
+                .filter(|e| e.kind() == kind && e.semantic_label() == label)
+                .collect(),
+        }
+    }
+
+    /// Returns all distinct `persistent_groups` names referenced in the scene, sorted lexicographically.
+    pub fn all_group_names(&self) -> Vec<&str> {
+        let mut groups = BTreeSet::new();
+        for e in self.all_entities() {
+            for g in e.persistent_groups() {
+                groups.insert(g.as_str());
+            }
+        }
+        groups.into_iter().collect()
+    }
+
+    /// Returns all distinct non-empty `semantic_label` values referenced in the scene, sorted lexicographically.
+    pub fn all_semantic_labels(&self) -> Vec<&str> {
+        let mut labels = BTreeSet::new();
+        for e in self.all_entities() {
+            let lbl = e.semantic_label();
+            if !lbl.is_empty() {
+                labels.insert(lbl);
+            }
+        }
+        labels.into_iter().collect()
+    }
+
+    // --- Declarative startup contract verification ---
+
+    /// Evaluates a caller-defined [`SceneContract`] against this verified bundle without
+    /// short-circuiting, returning every violation and resolved role binding.
+    pub fn check_contract(&self, contract: &SceneContract) -> ContractReport {
+        evaluate_contract(self, contract)
+    }
+
+    /// Verifies a caller-defined [`SceneContract`] against this bundle, returning
+    /// `Ok(ContractReport)` when all requirements pass or `Err(ContractError)` containing
+    /// all violations when one or more checks fail.
+    pub fn verify_contract(&self, contract: &SceneContract) -> Result<ContractReport, ContractError> {
+        let report = evaluate_contract(self, contract);
+        if report.is_ok() {
+            Ok(report)
+        } else {
+            Err(ContractError {
+                violations: report.violations,
+            })
+        }
     }
 
     /// Re-verifies the compiled MuJoCo XML file's SHA-256 on disk and returns its path if present.
@@ -913,6 +1540,65 @@ fn parse_descriptor(v: &JsonValue) -> Result<SceneDescriptor, SceneManifestError
             sha256: req_str(ro, "sha256", "referenced_scenes[]")?,
         });
     }
+    let mut referenced_resources = Vec::new();
+    if let Some(rr_val) = prov_obj.get("referenced_resources") {
+        let rr_arr = rr_val.as_array().ok_or_else(|| {
+            SceneManifestError::ValidationError(
+                "provenance.referenced_resources: expected array".to_string(),
+            )
+        })?;
+        for rv in rr_arr {
+            let ro = req_obj(rv, "provenance.referenced_resources[]")?;
+            let path = req_str(ro, "path", "referenced_resources[]")?;
+            let sha256 = req_str(ro, "sha256", "referenced_resources[]")?;
+            validate_sha256_hex(&sha256, "provenance.referenced_resources[].sha256")?;
+            referenced_resources.push(ReferencedResourceProvenance {
+                path,
+                resource_type: req_str(ro, "type", "referenced_resources[]")?,
+                sha256,
+                bytes: req_u64(ro, "bytes", "referenced_resources[]")?,
+            });
+        }
+    }
+    let mut scene_instances = Vec::new();
+    if let Some(si_val) = prov_obj.get("scene_instances") {
+        let si_arr = si_val.as_array().ok_or_else(|| {
+            SceneManifestError::ValidationError(
+                "provenance.scene_instances: expected array".to_string(),
+            )
+        })?;
+        for iv in si_arr {
+            let io = req_obj(iv, "provenance.scene_instances[]")?;
+            let src_str = req_str(io, "stable_id_source", "scene_instances[]")?;
+            let stable_id_source = match src_str.as_str() {
+                "path_fallback" => StableIdentitySource::PathFallback,
+                "authored" => StableIdentitySource::Authored,
+                "instance_scoped" => StableIdentitySource::InstanceScoped,
+                _ => {
+                    return Err(SceneManifestError::ValidationError(format!(
+                        "provenance.scene_instances[]: unknown stable_id_source '{}'",
+                        src_str
+                    )))
+                }
+            };
+            let stable_id = req_u64(io, "stable_id", "scene_instances[]")?;
+            let stable_key = req_str(io, "stable_key", "scene_instances[]")?;
+            if stable_id == 0 || stable_key.is_empty() {
+                return Err(SceneManifestError::ValidationError(
+                    "provenance.scene_instances[]: empty or zero stable_id/stable_key".to_string(),
+                ));
+            }
+            scene_instances.push(SceneInstanceProvenance {
+                name: req_str(io, "name", "scene_instances[]")?,
+                scene_path: req_str(io, "scene_path", "scene_instances[]")?,
+                parent_scene_path: req_str(io, "parent_scene_path", "scene_instances[]")?,
+                source_scene_path: req_str(io, "source_scene_path", "scene_instances[]")?,
+                stable_id,
+                stable_key,
+                stable_id_source,
+            });
+        }
+    }
     let mut staged_assets = Vec::new();
     for av in req_arr(prov_obj, "staged_assets", "provenance")? {
         let ao = req_obj(av, "provenance.staged_assets[]")?;
@@ -930,6 +1616,8 @@ fn parse_descriptor(v: &JsonValue) -> Result<SceneDescriptor, SceneManifestError
         allow_f32_preview: req_bool(prov_obj, "allow_f32_preview", "provenance")?,
         source_scene_path: req_str(prov_obj, "source_scene_path", "provenance")?,
         referenced_scenes,
+        referenced_resources,
+        scene_instances,
         staged_assets,
     };
 
@@ -1473,7 +2161,12 @@ fn validate_descriptor_semantics(d: &SceneDescriptor) -> Result<(), SceneManifes
     };
 
     for robot in &d.robots {
-        if !robot.standalone_rigid_body {
+        let standalone_shares_link_identity = robot.standalone_rigid_body
+            && robot.links.iter().any(|l| {
+                l.identity.stable_id == robot.identity.stable_id
+                    && l.identity.stable_key == robot.identity.stable_key
+            });
+        if !standalone_shares_link_identity {
             check_id(&robot.identity, "Robot3D")?;
         }
         for link in &robot.links {
