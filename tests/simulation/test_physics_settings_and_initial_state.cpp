@@ -1627,4 +1627,83 @@ TEST(TestPhysicsSettingsAndInitialState, build_time_settings_require_rebuild_and
 #endif
 }
 
+TEST(TestPhysicsSettingsAndInitialState, debug_visualization_updates_preserve_pending_build_time_settings) {
+#ifdef GOBOT_HAS_MUJOCO
+    auto* world = Object::New<Node3D>();
+    world->SetName("debug_preserve_world");
+    world->AddChild(CreateSimplePendulumRobot("pendulum_dbg"));
+
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetMemorySizeMb(8);
+    ps->SetIterations(77);
+    ps->SetDynamicAttachmentPoolMode(DynamicAttachmentPoolMode::Explicit);
+    ps->SetWeldSlotCapacity(2);
+    ps->SetConnectSlotCapacity(1);
+    world->AddChild(ps);
+
+    SimulationServer sim(PhysicsBackendType::MuJoCoCpu, false);
+    ASSERT_TRUE(sim.BuildWorldFromScene(world)) << sim.GetLastError();
+
+    // Stage build-time settings: memory 32 MiB, weld=4, connect=2.
+    MuJoCoSolverSettings mem_override = sim.GetConfiguredPhysicsSettings().mujoco_solver;
+    mem_override.memory_size_mb = 32;
+    PhysicsWorldSettingsOverrideMask mem_mask;
+    mem_mask.memory_size_mb = true;
+    sim.SetMuJoCoSolverSettingsMasked(mem_override, mem_mask);
+    sim.SetDynamicAttachmentPoolSettings(DynamicAttachmentPoolSettings::Explicit(4, 2));
+
+    ASSERT_TRUE(sim.HasPendingBuildTimePhysicsSettings());
+    ASSERT_EQ(sim.GetConfiguredPhysicsSettings().mujoco_solver.memory_size_mb, 32);
+    ASSERT_EQ(sim.GetConfiguredPhysicsSettings().dynamic_attachment_pool.weld_slot_capacity, 4u);
+    ASSERT_EQ(sim.GetConfiguredPhysicsSettings().dynamic_attachment_pool.connect_slot_capacity, 2u);
+
+    // Path A: dedicated SetDebugVisualizationSettings preserves staged build-time settings and scene overrides.
+    sim.SetDebugVisualizationSettings(true, true, static_cast<RealType>(0.025), static_cast<RealType>(0.75));
+    EXPECT_TRUE(sim.GetLastError().empty());
+    EXPECT_TRUE(sim.GetEffectivePhysicsSettings().debug_draw_contacts);
+    EXPECT_TRUE(sim.GetEffectivePhysicsSettings().debug_draw_contact_forces);
+    EXPECT_NEAR(sim.GetEffectivePhysicsSettings().debug_contact_force_scale, 0.025, 1e-6);
+    EXPECT_NEAR(sim.GetEffectivePhysicsSettings().debug_contact_force_max_length, 0.75, 1e-6);
+    EXPECT_TRUE(sim.HasPendingBuildTimePhysicsSettings());
+    EXPECT_EQ(sim.GetConfiguredPhysicsSettings().mujoco_solver.memory_size_mb, 32);
+    EXPECT_EQ(sim.GetConfiguredPhysicsSettings().dynamic_attachment_pool.weld_slot_capacity, 4u);
+    EXPECT_EQ(sim.GetConfiguredPhysicsSettings().dynamic_attachment_pool.connect_slot_capacity, 2u);
+    EXPECT_FALSE(sim.GetPhysicsSettingsOverrideMask().iterations);
+
+    // Invalid debug visualization values are rejected without mutating staged or live settings.
+    sim.SetDebugVisualizationSettings(false, false, static_cast<RealType>(-1.0), static_cast<RealType>(0.5));
+    EXPECT_FALSE(sim.GetLastError().empty());
+    EXPECT_TRUE(sim.GetEffectivePhysicsSettings().debug_draw_contacts);
+
+    // Path B: callers using GetConfiguredPhysicsSettings() + SetPhysicsWorldSettings() also preserve staged values.
+    PhysicsWorldSettings configured = sim.GetConfiguredPhysicsSettings();
+    configured.debug_draw_contacts = false;
+    sim.SetPhysicsWorldSettings(configured);
+    EXPECT_TRUE(sim.GetLastError().empty());
+    EXPECT_FALSE(sim.GetEffectivePhysicsSettings().debug_draw_contacts);
+    EXPECT_TRUE(sim.GetEffectivePhysicsSettings().debug_draw_contact_forces);
+    EXPECT_TRUE(sim.HasPendingBuildTimePhysicsSettings());
+    EXPECT_EQ(sim.GetConfiguredPhysicsSettings().mujoco_solver.memory_size_mb, 32);
+    EXPECT_EQ(sim.GetConfiguredPhysicsSettings().dynamic_attachment_pool.weld_slot_capacity, 4u);
+    EXPECT_EQ(sim.GetConfiguredPhysicsSettings().dynamic_attachment_pool.connect_slot_capacity, 2u);
+    EXPECT_FALSE(sim.GetPhysicsSettingsOverrideMask().iterations);
+
+    // Rebuilding the physics world applies the staged 32 MiB arena and 4/2 attachment pool slots.
+    ASSERT_TRUE(sim.BuildWorldFromScene(world)) << sim.GetLastError();
+    auto mj_world = dynamic_pointer_cast<MuJoCoPhysicsWorld>(sim.GetWorld());
+    ASSERT_TRUE(mj_world.IsValid());
+    EXPECT_FALSE(sim.HasPendingBuildTimePhysicsSettings());
+    EXPECT_EQ(sim.GetEffectivePhysicsSettings().mujoco_solver.memory_size_mb, 32);
+    EXPECT_GE(mj_world->GetDiagnostics().arena_memory_bytes, 32ULL * 1024ULL * 1024ULL);
+    EXPECT_EQ(mj_world->GetDynamicAttachmentPoolCapacity().weld_slots, 4u);
+    EXPECT_EQ(mj_world->GetDynamicAttachmentPoolCapacity().connect_slots, 2u);
+
+    sim.ClearWorld();
+    Object::Delete(world);
+#else
+    GTEST_SKIP() << "MuJoCo backend disabled in this build.";
+#endif
+}
+
 } // namespace

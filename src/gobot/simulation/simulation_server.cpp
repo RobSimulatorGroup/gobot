@@ -440,9 +440,10 @@ void SimulationServer::SetPhysicsWorldSettings(const PhysicsWorldSettings& setti
     imperative_world_settings_.debug_contact_force_scale = settings.debug_contact_force_scale;
     imperative_world_settings_.debug_contact_force_max_length = settings.debug_contact_force_max_length;
 
-    // Diff overridable fields against the currently effective settings so callers that read
-    // GetPhysicsWorldSettings(), tweak one field (e.g. debug flags), and write it back do not
-    // inadvertently lock unrelated scene-authored PhysicsSettings fields as imperative overrides.
+    // Diff overridable fields against the active/configured settings (live effective for runtime
+    // fields, configured/staged for build-time fields). Callers updating only debug visualization
+    // options should use SetDebugVisualizationSettings() or start from
+    // GetConfiguredPhysicsSettings() so staged build-time settings are never overwritten.
     if (settings.gravity != physics_world_settings_.gravity) {
         imperative_world_settings_.gravity = settings.gravity;
         imperative_override_mask_.gravity = true;
@@ -494,6 +495,30 @@ void SimulationServer::SetPhysicsWorldSettings(const PhysicsWorldSettings& setti
     sync_field(src.override_friction, cur.override_friction, dst.override_friction, mask.override_friction);
     sync_field(src.memory_size_mb, configured_physics_world_settings_.mujoco_solver.memory_size_mb, dst.memory_size_mb, mask.memory_size_mb);
 
+    RecomputeEffectivePhysicsWorldSettings();
+    if (!faulted_) {
+        last_error_.clear();
+    }
+}
+
+void SimulationServer::SetDebugVisualizationSettings(bool draw_contacts,
+                                                     bool draw_contact_forces,
+                                                     RealType contact_force_scale,
+                                                     RealType contact_force_max_length) {
+    if (!std::isfinite(contact_force_scale) ||
+        contact_force_scale < static_cast<RealType>(0.0)) {
+        SetLastError("Physics debug contact_force_scale must be finite and non-negative.");
+        return;
+    }
+    if (!std::isfinite(contact_force_max_length) ||
+        contact_force_max_length < static_cast<RealType>(0.0)) {
+        SetLastError("Physics debug contact_force_max_length must be finite and non-negative.");
+        return;
+    }
+    imperative_world_settings_.debug_draw_contacts = draw_contacts;
+    imperative_world_settings_.debug_draw_contact_forces = draw_contact_forces;
+    imperative_world_settings_.debug_contact_force_scale = contact_force_scale;
+    imperative_world_settings_.debug_contact_force_max_length = contact_force_max_length;
     RecomputeEffectivePhysicsWorldSettings();
     if (!faulted_) {
         last_error_.clear();

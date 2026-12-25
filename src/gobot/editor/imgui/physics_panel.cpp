@@ -130,55 +130,6 @@ void DrawTimingControls(SimulationServer* simulation,
     ImGui::Text("Accumulator: %.6f", static_cast<double>(simulation->GetAccumulator()));
 }
 
-void DrawDebugVisualizationControls(SimulationServer* simulation) {
-    PhysicsWorldSettings settings = simulation->GetPhysicsWorldSettings();
-    bool changed = false;
-
-    bool draw_contacts = settings.debug_draw_contacts;
-    if (ImGui::Checkbox(ICON_MDI_CROSSHAIRS " Contact points / normals", &draw_contacts)) {
-        settings.debug_draw_contacts = draw_contacts;
-        changed = true;
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Draw contact crosses and blue normal directions. Normals are geometric directions, not force magnitudes.");
-    }
-
-    bool draw_contact_forces = settings.debug_draw_contact_forces;
-    if (ImGui::Checkbox(ICON_MDI_AXIS_ARROW " Contact force arrows", &draw_contact_forces)) {
-        settings.debug_draw_contact_forces = draw_contact_forces;
-        changed = true;
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Draw red solver force arrows. Force arrows encode direction and magnitude, including friction components when available.");
-    }
-
-    double force_scale = static_cast<double>(settings.debug_contact_force_scale);
-    if (ImGui::InputDouble("Force scale", &force_scale, 0.005, 0.02, "%.4f")) {
-        if (force_scale >= 0.0 && std::isfinite(force_scale)) {
-            settings.debug_contact_force_scale = static_cast<RealType>(force_scale);
-            changed = true;
-        }
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Scales the red contact force arrows only; it does not change simulation forces.");
-    }
-
-    double max_force_length = static_cast<double>(settings.debug_contact_force_max_length);
-    if (ImGui::InputDouble("Max force length", &max_force_length, 0.05, 0.2, "%.3f")) {
-        if (max_force_length >= 0.0 && std::isfinite(max_force_length)) {
-            settings.debug_contact_force_max_length = static_cast<RealType>(max_force_length);
-            changed = true;
-        }
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Caps the red contact force arrow length so large impulses remain readable.");
-    }
-
-    if (changed) {
-        simulation->SetPhysicsWorldSettings(settings);
-    }
-}
-
 const char* JointControlModeLabel(PhysicsJointControlMode mode) {
     switch (mode) {
         case PhysicsJointControlMode::Passive:
@@ -198,6 +149,62 @@ const char* JointControlModeLabel(PhysicsJointControlMode mode) {
 PhysicsPanel::PhysicsPanel() {
     SetName("PhysicsPanel");
     SetImGuiWindow(ICON_MDI_COGS " Physics", "physics");
+}
+
+void PhysicsPanel::DrawDebugVisualizationControls(SimulationServer* simulation) {
+    if (simulation == nullptr) {
+        return;
+    }
+    const PhysicsWorldSettings& settings = simulation->GetConfiguredPhysicsSettings();
+    bool draw_contacts = settings.debug_draw_contacts;
+    bool draw_contact_forces = settings.debug_draw_contact_forces;
+    double force_scale = static_cast<double>(settings.debug_contact_force_scale);
+    double max_force_length = static_cast<double>(settings.debug_contact_force_max_length);
+    bool changed = false;
+
+    if (ImGui::Checkbox(ICON_MDI_CROSSHAIRS " Contact points / normals", &draw_contacts)) {
+        changed = true;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Draw contact crosses and blue normal directions. Normals are geometric directions, not force magnitudes.");
+    }
+
+    if (ImGui::Checkbox(ICON_MDI_AXIS_ARROW " Contact force arrows", &draw_contact_forces)) {
+        changed = true;
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Draw red solver force arrows. Force arrows encode direction and magnitude, including friction components when available.");
+    }
+
+    double next_force_scale = force_scale;
+    if (ImGui::InputDouble("Force scale", &next_force_scale, 0.005, 0.02, "%.4f")) {
+        if (next_force_scale >= 0.0 && std::isfinite(next_force_scale)) {
+            force_scale = next_force_scale;
+            changed = true;
+        }
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Scales the red contact force arrows only; it does not change simulation forces.");
+    }
+
+    double next_max_force_length = max_force_length;
+    if (ImGui::InputDouble("Max force length", &next_max_force_length, 0.05, 0.2, "%.3f")) {
+        if (next_max_force_length >= 0.0 && std::isfinite(next_max_force_length)) {
+            max_force_length = next_max_force_length;
+            changed = true;
+        }
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Caps the red contact force arrow length so large impulses remain readable.");
+    }
+
+    if (changed) {
+        simulation->SetDebugVisualizationSettings(
+                draw_contacts,
+                draw_contact_forces,
+                static_cast<RealType>(force_scale),
+                static_cast<RealType>(max_force_length));
+    }
 }
 
 void PhysicsPanel::OnImGuiContent() {

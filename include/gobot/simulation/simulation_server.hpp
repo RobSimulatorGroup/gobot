@@ -103,6 +103,11 @@ public:
 
     void SetPhysicsWorldSettings(const PhysicsWorldSettings& settings);
 
+    void SetDebugVisualizationSettings(bool draw_contacts,
+                                       bool draw_contact_forces,
+                                       RealType contact_force_scale,
+                                       RealType contact_force_max_length);
+
     void SetGravity(const Vector3& gravity);
 
     void SetMuJoCoSolverSettings(const MuJoCoSolverSettings& settings);
