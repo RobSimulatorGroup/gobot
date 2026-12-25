@@ -29,6 +29,12 @@ public:
 
     [[nodiscard]] bool HandlesType(const std::string& type) const override;
 
+    void SetImportPhysicsSettings(bool import_physics_settings) {
+        import_physics_settings_ = import_physics_settings;
+    }
+
+    [[nodiscard]] bool GetImportPhysicsSettings() const { return import_physics_settings_; }
+
     [[nodiscard]] const std::string& GetLastError() const { return last_error_; }
 
     [[nodiscard]] const std::vector<std::string>& GetLastWarnings() const { return last_warnings_; }
@@ -36,6 +42,7 @@ public:
     [[nodiscard]] static bool IsMuJoCoAvailable();
 
 private:
+    bool import_physics_settings_{false};
     std::string last_error_;
     std::vector<std::string> last_warnings_;
 };

@@ -23,6 +23,7 @@ from ._core import (
     Node3D as Node3D,
     PhysicsCoupling as PhysicsCoupling,
     PhysicsCouplingMode as PhysicsCouplingMode,
+    PhysicsSettings as PhysicsSettings,
     RigidBody3D as RigidBody3D,
     Robot3D as Robot3D,
     RobotMode as RobotMode,

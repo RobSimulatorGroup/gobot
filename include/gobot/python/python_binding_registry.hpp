@@ -55,8 +55,8 @@ py::dict ReflectedToPythonDict(const T& value) {
 }
 
 template <typename T>
-T DictToReflected(py::dict dict) {
-    T value{};
+T MergeDictIntoReflected(T base, py::dict dict) {
+    T value = std::move(base);
     const Type type = Type::get<T>();
     for (const auto& item : dict) {
         const std::string name = py::cast<std::string>(item.first);
@@ -71,6 +71,11 @@ T DictToReflected(py::dict dict) {
         }
     }
     return value;
+}
+
+template <typename T>
+T DictToReflected(py::dict dict) {
+    return MergeDictIntoReflected<T>(T{}, dict);
 }
 
 } // namespace gobot::python

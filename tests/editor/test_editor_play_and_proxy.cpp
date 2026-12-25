@@ -17,6 +17,9 @@
 #include "gobot/editor/motion_planning_session.hpp"
 #include "gobot/editor/scene_play_session.hpp"
 #include "gobot/physics/backends/null_physics_world.hpp"
+#include "gobot/scene/collision_shape_3d.hpp"
+#include "gobot/scene/physics_settings.hpp"
+#include "gobot/scene/resources/box_shape_3d.hpp"
 
 using gobot::test_editor::ContainsName;
 using gobot::test_editor::FindInspectorPropertyEditor;
@@ -335,6 +338,104 @@ TEST(TestEditorInteractions, p13c_physics_panel_draw_preserves_stop_backend_rest
     tree->Finalize();
     Object::Delete(tree);
     std::filesystem::remove_all(project_dir);
+}
+
+TEST(TestEditorInteractions, physics_panel_debug_toggle_preserves_pending_build_time_settings) {
+#ifdef GOBOT_HAS_MUJOCO
+    using namespace gobot;
+
+    SimulationServer simulation(PhysicsBackendType::MuJoCoCpu, false);
+
+    auto* world = Object::New<Node3D>();
+    world->SetName("panel_dbg_world");
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("bot");
+    auto* link = Object::New<Link3D>();
+    link->SetName("base");
+    auto* shape = Object::New<CollisionShape3D>();
+    shape->SetName("col");
+    auto box = MakeRef<BoxShape3D>();
+    box->SetSize(Vector3{0.1, 0.1, 0.1});
+    shape->SetShape(box);
+    link->AddChild(shape);
+    robot->AddChild(link);
+    world->AddChild(robot);
+
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetMemorySizeMb(8);
+    ps->SetDynamicAttachmentPoolMode(DynamicAttachmentPoolMode::Explicit);
+    ps->SetWeldSlotCapacity(2);
+    ps->SetConnectSlotCapacity(1);
+    world->AddChild(ps);
+
+    ASSERT_TRUE(simulation.BuildWorldFromScene(world)) << simulation.GetLastError();
+
+    // Stage build-time settings for next rebuild: 32 MiB arena and 4/2 attachment pool slots.
+    MuJoCoSolverSettings mem_override = simulation.GetConfiguredPhysicsSettings().mujoco_solver;
+    mem_override.memory_size_mb = 32;
+    PhysicsWorldSettingsOverrideMask mem_mask;
+    mem_mask.memory_size_mb = true;
+    simulation.SetMuJoCoSolverSettingsMasked(mem_override, mem_mask);
+    simulation.SetDynamicAttachmentPoolSettings(DynamicAttachmentPoolSettings::Explicit(4, 2));
+    ASSERT_TRUE(simulation.HasPendingBuildTimePhysicsSettings());
+    ASSERT_FALSE(simulation.GetEffectivePhysicsSettings().debug_draw_contacts);
+
+    // Click the real PhysicsPanel "Contact points / normals" checkbox via ImGui pointer events.
+    ImGuiContext* prev_ctx = ImGui::GetCurrentContext();
+    ImGuiContext* ctx = ImGui::CreateContext();
+    ImGui::SetCurrentContext(ctx);
+    auto& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(640.0f, 480.0f);
+    unsigned char* pixels = nullptr;
+    int width = 0;
+    int height = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &width, &height);
+
+    ImVec2 checkbox_pos(0.0f, 0.0f);
+    auto render_frame = [&]() {
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(400.0f, 240.0f), ImGuiCond_Always);
+        ImGui::Begin("PhysicsPanelDebugTest");
+        checkbox_pos = ImGui::GetCursorScreenPos();
+        PhysicsPanel::DrawDebugVisualizationControls(&simulation);
+        ImGui::End();
+        ImGui::EndFrame();
+    };
+
+    render_frame();
+    const ImVec2 click_pos(checkbox_pos.x + 8.0f, checkbox_pos.y + 8.0f);
+    io.AddMousePosEvent(click_pos.x, click_pos.y);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_frame();
+
+    ImGui::DestroyContext(ctx);
+    ImGui::SetCurrentContext(prev_ctx);
+
+    EXPECT_TRUE(simulation.GetEffectivePhysicsSettings().debug_draw_contacts);
+    EXPECT_TRUE(simulation.HasPendingBuildTimePhysicsSettings());
+    EXPECT_EQ(simulation.GetConfiguredPhysicsSettings().mujoco_solver.memory_size_mb, 32);
+    EXPECT_EQ(simulation.GetConfiguredPhysicsSettings().dynamic_attachment_pool.weld_slot_capacity, 4u);
+    EXPECT_EQ(simulation.GetConfiguredPhysicsSettings().dynamic_attachment_pool.connect_slot_capacity, 2u);
+
+    // Rebuild must honor the staged 32 MiB arena and 4/2 slots instead of reverting to 8 MiB / 2/1.
+    ASSERT_TRUE(simulation.BuildWorldFromScene(world)) << simulation.GetLastError();
+    EXPECT_FALSE(simulation.HasPendingBuildTimePhysicsSettings());
+    EXPECT_EQ(simulation.GetEffectivePhysicsSettings().mujoco_solver.memory_size_mb, 32);
+    EXPECT_GE(simulation.GetWorld()->GetArenaMemoryBytes(), 32ULL * 1024ULL * 1024ULL);
+    EXPECT_EQ(simulation.GetWorld()->GetDynamicAttachmentPoolCapacity().weld_slots, 4u);
+    EXPECT_EQ(simulation.GetWorld()->GetDynamicAttachmentPoolCapacity().connect_slots, 2u);
+
+    simulation.ClearWorld();
+    Object::Delete(world);
+#else
+    GTEST_SKIP() << "MuJoCo backend disabled in this build.";
+#endif
 }
 
 namespace gobot {

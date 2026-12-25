@@ -417,6 +417,12 @@ add_dependencies(test_ipc_solver
 
 package_add_test(test_simulation_server simulation/test_simulation_server.cpp)
 package_add_test(test_dual_arm_manipulation_e2e simulation/test_dual_arm_manipulation_e2e.cpp)
+package_add_test(test_physics_settings_and_initial_state
+        simulation/test_physics_settings_and_initial_state.cpp
+        ${PROJECT_SOURCE_DIR}/src/gobot/editor/scene_play_session.cpp)
+if(GOB_BUILD_MUJOCO AND GOBOT_MUJOCO_TARGET)
+    target_link_libraries(test_physics_settings_and_initial_state ${GOBOT_MUJOCO_TARGET})
+endif()
 package_add_test(test_simulation_scene_sync simulation/test_simulation_scene_sync.cpp)
 package_add_test(test_locomotion_command_runtime simulation/test_locomotion_command_runtime.cpp)
 package_add_test(test_locomotion_batch_runtime simulation/test_locomotion_batch_runtime.cpp)
@@ -1250,6 +1256,13 @@ if(GOB_BUILD_MUJOCO)
                         ${CMAKE_CURRENT_SOURCE_DIR}/python/test_dynamic_attachments.py)
         set_tests_properties(test_python_dynamic_attachments PROPERTIES
                 ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1"
+                WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+        add_test(NAME test_python_physics_settings_and_initial_state
+                COMMAND ${Python3_EXECUTABLE} -S
+                        ${CMAKE_CURRENT_SOURCE_DIR}/python/test_physics_settings_and_initial_state.py)
+        set_tests_properties(test_python_physics_settings_and_initial_state PROPERTIES
+                ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES="
                 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     endif()
 endif()

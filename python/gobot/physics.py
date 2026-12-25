@@ -1,6 +1,7 @@
 """Physics binding exports."""
 
 from ._core import (
+    DynamicAttachmentPoolMode,
     PhysicsBackendInfo,
     PhysicsBackendType,
     PhysicsFrictionConeType,
@@ -11,6 +12,7 @@ from ._core import (
 )
 
 __all__ = [
+    "DynamicAttachmentPoolMode",
     "PhysicsBackendInfo",
     "PhysicsBackendType",
     "PhysicsFrictionConeType",

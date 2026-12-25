@@ -11,6 +11,8 @@
 
 namespace gobot {
 
+class SimulationServer;
+
 class GOBOT_EXPORT PhysicsPanel : public ImGuiWindow {
     GOBCLASS(PhysicsPanel, ImGuiWindow)
 
@@ -20,6 +22,8 @@ public:
     ~PhysicsPanel() override = default;
 
     void OnImGuiContent() override;
+
+    static void DrawDebugVisualizationControls(SimulationServer* simulation);
 
     [[nodiscard]] PhysicsBackendType GetSelectedBackend() const noexcept { return selected_backend_; }
     [[nodiscard]] PhysicsBackendType GetDisplayedBackend() const noexcept { return displayed_backend_; }

@@ -51,6 +51,7 @@
 #include "gobot/scene/node_3d.hpp"
 #include "gobot/scene/node_creation_registry.hpp"
 #include "gobot/scene/physics_coupling.hpp"
+#include "gobot/scene/physics_settings.hpp"
 #include "gobot/scene/resources/box_shape_3d.hpp"
 #include "gobot/scene/resources/cylinder_shape_3d.hpp"
 #include "gobot/scene/resources/plane_shape_3d.hpp"
@@ -195,6 +196,10 @@ struct PyNode3DHandle : public PyNodeHandle {
 };
 
 struct PyPhysicsCouplingHandle : public PyNodeHandle {
+    using PyNodeHandle::PyNodeHandle;
+};
+
+struct PyPhysicsSettingsHandle : public PyNodeHandle {
     using PyNodeHandle::PyNodeHandle;
 };
 
@@ -400,6 +405,7 @@ using PyAppContextClass = py::class_<EngineContext, std::shared_ptr<EngineContex
 using PyNodeClass = py::class_<PyNodeHandle>;
 using PyNode3DClass = py::class_<PyNode3DHandle, PyNodeHandle>;
 using PyPhysicsCouplingClass = py::class_<PyPhysicsCouplingHandle, PyNodeHandle>;
+using PyPhysicsSettingsClass = py::class_<PyPhysicsSettingsHandle, PyNodeHandle>;
 using PyDeformableAttachment3DClass =
         py::class_<PyDeformableAttachment3DHandle, PyNodeHandle>;
 using PyAttachmentPad3DClass = py::class_<PyAttachmentPad3DHandle, PyNode3DHandle>;
@@ -510,7 +516,8 @@ Ref<PythonScript> LoadPythonScriptResource(const std::string& script_path);
 void ImportMJCFScene(const std::string& xml_path,
                      const std::string& scene_path,
                      const std::optional<std::string>& name,
-                     const std::optional<std::string>& script_path);
+                     const std::optional<std::string>& script_path,
+                     bool import_physics_settings = false);
 PhysicsBackendType ParseBackend(const std::string& backend);
 std::vector<double> PythonToFixedDoubleArray(const py::handle& object,
                                              py::ssize_t expected_size,
@@ -657,6 +664,7 @@ void RegisterManualIpcSceneBindings(
         PySurfaceMeshClass& surface_mesh_class,
         PyTactileSensorConfigClass& tactile_config_class,
         PyPhysicsCouplingClass& physics_coupling_class,
+        PyPhysicsSettingsClass& physics_settings_class,
         PyDeformableAttachment3DClass& deformable_attachment_class,
         PyDeformableBody3DClass& deformable_body_class,
         PyTactileSensor3DClass& tactile_sensor_class);

@@ -27,6 +27,7 @@ bool IsJointAssemblyTransformProperty(const std::string& property_name) {
 struct Joint3DPropertyUndoState final : NodePropertyUndoState {
     RealType joint_position{0.0};
     RealType initial_position{0.0};
+    bool has_authored_initial_position{false};
     RealType motion_reference_position{0.0};
     bool has_authored_motion_reference{false};
     bool assembly_pose_valid{false};
@@ -462,10 +463,27 @@ void Joint3D::SetInitialPosition(RealType initial_position) {
         return;
     }
     initial_position_ = ClampJointPosition(initial_position);
+    has_authored_initial_position_ = true;
 }
 
 RealType Joint3D::GetInitialPosition() const {
     return initial_position_;
+}
+
+bool Joint3D::HasAuthoredInitialPosition() const {
+    return has_authored_initial_position_;
+}
+
+void Joint3D::SetInitialVelocity(RealType initial_velocity) {
+    if (!std::isfinite(initial_velocity)) {
+        LOG_ERROR("Joint3D initial_velocity must be finite.");
+        return;
+    }
+    initial_velocity_ = initial_velocity;
+}
+
+RealType Joint3D::GetInitialVelocity() const {
+    return initial_velocity_;
 }
 
 void Joint3D::ResetJointPosition() {
@@ -717,6 +735,15 @@ PropertySerializationAction Joint3D::ResolveSerializedProperty(
         joint_reference_position_ == static_cast<RealType>(0.0)) {
         return PropertySerializationAction::Skip;
     }
+    if (property_name == "initial_position" &&
+        !has_authored_initial_position_ &&
+        joint_position_ != static_cast<RealType>(0.0)) {
+        return PropertySerializationAction::Skip;
+    }
+    if (property_name == "initial_velocity" &&
+        initial_velocity_ == static_cast<RealType>(0.0)) {
+        return PropertySerializationAction::Skip;
+    }
     if (property_name == "mimic_joint" && mimic_joint_.empty()) {
         return PropertySerializationAction::Skip;
     }
@@ -853,6 +880,7 @@ bool Joint3D::ValidatePropertyValue(
     if (property_name == "lower_limit" ||
         property_name == "upper_limit" ||
         property_name == "joint_reference_position" ||
+        property_name == "initial_velocity" ||
         property_name == "motion_reference_position" ||
         property_name == "mimic_multiplier" ||
         property_name == "mimic_offset") {
@@ -980,6 +1008,7 @@ void Joint3D::RemoveChildNotify(Node* child) {
 std::unique_ptr<NodePropertyUndoState> Joint3D::CapturePropertyUndoState(
         const std::string& property_name) const {
     if (property_name == "joint_position" ||
+        property_name == "initial_position" ||
         property_name == "motion_reference_position" ||
         property_name == "lower_limit" ||
         property_name == "upper_limit" ||
@@ -988,6 +1017,7 @@ std::unique_ptr<NodePropertyUndoState> Joint3D::CapturePropertyUndoState(
         auto state = std::make_unique<Joint3DPropertyUndoState>();
         state->joint_position = joint_position_;
         state->initial_position = initial_position_;
+        state->has_authored_initial_position = has_authored_initial_position_;
         state->motion_reference_position = motion_reference_position_;
         state->has_authored_motion_reference = has_authored_motion_reference_;
         state->assembly_pose_valid = assembly_pose_valid_;
@@ -1016,6 +1046,7 @@ void Joint3D::RestorePropertyUndoState(
     if (Node::FindOwningSceneInstance(this) == nullptr) {
         joint_position_ = ClampJointPosition(joint_state->joint_position);
         initial_position_ = ClampJointPosition(joint_state->initial_position);
+        has_authored_initial_position_ = joint_state->has_authored_initial_position;
     }
     motion_reference_position_ = joint_state->motion_reference_position;
     has_authored_motion_reference_ = joint_state->has_authored_motion_reference;
@@ -1025,6 +1056,13 @@ void Joint3D::RestorePropertyUndoState(
 void Joint3D::OnBeforeBulkPropertyRestore() {
     has_authored_motion_reference_ = true;
     Node3D::OnBeforeBulkPropertyRestore();
+}
+
+void Joint3D::OnPropertyRestoredAsUnauthoredDefault(const std::string& property_name) {
+    if (property_name == "initial_position") {
+        has_authored_initial_position_ = false;
+    }
+    Node3D::OnPropertyRestoredAsUnauthoredDefault(property_name);
 }
 
 void Joint3D::OnSceneInstantiated() {
@@ -1114,6 +1152,14 @@ GOBOT_REGISTRATION {
                                 .AddVisibleWhen(single_dof_joint)
                                 .AddUnitRule(angular_pos_unit)
                                 .AddUnitRule(prismatic_pos_unit)))
+            .property("initial_velocity", &Joint3D::GetInitialVelocity, &Joint3D::SetInitialVelocity)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Kinematics")
+                                .SetRestorePriority(40)
+                                .AddVisibleWhen(single_dof_joint)
+                                .AddUnitRule(angular_vel_unit)
+                                .AddUnitRule(prismatic_vel_unit)))
             .property("lower_limit", &Joint3D::GetLowerLimit, &Joint3D::SetLowerLimit)(
                     AddMetaPropertyInfo(
                             PropertyInfo()

@@ -206,6 +206,10 @@ public:
             const std::string& property,
             Variant* out_value) const;
 
+    [[nodiscard]] bool HasExplicitlyAuthoredInheritedProperty(
+            const NodePath& target,
+            const std::string& property) const;
+
     bool TryGetInheritedProperty(
             const NodePath& target,
             const std::string& property,

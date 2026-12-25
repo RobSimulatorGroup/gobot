@@ -121,6 +121,12 @@ class PhysicsJacobianType(Enum):
     Auto: ClassVar[PhysicsJacobianType]
 
 
+class DynamicAttachmentPoolMode(Enum):
+    Auto: ClassVar[DynamicAttachmentPoolMode]
+    Disabled: ClassVar[DynamicAttachmentPoolMode]
+    Explicit: ClassVar[DynamicAttachmentPoolMode]
+
+
 class JointType(Enum):
     Fixed: ClassVar[JointType]
     Revolute: ClassVar[JointType]
@@ -393,6 +399,8 @@ class AppContext:
     def get_default_joint_gains(self) -> dict[str, Any]: ...
     def set_mujoco_solver_settings(self, settings: dict[str, Any]) -> None: ...
     def get_mujoco_solver_settings(self) -> dict[str, Any]: ...
+    def get_effective_physics_settings(self) -> dict[str, Any]: ...
+    def clear_physics_settings_overrides(self) -> None: ...
     def set_dynamic_attachment_pool(
         self,
         mode: str = "auto",
@@ -587,6 +595,38 @@ class PhysicsCoupling(Node):
     torque_scale: float
 
 
+class PhysicsSettings(Node):
+    enabled: bool
+    gravity: Vector3
+    fixed_time_step: float
+    solver: PhysicsSolverType
+    integrator: PhysicsIntegratorType
+    cone: PhysicsFrictionConeType
+    jacobian: PhysicsJacobianType
+    iterations: int
+    line_search_iterations: int
+    no_slip_iterations: int
+    convex_collision_iterations: int
+    tolerance: float
+    line_search_tolerance: float
+    no_slip_tolerance: float
+    convex_collision_tolerance: float
+    impedance_ratio: float
+    enable_multiccd: bool
+    disable_nativeccd: bool
+    disable_gravity: bool
+    enable_sleep: bool
+    enable_contact_override: bool
+    override_margin: float
+    override_solref: list[float]
+    override_solimp: list[float]
+    override_friction: list[float]
+    memory_size_mb: int
+    dynamic_attachment_pool_mode: DynamicAttachmentPoolMode
+    weld_slot_capacity: int
+    connect_slot_capacity: int
+
+
 class DeformableAttachment3D(Node):
     enabled: bool
     deformable_body_path: str
@@ -650,6 +690,8 @@ class Link3D(Node3D):
     inertia_off_diagonal: Vector3
     inertia_orientation: Quaternion
     gravity_compensation: float
+    initial_linear_velocity: Vector3
+    initial_angular_velocity: Vector3
     role: LinkRole
 
     def reset_runtime_state(
@@ -682,6 +724,7 @@ class Joint3D(Node3D):
     damping: float
     joint_position: float
     initial_position: float
+    initial_velocity: float
     joint_reference_position: float
     mimic_joint: str
     mimic_multiplier: float
@@ -1091,7 +1134,13 @@ def create_sphere_visual(name: str, radius: float, position: Vector3 = (0.0, 0.0
 def create_plane_collision(name: str, position: Vector3 = (0.0, 0.0, 0.0)) -> CollisionShape3D: ...
 def create_plane_visual(name: str, size: Vector2, position: Vector3 = (0.0, 0.0, 0.0)) -> MeshInstance3D: ...
 def save_scene(root: Node, path: str, flatten: bool = False) -> None: ...
-def import_mjcf_scene(xml_path: str, scene_path: str, name: str | None = None, script: str | None = None) -> None: ...
+def import_mjcf_scene(
+    xml_path: str,
+    scene_path: str,
+    name: str | None = None,
+    script: str | None = None,
+    import_physics_settings: bool = False,
+) -> None: ...
 def load_resource(path: str, type_hint: str = "") -> dict[str, Any]: ...
 def _node_from_id(id: int, context: AppContext | None = None) -> Node | None: ...
 def create_test_scene() -> Scene: ...

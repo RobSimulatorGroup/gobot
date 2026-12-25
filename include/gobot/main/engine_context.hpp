@@ -93,6 +93,9 @@ public:
     RealType GetSimulationTime() const;
     std::uint64_t GetFrameCount() const;
     Vector3 GetGravity() const;
+    bool SetGravity(const Vector3& gravity);
+    PhysicsWorldSettings GetEffectivePhysicsSettings() const;
+    void ClearPhysicsSettingsOverrides();
 
     SimulationServer* GetSimulationServer() const;
     const std::string& GetLastError() const;

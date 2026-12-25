@@ -34,6 +34,7 @@
 #include "gobot/scene/joint_3d.hpp"
 #include "gobot/scene/link_3d.hpp"
 #include "gobot/scene/mesh_instance_3d.hpp"
+#include "gobot/scene/physics_settings.hpp"
 #include "gobot/scene/resources/array_mesh.hpp"
 #include "gobot/scene/resources/box_shape_3d.hpp"
 #include "gobot/scene/resources/capsule_shape_3d.hpp"
@@ -762,8 +763,183 @@ void ApplyStandKeyframeToData(const mjModel* model, mjData* data) {
     }
 
     std::copy_n(model->key_qpos + stand_key_id * model->nq, model->nq, data->qpos);
-    std::copy_n(model->key_ctrl + stand_key_id * model->nu, model->nu, data->ctrl);
+    if (model->key_qvel != nullptr && model->nv > 0) {
+        std::copy_n(model->key_qvel + stand_key_id * model->nv, model->nv, data->qvel);
+    }
+    if (model->key_ctrl != nullptr && model->nu > 0) {
+        std::copy_n(model->key_ctrl + stand_key_id * model->nu, model->nu, data->ctrl);
+    }
     mj_forward(model, data);
+}
+
+// Copies only floating-base free-joint pose from the "stand" keyframe while keeping
+// articulated 1-DoF joints at their authored MuJoCo reference pose (model->qpos0).
+void ApplyStandFreeJointsToData(const mjModel* model, mjData* data) {
+    const int stand_key_id = FindStandKeyframe(model);
+    if (stand_key_id >= 0) {
+        const mjtNum* key_qpos = model->key_qpos + stand_key_id * model->nq;
+        for (int joint_id = 0; joint_id < model->njnt; ++joint_id) {
+            if (model->jnt_type[joint_id] != mjJNT_FREE) {
+                continue;
+            }
+            const int qpos_adr = model->jnt_qposadr[joint_id];
+            if (qpos_adr >= 0 && qpos_adr + 6 < model->nq) {
+                std::copy_n(key_qpos + qpos_adr, 7, data->qpos + qpos_adr);
+            }
+        }
+    }
+    mj_forward(model, data);
+}
+
+SceneState::NodeData MakePhysicsSettingsNode(const mjModel* model,
+                                             const mjSpec* spec,
+                                             int parent,
+                                             std::vector<std::string>* out_warnings) {
+    SceneState::NodeData node_data;
+    node_data.type = "PhysicsSettings";
+    node_data.name = "PhysicsSettings";
+    node_data.parent = parent;
+
+    const mjOption& opt = model->opt;
+    AddProperty(node_data, "gravity", ToVector3(opt.gravity));
+    if (std::isfinite(opt.timestep) && opt.timestep > 0.0) {
+        AddProperty(node_data, "fixed_time_step", static_cast<RealType>(opt.timestep));
+    }
+
+    PhysicsSolverType solver = PhysicsSolverType::Newton;
+    if (opt.solver == mjSOL_PGS) {
+        solver = PhysicsSolverType::ProjectedGaussSeidel;
+    } else if (opt.solver == mjSOL_CG) {
+        solver = PhysicsSolverType::ConjugateGradient;
+    }
+    AddProperty(node_data, "solver", solver);
+
+    PhysicsIntegratorType integrator = PhysicsIntegratorType::Euler;
+    if (opt.integrator == mjINT_RK4) {
+        integrator = PhysicsIntegratorType::RungeKutta4;
+    } else if (opt.integrator == mjINT_IMPLICIT) {
+        integrator = PhysicsIntegratorType::Implicit;
+    } else if (opt.integrator == mjINT_IMPLICITFAST) {
+        integrator = PhysicsIntegratorType::ImplicitFast;
+    }
+    AddProperty(node_data, "integrator", integrator);
+
+    const PhysicsFrictionConeType cone =
+            opt.cone == mjCONE_ELLIPTIC ? PhysicsFrictionConeType::Elliptic
+                                        : PhysicsFrictionConeType::Pyramidal;
+    AddProperty(node_data, "cone", cone);
+
+    PhysicsJacobianType jacobian = PhysicsJacobianType::Auto;
+    if (opt.jacobian == mjJAC_DENSE) {
+        jacobian = PhysicsJacobianType::Dense;
+    } else if (opt.jacobian == mjJAC_SPARSE) {
+        jacobian = PhysicsJacobianType::Sparse;
+    }
+    AddProperty(node_data, "jacobian", jacobian);
+
+    if (opt.iterations >= 0) {
+        AddProperty(node_data, "iterations", opt.iterations);
+    }
+    if (opt.ls_iterations >= 0) {
+        AddProperty(node_data, "line_search_iterations", opt.ls_iterations);
+    }
+    if (opt.noslip_iterations >= 0) {
+        AddProperty(node_data, "no_slip_iterations", opt.noslip_iterations);
+    }
+    if (opt.ccd_iterations >= 0) {
+        AddProperty(node_data, "convex_collision_iterations", opt.ccd_iterations);
+    }
+    if (std::isfinite(opt.tolerance) && opt.tolerance >= 0.0) {
+        AddProperty(node_data, "tolerance", static_cast<RealType>(opt.tolerance));
+    }
+    if (std::isfinite(opt.ls_tolerance) && opt.ls_tolerance >= 0.0) {
+        AddProperty(node_data, "line_search_tolerance", static_cast<RealType>(opt.ls_tolerance));
+    }
+    if (std::isfinite(opt.noslip_tolerance) && opt.noslip_tolerance >= 0.0) {
+        AddProperty(node_data, "no_slip_tolerance", static_cast<RealType>(opt.noslip_tolerance));
+    }
+    if (std::isfinite(opt.ccd_tolerance) && opt.ccd_tolerance >= 0.0) {
+        AddProperty(node_data, "convex_collision_tolerance", static_cast<RealType>(opt.ccd_tolerance));
+    }
+    if (std::isfinite(opt.impratio) && opt.impratio > 0.0) {
+        AddProperty(node_data, "impedance_ratio", static_cast<RealType>(opt.impratio));
+    }
+
+    AddProperty(node_data, "enable_multiccd", (opt.disableflags & mjDSBL_MULTICCD) == 0);
+    AddProperty(node_data, "disable_nativeccd", (opt.disableflags & mjDSBL_NATIVECCD) != 0);
+    AddProperty(node_data, "disable_gravity", (opt.disableflags & mjDSBL_GRAVITY) != 0);
+    AddProperty(node_data, "enable_sleep", (opt.enableflags & mjENBL_SLEEP) != 0);
+    AddProperty(node_data, "enable_contact_override", (opt.enableflags & mjENBL_OVERRIDE) != 0);
+
+    // Emit explicit diagnostics for any non-default dynamics-affecting MuJoCo option flags
+    // not yet modeled by PhysicsSettings so nothing is silently dropped on import.
+    constexpr std::pair<int, const char*> kUnsupportedDisableFlags[] = {
+            {mjDSBL_CONSTRAINT, "constraint=\"disable\""},
+            {mjDSBL_EQUALITY, "equality=\"disable\""},
+            {mjDSBL_FRICTIONLOSS, "frictionloss=\"disable\""},
+            {mjDSBL_LIMIT, "limit=\"disable\""},
+            {mjDSBL_CONTACT, "contact=\"disable\""},
+            {mjDSBL_SPRING, "spring=\"disable\""},
+            {mjDSBL_DAMPER, "damper=\"disable\""},
+            {mjDSBL_CLAMPCTRL, "clampctrl=\"disable\""},
+            {mjDSBL_WARMSTART, "warmstart=\"disable\""},
+            {mjDSBL_FILTERPARENT, "filterparent=\"disable\""},
+            {mjDSBL_ACTUATION, "actuation=\"disable\""},
+            {mjDSBL_REFSAFE, "refsafe=\"disable\""},
+            {mjDSBL_SENSOR, "sensor=\"disable\""},
+            {mjDSBL_MIDPHASE, "midphase=\"disable\""},
+            {mjDSBL_EULERDAMP, "eulerdamp=\"disable\""},
+            {mjDSBL_AUTORESET, "autoreset=\"disable\""},
+            {mjDSBL_ISLAND, "island=\"disable\""},
+    };
+    constexpr std::pair<int, const char*> kUnsupportedEnableFlags[] = {
+            {mjENBL_ENERGY, "energy=\"enable\""},
+            {mjENBL_FWDINV, "fwdinv=\"enable\""},
+            {mjENBL_INVDISCRETE, "invdiscrete=\"enable\""},
+            {mjENBL_DIAGEXACT, "diagexact=\"enable\""},
+            {mjENBL_IPC, "ipc=\"enable\""},
+    };
+    std::vector<std::string> unsupported_flags;
+    for (const auto& [bit, label] : kUnsupportedDisableFlags) {
+        if ((opt.disableflags & bit) != 0) {
+            unsupported_flags.emplace_back(label);
+        }
+    }
+    for (const auto& [bit, label] : kUnsupportedEnableFlags) {
+        if ((opt.enableflags & bit) != 0) {
+            unsupported_flags.emplace_back(label);
+        }
+    }
+    if (!unsupported_flags.empty()) {
+        std::ostringstream joined;
+        for (std::size_t i = 0; i < unsupported_flags.size(); ++i) {
+            if (i > 0) joined << ", ";
+            joined << unsupported_flags[i];
+        }
+        const std::string warning = fmt::format(
+                "MJCF <option><flag .../> contains unsupported flag(s) not preserved in PhysicsSettings: {}.",
+                joined.str());
+        LOG_WARN("{}", warning);
+        if (out_warnings != nullptr) {
+            out_warnings->push_back(warning);
+        }
+    }
+    if (std::isfinite(opt.o_margin) && opt.o_margin >= 0.0) {
+        AddProperty(node_data, "override_margin", static_cast<RealType>(opt.o_margin));
+    }
+    AddProperty(node_data, "override_solref",
+                std::vector<RealType>{static_cast<RealType>(opt.o_solref[0]),
+                                      static_cast<RealType>(opt.o_solref[1])});
+    AddProperty(node_data, "override_solimp",
+                std::vector<RealType>(opt.o_solimp, opt.o_solimp + 5));
+    AddProperty(node_data, "override_friction",
+                std::vector<RealType>(opt.o_friction, opt.o_friction + 5));
+    if (spec != nullptr && spec->memory > 0) {
+        const std::size_t bytes = static_cast<std::size_t>(spec->memory);
+        const int memory_mb = static_cast<int>((bytes + (1024ULL * 1024ULL - 1ULL)) / (1024ULL * 1024ULL));
+        AddProperty(node_data, "memory_size_mb", memory_mb);
+    }
+    return node_data;
 }
 
 std::string ReadMuJoCoString(const mjString* value) {
@@ -1053,7 +1229,8 @@ SceneState::NodeData MakeRobotNode(const std::string& name, const std::string& s
 SceneState::NodeData MakeBodyLinkNode(const mjModel* model,
                                       int body_id,
                                       int parent,
-                                      const Affine3& local_transform) {
+                                      const Affine3& local_transform,
+                                      const mjData* stand_data) {
     SceneState::NodeData node_data;
     node_data.type = "Link3D";
     node_data.name = GetMuJoCoName(model, mjOBJ_BODY, body_id, fmt::format("body_{}", body_id));
@@ -1067,6 +1244,33 @@ SceneState::NodeData MakeBodyLinkNode(const mjModel* model,
     AddProperty(node_data, "inertia_off_diagonal", Vector3{0.0, 0.0, 0.0});
     if (model->body_gravcomp != nullptr && model->body_gravcomp[body_id] > 0.0) {
         AddProperty(node_data, "gravity_compensation", static_cast<RealType>(model->body_gravcomp[body_id]));
+    }
+    // Import floating-base stand keyframe velocity onto Link3D in Gobot's world frame.
+    // MuJoCo mjJNT_FREE stores qvel[0..2] as world-frame linear velocity and qvel[3..5] as
+    // body-local angular velocity; rotate angular velocity into world frame via free-joint quat.
+    if (stand_data != nullptr && stand_data->qvel != nullptr) {
+        for (int joint_offset = 0; joint_offset < model->body_jntnum[body_id]; ++joint_offset) {
+            const int joint_id = model->body_jntadr[body_id] + joint_offset;
+            if (model->jnt_type[joint_id] != mjJNT_FREE) {
+                continue;
+            }
+            const int qpos_adr = model->jnt_qposadr[joint_id];
+            const int dof_adr = model->jnt_dofadr[joint_id];
+            if (qpos_adr >= 0 && qpos_adr + 6 < model->nq &&
+                dof_adr >= 0 && dof_adr + 5 < model->nv) {
+                const Vector3 linear_vel_world = ToVector3(stand_data->qvel + dof_adr);
+                const Matrix3 body_world_rot = ToMatrix3FromMuJoCoQuat(stand_data->qpos + qpos_adr + 3);
+                const Vector3 angular_vel_body = ToVector3(stand_data->qvel + dof_adr + 3);
+                const Vector3 angular_vel_world = body_world_rot * angular_vel_body;
+                if (linear_vel_world != Vector3::Zero()) {
+                    AddProperty(node_data, "initial_linear_velocity", linear_vel_world);
+                }
+                if (angular_vel_world != Vector3::Zero()) {
+                    AddProperty(node_data, "initial_angular_velocity", angular_vel_world);
+                }
+            }
+            break;
+        }
     }
     AddProperty(node_data, "role", LinkRole::Physical);
     return node_data;
@@ -1286,7 +1490,8 @@ SceneState::NodeData MakeBodyJointNode(const mjModel* model,
                                        const std::string& parent_link,
                                        const std::string& child_link,
                                        const Affine3& local_transform,
-                                       const mjData* data) {
+                                       const mjData* data,
+                                       std::vector<std::string>* out_warnings) {
     SceneState::NodeData node_data;
     node_data.type = "Joint3D";
     node_data.name = GetMuJoCoName(model, mjOBJ_JOINT, joint_id, fmt::format("{}_joint", child_link));
@@ -1337,20 +1542,43 @@ SceneState::NodeData MakeBodyJointNode(const mjModel* model,
     AddProperty(node_data, "limit_impedance", std::vector<RealType>(limit_impedance, limit_impedance + 5));
     RealType initial_joint_position = 0.0;
     RealType reference_joint_position = 0.0;
+    RealType initial_joint_velocity = 0.0;
     if (model->jnt_type[joint_id] == mjJNT_HINGE || model->jnt_type[joint_id] == mjJNT_SLIDE) {
         const int qpos_address = model->jnt_qposadr[joint_id];
         if (qpos_address >= 0 && qpos_address < model->nq) {
             initial_joint_position = static_cast<RealType>(data->qpos[qpos_address]);
-            reference_joint_position = static_cast<RealType>(data->qpos[qpos_address]);
+            reference_joint_position = static_cast<RealType>(model->qpos0[qpos_address]);
+        }
+        if (dof_address >= 0 && dof_address < model->nv && data->qvel != nullptr) {
+            initial_joint_velocity = static_cast<RealType>(data->qvel[dof_address]);
+        }
+    } else if (model->jnt_type[joint_id] == mjJNT_BALL &&
+               dof_address >= 0 && dof_address + 2 < model->nv &&
+               data->qvel != nullptr) {
+        if (data->qvel[dof_address + 0] != 0.0 ||
+            data->qvel[dof_address + 1] != 0.0 ||
+            data->qvel[dof_address + 2] != 0.0) {
+            const std::string warning = fmt::format(
+                    "MJCF stand keyframe initial velocity on ball joint '{}' is not yet supported and was not imported.",
+                    node_data.name);
+            LOG_WARN("{}", warning);
+            if (out_warnings != nullptr) {
+                out_warnings->push_back(warning);
+            }
         }
     }
     AddProperty(node_data, "joint_position", initial_joint_position);
     AddProperty(node_data, "initial_position", initial_joint_position);
+    if (initial_joint_velocity != static_cast<RealType>(0.0)) {
+        AddProperty(node_data, "initial_velocity", initial_joint_velocity);
+    }
     if (reference_joint_position != static_cast<RealType>(0.0)) {
         AddProperty(node_data, "joint_reference_position", reference_joint_position);
+    }
+    if (reference_joint_position != static_cast<RealType>(0.0) ||
+        initial_joint_position != static_cast<RealType>(0.0)) {
         AddProperty(node_data, "motion_reference_position", reference_joint_position);
     }
-    (void)dof_address;
     return node_data;
 }
 
@@ -1731,6 +1959,7 @@ Ref<Resource> ReadMJCFPackedScene(const std::string& path,
                                   const std::string& original_path,
                                   RobotImportMeshes& meshes,
                                   ResourceImportFiles* import_files,
+                                  bool import_physics_settings,
                                   std::string* out_error,
                                   std::vector<std::string>* out_warnings) {
     if (out_error != nullptr) {
@@ -1787,14 +2016,18 @@ Ref<Resource> ReadMJCFPackedScene(const std::string& path,
         return set_error(err);
     }
 
-    std::unique_ptr<mjData, decltype(&mj_deleteData)> data(mj_makeData(model.get()), mj_deleteData);
-    if (!data) {
+    std::unique_ptr<mjData, decltype(&mj_deleteData)> ref_data(mj_makeData(model.get()), mj_deleteData);
+    std::unique_ptr<mjData, decltype(&mj_deleteData)> stand_data(mj_makeData(model.get()), mj_deleteData);
+    if (!ref_data || !stand_data) {
         const std::string err = fmt::format("MuJoCo failed to allocate data while importing MJCF '{}'.", path);
         LOG_ERROR("{}", err);
         return set_error(err);
     }
-    mj_forward(model.get(), data.get());
-    ApplyStandKeyframeToData(model.get(), data.get());
+    // Keep articulated body/joint assembly geometry in the model's authored qpos0 reference frame
+    // while extracting initial joint positions separately from the "stand" keyframe if present.
+    ApplyStandFreeJointsToData(model.get(), ref_data.get());
+    mj_forward(model.get(), stand_data.get());
+    ApplyStandKeyframeToData(model.get(), stand_data.get());
 
     Ref<PackedScene> packed_scene = MakeRef<PackedScene>();
     Ref<SceneState> state = packed_scene->GetState();
@@ -1812,6 +2045,16 @@ Ref<Resource> ReadMJCFPackedScene(const std::string& path,
     }
     AddProperty(robot_node, "collision_exclusions", exclusions);
     const int robot_index = state->AddNode(robot_node);
+    if (import_physics_settings) {
+        state->AddNode(MakePhysicsSettingsNode(model.get(), spec.get(), robot_index, out_warnings));
+    } else if ((model->opt.disableflags & mjDSBL_GRAVITY) != 0) {
+        const std::string warning =
+                "MJCF sets <flag gravity=\"disable\"/>, which is skipped because import_physics_settings is false.";
+        LOG_WARN("{}", warning);
+        if (out_warnings != nullptr) {
+            out_warnings->push_back(warning);
+        }
+    }
 
     // World-attached geometry stays static, outside all Link3D nodes.
     for (int offset = 0; offset < model->body_geomnum[0]; ++offset) {
@@ -1846,9 +2089,9 @@ Ref<Resource> ReadMJCFPackedScene(const std::string& path,
                                               ? body_to_link_node[parent_body_id]
                                               : robot_index;
         const Affine3 parent_world_transform = parent_body_id > 0
-                                                       ? GetBodyWorldTransform(data.get(), parent_body_id)
+                                                       ? GetBodyWorldTransform(ref_data.get(), parent_body_id)
                                                        : Affine3::Identity();
-        const Affine3 body_world_transform = GetBodyWorldTransform(data.get(), body_id);
+        const Affine3 body_world_transform = GetBodyWorldTransform(ref_data.get(), body_id);
         const std::string parent_link = parent_body_id > 0
                                                 ? GetMuJoCoName(model.get(),
                                                                 mjOBJ_BODY,
@@ -1881,13 +2124,14 @@ Ref<Resource> ReadMJCFPackedScene(const std::string& path,
         std::unordered_map<int, SceneState::NodeData> body_joint_nodes;
         for (int joint_offset = 0; joint_offset < model->body_jntnum[body_id]; ++joint_offset) {
             const int joint_id = model->body_jntadr[body_id] + joint_offset;
-            const Affine3 joint_world_transform = GetJointWorldTransform(model.get(), data.get(), joint_id, body_id);
+            const Affine3 joint_world_transform = GetJointWorldTransform(model.get(), ref_data.get(), joint_id, body_id);
             const Affine3 joint_local_transform = joint_parent_world_transform.inverse() * joint_world_transform;
             auto [it, inserted] = body_joint_nodes.emplace(
                     joint_id,
                     MakeBodyJointNode(model.get(), joint_id, parent_link_index, parent_link, child_link,
                                       joint_local_transform,
-                                      data.get()));
+                                      stand_data.get(),
+                                      out_warnings));
             if (inserted) {
                 if (const auto mimic_it = joint_mimics.find(joint_id); mimic_it != joint_mimics.end()) {
                     AddProperty(it->second, "mimic_joint", mimic_it->second.master_joint);
@@ -1912,14 +2156,14 @@ Ref<Resource> ReadMJCFPackedScene(const std::string& path,
                     joint_iter->second.parent = link_parent_index;
                     link_parent_index = state->AddNode(joint_iter->second);
                     link_parent_world_transform =
-                            GetJointWorldTransform(model.get(), data.get(), joint_id, body_id);
+                            GetJointWorldTransform(model.get(), ref_data.get(), joint_id, body_id);
                 }
             }
         }
 
         const Affine3 link_local_transform = link_parent_world_transform.inverse() * body_world_transform;
-        const int link_index =
-                state->AddNode(MakeBodyLinkNode(model.get(), body_id, link_parent_index, link_local_transform));
+        const int link_index = state->AddNode(MakeBodyLinkNode(
+                model.get(), body_id, link_parent_index, link_local_transform, stand_data.get()));
         body_to_link_node[body_id] = link_index;
 
         for (int geom_offset = 0; geom_offset < model->body_geomnum[body_id]; ++geom_offset) {
@@ -1971,7 +2215,7 @@ Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
     auto* pending = cache_mode == CacheMode::Ignore ? nullptr : &files;
     RobotImportMeshes meshes(cache_mode, pending);
     Ref<Resource> resource = ReadMJCFPackedScene(
-            path, original_path, meshes, pending, &last_error_, &last_warnings_);
+            path, original_path, meshes, pending, import_physics_settings_, &last_error_, &last_warnings_);
     if (!resource.IsValid() || !files.Commit()) {
         return {};
     }
@@ -1981,7 +2225,8 @@ Ref<Resource> ResourceFormatLoaderMJCF::Load(const std::string& path,
 
 Ref<Resource> ResourceFormatLoaderMJCF::LoadForImport(const std::string& path, ResourceImportFiles& files) {
     RobotImportMeshes meshes(CacheMode::Ignore, &files);
-    return ReadMJCFPackedScene(path, path, meshes, &files, &last_error_, &last_warnings_);
+    return ReadMJCFPackedScene(
+            path, path, meshes, &files, import_physics_settings_, &last_error_, &last_warnings_);
 }
 
 bool ResourceFormatLoaderMJCF::RecognizePath(const std::string& path, const std::string& type_hint) const {
@@ -2020,6 +2265,9 @@ GOBOT_REGISTRATION {
 
     Class_<ResourceFormatLoaderMJCF>("ResourceFormatLoaderMJCF")
             .constructor()(CtorAsRawPtr)
+            .property("import_physics_settings",
+                      &ResourceFormatLoaderMJCF::GetImportPhysicsSettings,
+                      &ResourceFormatLoaderMJCF::SetImportPhysicsSettings)
             .method("get_last_error", &ResourceFormatLoaderMJCF::GetLastError)
             .method("get_last_warnings", &ResourceFormatLoaderMJCF::GetLastWarnings)
             .method("is_mujoco_available", &ResourceFormatLoaderMJCF::IsMuJoCoAvailable);

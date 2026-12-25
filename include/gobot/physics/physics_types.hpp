@@ -64,30 +64,6 @@ enum class PhysicsSensorType {
     HeightScanner
 };
 
-enum class PhysicsSolverType : int {
-    ProjectedGaussSeidel = 0,
-    ConjugateGradient = 1,
-    Newton = 2,
-};
-
-enum class PhysicsIntegratorType : int {
-    Euler = 0,
-    RungeKutta4 = 1,
-    Implicit = 2,
-    ImplicitFast = 3,
-};
-
-enum class PhysicsFrictionConeType : int {
-    Pyramidal = 0,
-    Elliptic = 1,
-};
-
-enum class PhysicsJacobianType : int {
-    Dense = 0,
-    Sparse = 1,
-    Auto = 2,
-};
-
 struct PhysicsBackendInfo {
     PhysicsBackendType type{PhysicsBackendType::Null};
     std::string name;
@@ -114,12 +90,6 @@ struct PhysicsBackendCapabilities {
 enum class DynamicAttachmentType : std::uint8_t {
     Weld = 0,     // 6-DOF rigid/compliant relative pose constraint (mjEQ_WELD)
     Connect = 1,  // 3-DOF ball-socket point constraint (mjEQ_CONNECT)
-};
-
-enum class DynamicAttachmentPoolMode : std::uint8_t {
-    Auto = 0,      // Pre-allocate exact scene-declared demand (0 when none declared)
-    Disabled = 1,  // Explicitly 0 slots; build fails if scene declares > 0 demand
-    Explicit = 2,  // Explicitly pre-allocate weld/connect capacities; build fails if < scene demand
 };
 
 struct DynamicAttachmentPoolSettings {
@@ -838,11 +808,35 @@ struct MuJoCoSolverSettings {
     int line_search_iterations{50};
     int no_slip_iterations{0};
     int convex_collision_iterations{35};
-    RealType tolerance{1.0e-8};
-    RealType line_search_tolerance{0.01};
-    RealType no_slip_tolerance{1.0e-6};
-    RealType convex_collision_tolerance{1.0e-6};
-    RealType impedance_ratio{1.0};
+    RealType tolerance{static_cast<RealType>(1.0e-8)};
+    RealType line_search_tolerance{static_cast<RealType>(0.01)};
+    RealType no_slip_tolerance{static_cast<RealType>(1.0e-6)};
+    RealType convex_collision_tolerance{static_cast<RealType>(1.0e-6)};
+    RealType impedance_ratio{static_cast<RealType>(1.0)};
+    // Matches MuJoCo 3.17.0 defaults: multiccd & nativeccd enabled, gravity enabled, sleep & contact override disabled.
+    bool enable_multiccd{true};
+    bool disable_nativeccd{false};
+    bool disable_gravity{false};
+    bool enable_sleep{false};
+    bool enable_contact_override{false};
+    RealType override_margin{static_cast<RealType>(0.0)};
+    std::vector<RealType> override_solref{
+            static_cast<RealType>(0.02),
+            static_cast<RealType>(1.0)};
+    std::vector<RealType> override_solimp{
+            static_cast<RealType>(0.9),
+            static_cast<RealType>(0.95),
+            static_cast<RealType>(0.001),
+            static_cast<RealType>(0.5),
+            static_cast<RealType>(2.0)};
+    std::vector<RealType> override_friction{
+            static_cast<RealType>(1.0),
+            static_cast<RealType>(1.0),
+            static_cast<RealType>(0.005),
+            static_cast<RealType>(0.0001),
+            static_cast<RealType>(0.0001)};
+    // Optional explicit MuJoCo arena+stack memory budget in MiB (0 = MuJoCo auto).
+    int memory_size_mb{0};
 };
 
 struct PhysicsSolverStageTiming {
@@ -887,6 +881,255 @@ struct PhysicsWorldSettings {
     RealType debug_contact_force_scale{0.08};
     RealType debug_contact_force_max_length{0.8};
 };
+
+struct PhysicsWorldSettingsOverrideMask {
+    bool gravity{false};
+    bool fixed_time_step{false};
+    bool dynamic_attachment_pool{false};
+    bool solver{false};
+    bool integrator{false};
+    bool cone{false};
+    bool jacobian{false};
+    bool iterations{false};
+    bool line_search_iterations{false};
+    bool no_slip_iterations{false};
+    bool convex_collision_iterations{false};
+    bool tolerance{false};
+    bool line_search_tolerance{false};
+    bool no_slip_tolerance{false};
+    bool convex_collision_tolerance{false};
+    bool impedance_ratio{false};
+    bool enable_multiccd{false};
+    bool disable_nativeccd{false};
+    bool disable_gravity{false};
+    bool enable_sleep{false};
+    bool enable_contact_override{false};
+    bool override_margin{false};
+    bool override_solref{false};
+    bool override_solimp{false};
+    bool override_friction{false};
+    bool memory_size_mb{false};
+
+    void SetAllMuJoCoSolver(bool value = true) noexcept {
+        solver = value;
+        integrator = value;
+        cone = value;
+        jacobian = value;
+        iterations = value;
+        line_search_iterations = value;
+        no_slip_iterations = value;
+        convex_collision_iterations = value;
+        tolerance = value;
+        line_search_tolerance = value;
+        no_slip_tolerance = value;
+        convex_collision_tolerance = value;
+        impedance_ratio = value;
+        enable_multiccd = value;
+        disable_nativeccd = value;
+        disable_gravity = value;
+        enable_sleep = value;
+        enable_contact_override = value;
+        override_margin = value;
+        override_solref = value;
+        override_solimp = value;
+        override_friction = value;
+        memory_size_mb = value;
+    }
+
+    void Clear() noexcept {
+        *this = {};
+    }
+
+    [[nodiscard]] bool HasAny() const noexcept {
+        return gravity || fixed_time_step || dynamic_attachment_pool ||
+               solver || integrator || cone || jacobian ||
+               iterations || line_search_iterations || no_slip_iterations ||
+               convex_collision_iterations || tolerance || line_search_tolerance ||
+               no_slip_tolerance || convex_collision_tolerance || impedance_ratio ||
+               enable_multiccd || disable_nativeccd || disable_gravity || enable_sleep ||
+               enable_contact_override || override_margin || override_solref ||
+               override_solimp || override_friction || memory_size_mb;
+    }
+
+    [[nodiscard]] std::vector<std::string> ListActiveNames() const {
+        std::vector<std::string> names;
+        if (gravity) names.emplace_back("gravity");
+        if (fixed_time_step) names.emplace_back("fixed_time_step");
+        if (dynamic_attachment_pool) names.emplace_back("dynamic_attachment_pool");
+        if (solver) names.emplace_back("mujoco_solver.solver");
+        if (integrator) names.emplace_back("mujoco_solver.integrator");
+        if (cone) names.emplace_back("mujoco_solver.cone");
+        if (jacobian) names.emplace_back("mujoco_solver.jacobian");
+        if (iterations) names.emplace_back("mujoco_solver.iterations");
+        if (line_search_iterations) names.emplace_back("mujoco_solver.line_search_iterations");
+        if (no_slip_iterations) names.emplace_back("mujoco_solver.no_slip_iterations");
+        if (convex_collision_iterations) names.emplace_back("mujoco_solver.convex_collision_iterations");
+        if (tolerance) names.emplace_back("mujoco_solver.tolerance");
+        if (line_search_tolerance) names.emplace_back("mujoco_solver.line_search_tolerance");
+        if (no_slip_tolerance) names.emplace_back("mujoco_solver.no_slip_tolerance");
+        if (convex_collision_tolerance) names.emplace_back("mujoco_solver.convex_collision_tolerance");
+        if (impedance_ratio) names.emplace_back("mujoco_solver.impedance_ratio");
+        if (enable_multiccd) names.emplace_back("mujoco_solver.enable_multiccd");
+        if (disable_nativeccd) names.emplace_back("mujoco_solver.disable_nativeccd");
+        if (disable_gravity) names.emplace_back("mujoco_solver.disable_gravity");
+        if (enable_sleep) names.emplace_back("mujoco_solver.enable_sleep");
+        if (enable_contact_override) names.emplace_back("mujoco_solver.enable_contact_override");
+        if (override_margin) names.emplace_back("mujoco_solver.override_margin");
+        if (override_solref) names.emplace_back("mujoco_solver.override_solref");
+        if (override_solimp) names.emplace_back("mujoco_solver.override_solimp");
+        if (override_friction) names.emplace_back("mujoco_solver.override_friction");
+        if (memory_size_mb) names.emplace_back("mujoco_solver.memory_size_mb");
+        return names;
+    }
+};
+
+inline bool ValidateMuJoCoSolverSettings(const MuJoCoSolverSettings& solver,
+                                         std::string* out_error = nullptr) {
+    auto fail = [&](std::string msg) {
+        if (out_error) {
+            *out_error = std::move(msg);
+        }
+        return false;
+    };
+    if (solver.iterations < 0 || solver.line_search_iterations < 0 ||
+        solver.no_slip_iterations < 0 || solver.convex_collision_iterations < 0) {
+        return fail("MuJoCo solver iteration counts must be non-negative.");
+    }
+    if (!std::isfinite(solver.tolerance) || solver.tolerance < static_cast<RealType>(0.0) ||
+        !std::isfinite(solver.line_search_tolerance) ||
+        solver.line_search_tolerance < static_cast<RealType>(0.0) ||
+        !std::isfinite(solver.no_slip_tolerance) ||
+        solver.no_slip_tolerance < static_cast<RealType>(0.0) ||
+        !std::isfinite(solver.convex_collision_tolerance) ||
+        solver.convex_collision_tolerance < static_cast<RealType>(0.0)) {
+        return fail("MuJoCo solver tolerances must be finite and non-negative.");
+    }
+    if (!std::isfinite(solver.impedance_ratio) ||
+        solver.impedance_ratio <= static_cast<RealType>(0.0)) {
+        return fail("MuJoCo solver impedance_ratio must be finite and greater than zero.");
+    }
+    if (!std::isfinite(solver.override_margin)) {
+        return fail("MuJoCo contact override_margin must be finite.");
+    }
+    if (solver.override_solref.size() != 2 ||
+        !std::isfinite(solver.override_solref[0]) ||
+        !std::isfinite(solver.override_solref[1])) {
+        return fail("MuJoCo contact override_solref must contain 2 finite values.");
+    }
+    if (!IsValidConstraintImpedance(solver.override_solimp)) {
+        return fail("MuJoCo contact override_solimp must be a valid 5-element impedance curve.");
+    }
+    if (solver.override_friction.size() != 5) {
+        return fail("MuJoCo contact override_friction must contain 5 finite non-negative values.");
+    }
+    for (RealType f : solver.override_friction) {
+        if (!std::isfinite(f) || f < static_cast<RealType>(0.0)) {
+            return fail("MuJoCo contact override_friction must contain 5 finite non-negative values.");
+        }
+    }
+    if (solver.memory_size_mb < 0) {
+        return fail("MuJoCo memory_size_mb must be non-negative.");
+    }
+    return true;
+}
+
+inline bool ValidatePhysicsWorldSettings(const PhysicsWorldSettings& settings,
+                                         std::string* out_error = nullptr) {
+    auto fail = [&](std::string msg) {
+        if (out_error) {
+            *out_error = std::move(msg);
+        }
+        return false;
+    };
+    if (!settings.gravity.allFinite()) {
+        return fail("PhysicsWorldSettings gravity must be finite.");
+    }
+    if (!std::isfinite(settings.fixed_time_step) ||
+        settings.fixed_time_step <= static_cast<RealType>(0.0)) {
+        return fail("PhysicsWorldSettings fixed_time_step must be finite and greater than zero.");
+    }
+    return ValidateMuJoCoSolverSettings(settings.mujoco_solver, out_error);
+}
+
+inline PhysicsWorldSettings ResolveEffectivePhysicsWorldSettings(
+        const PhysicsWorldSettings& imperative,
+        const PhysicsWorldSettingsOverrideMask& mask,
+        const std::optional<PhysicsWorldSettings>& scene_authored) {
+    if (!scene_authored.has_value()) {
+        return imperative;
+    }
+    PhysicsWorldSettings effective = *scene_authored;
+    // Non-scene-authored runtime settings always come from imperative state.
+    effective.default_joint_gains = imperative.default_joint_gains;
+    effective.debug_draw_contacts = imperative.debug_draw_contacts;
+    effective.debug_draw_contact_forces = imperative.debug_draw_contact_forces;
+    effective.debug_contact_force_scale = imperative.debug_contact_force_scale;
+    effective.debug_contact_force_max_length = imperative.debug_contact_force_max_length;
+
+    if (mask.gravity) effective.gravity = imperative.gravity;
+    if (mask.fixed_time_step) effective.fixed_time_step = imperative.fixed_time_step;
+    if (mask.dynamic_attachment_pool) {
+        effective.dynamic_attachment_pool = imperative.dynamic_attachment_pool;
+    }
+    if (mask.solver) effective.mujoco_solver.solver = imperative.mujoco_solver.solver;
+    if (mask.integrator) effective.mujoco_solver.integrator = imperative.mujoco_solver.integrator;
+    if (mask.cone) effective.mujoco_solver.cone = imperative.mujoco_solver.cone;
+    if (mask.jacobian) effective.mujoco_solver.jacobian = imperative.mujoco_solver.jacobian;
+    if (mask.iterations) effective.mujoco_solver.iterations = imperative.mujoco_solver.iterations;
+    if (mask.line_search_iterations) {
+        effective.mujoco_solver.line_search_iterations = imperative.mujoco_solver.line_search_iterations;
+    }
+    if (mask.no_slip_iterations) {
+        effective.mujoco_solver.no_slip_iterations = imperative.mujoco_solver.no_slip_iterations;
+    }
+    if (mask.convex_collision_iterations) {
+        effective.mujoco_solver.convex_collision_iterations =
+                imperative.mujoco_solver.convex_collision_iterations;
+    }
+    if (mask.tolerance) effective.mujoco_solver.tolerance = imperative.mujoco_solver.tolerance;
+    if (mask.line_search_tolerance) {
+        effective.mujoco_solver.line_search_tolerance = imperative.mujoco_solver.line_search_tolerance;
+    }
+    if (mask.no_slip_tolerance) {
+        effective.mujoco_solver.no_slip_tolerance = imperative.mujoco_solver.no_slip_tolerance;
+    }
+    if (mask.convex_collision_tolerance) {
+        effective.mujoco_solver.convex_collision_tolerance =
+                imperative.mujoco_solver.convex_collision_tolerance;
+    }
+    if (mask.impedance_ratio) {
+        effective.mujoco_solver.impedance_ratio = imperative.mujoco_solver.impedance_ratio;
+    }
+    if (mask.enable_multiccd) {
+        effective.mujoco_solver.enable_multiccd = imperative.mujoco_solver.enable_multiccd;
+    }
+    if (mask.disable_nativeccd) {
+        effective.mujoco_solver.disable_nativeccd = imperative.mujoco_solver.disable_nativeccd;
+    }
+    if (mask.disable_gravity) {
+        effective.mujoco_solver.disable_gravity = imperative.mujoco_solver.disable_gravity;
+    }
+    if (mask.enable_sleep) effective.mujoco_solver.enable_sleep = imperative.mujoco_solver.enable_sleep;
+    if (mask.enable_contact_override) {
+        effective.mujoco_solver.enable_contact_override = imperative.mujoco_solver.enable_contact_override;
+    }
+    if (mask.override_margin) {
+        effective.mujoco_solver.override_margin = imperative.mujoco_solver.override_margin;
+    }
+    if (mask.override_solref) {
+        effective.mujoco_solver.override_solref = imperative.mujoco_solver.override_solref;
+    }
+    if (mask.override_solimp) {
+        effective.mujoco_solver.override_solimp = imperative.mujoco_solver.override_solimp;
+    }
+    if (mask.override_friction) {
+        effective.mujoco_solver.override_friction = imperative.mujoco_solver.override_friction;
+    }
+    if (mask.memory_size_mb) {
+        effective.mujoco_solver.memory_size_mb = imperative.mujoco_solver.memory_size_mb;
+    }
+    return effective;
+}
 
 struct PhysicsMaterialSnapshot {
     RealType sliding_friction{1.0};
@@ -935,6 +1178,8 @@ struct PhysicsLinkSnapshot {
     Vector3 inertia_diagonal{Vector3::Zero()};
     Vector3 inertia_off_diagonal{Vector3::Zero()};
     RealType gravity_compensation{0.0};
+    Vector3 initial_linear_velocity{Vector3::Zero()};
+    Vector3 initial_angular_velocity{Vector3::Zero()};
     std::vector<PhysicsShapeSnapshot> collision_shapes;
 };
 
@@ -1017,6 +1262,8 @@ struct PhysicsJointSnapshot {
     RealType joint_position{0.0};
     RealType joint_reference_position{0.0};
     RealType initial_position{0.0};
+    bool has_authored_initial_position{false};
+    RealType initial_velocity{0.0};
     int drive_mode{0};
     RealType drive_stiffness{0.0};
     RealType drive_damping{0.0};
@@ -1172,6 +1419,13 @@ struct PhysicsTerrainSnapshot {
     std::vector<Vector3> spawn_origins;
 };
 
+struct PhysicsSettingsSnapshot {
+    std::string name;
+    std::string scene_path;
+    bool enabled{true};
+    PhysicsWorldSettings settings;
+};
+
 struct PhysicsSceneSnapshot {
     std::string scene_name;
     std::vector<PhysicsRobotSnapshot> robots;
@@ -1182,6 +1436,9 @@ struct PhysicsSceneSnapshot {
     std::vector<PhysicsDeformableSnapshot> deformables;
     std::vector<PhysicsCouplingSnapshot> couplings;
     std::vector<PhysicsDeformableAttachmentSnapshot> deformable_attachments;
+    std::vector<PhysicsSettingsSnapshot> physics_settings;
+    std::optional<PhysicsWorldSettings> authored_world_settings;
+    std::string authored_world_settings_path;
     std::size_t total_link_count{0};
     std::size_t total_joint_count{0};
     std::size_t total_collision_shape_count{0};

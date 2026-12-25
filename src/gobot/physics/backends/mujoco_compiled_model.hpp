@@ -229,6 +229,35 @@ inline void ApplyMuJoCoOptions(mjOption* option, const PhysicsWorldSettings& set
     option->noslip_tolerance = settings.mujoco_solver.no_slip_tolerance;
     option->ccd_tolerance = settings.mujoco_solver.convex_collision_tolerance;
     option->impratio = settings.mujoco_solver.impedance_ratio;
+
+    const auto set_bit = [](int& flags, int bit, bool enabled) {
+        if (enabled) {
+            flags |= bit;
+        } else {
+            flags &= ~bit;
+        }
+    };
+    set_bit(option->disableflags, mjDSBL_MULTICCD, !settings.mujoco_solver.enable_multiccd);
+    set_bit(option->disableflags, mjDSBL_NATIVECCD, settings.mujoco_solver.disable_nativeccd);
+    set_bit(option->disableflags, mjDSBL_GRAVITY, settings.mujoco_solver.disable_gravity);
+    set_bit(option->enableflags, mjENBL_SLEEP, settings.mujoco_solver.enable_sleep);
+    set_bit(option->enableflags, mjENBL_OVERRIDE, settings.mujoco_solver.enable_contact_override);
+
+    option->o_margin = static_cast<mjtNum>(settings.mujoco_solver.override_margin);
+    if (settings.mujoco_solver.override_solref.size() == 2) {
+        option->o_solref[0] = static_cast<mjtNum>(settings.mujoco_solver.override_solref[0]);
+        option->o_solref[1] = static_cast<mjtNum>(settings.mujoco_solver.override_solref[1]);
+    }
+    if (settings.mujoco_solver.override_solimp.size() == 5) {
+        for (int i = 0; i < 5; ++i) {
+            option->o_solimp[i] = static_cast<mjtNum>(settings.mujoco_solver.override_solimp[i]);
+        }
+    }
+    if (settings.mujoco_solver.override_friction.size() == 5) {
+        for (int i = 0; i < 5; ++i) {
+            option->o_friction[i] = static_cast<mjtNum>(settings.mujoco_solver.override_friction[i]);
+        }
+    }
 }
 
 } // namespace gobot::mujoco_detail

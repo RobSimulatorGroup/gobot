@@ -113,6 +113,12 @@ public:
 
     RealType GetInitialPosition() const;
 
+    bool HasAuthoredInitialPosition() const;
+
+    void SetInitialVelocity(RealType initial_velocity);
+
+    RealType GetInitialVelocity() const;
+
     void ResetJointPosition();
 
     bool HasJointPositionLimits() const;
@@ -248,6 +254,8 @@ public:
 
     void OnBeforeBulkPropertyRestore() override;
 
+    void OnPropertyRestoredAsUnauthoredDefault(const std::string& property_name) override;
+
     void OnSceneInstantiated() override;
 
 protected:
@@ -297,6 +305,8 @@ private:
     RealType joint_position_{0.0};
     RealType joint_reference_position_{0.0};
     RealType initial_position_{0.0};
+    bool has_authored_initial_position_{false};
+    RealType initial_velocity_{0.0};
     RealType motion_reference_position_{0.0};
     bool has_authored_motion_reference_{false};
     // A Joint3D only captures and writes its direct children's local transforms (never its own),

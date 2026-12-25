@@ -32,7 +32,7 @@ public:
 
     const PhysicsWorldSettings& GetSettings() const;
 
-    void SetSettings(const PhysicsWorldSettings& settings);
+    virtual void SetSettings(const PhysicsWorldSettings& settings);
 
     virtual bool Build(PhysicsSceneSnapshot scene_snapshot);
 
@@ -171,6 +171,8 @@ public:
     virtual void ClearExternalForces();
 
     virtual DynamicAttachmentPoolCapacity GetDynamicAttachmentPoolCapacity() const;
+
+    virtual std::uint64_t GetArenaMemoryBytes() const;
 
     virtual DynamicAttachmentHandle CreateDynamicAttachment(
             const DynamicAttachmentSpec& spec,

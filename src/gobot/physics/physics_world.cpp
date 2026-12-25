@@ -934,6 +934,10 @@ DynamicAttachmentPoolCapacity PhysicsWorld::GetDynamicAttachmentPoolCapacity() c
     return {};
 }
 
+std::uint64_t PhysicsWorld::GetArenaMemoryBytes() const {
+    return 0;
+}
+
 DynamicAttachmentHandle PhysicsWorld::CreateDynamicAttachment(
         const DynamicAttachmentSpec& spec,
         std::size_t environment_index,
@@ -1433,6 +1437,8 @@ PhysicsSceneState PhysicsWorld::MakeSceneStateFromSnapshot() const {
             link_state.link_name = link_snapshot.name;
             link_state.role = link_snapshot.role;
             link_state.global_transform = link_snapshot.global_transform;
+            link_state.linear_velocity = link_snapshot.initial_linear_velocity;
+            link_state.angular_velocity = link_snapshot.initial_angular_velocity;
             robot_state.links.emplace_back(std::move(link_state));
             ++scene_state.total_link_count;
         }
@@ -1442,8 +1448,13 @@ PhysicsSceneState PhysicsWorld::MakeSceneStateFromSnapshot() const {
             joint_state.robot_name = robot_snapshot.name;
             joint_state.joint_name = joint_snapshot.name;
             joint_state.joint_type = joint_snapshot.joint_type;
-            joint_state.position = joint_snapshot.joint_position;
-            joint_state.target_position = joint_snapshot.joint_position;
+            const RealType start_position = joint_snapshot.has_authored_initial_position
+                                                    ? joint_snapshot.initial_position
+                                                    : joint_snapshot.joint_position;
+            joint_state.position = start_position;
+            joint_state.velocity = joint_snapshot.initial_velocity;
+            joint_state.target_position = start_position;
+            joint_state.target_velocity = joint_snapshot.initial_velocity;
             joint_state.control_mode = JointDriveModeToControlMode(joint_snapshot.drive_mode);
             robot_state.joints.emplace_back(std::move(joint_state));
             ++scene_state.total_joint_count;
@@ -1616,7 +1627,17 @@ GOBOT_REGISTRATION {
             .property("line_search_tolerance", &MuJoCoSolverSettings::line_search_tolerance)
             .property("no_slip_tolerance", &MuJoCoSolverSettings::no_slip_tolerance)
             .property("convex_collision_tolerance", &MuJoCoSolverSettings::convex_collision_tolerance)
-            .property("impedance_ratio", &MuJoCoSolverSettings::impedance_ratio);
+            .property("impedance_ratio", &MuJoCoSolverSettings::impedance_ratio)
+            .property("enable_multiccd", &MuJoCoSolverSettings::enable_multiccd)
+            .property("disable_nativeccd", &MuJoCoSolverSettings::disable_nativeccd)
+            .property("disable_gravity", &MuJoCoSolverSettings::disable_gravity)
+            .property("enable_sleep", &MuJoCoSolverSettings::enable_sleep)
+            .property("enable_contact_override", &MuJoCoSolverSettings::enable_contact_override)
+            .property("override_margin", &MuJoCoSolverSettings::override_margin)
+            .property("override_solref", &MuJoCoSolverSettings::override_solref)
+            .property("override_solimp", &MuJoCoSolverSettings::override_solimp)
+            .property("override_friction", &MuJoCoSolverSettings::override_friction)
+            .property("memory_size_mb", &MuJoCoSolverSettings::memory_size_mb);
 
     Class_<PhysicsWorldSettings>("PhysicsWorldSettings")
             .constructor()

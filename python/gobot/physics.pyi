@@ -1,4 +1,5 @@
 from ._core import (
+    DynamicAttachmentPoolMode as DynamicAttachmentPoolMode,
     PhysicsBackendInfo as PhysicsBackendInfo,
     PhysicsBackendType as PhysicsBackendType,
     PhysicsFrictionConeType as PhysicsFrictionConeType,

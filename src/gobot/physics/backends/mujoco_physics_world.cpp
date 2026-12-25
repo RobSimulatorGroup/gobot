@@ -343,6 +343,34 @@ const PhysicsSceneArtifact* MuJoCoPhysicsWorld::GetSceneArtifact() const {
     return scene_artifact_.content.empty() ? nullptr : &scene_artifact_;
 }
 
+void MuJoCoPhysicsWorld::SetSettings(const PhysicsWorldSettings& settings) {
+#ifdef GOBOT_HAS_MUJOCO
+    PhysicsWorldSettings effective = settings;
+    if (model_ != nullptr) {
+        // Build-time allocations (arena memory budget & pre-allocated dynamic equality slots)
+        // cannot be resized on an already-compiled mjModel without rebuilding the world.
+        effective.mujoco_solver.memory_size_mb = settings_.mujoco_solver.memory_size_mb;
+        effective.dynamic_attachment_pool = settings_.dynamic_attachment_pool;
+    }
+    PhysicsWorld::SetSettings(effective);
+    if (auto* template_model = static_cast<mjModel*>(model_)) {
+        ApplyMuJoCoOptions(&template_model->opt, settings_);
+    }
+    if (!batch_runtime_) {
+        return;
+    }
+    const std::size_t env_count = GetEnvironmentCount();
+    for (std::size_t env = 0; env < env_count; ++env) {
+        mujoco_detail::MuJoCoBatch::Lease runtime_access(batch_runtime_.get(), static_cast<int>(env));
+        if (auto* model = static_cast<mjModel*>(ModelForEnvironment(env))) {
+            ApplyMuJoCoOptions(&model->opt, settings_);
+        }
+    }
+#else
+    PhysicsWorld::SetSettings(settings);
+#endif
+}
+
 bool MuJoCoPhysicsWorld::Build(PhysicsSceneSnapshot scene_snapshot) {
     GOBOT_PROFILE_ZONE("MuJoCoPhysicsWorld::Build");
     PhysicsWorld::Build(std::move(scene_snapshot));
@@ -460,12 +488,17 @@ MuJoCoPhysicsWorld::Diagnostics MuJoCoPhysicsWorld::GetDiagnostics() const {
     Diagnostics diagnostics;
 #ifdef GOBOT_HAS_MUJOCO
     mujoco_detail::MuJoCoBatch::Lease runtime_access(batch_runtime_.get(), 0);
-    const auto* model = static_cast<const mjModel*>(model_);
+    const auto* model = static_cast<const mjModel*>(
+            batch_runtime_ ? ModelForEnvironment(0) : model_);
     if (model == nullptr) {
         return diagnostics;
     }
 
     diagnostics.timestep = static_cast<RealType>(model->opt.timestep);
+    diagnostics.gravity = Vector3{
+            static_cast<RealType>(model->opt.gravity[0]),
+            static_cast<RealType>(model->opt.gravity[1]),
+            static_cast<RealType>(model->opt.gravity[2])};
     diagnostics.solver = static_cast<PhysicsSolverType>(model->opt.solver);
     diagnostics.integrator = static_cast<PhysicsIntegratorType>(model->opt.integrator);
     diagnostics.cone = static_cast<PhysicsFrictionConeType>(model->opt.cone);
@@ -479,6 +512,26 @@ MuJoCoPhysicsWorld::Diagnostics MuJoCoPhysicsWorld::GetDiagnostics() const {
     diagnostics.no_slip_tolerance = static_cast<RealType>(model->opt.noslip_tolerance);
     diagnostics.convex_collision_tolerance = static_cast<RealType>(model->opt.ccd_tolerance);
     diagnostics.impedance_ratio = static_cast<RealType>(model->opt.impratio);
+    diagnostics.enable_multiccd = (model->opt.disableflags & mjDSBL_MULTICCD) == 0;
+    diagnostics.disable_nativeccd = (model->opt.disableflags & mjDSBL_NATIVECCD) != 0;
+    diagnostics.disable_gravity = (model->opt.disableflags & mjDSBL_GRAVITY) != 0;
+    diagnostics.enable_sleep = (model->opt.enableflags & mjENBL_SLEEP) != 0;
+    diagnostics.enable_contact_override = (model->opt.enableflags & mjENBL_OVERRIDE) != 0;
+    diagnostics.override_margin = static_cast<RealType>(model->opt.o_margin);
+    diagnostics.override_solref = Vector2{
+            static_cast<RealType>(model->opt.o_solref[0]),
+            static_cast<RealType>(model->opt.o_solref[1])};
+    diagnostics.override_solimp.assign(5, static_cast<RealType>(0.0));
+    for (int i = 0; i < 5; ++i) {
+        diagnostics.override_solimp[static_cast<std::size_t>(i)] =
+                static_cast<RealType>(model->opt.o_solimp[i]);
+    }
+    diagnostics.override_friction.assign(5, static_cast<RealType>(0.0));
+    for (int i = 0; i < 5; ++i) {
+        diagnostics.override_friction[static_cast<std::size_t>(i)] =
+                static_cast<RealType>(model->opt.o_friction[i]);
+    }
+    diagnostics.arena_memory_bytes = static_cast<std::uint64_t>(model->narena);
     diagnostics.actuator_count = model->nu;
 
     for (const MuJoCoJointBinding& binding : joint_bindings_) {
@@ -528,6 +581,10 @@ MuJoCoPhysicsWorld::Diagnostics MuJoCoPhysicsWorld::GetDiagnostics() const {
     }
 #endif
     return diagnostics;
+}
+
+std::uint64_t MuJoCoPhysicsWorld::GetArenaMemoryBytes() const {
+    return GetDiagnostics().arena_memory_bytes;
 }
 
 bool MuJoCoPhysicsWorld::RestoreCompatibleState(const PhysicsSceneState& previous_state) {

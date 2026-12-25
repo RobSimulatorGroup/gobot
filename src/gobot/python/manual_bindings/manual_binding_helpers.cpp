@@ -1410,6 +1410,17 @@ PyPhysicsCouplingHandle MakePhysicsCouplingHandle(
             ResolveHandleEpoch(resolved_context, epoch), ownership);
 }
 
+PyPhysicsSettingsHandle MakePhysicsSettingsHandle(
+        PhysicsSettings* node,
+        PyNodeOwnership ownership,
+        EngineContext* context,
+        std::uint64_t epoch) {
+    EngineContext* resolved_context = ResolveHandleContext(context);
+    return PyPhysicsSettingsHandle(
+            node, "PhysicsSettings", resolved_context,
+            ResolveHandleEpoch(resolved_context, epoch), ownership);
+}
+
 PyDeformableAttachment3DHandle MakeDeformableAttachment3DHandle(
         DeformableAttachment3D* node,
         PyNodeOwnership ownership,
@@ -1467,6 +1478,9 @@ PyNodeHandle MakeTypedNodeHandle(Node* node,
     }
     if (auto* coupling = Object::PointerCastTo<PhysicsCoupling>(node)) {
         return MakePhysicsCouplingHandle(coupling, ownership, context, epoch);
+    }
+    if (auto* settings = Object::PointerCastTo<PhysicsSettings>(node)) {
+        return MakePhysicsSettingsHandle(settings, ownership, context, epoch);
     }
     if (auto* velocity_debug = Object::PointerCastTo<VelocityCommandDebug3D>(node)) {
         return MakeVelocityCommandDebug3DHandle(velocity_debug, ownership, context, epoch);
@@ -1541,6 +1555,9 @@ py::object MakeTypedNodeObject(Node* node,
     }
     if (auto* coupling = Object::PointerCastTo<PhysicsCoupling>(node)) {
         return py::cast(MakePhysicsCouplingHandle(coupling, ownership, context, epoch));
+    }
+    if (auto* settings = Object::PointerCastTo<PhysicsSettings>(node)) {
+        return py::cast(MakePhysicsSettingsHandle(settings, ownership, context, epoch));
     }
     if (auto* velocity_debug = Object::PointerCastTo<VelocityCommandDebug3D>(node)) {
         return py::cast(MakeVelocityCommandDebug3DHandle(velocity_debug, ownership, context, epoch));

@@ -77,7 +77,48 @@ public:
 
     const PhysicsWorldSettings& GetPhysicsWorldSettings() const;
 
+    const PhysicsWorldSettings& GetEffectivePhysicsSettings() const;
+
+    // Next-build resolved settings (includes any build-time settings modified after BuildWorldFromScene).
+    const PhysicsWorldSettings& GetConfiguredPhysicsSettings() const;
+
+    [[nodiscard]] bool HasPendingBuildTimePhysicsSettings() const;
+
+    [[nodiscard]] const std::vector<std::string>& GetPendingBuildTimePhysicsSettingNames() const;
+
+    bool HasSceneAuthoredPhysicsSettings() const;
+
+    const std::string& GetSceneAuthoredPhysicsSettingsPath() const;
+
+    const PhysicsWorldSettings& GetImperativePhysicsWorldSettings() const;
+
+    const PhysicsWorldSettingsOverrideMask& GetPhysicsSettingsOverrideMask() const;
+
+    void RestoreImperativePhysicsSettingsState(
+            const PhysicsWorldSettings& imperative_settings,
+            const PhysicsWorldSettingsOverrideMask& override_mask);
+
+    PhysicsWorldSettings ResolveEffectiveSettingsForSnapshot(
+            const PhysicsSceneSnapshot& snapshot) const;
+
     void SetPhysicsWorldSettings(const PhysicsWorldSettings& settings);
+
+    void SetDebugVisualizationSettings(bool draw_contacts,
+                                       bool draw_contact_forces,
+                                       RealType contact_force_scale,
+                                       RealType contact_force_max_length);
+
+    void SetGravity(const Vector3& gravity);
+
+    void SetMuJoCoSolverSettings(const MuJoCoSolverSettings& settings);
+
+    void SetMuJoCoSolverSettingsMasked(
+            const MuJoCoSolverSettings& settings,
+            const PhysicsWorldSettingsOverrideMask& mask);
+
+    void SetDynamicAttachmentPoolSettings(const DynamicAttachmentPoolSettings& pool);
+
+    void ClearPhysicsWorldSettingsOverrides();
 
     const JointControllerGains& GetDefaultJointGains() const;
 
@@ -269,6 +310,8 @@ private:
     int PollWorker();
     int PollExternalWorker();
 
+    void RecomputeEffectivePhysicsWorldSettings();
+
     void ResetClock();
 
     std::uint64_t AllocateNextEnvironmentEpoch(std::size_t environment_index);
@@ -285,7 +328,15 @@ private:
 
     PhysicsBackendType backend_type_{PhysicsBackendType::Null};
     bool registered_singleton_{false};
+    PhysicsWorldSettings imperative_world_settings_;
+    PhysicsWorldSettingsOverrideMask imperative_override_mask_;
+    std::optional<PhysicsWorldSettings> scene_authored_world_settings_;
+    std::string scene_authored_world_settings_path_;
+    PhysicsWorldSettings configured_physics_world_settings_;
     PhysicsWorldSettings physics_world_settings_;
+    std::optional<int> built_memory_size_mb_;
+    std::optional<DynamicAttachmentPoolSettings> built_dynamic_attachment_pool_;
+    std::vector<std::string> pending_rebuild_fields_;
     Ref<PhysicsWorld> world_;
     Ref<ExternalSimulationDriver> external_driver_;
     ObjectID external_scene_root_id_{};

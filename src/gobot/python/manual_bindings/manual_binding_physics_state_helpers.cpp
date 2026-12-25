@@ -139,7 +139,13 @@ py::dict JointSnapshotToPythonDict(const PhysicsJointSnapshot& joint) {
     result["limit_damping_ratio"] = joint.limit_damping_ratio;
     result["limit_impedance"] = joint.limit_impedance;
     result["joint_position"] = joint.joint_position;
+    if (joint.joint_reference_position != static_cast<RealType>(0.0)) {
+        result["joint_reference_position"] = joint.joint_reference_position;
+    }
     result["initial_position"] = joint.initial_position;
+    if (joint.initial_velocity != static_cast<RealType>(0.0)) {
+        result["initial_velocity"] = joint.initial_velocity;
+    }
     result["drive_mode"] = joint.drive_mode;
     result["drive_stiffness"] = joint.drive_stiffness;
     result["drive_damping"] = joint.drive_damping;
@@ -167,6 +173,12 @@ py::dict LinkSnapshotToPythonDict(const PhysicsLinkSnapshot& link) {
     result["inertia_orientation"] = QuaternionWxyzToPython(link.inertia_orientation);
     result["inertia_diagonal"] = Vector3ToPython(link.inertia_diagonal);
     result["inertia_off_diagonal"] = Vector3ToPython(link.inertia_off_diagonal);
+    if (link.initial_linear_velocity != Vector3::Zero()) {
+        result["initial_linear_velocity"] = Vector3ToPython(link.initial_linear_velocity);
+    }
+    if (link.initial_angular_velocity != Vector3::Zero()) {
+        result["initial_angular_velocity"] = Vector3ToPython(link.initial_angular_velocity);
+    }
     result["global_transform"] = TransformToPythonDict(link.global_transform);
     result["collision_shape_count"] = link.collision_shapes.size();
     return result;

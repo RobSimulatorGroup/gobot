@@ -2166,6 +2166,9 @@ void Node::ClearAllPropertyOverrides() {
     NotifySubtreeBeforeBulkPropertyRestore(this);
     for (auto& restore : collected_restores) {
         restore.target_node->Set(restore.property, std::move(restore.value));
+        if (restore.restored_from_unauthored_default) {
+            restore.target_node->OnPropertyRestoredAsUnauthoredDefault(restore.property);
+        }
     }
     NotifySubtreeAfterBulkPropertyRestore(this);
 }
@@ -2347,6 +2350,7 @@ void Node::ReapplyTargetProperties(
         }
 
         Variant effective_value;
+        bool restored_from_unauthored_default = false;
         PropertyOverride override_record;
         if (TryGetPropertyOverrideRecord(normalized_target, property_name, &override_record) &&
             override_record.status == PropertyOverrideStatus::Applied &&
@@ -2355,8 +2359,16 @@ void Node::ReapplyTargetProperties(
         } else if (!TryGetInheritedProperty(normalized_target, property_name, &effective_value) ||
                    !effective_value.is_valid()) {
             continue;
+        } else {
+            restored_from_unauthored_default = !scene_instance_->HasExplicitlyAuthoredInheritedProperty(
+                    normalized_target, property_name);
         }
-        ordered_restores.push_back({target_node, property_name, std::move(effective_value), info});
+        ordered_restores.push_back(
+                {target_node,
+                 property_name,
+                 std::move(effective_value),
+                 info,
+                 restored_from_unauthored_default});
     }
 
     if (ordered_restores.empty()) {
@@ -2381,6 +2393,9 @@ void Node::ReapplyTargetProperties(
 
     for (auto& restore : ordered_restores) {
         restore.target_node->Set(restore.property, std::move(restore.value));
+        if (restore.restored_from_unauthored_default) {
+            restore.target_node->OnPropertyRestoredAsUnauthoredDefault(restore.property);
+        }
     }
 }
 
@@ -2874,6 +2889,9 @@ void Node::OnBeforeBulkPropertyRestore() {
 }
 
 void Node::OnAfterBulkPropertyRestore() {
+}
+
+void Node::OnPropertyRestoredAsUnauthoredDefault(const std::string& /*property_name*/) {
 }
 
 void Node::NotifySubtreeBeforeBulkPropertyRestore(Node* root) {

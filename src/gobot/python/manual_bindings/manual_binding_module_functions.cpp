@@ -926,10 +926,15 @@ void RegisterManualModuleFunctions(py::module_& module) {
     module.def("import_mjcf_scene", [](const std::string& xml_path,
                                        const std::string& scene_path,
                                        const std::optional<std::string>& name,
-                                       const std::optional<std::string>& script) {
+                                       const std::optional<std::string>& script,
+                                       bool import_physics_settings) {
         EnsureRuntimeContext();
-        ImportMJCFScene(xml_path, scene_path, name, script);
-    }, py::arg("xml_path"), py::arg("scene_path"), py::arg("name") = py::none(), py::arg("script") = py::none());
+        ImportMJCFScene(xml_path, scene_path, name, script, import_physics_settings);
+    }, py::arg("xml_path"),
+       py::arg("scene_path"),
+       py::arg("name") = py::none(),
+       py::arg("script") = py::none(),
+       py::arg("import_physics_settings") = false);
 
     module.def("load_resource", [](const std::string& path, const std::string& type_hint) {
         EnsureRuntimeContext();
