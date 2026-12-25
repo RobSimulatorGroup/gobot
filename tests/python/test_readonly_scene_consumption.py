@@ -95,6 +95,39 @@ class TestReadOnlySceneConsumption(unittest.TestCase):
             manifest = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
             self.assertEqual(manifest["descriptor_sha256"], summary["descriptor_sha256"])
 
+            # Non-empty existing bundle directory refuses overwrite by default, succeeds with overwrite=True.
+            with self.assertRaises(RuntimeError) as exc_info:
+                gobot.export_readonly_scene_bundle(
+                    "res://demo.jscn",
+                    str(bundle_dir),
+                    require_double_precision=(precision == "f64"),
+                    include_compiled_mujoco_artifact=True,
+                )
+            self.assertIn("io_error", str(exc_info.exception))
+
+            summary_overwrite = gobot.export_readonly_scene_bundle(
+                "res://demo.jscn",
+                str(bundle_dir),
+                require_double_precision=(precision == "f64"),
+                include_compiled_mujoco_artifact=True,
+                overwrite=True,
+            )
+            self.assertTrue(summary_overwrite["ok"])
+
+            # Non-bundle user directory with assets/ is NEVER overwritten even with overwrite=True.
+            user_dir = Path(tmp) / "user_dir"
+            (user_dir / "assets").mkdir(parents=True, exist_ok=True)
+            keep_file = user_dir / "assets" / "keep.txt"
+            keep_file.write_text("user-owned", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                gobot.export_readonly_scene_bundle(
+                    "res://demo.jscn",
+                    str(user_dir),
+                    require_double_precision=(precision == "f64"),
+                    overwrite=True,
+                )
+            self.assertEqual(keep_file.read_text(encoding="utf-8"), "user-owned")
+
 
 if __name__ == "__main__":
     unittest.main()

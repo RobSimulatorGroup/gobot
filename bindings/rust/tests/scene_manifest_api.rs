@@ -527,6 +527,122 @@ fn fail_closed_on_tamper_precision_schema_path_traversal_and_invalid_geometry() 
         let err = SceneBundle::load_verified(&tmp.path, VerifyOptions::default()).unwrap_err();
         assert!(matches!(err, SceneManifestError::ValidationError(_)), "{:?}", err);
     }
+
+    // 10. Unsupported multi-DOF / non-scalar joint_type in initial_state.joints -> ValidationError
+    for bad_jtype in ["ball", "planar", "floating", "fixed"] {
+        let tmp = TempDirGuard::new(&format!("bad_init_jtype_{}", bad_jtype));
+        write_bundle_fixture(&tmp.path, "f64", false, 1, 2002, 1.0, 1.0);
+        let desc_path = tmp.path.join("scene_descriptor.v1.json");
+        let tampered_desc = fs::read_to_string(&desc_path)
+            .unwrap()
+            .replace(
+                "\"joint_type\": \"revolute\"",
+                &format!("\"joint_type\": \"{}\"", bad_jtype),
+            );
+        fs::write(&desc_path, &tampered_desc).unwrap();
+        let err = SceneBundle::load_verified(
+            &tmp.path,
+            VerifyOptions {
+                require_double_precision: true,
+                verify_sha256: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SceneManifestError::ValidationError(ref m) if m.contains(bad_jtype)),
+            "expected ValidationError for initial_state joint_type={}, got {:?}",
+            bad_jtype,
+            err
+        );
+    }
+
+    // 11. Unsupported multi-DOF joint_type ("ball" / "planar") in robots[].joints[] -> ValidationError
+    for bad_jtype in ["ball", "planar"] {
+        let tmp = TempDirGuard::new(&format!("bad_robot_jtype_{}", bad_jtype));
+        write_bundle_fixture(&tmp.path, "f64", false, 1, 2002, 1.0, 1.0);
+        let desc_path = tmp.path.join("scene_descriptor.v1.json");
+        let ball_joint_json = format!(
+            r#"{{
+          "actuator": {{
+            "affine_control_gain": 0.0,
+            "affine_enabled": false,
+            "affine_force_offset": 0.0,
+            "affine_inherit_range": 0.0,
+            "affine_position_gain": 0.0,
+            "affine_velocity_gain": 0.0,
+            "command_deadband": 0.0,
+            "command_delay_steps": 0,
+            "command_slew_rate": 0.0,
+            "control_lower_limit": 0.0,
+            "control_upper_limit": 0.0,
+            "damping": 0.0,
+            "drive_mode": "passive",
+            "force_lower_limit": 0.0,
+            "force_upper_limit": 0.0,
+            "gear": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            "initial_target_effort": 0.0,
+            "initial_target_position": 0.0,
+            "initial_target_velocity": 0.0,
+            "motor_stall_effort": 0.0,
+            "motor_velocity_limit": 0.0,
+            "stiffness": 0.0,
+            "strength_scale": 1.0
+          }},
+          "axis": [0.0, 0.0, 1.0],
+          "child_link": "child",
+          "dynamics": {{"armature": 0.0, "damping": 0.0, "friction_loss": 0.0}},
+          "joint_type": "{bad_jtype}",
+          "limits": {{
+            "compliance": 0.0,
+            "damping": 0.0,
+            "damping_ratio": 1.0,
+            "effort": 0.0,
+            "impedance": [0.9, 0.95, 0.001, 0.5, 2.0],
+            "lower": 0.0,
+            "stiffness": 0.0,
+            "upper": 0.0,
+            "velocity": 0.0
+          }},
+          "local_pose": {{"position_m": [0.0, 0.0, 0.0], "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0]}},
+          "mimic": null,
+          "name": "unsupported_joint",
+          "parent_link": "base",
+          "persistent_groups": [],
+          "scene_path": "/Workstation/DualArmBot/unsupported_joint",
+          "semantic_label": "",
+          "stable_id": 9999,
+          "stable_id_source": "authored",
+          "stable_key": "unsupported_joint",
+          "state_separation": {{
+            "authored_initial_position": 0.0,
+            "has_authored_initial_position": false,
+            "initial_position": 0.0,
+            "initial_velocity": 0.0,
+            "reference_position": 0.0
+          }},
+          "world_pose": {{"position_m": [0.0, 0.0, 0.0], "quaternion_wxyz": [1.0, 0.0, 0.0, 0.0]}}
+        }}"#,
+            bad_jtype = bad_jtype
+        );
+        let tampered_desc = fs::read_to_string(&desc_path)
+            .unwrap()
+            .replace("\"joints\": [],", &format!("\"joints\": [{}],", ball_joint_json));
+        fs::write(&desc_path, &tampered_desc).unwrap();
+        let err = SceneBundle::load_verified(
+            &tmp.path,
+            VerifyOptions {
+                require_double_precision: true,
+                verify_sha256: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SceneManifestError::ValidationError(ref m) if m.contains(bad_jtype)),
+            "expected ValidationError for robots[].joints[] joint_type={}, got {:?}",
+            bad_jtype,
+            err
+        );
+    }
 }
 
 #[test]

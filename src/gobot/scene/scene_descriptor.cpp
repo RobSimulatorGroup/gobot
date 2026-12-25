@@ -7,11 +7,15 @@
 #include "gobot/scene/scene_descriptor.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <set>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -161,6 +165,212 @@ std::string ShapeTypeToString(PhysicsShapeType type) {
         case PhysicsShapeType::Unknown: break;
     }
     return "unknown";
+}
+
+bool IsSupportedV1JointType(JointType type) noexcept {
+    switch (type) {
+        case JointType::Fixed:
+        case JointType::Revolute:
+        case JointType::Continuous:
+        case JointType::Prismatic:
+        case JointType::Floating:
+            return true;
+        case JointType::Planar:
+        case JointType::Ball:
+            return false;
+    }
+    return false;
+}
+
+bool IsValidSha256HexString(std::string_view hex) noexcept {
+    if (hex.size() != 64) {
+        return false;
+    }
+    for (unsigned char c : hex) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsSafeBundleRelativePath(std::string_view relpath) {
+    if (relpath.empty() || relpath.find('\0') != std::string_view::npos ||
+        relpath.find('\\') != std::string_view::npos) {
+        return false;
+    }
+    const std::filesystem::path p{std::string(relpath)};
+    if (p.is_absolute() || p.has_root_name() || p.has_root_directory()) {
+        return false;
+    }
+    bool has_component = false;
+    for (const auto& comp : p) {
+        const std::string s = comp.string();
+        if (s.empty() || s == "." || s == "..") {
+            return false;
+        }
+        has_component = true;
+    }
+    return has_component;
+}
+
+std::string MakeUniqueSiblingTag(std::string_view prefix) {
+    static std::atomic<std::uint64_t> counter{0};
+    const auto ticks = static_cast<std::uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto tid = static_cast<std::uint64_t>(
+            std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    const std::uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed);
+    std::ostringstream oss;
+    oss << "." << prefix << "_" << std::hex << ticks << "_" << tid << "_" << seq;
+    return oss.str();
+}
+
+bool ValidateExistingGobotBundleDirectory(const std::filesystem::path& dir, std::string* out_reason) {
+    auto fail = [&](std::string msg) -> bool {
+        if (out_reason) *out_reason = std::move(msg);
+        return false;
+    };
+
+    const std::filesystem::path manifest_path = dir / "manifest.json";
+    const std::filesystem::path sha_path = dir / "manifest.sha256";
+    const std::filesystem::path desc_path = dir / "scene_descriptor.v1.json";
+
+    for (const auto& required : {manifest_path, sha_path, desc_path}) {
+        std::error_code ec;
+        const auto st = std::filesystem::symlink_status(required, ec);
+        if (ec || st.type() != std::filesystem::file_type::regular) {
+            return fail("existing directory does not contain regular Gobot bundle file '" +
+                        required.filename().string() + "'");
+        }
+    }
+
+    // Parse manifest.json and verify schema identity + safe file inventory.
+    std::string manifest_bytes;
+    {
+        std::ifstream ifs(manifest_path, std::ios::binary);
+        if (!ifs.is_open()) {
+            return fail("failed to read existing manifest.json");
+        }
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        if (ifs.bad()) {
+            return fail("I/O error reading existing manifest.json");
+        }
+        manifest_bytes = oss.str();
+    }
+
+    Json manifest_doc;
+    try {
+        manifest_doc = Json::parse(manifest_bytes);
+    } catch (const std::exception& e) {
+        return fail(std::string("existing manifest.json is not valid JSON: ") + e.what());
+    }
+    if (!manifest_doc.is_object() ||
+        !manifest_doc.contains("schema_version") || !manifest_doc["schema_version"].is_number_unsigned() ||
+        !manifest_doc.contains("descriptor_relpath") || !manifest_doc["descriptor_relpath"].is_string() ||
+        manifest_doc["descriptor_relpath"].get<std::string>() != "scene_descriptor.v1.json" ||
+        !manifest_doc.contains("files") || !manifest_doc["files"].is_array()) {
+        return fail("existing manifest.json does not match Gobot read-only scene bundle format");
+    }
+
+    std::map<std::string, std::string> expected_sha_by_rel;
+    std::set<std::string> allowed_files{"manifest.json", "manifest.sha256", "scene_descriptor.v1.json"};
+    expected_sha_by_rel["manifest.json"] = Sha256Hex(manifest_bytes);
+    for (const auto& item : manifest_doc["files"]) {
+        if (!item.is_object() ||
+            !item.contains("relpath") || !item["relpath"].is_string() ||
+            !item.contains("sha256") || !item["sha256"].is_string()) {
+            return fail("existing manifest.json contains malformed files[] entry");
+        }
+        const std::string rel = item["relpath"].get<std::string>();
+        const std::string sha = item["sha256"].get<std::string>();
+        if (!IsSafeBundleRelativePath(rel) || !IsValidSha256HexString(sha)) {
+            return fail("existing manifest.json contains unsafe path or invalid sha256 entry '" + rel + "'");
+        }
+        allowed_files.insert(rel);
+        expected_sha_by_rel[rel] = sha;
+    }
+
+    // Cross-check manifest.sha256 against manifest.json so crafted manifests cannot authorize deleting user files.
+    std::map<std::string, std::string> sha_file_entries;
+    {
+        std::ifstream ifs(sha_path, std::ios::binary);
+        if (!ifs.is_open()) {
+            return fail("failed to read existing manifest.sha256");
+        }
+        std::string line;
+        while (std::getline(ifs, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (line.empty()) {
+                continue;
+            }
+            const std::size_t sep = line.find("  ");
+            if (sep != 64 || sep + 2 >= line.size()) {
+                return fail("existing manifest.sha256 contains malformed line");
+            }
+            const std::string sha = line.substr(0, 64);
+            const std::string rel = line.substr(66);
+            if (!IsValidSha256HexString(sha) || !IsSafeBundleRelativePath(rel)) {
+                return fail("existing manifest.sha256 contains invalid hash or unsafe path '" + rel + "'");
+            }
+            if (!sha_file_entries.emplace(rel, sha).second) {
+                return fail("existing manifest.sha256 contains duplicate entry '" + rel + "'");
+            }
+        }
+        if (ifs.bad()) {
+            return fail("I/O error reading existing manifest.sha256");
+        }
+    }
+    if (sha_file_entries != expected_sha_by_rel) {
+        return fail("existing manifest.sha256 does not match existing manifest.json inventory");
+    }
+
+    std::set<std::string> allowed_dirs;
+    for (const std::string& rel : allowed_files) {
+        std::filesystem::path p = std::filesystem::path(rel).parent_path();
+        while (!p.empty() && p != ".") {
+            allowed_dirs.insert(p.generic_string());
+            p = p.parent_path();
+        }
+    }
+
+    // Refuse if ANY symlink, untracked file, or untracked subdirectory exists under dir.
+    std::error_code ec;
+    std::filesystem::recursive_directory_iterator it(
+            dir, std::filesystem::directory_options::none, ec);
+    if (ec) {
+        return fail("failed to scan existing directory: " + ec.message());
+    }
+    const std::filesystem::recursive_directory_iterator end;
+    for (; it != end; it.increment(ec)) {
+        if (ec) {
+            return fail("failed scanning existing directory: " + ec.message());
+        }
+        const auto entry_st = std::filesystem::symlink_status(it->path(), ec);
+        if (ec) {
+            return fail("failed inspecting existing entry '" + it->path().string() + "': " + ec.message());
+        }
+        const std::string rel = it->path().lexically_relative(dir).generic_string();
+        if (entry_st.type() == std::filesystem::file_type::symlink) {
+            return fail("existing directory contains symlink '" + rel + "'");
+        }
+        if (entry_st.type() == std::filesystem::file_type::directory) {
+            if (allowed_dirs.find(rel) == allowed_dirs.end()) {
+                return fail("existing directory contains untracked subdirectory '" + rel + "'");
+            }
+        } else if (entry_st.type() == std::filesystem::file_type::regular) {
+            if (allowed_files.find(rel) == allowed_files.end()) {
+                return fail("existing directory contains untracked file '" + rel + "'");
+            }
+        } else {
+            return fail("existing directory contains non-regular entry '" + rel + "'");
+        }
+    }
+
+    return true;
 }
 
 std::string JointTypeToString(int raw_joint_type) {
@@ -909,6 +1119,7 @@ const char* ToString(ReadOnlySceneExportErrorCode code) noexcept {
         case ReadOnlySceneExportErrorCode::DuplicateStableIdentity: return "duplicate_stable_identity";
         case ReadOnlySceneExportErrorCode::ArtifactCompileFailed: return "artifact_compile_failed";
         case ReadOnlySceneExportErrorCode::IoError: return "io_error";
+        case ReadOnlySceneExportErrorCode::UnsupportedJointType: return "unsupported_joint_type";
     }
     return "unknown";
 }
@@ -1207,6 +1418,13 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
                 return result;
             }
             j.joint_type = JointTypeToString(src_joint.joint_type);
+            const auto joint_type_enum = static_cast<JointType>(src_joint.joint_type);
+            if (!IsSupportedV1JointType(joint_type_enum)) {
+                return fail(ReadOnlySceneExportErrorCode::UnsupportedJointType,
+                            "Read-only scene descriptor v1 does not support multi-DOF/unsupported joint type '" +
+                            j.joint_type + "' on '" + src_robot.name + "::" + src_joint.name +
+                            "' (supported v1 joint types: fixed, revolute, continuous, prismatic, floating).");
+            }
             j.parent_link = src_joint.parent_link;
             j.child_link = src_joint.child_link;
             j.axis = {
@@ -1575,7 +1793,9 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
                         fb.angular_velocity_world_radps = child->initial_angular_velocity_world_radps;
                     }
                     desc.initial_state.floating_bases.push_back(std::move(fb));
-                } else if (joint.joint_type != "fixed") {
+                } else if (joint.joint_type == "revolute" ||
+                           joint.joint_type == "continuous" ||
+                           joint.joint_type == "prismatic") {
                     InitialJointStateDescriptor ij;
                     ij.robot_name = robot.identity.name;
                     ij.joint_name = joint.identity.name;
@@ -1590,6 +1810,10 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
                     ij.initial_target_velocity = joint.actuator.initial_target_velocity;
                     ij.initial_target_effort = joint.actuator.initial_target_effort;
                     desc.initial_state.joints.push_back(std::move(ij));
+                } else if (joint.joint_type != "fixed") {
+                    return fail(ReadOnlySceneExportErrorCode::UnsupportedJointType,
+                                "Read-only scene descriptor v1 initial_state does not support joint type '" +
+                                joint.joint_type + "' on '" + robot.identity.name + "::" + joint.identity.name + "'.");
                 }
             }
         }
@@ -2143,7 +2367,8 @@ Json ReadOnlySceneExtractor::ToJson(const ReadOnlySceneDescriptor& d) {
 
 bool ReadOnlySceneExtractor::WriteBundle(const ReadOnlySceneExportResult& extracted,
                                          const std::string& output_dir,
-                                         std::string* out_error) {
+                                         std::string* out_error,
+                                         const ReadOnlySceneBundleWriteOptions& write_options) {
     if (!extracted.ok) {
         if (out_error) {
             *out_error = "Cannot write bundle from failed extraction result: " + extracted.error;
@@ -2155,23 +2380,76 @@ bool ReadOnlySceneExtractor::WriteBundle(const ReadOnlySceneExportResult& extrac
         return false;
     }
 
-    const std::filesystem::path out_root(output_dir);
     std::error_code ec;
-    std::filesystem::create_directories(out_root, ec);
+    std::filesystem::path abs_out = std::filesystem::absolute(std::filesystem::path(output_dir), ec);
     if (ec) {
         if (out_error) {
-            *out_error = "Failed to create bundle output directory '" + output_dir + "': " + ec.message();
+            *out_error = "Failed to resolve bundle output directory '" + output_dir + "': " + ec.message();
+        }
+        return false;
+    }
+    abs_out = abs_out.lexically_normal();
+    while (abs_out.has_relative_path() && abs_out.filename().empty()) {
+        abs_out = abs_out.parent_path();
+    }
+    if (abs_out.empty() || abs_out == abs_out.root_path() || abs_out.filename().empty() ||
+        abs_out.filename() == "." || abs_out.filename() == "..") {
+        if (out_error) {
+            *out_error = "Bundle output directory '" + output_dir + "' is not a valid target directory.";
         }
         return false;
     }
 
-    // Remove any stale bundle files from a prior export in this directory so the bundle stays self-consistent.
-    for (const char* stale : {"scene_descriptor.v1.json", "manifest.json", "manifest.sha256", "compiled_model.xml"}) {
-        std::filesystem::remove(out_root / stale, ec);
-        ec.clear();
+    const auto target_status = std::filesystem::symlink_status(abs_out, ec);
+    const bool target_exists = (target_status.type() != std::filesystem::file_type::not_found);
+    if (ec && target_exists) {
+        if (out_error) {
+            *out_error = "Failed to inspect bundle output path '" + output_dir + "': " + ec.message();
+        }
+        return false;
     }
-    std::filesystem::remove_all(out_root / "assets", ec);
     ec.clear();
+
+    if (target_exists) {
+        if (target_status.type() == std::filesystem::file_type::symlink) {
+            if (out_error) {
+                *out_error = "Bundle output path '" + output_dir + "' must not be a symlink.";
+            }
+            return false;
+        }
+        if (target_status.type() != std::filesystem::file_type::directory) {
+            if (out_error) {
+                *out_error = "Bundle output path '" + output_dir + "' exists and is not a directory.";
+            }
+            return false;
+        }
+        auto dir_it = std::filesystem::directory_iterator(abs_out, ec);
+        if (ec) {
+            if (out_error) {
+                *out_error = "Failed to inspect bundle output directory '" + output_dir + "': " + ec.message();
+            }
+            return false;
+        }
+        const bool target_is_empty = (dir_it == std::filesystem::directory_iterator());
+        if (!target_is_empty) {
+            if (!write_options.overwrite_existing) {
+                if (out_error) {
+                    *out_error = "Bundle output directory '" + output_dir +
+                                 "' is not empty; refusing to overwrite existing contents without explicit "
+                                 "overwrite_existing=true (--overwrite).";
+                }
+                return false;
+            }
+            std::string existing_reason;
+            if (!ValidateExistingGobotBundleDirectory(abs_out, &existing_reason)) {
+                if (out_error) {
+                    *out_error = "Refusing to overwrite non-bundle or modified directory '" + output_dir +
+                                 "': " + existing_reason + ".";
+                }
+                return false;
+            }
+        }
+    }
 
     // Collect all payload files deterministically in sorted relpath order.
     std::map<std::string, std::string> payload_files;
@@ -2181,6 +2459,12 @@ bool ReadOnlySceneExtractor::WriteBundle(const ReadOnlySceneExportResult& extrac
     payload_files["scene_descriptor.v1.json"] = descriptor_text;
 
     for (const auto& [relpath, bytes] : extracted.staged_asset_payloads) {
+        if (!IsSafeBundleRelativePath(relpath)) {
+            if (out_error) {
+                *out_error = "Refusing to write unsafe staged asset relative path '" + relpath + "'.";
+            }
+            return false;
+        }
         payload_files[relpath] = bytes;
     }
 
@@ -2188,6 +2472,12 @@ bool ReadOnlySceneExtractor::WriteBundle(const ReadOnlySceneExportResult& extrac
     std::string xml_sha;
     if (extracted.mujoco_artifact.has_value() && extracted.descriptor.compiled_physics_artifact.has_value()) {
         xml_relpath = extracted.descriptor.compiled_physics_artifact->xml_relpath;
+        if (!IsSafeBundleRelativePath(xml_relpath)) {
+            if (out_error) {
+                *out_error = "Refusing to write unsafe compiled artifact relative path '" + xml_relpath + "'.";
+            }
+            return false;
+        }
         xml_sha = Sha256Hex(extracted.mujoco_artifact->content);
         if (xml_sha != extracted.descriptor.compiled_physics_artifact->xml_sha256) {
             if (out_error) {
@@ -2234,17 +2524,141 @@ bool ReadOnlySceneExtractor::WriteBundle(const ReadOnlySceneExportResult& extrac
     }
     const std::string manifest_sha_text = sha_file.str();
 
-    // Write every file cleanly.
+    // Create parent directory and stage the complete bundle inside a unique sibling temporary directory.
+    const std::filesystem::path parent_dir = abs_out.parent_path();
+    std::filesystem::create_directories(parent_dir, ec);
+    if (ec) {
+        if (out_error) {
+            *out_error = "Failed to create bundle parent directory '" + parent_dir.string() + "': " + ec.message();
+        }
+        return false;
+    }
+
+    std::filesystem::path stage_dir;
+    bool stage_created = false;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const std::filesystem::path candidate = parent_dir / MakeUniqueSiblingTag("gobot_bundle_stage");
+        std::error_code mk_ec;
+        if (std::filesystem::create_directory(candidate, mk_ec)) {
+            stage_dir = candidate;
+            stage_created = true;
+            break;
+        }
+    }
+    if (!stage_created) {
+        if (out_error) {
+            *out_error = "Failed to create temporary bundle staging directory under '" + parent_dir.string() + "'.";
+        }
+        return false;
+    }
+
+    struct StagingDirGuard {
+        std::filesystem::path dir;
+        bool active{true};
+        ~StagingDirGuard() {
+            if (active && !dir.empty()) {
+                std::error_code cleanup_ec;
+                std::filesystem::remove_all(dir, cleanup_ec);
+            }
+        }
+    } stage_guard{stage_dir, true};
+
+    // Write every file cleanly into the isolated staging directory.
     for (const auto& [relpath, bytes] : payload_files) {
-        if (!WriteTextFileStrict(out_root / relpath, bytes, out_error)) {
+        if (!WriteTextFileStrict(stage_dir / relpath, bytes, out_error)) {
             return false;
         }
     }
-    if (!WriteTextFileStrict(out_root / "manifest.json", manifest_text, out_error)) {
+    if (!WriteTextFileStrict(stage_dir / "manifest.json", manifest_text, out_error)) {
         return false;
     }
-    if (!WriteTextFileStrict(out_root / "manifest.sha256", manifest_sha_text, out_error)) {
+    if (!WriteTextFileStrict(stage_dir / "manifest.sha256", manifest_sha_text, out_error)) {
         return false;
+    }
+
+    // Verify all staged files back from disk (SHA-256 + manifest.sha256 exact match) before touching target.
+    {
+        std::string disk_manifest_sha;
+        {
+            std::ifstream ifs(stage_dir / "manifest.sha256", std::ios::binary);
+            if (!ifs.is_open()) {
+                if (out_error) *out_error = "Failed to re-open staged manifest.sha256 for verification.";
+                return false;
+            }
+            std::ostringstream oss;
+            oss << ifs.rdbuf();
+            disk_manifest_sha = oss.str();
+        }
+        if (disk_manifest_sha != manifest_sha_text) {
+            if (out_error) *out_error = "Staged manifest.sha256 verification mismatch.";
+            return false;
+        }
+        for (const auto& [relpath, expected_sha] : sha256_inventory) {
+            std::string actual_sha;
+            std::string hash_err;
+            if (!Sha256FileHex(stage_dir / relpath, &actual_sha, &hash_err)) {
+                if (out_error) *out_error = "Staged bundle verification failed: " + hash_err;
+                return false;
+            }
+            if (actual_sha != expected_sha) {
+                if (out_error) {
+                    *out_error = "Staged bundle SHA-256 verification mismatch for '" + relpath + "'.";
+                }
+                return false;
+            }
+        }
+    }
+
+    // Safely publish verified staging directory into abs_out with rollback if replacing an existing dir.
+    if (!target_exists) {
+        std::filesystem::rename(stage_dir, abs_out, ec);
+        if (ec) {
+            if (out_error) {
+                *out_error = "Failed to publish staged bundle to '" + output_dir + "': " + ec.message();
+            }
+            return false;
+        }
+        stage_guard.active = false;
+    } else {
+        std::filesystem::path backup_dir;
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            const std::filesystem::path candidate = parent_dir / MakeUniqueSiblingTag("gobot_bundle_backup");
+            std::error_code probe_ec;
+            if (std::filesystem::symlink_status(candidate, probe_ec).type() ==
+                std::filesystem::file_type::not_found) {
+                backup_dir = candidate;
+                break;
+            }
+        }
+        if (backup_dir.empty()) {
+            if (out_error) {
+                *out_error = "Failed to allocate backup path for safe bundle replacement.";
+            }
+            return false;
+        }
+
+        std::filesystem::rename(abs_out, backup_dir, ec);
+        if (ec) {
+            if (out_error) {
+                *out_error = "Failed to move existing bundle directory aside for replacement: " + ec.message();
+            }
+            return false;
+        }
+
+        std::filesystem::rename(stage_dir, abs_out, ec);
+        if (ec) {
+            std::error_code rollback_ec;
+            std::filesystem::rename(backup_dir, abs_out, rollback_ec);
+            if (out_error) {
+                *out_error = "Failed to publish staged bundle to '" + output_dir + "': " + ec.message() +
+                             (rollback_ec ? (" (rollback error: " + rollback_ec.message() + ")") : "");
+            }
+            return false;
+        }
+
+        stage_guard.active = false;
+        std::error_code cleanup_ec;
+        std::filesystem::remove_all(backup_dir, cleanup_ec);
     }
 
     if (out_error != nullptr) {

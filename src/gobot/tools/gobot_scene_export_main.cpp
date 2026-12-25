@@ -18,7 +18,19 @@
 
 namespace {
 
-void RedirectEngineLogsToStderr() {
+void ConfigureDiagnosticsToStderrBeforeInit() {
+    // Direct both spdlog's global default logger and Gobot's engine logger strictly to stderr
+    // before any subsystem initializes, and disable file logging so read-only CLI export never
+    // pollutes stdout or writes stray log files under unwritable HOME/CWD environments.
+    auto default_stderr_sink = std::make_shared<spdlog::sinks::stderr_color_sink_mt>();
+    default_stderr_sink->set_pattern("[%T] [%@]: %v");
+    spdlog::set_default_logger(
+            std::make_shared<spdlog::logger>("gobot_cli_default", std::move(default_stderr_sink)));
+    gobot::Logger::SetDefaultConsoleStream(gobot::LoggerConsoleStream::Stderr);
+    gobot::Logger::SetFileLoggingEnabled(false);
+}
+
+void EnsureEngineLogsOnStderr() {
     auto logger = gobot::Logger::GetInstance().GetLogger();
     if (!logger) {
         return;
@@ -26,16 +38,13 @@ void RedirectEngineLogsToStderr() {
     auto stderr_sink = std::make_shared<spdlog::sinks::stderr_color_sink_mt>();
     stderr_sink->set_pattern("[%T] [%@]: %v");
     auto& sinks = logger->sinks();
-    if (!sinks.empty()) {
-        sinks[0] = std::move(stderr_sink);
-    } else {
-        sinks.push_back(std::move(stderr_sink));
-    }
+    sinks.clear();
+    sinks.push_back(std::move(stderr_sink));
 }
 
 struct SceneRuntimeGuard {
     SceneRuntimeGuard() {
-        RedirectEngineLogsToStderr();
+        EnsureEngineLogsOnStderr();
         gobot::SceneInitializer::Init();
     }
     ~SceneRuntimeGuard() { gobot::SceneInitializer::Destroy(); }
@@ -44,6 +53,8 @@ struct SceneRuntimeGuard {
 } // namespace
 
 int main(int argc, char** argv) {
+    ConfigureDiagnosticsToStderrBeforeInit();
+
     cxxopts::Options cli(
             "gobot_scene_export",
             "Headless read-only Gobot .jscn scene descriptor & SHA-256 bundle exporter.");
@@ -54,6 +65,8 @@ int main(int argc, char** argv) {
              cxxopts::value<std::string>())
             ("out", "Output directory for the immutable scene bundle",
              cxxopts::value<std::string>()->default_value(""))
+            ("overwrite", "Safely replace an existing Gobot scene bundle directory via temp staging",
+             cxxopts::value<bool>()->default_value("false"))
             ("with-mujoco-artifact", "Also compile and bundle self-contained compiled_model.xml + topology",
              cxxopts::value<bool>()->default_value("false"))
             ("allow-f32", "Allow preview export on f32 builds (explicitly flagged allow_f32_preview=true)",
@@ -120,8 +133,10 @@ int main(int argc, char** argv) {
     }
 
     if (!out_dir.empty()) {
+        gobot::ReadOnlySceneBundleWriteOptions write_options;
+        write_options.overwrite_existing = args["overwrite"].as<bool>();
         std::string write_err;
-        if (!gobot::ReadOnlySceneExtractor::WriteBundle(extracted, out_dir, &write_err)) {
+        if (!gobot::ReadOnlySceneExtractor::WriteBundle(extracted, out_dir, &write_err, write_options)) {
             std::cerr << "Error [io_error]: " << write_err << std::endl;
             return 1;
         }

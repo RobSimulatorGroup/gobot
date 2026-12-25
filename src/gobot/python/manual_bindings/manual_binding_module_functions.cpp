@@ -1056,7 +1056,8 @@ void RegisterManualModuleFunctions(py::module_& module) {
                   bool require_double_precision,
                   bool include_compiled_mujoco_artifact,
                   bool fail_on_unresolved_overrides,
-                  bool fail_on_compile_warnings) {
+                  bool fail_on_compile_warnings,
+                  bool overwrite) {
                    EnsureRuntimeContext();
                    ReadOnlySceneExportOptions options;
                    options.require_double_precision = require_double_precision;
@@ -1069,8 +1070,10 @@ void RegisterManualModuleFunctions(py::module_& module) {
                        throw std::runtime_error(
                                std::string("[") + ToString(result.error_code) + "] " + result.error);
                    }
+                   ReadOnlySceneBundleWriteOptions write_options;
+                   write_options.overwrite_existing = overwrite;
                    std::string write_err;
-                   if (!ReadOnlySceneExtractor::WriteBundle(result, output_dir, &write_err)) {
+                   if (!ReadOnlySceneExtractor::WriteBundle(result, output_dir, &write_err, write_options)) {
                        throw std::runtime_error("[io_error] " + write_err);
                    }
                    const std::string desc_text =
@@ -1094,7 +1097,8 @@ void RegisterManualModuleFunctions(py::module_& module) {
                py::arg("require_double_precision") = true,
                py::arg("include_compiled_mujoco_artifact") = false,
                py::arg("fail_on_unresolved_overrides") = true,
-               py::arg("fail_on_compile_warnings") = false);
+               py::arg("fail_on_compile_warnings") = false,
+               py::arg("overwrite") = false);
 
 }
 

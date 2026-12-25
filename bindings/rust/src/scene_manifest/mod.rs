@@ -1439,6 +1439,14 @@ fn parse_compiled_artifact(v: &JsonValue) -> Result<CompiledPhysicsArtifact, Sce
     })
 }
 
+fn is_supported_v1_joint_type(jt: &str) -> bool {
+    matches!(jt, "fixed" | "revolute" | "continuous" | "prismatic" | "floating")
+}
+
+fn is_supported_v1_scalar_joint_type(jt: &str) -> bool {
+    matches!(jt, "revolute" | "continuous" | "prismatic")
+}
+
 fn validate_descriptor_semantics(d: &SceneDescriptor) -> Result<(), SceneManifestError> {
     if d.physics_settings.fixed_time_step_s <= 0.0 || !d.physics_settings.fixed_time_step_s.is_finite() {
         return Err(SceneManifestError::ValidationError(
@@ -1482,6 +1490,13 @@ fn validate_descriptor_semantics(d: &SceneDescriptor) -> Result<(), SceneManifes
         }
         for joint in &robot.joints {
             check_id(&joint.identity, "Joint3D")?;
+            if !is_supported_v1_joint_type(&joint.joint_type) {
+                return Err(SceneManifestError::ValidationError(format!(
+                    "unsupported v1 joint_type '{}' on '{}::{}' \
+                     (supported: fixed, revolute, continuous, prismatic, floating)",
+                    joint.joint_type, robot.identity.name, joint.identity.name
+                )));
+            }
         }
         for pad in &robot.attachment_pads {
             check_id(&pad.identity, "AttachmentPad3D")?;
@@ -1525,6 +1540,15 @@ fn validate_descriptor_semantics(d: &SceneDescriptor) -> Result<(), SceneManifes
     }
     for shape in &d.loose_collision_shapes {
         check_id(&shape.identity, "CollisionShape3D")?;
+    }
+    for ij in &d.initial_state.joints {
+        if !is_supported_v1_scalar_joint_type(&ij.joint_type) {
+            return Err(SceneManifestError::ValidationError(format!(
+                "unsupported v1 scalar initial_state joint_type '{}' on '{}::{}' \
+                 (supported scalar 1-DOF types: revolute, continuous, prismatic)",
+                ij.joint_type, ij.robot_name, ij.joint_name
+            )));
+        }
     }
     Ok(())
 }

@@ -949,6 +949,196 @@ TEST(TestReadOnlySceneConsumption, fail_closed_negative_controls) {
         EXPECT_FALSE(res.ok);
         EXPECT_EQ(res.error_code, ReadOnlySceneExportErrorCode::UnresolvedSceneOverride);
     }
+
+    // 8. Unsupported multi-DOF JointType::Ball -> UnsupportedJointType (never exported as scalar initial_state)
+    {
+        auto* root = Object::New<Node3D>();
+        root->SetName("BallJointWorld");
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("BallBot");
+        auto* base = Object::New<Link3D>();
+        base->SetName("base_link");
+        base->SetHasInertial(true);
+        base->SetMass(static_cast<RealType>(1.0));
+        base->SetInertiaDiagonal(Vector3{0.01, 0.01, 0.01});
+        auto* ball_j = Object::New<Joint3D>();
+        ball_j->SetName("gimbal_joint");
+        ball_j->SetJointType(JointType::Ball);
+        ball_j->SetParentLink("base_link");
+        ball_j->SetChildLink("gimbal_link");
+        ball_j->SetInitialPosition(static_cast<RealType>(0.25));
+        auto* child = Object::New<Link3D>();
+        child->SetName("gimbal_link");
+        child->SetHasInertial(true);
+        child->SetMass(static_cast<RealType>(0.5));
+        child->SetInertiaDiagonal(Vector3{0.005, 0.005, 0.005});
+        ball_j->AddChild(child);
+        base->AddChild(ball_j);
+        robot->AddChild(base);
+        root->AddChild(robot);
+
+        ReadOnlySceneExportOptions no_mj = opts;
+        no_mj.include_compiled_mujoco_artifact = false;
+        const auto res = ReadOnlySceneExtractor::Extract(root, "res://ball_bot.jscn", no_mj);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, ReadOnlySceneExportErrorCode::UnsupportedJointType);
+        EXPECT_NE(res.error.find("ball"), std::string::npos) << res.error;
+
+#ifdef GOBOT_HAS_MUJOCO
+        ReadOnlySceneExportOptions with_mj = opts;
+        with_mj.include_compiled_mujoco_artifact = true;
+        const auto res_mj = ReadOnlySceneExtractor::Extract(root, "res://ball_bot.jscn", with_mj);
+        EXPECT_FALSE(res_mj.ok);
+        EXPECT_EQ(res_mj.error_code, ReadOnlySceneExportErrorCode::UnsupportedJointType);
+#endif
+        Object::Delete(root);
+    }
+
+    // 9. Unsupported multi-DOF JointType::Planar -> UnsupportedJointType
+    {
+        auto* root = Object::New<Node3D>();
+        root->SetName("PlanarJointWorld");
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("PlanarBot");
+        auto* base = Object::New<Link3D>();
+        base->SetName("base_link");
+        base->SetHasInertial(true);
+        base->SetMass(static_cast<RealType>(1.0));
+        base->SetInertiaDiagonal(Vector3{0.01, 0.01, 0.01});
+        auto* planar_j = Object::New<Joint3D>();
+        planar_j->SetName("xy_joint");
+        planar_j->SetJointType(JointType::Planar);
+        planar_j->SetParentLink("base_link");
+        planar_j->SetChildLink("carriage_link");
+        auto* child = Object::New<Link3D>();
+        child->SetName("carriage_link");
+        child->SetHasInertial(true);
+        child->SetMass(static_cast<RealType>(0.5));
+        child->SetInertiaDiagonal(Vector3{0.005, 0.005, 0.005});
+        planar_j->AddChild(child);
+        base->AddChild(planar_j);
+        robot->AddChild(base);
+        root->AddChild(robot);
+
+        const auto res = ReadOnlySceneExtractor::Extract(root, "res://planar_bot.jscn", opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, ReadOnlySceneExportErrorCode::UnsupportedJointType);
+        EXPECT_NE(res.error.find("planar"), std::string::npos) << res.error;
+        Object::Delete(root);
+    }
+}
+
+TEST(TestReadOnlySceneConsumption, write_bundle_protects_non_empty_dirs_and_replaces_verified_bundles_safely) {
+    TempProject project("bundle_write_safety");
+    ProjectSettings::Scope scope(&project.settings);
+    const std::string ws_path = BuildModularWorkstationProject(project);
+
+    ReadOnlySceneExportOptions opts;
+    opts.require_double_precision = false;
+    opts.include_compiled_mujoco_artifact = false;
+    const ReadOnlySceneExportResult with_mesh =
+            ReadOnlySceneExtractor::LoadAndExtractFromPath(ws_path, opts);
+    ASSERT_TRUE(with_mesh.ok) << with_mesh.error;
+    ASSERT_EQ(with_mesh.descriptor.provenance.staged_assets.size(), 1u);
+
+    // Build a second scene with NO staged mesh assets so we can test replacing a bundle cleanly.
+    ReadOnlySceneExportResult without_mesh;
+    {
+        auto* root = Object::New<Node3D>();
+        root->SetName("CleanWorld");
+        auto* body = Object::New<RigidBody3D>();
+        body->SetName("Block");
+        body->SetStableId("block_01");
+        body->SetHasInertial(true);
+        body->SetMass(static_cast<RealType>(1.0));
+        body->SetInertiaDiagonal(Vector3{0.01, 0.01, 0.01});
+        auto* col = Object::New<CollisionShape3D>();
+        col->SetName("BlockCol");
+        col->SetStableId("block_01_col");
+        auto box = MakeRef<BoxShape3D>();
+        box->SetSize(Vector3{0.2, 0.2, 0.2});
+        col->SetShape(box);
+        body->AddChild(col);
+        root->AddChild(body);
+        without_mesh = ReadOnlySceneExtractor::Extract(root, "res://clean.jscn", opts);
+        Object::Delete(root);
+    }
+    ASSERT_TRUE(without_mesh.ok) << without_mesh.error;
+    ASSERT_TRUE(without_mesh.descriptor.provenance.staged_assets.empty());
+
+    auto count_temp_siblings = [](const std::filesystem::path& parent) -> int {
+        int count = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(parent)) {
+            const std::string name = entry.path().filename().string();
+            if (name.rfind(".gobot_bundle_", 0) == 0) {
+                ++count;
+            }
+        }
+        return count;
+    };
+
+    // 1. User directory containing unrelated assets/ MUST NEVER be modified (default OR overwrite=true).
+    const std::filesystem::path user_dir = project.dir / "user_workspace";
+    std::filesystem::create_directories(user_dir / "assets" / "textures");
+    {
+        std::ofstream(user_dir / "assets" / "textures" / "important.txt") << "do-not-delete";
+        std::ofstream(user_dir / "notes.txt") << "keep-me";
+    }
+    std::string write_err;
+    EXPECT_FALSE(ReadOnlySceneExtractor::WriteBundle(with_mesh, user_dir.string(), &write_err));
+    EXPECT_NE(write_err.find("not empty"), std::string::npos) << write_err;
+    EXPECT_EQ(ReadWholeFile(user_dir / "assets" / "textures" / "important.txt"), "do-not-delete");
+    EXPECT_EQ(ReadWholeFile(user_dir / "notes.txt"), "keep-me");
+    EXPECT_FALSE(std::filesystem::exists(user_dir / "manifest.json"));
+
+    ReadOnlySceneBundleWriteOptions overwrite_opts;
+    overwrite_opts.overwrite_existing = true;
+    EXPECT_FALSE(ReadOnlySceneExtractor::WriteBundle(with_mesh, user_dir.string(), &write_err, overwrite_opts));
+    EXPECT_EQ(ReadWholeFile(user_dir / "assets" / "textures" / "important.txt"), "do-not-delete");
+    EXPECT_EQ(ReadWholeFile(user_dir / "notes.txt"), "keep-me");
+    EXPECT_EQ(count_temp_siblings(project.dir), 0);
+
+    // 2. Existing empty directory succeeds with default options.
+    const std::filesystem::path bundle_dir = project.dir / "managed_bundle";
+    std::filesystem::create_directories(bundle_dir);
+    ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(with_mesh, bundle_dir.string(), &write_err)) << write_err;
+    EXPECT_TRUE(std::filesystem::is_directory(bundle_dir / "assets"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(bundle_dir / "manifest.json"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(bundle_dir / "manifest.sha256"));
+    EXPECT_EQ(count_temp_siblings(project.dir), 0);
+
+    // 3. Re-exporting over an existing bundle refuses by default (overwrite_existing=false).
+    const std::string original_manifest = ReadWholeFile(bundle_dir / "manifest.json");
+    EXPECT_FALSE(ReadOnlySceneExtractor::WriteBundle(without_mesh, bundle_dir.string(), &write_err));
+    EXPECT_EQ(ReadWholeFile(bundle_dir / "manifest.json"), original_manifest);
+    EXPECT_TRUE(std::filesystem::is_directory(bundle_dir / "assets"));
+
+    // 4. Adding an untracked file under bundle_dir/assets/ blocks even overwrite_existing=true!
+    const std::filesystem::path extra_asset = bundle_dir / "assets" / "user_extra.txt";
+    {
+        std::ofstream(extra_asset) << "user-owned-asset";
+    }
+    EXPECT_FALSE(ReadOnlySceneExtractor::WriteBundle(without_mesh, bundle_dir.string(), &write_err, overwrite_opts));
+    EXPECT_EQ(ReadWholeFile(extra_asset), "user-owned-asset");
+    EXPECT_EQ(ReadWholeFile(bundle_dir / "manifest.json"), original_manifest);
+    EXPECT_EQ(count_temp_siblings(project.dir), 0);
+
+    // 5. Once the untracked file is removed, overwrite_existing=true safely replaces the verified bundle
+    //    via temp staging and cleans up stale assets/ cleanly.
+    std::filesystem::remove(extra_asset);
+    ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(without_mesh, bundle_dir.string(), &write_err, overwrite_opts))
+            << write_err;
+    EXPECT_FALSE(std::filesystem::exists(bundle_dir / "assets"));
+    EXPECT_NE(ReadWholeFile(bundle_dir / "manifest.json"), original_manifest);
+    EXPECT_EQ(count_temp_siblings(project.dir), 0);
+
+    // 6. Existing regular file at output_dir is refused without deleting it.
+    const std::filesystem::path file_target = project.dir / "not_a_dir.txt";
+    {
+        std::ofstream(file_target) << "regular-file";
+    }
+    EXPECT_FALSE(ReadOnlySceneExtractor::WriteBundle(without_mesh, file_target.string(), &write_err, overwrite_opts));
+    EXPECT_EQ(ReadWholeFile(file_target), "regular-file");
 }
 
 #ifdef GOBOT_SCENE_EXPORT_BIN
@@ -984,7 +1174,102 @@ TEST(TestReadOnlySceneConsumption, cli_exporter_end_to_end) {
 #ifdef GOBOT_HAS_MUJOCO
     EXPECT_TRUE(std::filesystem::is_regular_file(out_dir / "compiled_model.xml"));
 #endif
+
+    // Re-running CLI against the existing non-empty bundle MUST fail by default and succeed with --overwrite.
+    const int no_overwrite_rc = std::system((cmd + " >/dev/null 2>&1").c_str());
+    EXPECT_NE(no_overwrite_rc, 0);
+    const std::filesystem::path overwrite_stdout = project.dir / "cli_overwrite_stdout.json";
+    const int overwrite_rc = std::system(
+            (cmd + " --overwrite >\"" + overwrite_stdout.string() + "\" 2>/dev/null").c_str());
+    EXPECT_EQ(overwrite_rc, 0);
+    const Json overwrite_summary = Json::parse(ReadWholeFile(overwrite_stdout));
+    EXPECT_TRUE(overwrite_summary.at("ok").get<bool>());
 }
+
+#ifndef _WIN32
+TEST(TestReadOnlySceneConsumption, cli_exporter_unwritable_home_keeps_stdout_pure_json) {
+    TempProject project("cli_ro_home");
+    ProjectSettings::Scope scope(&project.settings);
+    const std::string ws_path = BuildModularWorkstationProject(project);
+
+    // Construct a fake HOME where ~/.gobot/log/gobot.log is a directory (fails open even as root)
+    // AND restrict permissions on ~/.gobot/log and cwd so file logging initialization cannot succeed.
+    const std::filesystem::path fake_home = project.dir / "unwritable_home";
+    const std::filesystem::path fake_log_dir = fake_home / ".gobot" / "log";
+    const std::filesystem::path blocking_log_dir = fake_log_dir / "gobot.log";
+    const std::filesystem::path ro_cwd = project.dir / "ro_cwd";
+    std::filesystem::create_directories(blocking_log_dir);
+    std::filesystem::create_directories(ro_cwd);
+
+    struct PermsRestoreGuard {
+        std::vector<std::filesystem::path> paths;
+        ~PermsRestoreGuard() {
+            std::error_code ec;
+            for (const auto& p : paths) {
+                std::filesystem::permissions(
+                        p, std::filesystem::perms::owner_all, std::filesystem::perm_options::add, ec);
+            }
+        }
+    } perms_guard{{fake_home, fake_home / ".gobot", fake_log_dir, blocking_log_dir, ro_cwd}};
+
+    std::error_code perm_ec;
+    std::filesystem::permissions(
+            fake_log_dir,
+            std::filesystem::perms::owner_write | std::filesystem::perms::group_write |
+                    std::filesystem::perms::others_write,
+            std::filesystem::perm_options::remove,
+            perm_ec);
+    std::filesystem::permissions(
+            ro_cwd,
+            std::filesystem::perms::owner_write | std::filesystem::perms::group_write |
+                    std::filesystem::perms::others_write,
+            std::filesystem::perm_options::remove,
+            perm_ec);
+
+    const std::filesystem::path out_dir = project.dir / "ro_home_bundle";
+    const std::filesystem::path stdout_summary_path = project.dir / "ro_home_summary.json";
+    const std::filesystem::path stderr_summary_path = project.dir / "ro_home_stderr.txt";
+    const std::filesystem::path stdout_desc_path = project.dir / "ro_home_descriptor.json";
+
+    std::string base_cmd =
+            std::string("cd \"") + ro_cwd.string() + "\" && env -u GOBOT_LOG_DIR HOME=\"" +
+            fake_home.string() + "\" \"" + GOBOT_SCENE_EXPORT_BIN + "\"" +
+            " --project \"" + project.dir.string() + "\"" +
+            " --scene \"" + ws_path + "\"";
+    if (!ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
+        base_cmd += " --allow-f32";
+    }
+
+    const int rc1 = std::system(
+            (base_cmd + " --out \"" + out_dir.string() + "\" >\"" + stdout_summary_path.string() +
+             "\" 2>\"" + stderr_summary_path.string() + "\"")
+                    .c_str());
+    EXPECT_EQ(rc1, 0) << ReadWholeFile(stderr_summary_path);
+    const std::string raw_summary_stdout = ReadWholeFile(stdout_summary_path);
+    EXPECT_EQ(raw_summary_stdout.find("Gobot file logging disabled"), std::string::npos) << raw_summary_stdout;
+    const Json summary = Json::parse(raw_summary_stdout);
+    EXPECT_TRUE(summary.at("ok").get<bool>());
+    EXPECT_FALSE(std::filesystem::exists(ro_cwd / "gobot.log"));
+
+    // Also verify --print-json emits pure descriptor JSON on stdout with unwritable HOME.
+    const int rc2 = std::system(
+            (base_cmd + " --print-json >\"" + stdout_desc_path.string() + "\" 2>/dev/null").c_str());
+    EXPECT_EQ(rc2, 0);
+    const Json desc_json = Json::parse(ReadWholeFile(stdout_desc_path));
+    EXPECT_EQ(desc_json.at("schema_version").get<std::uint32_t>(), 1u);
+
+    // Even early error paths (invalid --project before SceneRuntimeGuard) MUST NOT pollute stdout.
+    const std::filesystem::path err_stdout_path = project.dir / "ro_home_err_stdout.txt";
+    const std::string bad_project_cmd =
+            std::string("cd \"") + ro_cwd.string() + "\" && env -u GOBOT_LOG_DIR HOME=\"" +
+            fake_home.string() + "\" \"" + GOBOT_SCENE_EXPORT_BIN + "\"" +
+            " --project \"" + (project.dir / "does_not_exist").string() + "\"" +
+            " --scene \"" + ws_path + "\" --print-json >\"" + err_stdout_path.string() + "\" 2>/dev/null";
+    const int rc3 = std::system(bad_project_cmd.c_str());
+    EXPECT_NE(rc3, 0);
+    EXPECT_TRUE(ReadWholeFile(err_stdout_path).empty());
+}
+#endif
 #endif
 
 } // namespace

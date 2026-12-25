@@ -39,6 +39,7 @@ enum class ReadOnlySceneExportErrorCode : std::uint8_t {
     DuplicateStableIdentity = 9,
     ArtifactCompileFailed = 10,
     IoError = 11,
+    UnsupportedJointType = 12,
 };
 
 GOBOT_EXPORT const char* ToString(ReadOnlySceneExportErrorCode code) noexcept;
@@ -177,7 +178,7 @@ struct JointMimicDescriptor {
 
 struct JointDescriptor {
     EntityIdentityDescriptor identity;
-    std::string joint_type; // "fixed" | "revolute" | "prismatic" | "continuous" | "spherical" | "floating"
+    std::string joint_type; // v1 supported: "fixed" | "revolute" | "continuous" | "prismatic" | "floating"
     std::string parent_link;
     std::string child_link;
     std::array<double, 3> axis{1.0, 0.0, 0.0};
@@ -457,6 +458,15 @@ struct ReadOnlySceneExportOptions {
     bool fail_on_compile_warnings{false};
 };
 
+struct ReadOnlySceneBundleWriteOptions {
+    // By default, WriteBundle refuses to write into any non-empty output directory to prevent
+    // accidentally clobbering user assets. When explicitly enabled, WriteBundle still permits
+    // replacing only an empty directory or an existing verified Gobot scene bundle directory
+    // (with no untracked files), staging into a sibling temporary directory, verifying SHA-256
+    // integrity on disk, and swapping safely with rollback.
+    bool overwrite_existing{false};
+};
+
 struct ReadOnlySceneExportResult {
     bool ok{false};
     ReadOnlySceneExportErrorCode error_code{ReadOnlySceneExportErrorCode::Ok};
@@ -494,10 +504,13 @@ public:
     //   - compiled_model.xml (optional, when include_compiled_mujoco_artifact=true)
     //   - manifest.json
     //   - manifest.sha256
+    // Refuses non-empty output directories by default unless write_options.overwrite_existing is
+    // explicitly enabled on an existing verified Gobot bundle directory.
     static bool WriteBundle(
             const ReadOnlySceneExportResult& extracted,
             const std::string& output_dir,
-            std::string* out_error = nullptr);
+            std::string* out_error = nullptr,
+            const ReadOnlySceneBundleWriteOptions& write_options = {});
 };
 
 } // namespace gobot
