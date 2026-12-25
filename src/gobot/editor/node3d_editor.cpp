@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <optional>
 
 namespace gobot {
 
@@ -107,17 +108,32 @@ bool ManipulateTransformPreservingPrecision(const Matrix4& view,
     std::memcpy(object_before_f32, object_f32, sizeof(object_f32));
     CopyMatrix4ToFloatArray(Matrix4::Identity(), delta_f32);
 
+    static constexpr float kIdentityF32[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+    };
     const bool changed = ImGuizmo::Manipulate(
             view_f32, proj_f32, operation, mode, object_f32, delta_f32, snap);
     if (!changed) {
         return false;
     }
-    if (FloatArraysApproxEqual(object_f32, object_before_f32, 0.0f)) {
+    if (FloatArraysApproxEqual(object_f32, object_before_f32, 0.0f) &&
+        FloatArraysApproxEqual(delta_f32, kIdentityF32, 0.0f)) {
+        return false;
+    }
+    const Matrix4 updated = Node3DEditor::ApplyGizmoDeltaToTransform(
+            original_matrix,
+            object_before_f32,
+            object_f32,
+            delta_f32,
+            static_cast<uint32_t>(operation));
+    if (updated == original_matrix) {
         return false;
     }
     if (out_matrix != nullptr) {
-        *out_matrix = Node3DEditor::ApplyGizmoDeltaToTransform(
-                original_matrix, object_before_f32, object_f32, delta_f32);
+        *out_matrix = updated;
     }
     return true;
 }
@@ -514,8 +530,16 @@ void Node3DEditor::ApplyCameraViewMatrix(const Matrix4& view_matrix) {
 Matrix4 Node3DEditor::ApplyGizmoDeltaToTransform(const Matrix4& original_matrix,
                                                  const float (&object_before_f32)[16],
                                                  const float (&object_after_f32)[16],
-                                                 const float (&delta_matrix_f32)[16]) {
-    if (FloatArraysApproxEqual(object_before_f32, object_after_f32, 0.0f)) {
+                                                 const float (&delta_matrix_f32)[16],
+                                                 uint32_t operation) {
+    static constexpr float kIdentityF32[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    if (FloatArraysApproxEqual(object_before_f32, object_after_f32, 0.0f) &&
+        FloatArraysApproxEqual(delta_matrix_f32, kIdentityF32, 0.0f)) {
         return original_matrix;
     }
 
@@ -526,56 +550,107 @@ Matrix4 Node3DEditor::ApplyGizmoDeltaToTransform(const Matrix4& original_matrix,
 
     const Matrix3 delta_linear = delta.block<3, 3>(0, 0);
     const Vector3 delta_translation = delta.block<3, 1>(0, 3);
-    constexpr RealType kLinearTol = static_cast<RealType>(1.0e-5);
-    constexpr RealType kTransTol = static_cast<RealType>(1.0e-6);
 
-    // 1. Pure translation delta (ImGuizmo HandleTranslation):
-    //    adds world translation delta to original_matrix without touching rotation/scale/untouched axes.
-    if (delta_linear.isApprox(Matrix3::Identity(), kLinearTol)) {
+    const uint32_t effective_op = (operation == InvalidGuizmoOperation())
+            ? static_cast<uint32_t>(ImGuizmo::UNIVERSAL)
+            : operation;
+    const bool allows_translate = (effective_op & static_cast<uint32_t>(ImGuizmo::TRANSLATE)) != 0u;
+    const bool allows_rotate = (effective_op & static_cast<uint32_t>(ImGuizmo::ROTATE)) != 0u;
+    const bool allows_scale =
+            (effective_op & static_cast<uint32_t>(ImGuizmo::SCALE | ImGuizmo::SCALEU)) != 0u;
+
+    auto apply_translation = [&]() -> Matrix4 {
         if (delta_translation.squaredNorm() == static_cast<RealType>(0.0)) {
             return original_matrix;
         }
         Matrix4 result = original_matrix;
         result.block<3, 1>(0, 3) += delta_translation;
         return result;
-    }
+    };
 
-    // 2. Pure positive diagonal scale delta (ImGuizmo HandleScale):
-    //    right-multiplies local column basis by diagonal scale, keeping translation bit-exact.
-    Matrix3 off_diag = delta_linear;
-    off_diag.diagonal().setZero();
-    const Vector3 diag = delta_linear.diagonal();
-    const bool is_positive_diagonal =
-            off_diag.cwiseAbs().maxCoeff() <= kLinearTol &&
-            diag.x() > static_cast<RealType>(0.0) &&
-            diag.y() > static_cast<RealType>(0.0) &&
-            diag.z() > static_cast<RealType>(0.0);
-    if (is_positive_diagonal && delta_translation.cwiseAbs().maxCoeff() <= kTransTol) {
+    auto apply_scale = [&]() -> std::optional<Matrix4> {
+        const Vector3 diag = delta_linear.diagonal();
+        if (diag.x() <= static_cast<RealType>(0.0) ||
+            diag.y() <= static_cast<RealType>(0.0) ||
+            diag.z() <= static_cast<RealType>(0.0)) {
+            return std::nullopt;
+        }
         Matrix4 result = original_matrix;
         result.block<3, 3>(0, 0) = original_matrix.block<3, 3>(0, 0) * diag.asDiagonal();
         return result;
-    }
+    };
 
-    // 3. Pure rotation delta (ImGuizmo HandleRotation in both LOCAL and WORLD modes):
-    //    delta_linear is the world-frame incremental rotation R_delta; project onto exact SO(3)
-    //    in RealType precision and left-multiply linear basis while keeping pivot translation bit-exact.
-    const Matrix3 ortho_err = delta_linear.transpose() * delta_linear - Matrix3::Identity();
-    const RealType det = delta_linear.determinant();
-    const bool pivot_unchanged_f32 =
-            std::abs(object_after_f32[12] - object_before_f32[12]) <= 1.0e-4f &&
-            std::abs(object_after_f32[13] - object_before_f32[13]) <= 1.0e-4f &&
-            std::abs(object_after_f32[14] - object_before_f32[14]) <= 1.0e-4f;
-    if (ortho_err.cwiseAbs().maxCoeff() <= static_cast<RealType>(1.0e-3) &&
-        det > static_cast<RealType>(0.99) && det < static_cast<RealType>(1.01) &&
-        pivot_unchanged_f32) {
+    auto apply_rotation = [&]() -> std::optional<Matrix4> {
+        const Matrix3 ortho_err = delta_linear.transpose() * delta_linear - Matrix3::Identity();
+        const RealType det = delta_linear.determinant();
+        if (ortho_err.cwiseAbs().maxCoeff() > static_cast<RealType>(1.0e-3) ||
+            det <= static_cast<RealType>(0.99) || det >= static_cast<RealType>(1.01)) {
+            return std::nullopt;
+        }
         const Quaternion q_delta(delta_linear);
+        if (!q_delta.coeffs().allFinite() || q_delta.squaredNorm() <= static_cast<RealType>(0.0)) {
+            return std::nullopt;
+        }
         const Matrix3 r_delta_so3 = q_delta.normalized().toRotationMatrix();
         Matrix4 result = original_matrix;
         result.block<3, 3>(0, 0) = r_delta_so3 * original_matrix.block<3, 3>(0, 0);
         return result;
+    };
+
+    // Unambiguous dispatch when the active ImGuizmo operation selects a single transform family.
+    // Avoids any matrix-tolerance heuristic that could swallow tiny rotations (e.g. 1e-6 rad)
+    // or tiny scales (e.g. 1 + 1e-6).
+    if (allows_translate && !allows_rotate && !allows_scale) {
+        return apply_translation();
+    }
+    if (allows_scale && !allows_translate && !allows_rotate) {
+        if (auto scaled = apply_scale()) {
+            return *scaled;
+        }
+    }
+    if (allows_rotate && !allows_translate && !allows_scale) {
+        if (auto rotated = apply_rotation()) {
+            return *rotated;
+        }
     }
 
-    // 4. General fallback: choose left vs right delta composition matching ImGuizmo's f32 output.
+    // Combined operation mask (e.g. ImGuizmo::UNIVERSAL or auto-dispatch):
+    // ImGuizmo::HandleTranslation produces an exact identity 3x3 linear block and
+    // ImGuizmo::HandleScale produces exact zero off-diagonals and exact zero translation,
+    // so checking exact zeros preserves arbitrarily small non-zero rotation/scale deltas.
+    if (allows_translate) {
+        const bool exact_identity_linear =
+                (delta_linear - Matrix3::Identity()).cwiseAbs().maxCoeff() == static_cast<RealType>(0.0);
+        if (exact_identity_linear) {
+            return apply_translation();
+        }
+    }
+
+    if (allows_scale) {
+        Matrix3 off_diag = delta_linear;
+        off_diag.diagonal().setZero();
+        const bool exact_zero_off_diag = off_diag.cwiseAbs().maxCoeff() == static_cast<RealType>(0.0);
+        const bool exact_zero_trans = delta_translation.cwiseAbs().maxCoeff() == static_cast<RealType>(0.0);
+        if (exact_zero_off_diag && exact_zero_trans) {
+            if (auto scaled = apply_scale()) {
+                return *scaled;
+            }
+        }
+    }
+
+    if (allows_rotate) {
+        const bool pivot_unchanged_f32 =
+                std::abs(object_after_f32[12] - object_before_f32[12]) <= 1.0e-4f &&
+                std::abs(object_after_f32[13] - object_before_f32[13]) <= 1.0e-4f &&
+                std::abs(object_after_f32[14] - object_before_f32[14]) <= 1.0e-4f;
+        if (pivot_unchanged_f32) {
+            if (auto rotated = apply_rotation()) {
+                return *rotated;
+            }
+        }
+    }
+
+    // General fallback: choose left vs right delta composition matching ImGuizmo's f32 output.
     const Matrix4 before_f32_mat = FloatArrayToMatrix4(object_before_f32);
     const Matrix4 after_f32_mat = FloatArrayToMatrix4(object_after_f32);
     const RealType left_err = (delta * before_f32_mat - after_f32_mat).cwiseAbs().maxCoeff();

@@ -372,14 +372,222 @@ TEST_F(TestNode3DEditorCamera, GizmoDeltaPreservesFullRealTypePrecisionOnIdleAnd
     gobot::Matrix4 expected_rot = original;
     expected_rot.block<3, 3>(0, 0) = rot_y * original.block<3, 3>(0, 0);
     to_f32(expected_rot, after_f32);
-    const gobot::Matrix4 rotated =
-            gobot::Node3DEditor::ApplyGizmoDeltaToTransform(original, before_f32, after_f32, delta_f32);
+    const gobot::Matrix4 rotated = gobot::Node3DEditor::ApplyGizmoDeltaToTransform(
+            original, before_f32, after_f32, delta_f32, static_cast<uint32_t>(ImGuizmo::ROTATE));
     EXPECT_EQ(rotated(0, 3), px);
     EXPECT_EQ(rotated(1, 3), py);
     EXPECT_EQ(rotated(2, 3), pz);
     const bool rot_ok = rotated.block<3, 3>(0, 0).isApprox(
             expected_rot.block<3, 3>(0, 0), static_cast<gobot::RealType>(1.0e-5));
     EXPECT_TRUE(rot_ok);
+}
+
+TEST_F(TestNode3DEditorCamera, GizmoDeltaPreservesTinyRotationTinyScaleAndNonUniformLocalWorldRotations) {
+    auto to_f32 = [](const gobot::Matrix4& m, float (&out)[16]) {
+        for (int i = 0; i < 16; ++i) {
+            out[i] = static_cast<float>(m.data()[i]);
+        }
+    };
+
+    // 1. Tiny 1e-6 rad rotation at origin AND off-origin must NOT be swallowed by tolerance classification,
+    //    under both explicit ImGuizmo::ROTATE and combined ImGuizmo::UNIVERSAL.
+    {
+        const double tiny_angle = 1.0e-6;
+        const gobot::Matrix3 r_tiny =
+                gobot::AngleAxis(static_cast<gobot::RealType>(tiny_angle), gobot::Vector3::UnitZ())
+                        .toRotationMatrix();
+
+        // 1a. Origin pivot (delta_translation == 0): previously swallowed as identity!
+        const gobot::Matrix4 origin_mat = gobot::Matrix4::Identity();
+        gobot::Matrix4 origin_after = origin_mat;
+        origin_after.block<3, 3>(0, 0) = r_tiny;
+        gobot::Matrix4 origin_delta = gobot::Matrix4::Identity();
+        origin_delta.block<3, 3>(0, 0) = r_tiny;
+
+        float before_f32[16];
+        float after_f32[16];
+        float delta_f32[16];
+        to_f32(origin_mat, before_f32);
+        to_f32(origin_after, after_f32);
+        to_f32(origin_delta, delta_f32);
+
+        for (uint32_t op : {static_cast<uint32_t>(ImGuizmo::ROTATE),
+                            static_cast<uint32_t>(ImGuizmo::UNIVERSAL),
+                            gobot::Node3DEditor::InvalidGuizmoOperation()}) {
+            const gobot::Matrix4 res = gobot::Node3DEditor::ApplyGizmoDeltaToTransform(
+                    origin_mat, before_f32, after_f32, delta_f32, op);
+            EXPECT_NE(res(1, 0), origin_mat(1, 0)) << "op=" << op;
+            EXPECT_NEAR(static_cast<double>(res(1, 0)), tiny_angle, 1.0e-7) << "op=" << op;
+            EXPECT_NEAR(static_cast<double>(res(0, 1)), -tiny_angle, 1.0e-7) << "op=" << op;
+            EXPECT_EQ(res(0, 3), static_cast<gobot::RealType>(0.0));
+            EXPECT_EQ(res(1, 3), static_cast<gobot::RealType>(0.0));
+            EXPECT_EQ(res(2, 3), static_cast<gobot::RealType>(0.0));
+        }
+    }
+
+    // 2. Tiny (1 + 1e-6) scale delta must NOT be swallowed under SCALE, SCALEU, or UNIVERSAL.
+    {
+        const gobot::Vector3 pos(static_cast<gobot::RealType>(3.14159265358979),
+                                 static_cast<gobot::RealType>(-2.71828182845904),
+                                 static_cast<gobot::RealType>(1.61803398874989));
+        const gobot::Matrix3 init_rot =
+                gobot::AngleAxis(static_cast<gobot::RealType>(0.42), gobot::Vector3::UnitX()).toRotationMatrix();
+        const gobot::Vector3 init_scale(static_cast<gobot::RealType>(1.5),
+                                        static_cast<gobot::RealType>(3.0),
+                                        static_cast<gobot::RealType>(0.4));
+        gobot::Matrix4 original = gobot::Matrix4::Identity();
+        original.block<3, 3>(0, 0) = init_rot * init_scale.asDiagonal();
+        original.block<3, 1>(0, 3) = pos;
+
+        const float tiny_s = 1.0f + 1.0e-6f;
+        gobot::Matrix4 scale_delta = gobot::Matrix4::Identity();
+        scale_delta(0, 0) = static_cast<gobot::RealType>(tiny_s);
+        gobot::Matrix4 expected = original;
+        expected.block<3, 3>(0, 0) = original.block<3, 3>(0, 0) * scale_delta.block<3, 3>(0, 0);
+
+        float before_f32[16];
+        float after_f32[16];
+        float delta_f32[16];
+        to_f32(original, before_f32);
+        to_f32(expected, after_f32);
+        to_f32(scale_delta, delta_f32);
+
+        for (uint32_t op : {static_cast<uint32_t>(ImGuizmo::SCALE),
+                            static_cast<uint32_t>(ImGuizmo::SCALEU),
+                            static_cast<uint32_t>(ImGuizmo::UNIVERSAL),
+                            gobot::Node3DEditor::InvalidGuizmoOperation()}) {
+            const gobot::Matrix4 res = gobot::Node3DEditor::ApplyGizmoDeltaToTransform(
+                    original, before_f32, after_f32, delta_f32, op);
+            const double col0_before = static_cast<double>(original.block<3, 1>(0, 0).norm());
+            const double col0_after = static_cast<double>(res.block<3, 1>(0, 0).norm());
+            EXPECT_GT(col0_after, col0_before) << "op=" << op;
+            EXPECT_NEAR(col0_after / col0_before, static_cast<double>(tiny_s), 5.0e-7) << "op=" << op;
+            // Untouched axes and translation remain bit-exact!
+            EXPECT_EQ(res(0, 3), pos.x());
+            EXPECT_EQ(res(1, 3), pos.y());
+            EXPECT_EQ(res(2, 3), pos.z());
+            EXPECT_NEAR(static_cast<double>(res.block<3, 1>(0, 1).norm()), 3.0, 1.0e-6);
+            EXPECT_NEAR(static_cast<double>(res.block<3, 1>(0, 2).norm()), 0.4, 1.0e-6);
+        }
+    }
+
+    // 3. Non-uniform scale + LOCAL rotation: preserves exact non-uniform column scales with zero shear
+    //    and exact R * R_local * S semantics (matching ImGuizmo::HandleRotation LOCAL formula).
+    {
+        const gobot::Vector3 pos(static_cast<gobot::RealType>(1.23456789012345),
+                                 static_cast<gobot::RealType>(-2.98765432109876),
+                                 static_cast<gobot::RealType>(0.45678901234567));
+        const gobot::Matrix3 r_init =
+                (gobot::AngleAxis(static_cast<gobot::RealType>(0.61), gobot::Vector3::UnitZ()) *
+                 gobot::AngleAxis(static_cast<gobot::RealType>(-0.33), gobot::Vector3::UnitY()))
+                        .toRotationMatrix();
+        const gobot::Vector3 non_uniform_scale(static_cast<gobot::RealType>(1.5),
+                                               static_cast<gobot::RealType>(3.0),
+                                               static_cast<gobot::RealType>(0.4));
+        gobot::Matrix4 original = gobot::Matrix4::Identity();
+        original.block<3, 3>(0, 0) = r_init * non_uniform_scale.asDiagonal();
+        original.block<3, 1>(0, 3) = pos;
+
+        // Rotate about the object's LOCAL X axis by 25 deg -> ImGuizmo emits:
+        //   after = [R * R_loc * S, pos; 0, 1]
+        //   delta = [R * R_loc * R^T, pos - (R * R_loc * R^T) * pos; 0, 1]
+        const gobot::Matrix3 r_local =
+                gobot::AngleAxis(static_cast<gobot::RealType>(25.0 * Math_PI / 180.0), gobot::Vector3::UnitX())
+                        .toRotationMatrix();
+        const gobot::Matrix3 r_world = r_init * r_local * r_init.transpose();
+        gobot::Matrix4 delta_mat = gobot::Matrix4::Identity();
+        delta_mat.block<3, 3>(0, 0) = r_world;
+        delta_mat.block<3, 1>(0, 3) = pos - r_world * pos;
+
+        gobot::Matrix4 expected = original;
+        expected.block<3, 3>(0, 0) = r_init * r_local * non_uniform_scale.asDiagonal();
+
+        float before_f32[16];
+        float after_f32[16];
+        float delta_f32[16];
+        to_f32(original, before_f32);
+        to_f32(expected, after_f32);
+        to_f32(delta_mat, delta_f32);
+
+        for (uint32_t op : {static_cast<uint32_t>(ImGuizmo::ROTATE),
+                            static_cast<uint32_t>(ImGuizmo::UNIVERSAL)}) {
+            const gobot::Matrix4 res = gobot::Node3DEditor::ApplyGizmoDeltaToTransform(
+                    original, before_f32, after_f32, delta_f32, op);
+            // Pivot translation stays bit-exact.
+            EXPECT_EQ(res(0, 3), pos.x());
+            EXPECT_EQ(res(1, 3), pos.y());
+            EXPECT_EQ(res(2, 3), pos.z());
+            // Exact non-uniform scale magnitudes preserved without shear.
+            const gobot::Vector3 c0 = res.block<3, 1>(0, 0);
+            const gobot::Vector3 c1 = res.block<3, 1>(0, 1);
+            const gobot::Vector3 c2 = res.block<3, 1>(0, 2);
+            const double scale_tol = (sizeof(gobot::RealType) == sizeof(double)) ? 1.0e-12 : 1.0e-5;
+            EXPECT_NEAR(static_cast<double>(c0.norm()), 1.5, scale_tol);
+            EXPECT_NEAR(static_cast<double>(c1.norm()), 3.0, scale_tol);
+            EXPECT_NEAR(static_cast<double>(c2.norm()), 0.4, scale_tol);
+            EXPECT_NEAR(static_cast<double>(c0.normalized().dot(c1.normalized())), 0.0, scale_tol);
+            EXPECT_NEAR(static_cast<double>(c1.normalized().dot(c2.normalized())), 0.0, scale_tol);
+            EXPECT_NEAR(static_cast<double>(c2.normalized().dot(c0.normalized())), 0.0, scale_tol);
+            const bool local_rot_ok = res.block<3, 3>(0, 0).isApprox(
+                    expected.block<3, 3>(0, 0), static_cast<gobot::RealType>(1.0e-5));
+            EXPECT_TRUE(local_rot_ok);
+        }
+    }
+
+    // 4. Off-origin WORLD rotation (both large 40 deg and tiny 1e-6 rad at large offset) must NOT cause
+    //    any position drift (even though delta_translation = pos - R_world * pos is non-zero!).
+    {
+        const gobot::Vector3 far_pos(static_cast<gobot::RealType>(10.5123456789012),
+                                     static_cast<gobot::RealType>(-25.2598765432109),
+                                     static_cast<gobot::RealType>(7.7511223344556));
+        const gobot::Matrix3 r_init =
+                gobot::AngleAxis(static_cast<gobot::RealType>(0.29), gobot::Vector3::UnitX()).toRotationMatrix();
+        const gobot::Vector3 non_uniform_scale(static_cast<gobot::RealType>(1.5),
+                                               static_cast<gobot::RealType>(3.0),
+                                               static_cast<gobot::RealType>(0.4));
+        gobot::Matrix4 original = gobot::Matrix4::Identity();
+        original.block<3, 3>(0, 0) = r_init * non_uniform_scale.asDiagonal();
+        original.block<3, 1>(0, 3) = far_pos;
+
+        for (double angle_rad : {40.0 * Math_PI / 180.0, 1.0e-6}) {
+            const gobot::Matrix3 r_world =
+                    gobot::AngleAxis(static_cast<gobot::RealType>(angle_rad), gobot::Vector3::UnitY())
+                            .toRotationMatrix();
+            gobot::Matrix4 delta_mat = gobot::Matrix4::Identity();
+            delta_mat.block<3, 3>(0, 0) = r_world;
+            delta_mat.block<3, 1>(0, 3) = far_pos - r_world * far_pos;
+
+            gobot::Matrix4 expected = original;
+            expected.block<3, 3>(0, 0) = r_world * original.block<3, 3>(0, 0);
+
+            float before_f32[16];
+            float after_f32[16];
+            float delta_f32[16];
+            to_f32(original, before_f32);
+            to_f32(expected, after_f32);
+            to_f32(delta_mat, delta_f32);
+
+            for (uint32_t op : {static_cast<uint32_t>(ImGuizmo::ROTATE),
+                                static_cast<uint32_t>(ImGuizmo::UNIVERSAL)}) {
+                const gobot::Matrix4 res = gobot::Node3DEditor::ApplyGizmoDeltaToTransform(
+                        original, before_f32, after_f32, delta_f32, op);
+                // Zero position drift (bit-exact pivot preservation)!
+                EXPECT_EQ(res(0, 3), far_pos.x()) << "angle=" << angle_rad << " op=" << op;
+                EXPECT_EQ(res(1, 3), far_pos.y()) << "angle=" << angle_rad << " op=" << op;
+                EXPECT_EQ(res(2, 3), far_pos.z()) << "angle=" << angle_rad << " op=" << op;
+                // Orientation actually updated even at 1e-6 rad (never dropped or turned into translation).
+                const gobot::Matrix3 delta_applied =
+                        res.block<3, 3>(0, 0) * original.block<3, 3>(0, 0).inverse();
+                const Eigen::Vector3d skew_vec(
+                        0.5 * (static_cast<double>(delta_applied(2, 1)) - static_cast<double>(delta_applied(1, 2))),
+                        0.5 * (static_cast<double>(delta_applied(0, 2)) - static_cast<double>(delta_applied(2, 0))),
+                        0.5 * (static_cast<double>(delta_applied(1, 0)) - static_cast<double>(delta_applied(0, 1))));
+                const double cos_theta = 0.5 * (static_cast<double>(delta_applied.trace()) - 1.0);
+                const double applied_angle = std::atan2(skew_vec.norm(), cos_theta);
+                EXPECT_NEAR(applied_angle, angle_rad, 2.0e-7) << "angle=" << angle_rad << " op=" << op;
+            }
+        }
+    }
 }
 
 TEST_F(TestNode3DEditorCamera, IdleOnImGuizmoFramesDoNotQuantizeCameraOrNodeTransform) {
@@ -438,17 +646,27 @@ TEST_F(TestNode3DEditorCamera, IdleOnImGuizmoFramesDoNotQuantizeCameraOrNodeTran
     const gobot::Matrix4 cam_view_before = n3d->GetCamera3D()->GetViewMatrix();
 
     const uint32_t ops[] = {ImGuizmo::TRANSLATE, ImGuizmo::ROTATE, ImGuizmo::SCALE, ImGuizmo::UNIVERSAL};
-    for (uint32_t op : ops) {
-        n3d->SetImGuizmoOperation(op);
-        ImGui::NewFrame();
-        ImGuizmo::BeginFrame();
-        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
-        ImGui::SetNextWindowSize(ImVec2(1280.0f, 720.0f));
-        ImGui::Begin("IdleGizmoViewport");
-        ImGuizmo::SetRect(0.0f, 0.0f, 1280.0f, 720.0f);
-        n3d->OnImGuizmo();
-        ImGui::End();
-        ImGui::EndFrame();
+    const gobot::Node3DEditor::GizmoMode modes[] = {
+            gobot::Node3DEditor::GizmoMode::Local,
+            gobot::Node3DEditor::GizmoMode::World,
+    };
+    // Run consecutive idle ImGui frames across all operations and both Local/World modes.
+    for (int round = 0; round < 3; ++round) {
+        for (gobot::Node3DEditor::GizmoMode mode : modes) {
+            n3d->SetGizmoMode(mode);
+            for (uint32_t op : ops) {
+                n3d->SetImGuizmoOperation(op);
+                ImGui::NewFrame();
+                ImGuizmo::BeginFrame();
+                ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+                ImGui::SetNextWindowSize(ImVec2(1280.0f, 720.0f));
+                ImGui::Begin("IdleGizmoViewport");
+                ImGuizmo::SetRect(0.0f, 0.0f, 1280.0f, 720.0f);
+                n3d->OnImGuizmo();
+                ImGui::End();
+                ImGui::EndFrame();
+            }
+        }
     }
 
     const gobot::Matrix4 node_after = target->GetGlobalTransform().matrix();
