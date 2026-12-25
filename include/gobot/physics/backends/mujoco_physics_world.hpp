@@ -496,6 +496,10 @@ private:
         bool has_measured_pad_frame{false};
         Vector3d last_pad_origin_world{Vector3d::Zero()};
         Eigen::Matrix3d last_pad_rotation_world{Eigen::Matrix3d::Identity()};
+        bool last_direct_contact_valid{false};
+        std::uint32_t last_direct_contact_count{0};
+        Vector3d last_direct_contact_force_world{Vector3d::Zero()};
+        Vector3d last_direct_contact_torque_pad_origin_world{Vector3d::Zero()};
         AttachmentPadWrench wrench;
         AttachmentPadOverloadState overload;
     };
@@ -526,6 +530,7 @@ private:
     void* model_{nullptr};
     std::unique_ptr<mujoco_detail::MuJoCoBatch> batch_runtime_;
     std::vector<PhysicsSceneState> environment_states_;
+    std::vector<std::vector<PhysicsContactState>> env_contact_recycle_pools_;
     std::vector<MuJoCoRobotBinding> robot_bindings_;
     std::vector<MuJoCoJointBinding> joint_bindings_;
     std::vector<MuJoCoLinkBinding> link_bindings_;

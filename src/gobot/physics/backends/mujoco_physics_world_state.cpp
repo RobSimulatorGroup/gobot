@@ -1268,8 +1268,22 @@ void MuJoCoPhysicsWorld::SyncContactsFromMuJoCo(std::size_t environment_index) {
     auto* model = static_cast<mjModel*>(ModelForEnvironment(environment_index));
     auto* data = static_cast<mjData*>(DataForEnvironment(environment_index));
     PhysicsSceneState& state = EnvironmentState(environment_index);
-    state.contacts.clear();
+    auto* recycle_pool =
+            environment_index < env_contact_recycle_pools_.size()
+                    ? &env_contact_recycle_pools_[environment_index]
+                    : nullptr;
+    auto trim_contacts_to = [&](std::size_t new_size) {
+        if (recycle_pool != nullptr) {
+            while (state.contacts.size() > new_size) {
+                recycle_pool->push_back(std::move(state.contacts.back()));
+                state.contacts.pop_back();
+            }
+        } else {
+            state.contacts.resize(new_size);
+        }
+    };
     if (!model || !data) {
+        trim_contacts_to(0);
         return;
     }
 
@@ -1291,6 +1305,7 @@ void MuJoCoPhysicsWorld::SyncContactsFromMuJoCo(std::size_t environment_index) {
         return nullptr;
     };
 
+    std::size_t write_index = 0;
     for (int contact_index = 0; contact_index < static_cast<int>(batch_runtime_->Contacts(static_cast<int>(environment_index)).size()); ++contact_index) {
         const mjContact& contact = batch_runtime_->Contacts(static_cast<int>(environment_index))[contact_index].value;
         const int geom_id_a = contact.geom[0];
@@ -1335,25 +1350,39 @@ void MuJoCoPhysicsWorld::SyncContactsFromMuJoCo(std::size_t environment_index) {
                 return;
             }
 
-            PhysicsContactState contact_state;
-            contact_state.robot_name = robot_state.name;
-            contact_state.link_name = robot_state.links[link_binding.link_index].link_name;
+            if (write_index >= state.contacts.size()) {
+                if (recycle_pool != nullptr && !recycle_pool->empty()) {
+                    state.contacts.push_back(std::move(recycle_pool->back()));
+                    recycle_pool->pop_back();
+                } else {
+                    state.contacts.emplace_back();
+                }
+            }
+            PhysicsContactState& contact_state = state.contacts[write_index++];
+            contact_state.robot_name.assign(robot_state.name);
+            contact_state.link_name.assign(robot_state.links[link_binding.link_index].link_name);
             if (other_binding != nullptr &&
                 other_binding->robot_index < state.robots.size() &&
                 other_binding->link_index < state.robots[other_binding->robot_index].links.size()) {
                 const PhysicsRobotState& other_robot_state = state.robots[other_binding->robot_index];
-                contact_state.other_robot_name = other_robot_state.name;
-                contact_state.other_link_name = other_robot_state.links[other_binding->link_index].link_name;
+                contact_state.other_robot_name.assign(other_robot_state.name);
+                contact_state.other_link_name.assign(other_robot_state.links[other_binding->link_index].link_name);
+            } else {
+                contact_state.other_robot_name.clear();
+                contact_state.other_link_name.clear();
             }
             const auto assign_shape = [&](const MuJoCoShapeBinding* binding,
                                           std::string* name,
                                           std::string* path,
                                           std::uint64_t* stable_id) {
                 if (binding == nullptr) {
+                    name->clear();
+                    path->clear();
+                    *stable_id = 0;
                     return;
                 }
-                *name = binding->name;
-                *path = binding->scene_path;
+                name->assign(binding->name);
+                path->assign(binding->scene_path);
                 *stable_id = binding->stable_id;
             };
             assign_shape(shape_binding,
@@ -1372,7 +1401,6 @@ void MuJoCoPhysicsWorld::SyncContactsFromMuJoCo(std::size_t environment_index) {
             contact_state.tangent_force = contact_state.force - contact_state.normal * contact_state.normal_force;
             contact_state.normal_impulse = contact_state.normal_force * settings_.fixed_time_step;
             contact_state.distance = contact.dist;
-            state.contacts.emplace_back(std::move(contact_state));
         };
 
         if (binding_a != nullptr) {
@@ -1382,6 +1410,7 @@ void MuJoCoPhysicsWorld::SyncContactsFromMuJoCo(std::size_t environment_index) {
             add_contact(*binding_b, binding_a, shape_binding_b, shape_binding_a, -1.0);
         }
     }
+    trim_contacts_to(write_index);
 }
 
 void MuJoCoPhysicsWorld::SyncSensorsFromMuJoCo(std::size_t environment_index) {
@@ -2282,6 +2311,31 @@ void MuJoCoPhysicsWorld::InitializeAttachmentPadStatesForEnvironment(std::size_t
     }
 }
 
+namespace {
+
+// Returns the tree hop count >= 0 if body_id is ancestor_body_id or a descendant of it, else -1.
+// Strictly zero heap allocation and cycle-safe.
+int BodySubtreeDepthDistance(const mjModel* model, int body_id, int ancestor_body_id) noexcept {
+    if (model == nullptr || ancestor_body_id <= 0 || body_id <= 0 ||
+        ancestor_body_id >= model->nbody || body_id >= model->nbody) {
+        return -1;
+    }
+    int cur = body_id;
+    for (int hops = 0; hops < model->nbody; ++hops) {
+        if (cur == ancestor_body_id) {
+            return hops;
+        }
+        const int parent = model->body_parentid[cur];
+        if (parent <= 0 || parent == cur || parent >= model->nbody) {
+            break;
+        }
+        cur = parent;
+    }
+    return -1;
+}
+
+} // namespace
+
 void MuJoCoPhysicsWorld::EvaluateAttachmentPadsAfterStep(std::size_t environment_index,
                                                          double sim_dt_s) {
     if (attachment_pad_bindings_.empty() ||
@@ -2298,12 +2352,18 @@ void MuJoCoPhysicsWorld::EvaluateAttachmentPadsAfterStep(std::size_t environment
     auto& pad_slots = env_attachment_pads_[environment_index];
     auto& dyn_slots = env_dynamic_attachments_[environment_index];
     const auto& cached = batch_runtime_->DynamicEqualityWrenches(static_cast<int>(environment_index));
+    const auto& cached_contacts = batch_runtime_->Contacts(static_cast<int>(environment_index));
     const double current_time_s = static_cast<double>(data->time);
 
-    // Hot path: strictly in-place fixed-size updates (zero heap allocs, thread-local per env).
+    // Pass 1 (hot path, zero heap allocs): resolve each pad's current world frame, attachment
+    // liveness, and reset direct unilateral contact accumulators.
     for (std::size_t p = 0; p < pad_slots.size(); ++p) {
         const MuJoCoAttachmentPadBinding& binding = attachment_pad_bindings_[p];
         MuJoCoAttachmentPadRuntimeSlot& runtime_pad = pad_slots[p];
+        runtime_pad.last_direct_contact_valid = false;
+        runtime_pad.last_direct_contact_count = 0;
+        runtime_pad.last_direct_contact_force_world.setZero();
+        runtime_pad.last_direct_contact_torque_pad_origin_world.setZero();
 
         Vector3d pad_origin_world = Vector3d::Zero();
         Eigen::Matrix3d pad_rot_world = Eigen::Matrix3d::Identity();
@@ -2333,6 +2393,166 @@ void MuJoCoPhysicsWorld::EvaluateAttachmentPadsAfterStep(std::size_t environment
                 runtime_pad.has_measured_pad_frame = false;
             }
         }
+
+        if (frame_ok) {
+            runtime_pad.has_measured_pad_frame = runtime_pad.attached;
+            runtime_pad.last_pad_origin_world = pad_origin_world;
+            runtime_pad.last_pad_rotation_world = pad_rot_world;
+            if (runtime_pad.attached) {
+                runtime_pad.last_direct_contact_valid = true;
+            }
+        } else {
+            runtime_pad.has_measured_pad_frame = false;
+        }
+    }
+
+    // Pass 2 (hot path, zero heap allocs): attribute each completed-step unilateral contact between
+    // a pad's host subtree and its currently attached payload body to AT MOST ONE active pad.
+    // Unique attribution order: (1) deepest host link subtree (smallest tree hop distance),
+    // (2) nearest pad_origin_world to contact.pos, (3) lowest pad index (deterministic tie-break).
+    for (std::size_t ci = 0; ci < cached_contacts.size(); ++ci) {
+        const auto& ce = cached_contacts[ci];
+        const int g1 = ce.value.geom[0];
+        const int g2 = ce.value.geom[1];
+        if (g1 < 0 || g1 >= model->ngeom || g2 < 0 || g2 >= model->ngeom) {
+            continue;
+        }
+        const int b1 = model->geom_bodyid[g1];
+        const int b2 = model->geom_bodyid[g2];
+        if (b1 < 0 || b1 >= model->nbody || b2 < 0 || b2 >= model->nbody || b1 == b2) {
+            continue;
+        }
+
+        const Vector3d c_pos(static_cast<double>(ce.value.pos[0]),
+                             static_cast<double>(ce.value.pos[1]),
+                             static_cast<double>(ce.value.pos[2]));
+        const bool pos_finite = c_pos.allFinite();
+
+        std::size_t best_p = pad_slots.size();
+        int best_depth = model->nbody + 1;
+        double best_dist2 = std::numeric_limits<double>::infinity();
+        double best_sign = 0.0;
+
+        for (std::size_t p = 0; p < pad_slots.size(); ++p) {
+            MuJoCoAttachmentPadRuntimeSlot& runtime_pad = pad_slots[p];
+            if (!runtime_pad.attached || !runtime_pad.has_measured_pad_frame) {
+                continue;
+            }
+            const std::uint32_t slot = runtime_pad.active_handle.slot;
+            if (slot >= dyn_slots.size() || !dyn_slots[slot].active || dyn_slots[slot].pending_first_step) {
+                continue;
+            }
+            const int attached_bid = dyn_slots[slot].body_b_id;
+            const int host_bid = attachment_pad_bindings_[p].host_body_id;
+            if (attached_bid < 0 || attached_bid >= model->nbody ||
+                host_bid <= 0 || host_bid >= model->nbody) {
+                continue;
+            }
+            if (BodySubtreeDepthDistance(model, attached_bid, host_bid) >= 0) {
+                continue;
+            }
+
+            int depth = -1;
+            double sign = 0.0;
+            if (b1 == attached_bid) {
+                depth = BodySubtreeDepthDistance(model, b2, host_bid);
+                sign = 1.0; // MuJoCo mj_contactForce is geom1(payload) ON geom2(host) == PayloadOnPad
+            } else if (b2 == attached_bid) {
+                depth = BodySubtreeDepthDistance(model, b1, host_bid);
+                sign = -1.0; // Negate geom1(host) ON geom2(payload) -> PayloadOnPad
+            }
+            if (depth < 0) {
+                continue;
+            }
+
+            if (!pos_finite) {
+                runtime_pad.last_direct_contact_valid = false;
+                continue;
+            }
+
+            const double dist2 = (c_pos - runtime_pad.last_pad_origin_world).squaredNorm();
+            if (!std::isfinite(dist2)) {
+                runtime_pad.last_direct_contact_valid = false;
+                continue;
+            }
+            if (depth < best_depth || (depth == best_depth && dist2 < best_dist2)) {
+                best_p = p;
+                best_depth = depth;
+                best_dist2 = dist2;
+                best_sign = sign;
+            }
+        }
+
+        if (best_p >= pad_slots.size() || !pos_finite) {
+            continue;
+        }
+        MuJoCoAttachmentPadRuntimeSlot& winner = pad_slots[best_p];
+        if (!winner.last_direct_contact_valid) {
+            continue;
+        }
+
+        bool frame_and_force_finite = true;
+        for (int k = 0; k < 9; ++k) {
+            if (!std::isfinite(static_cast<double>(ce.value.frame[k]))) {
+                frame_and_force_finite = false;
+                break;
+            }
+        }
+        for (int k = 0; k < 6 && frame_and_force_finite; ++k) {
+            if (!std::isfinite(static_cast<double>(ce.force[k]))) {
+                frame_and_force_finite = false;
+                break;
+            }
+        }
+        if (!frame_and_force_finite) {
+            winner.last_direct_contact_valid = false;
+            continue;
+        }
+
+        const Vector3d fx(static_cast<double>(ce.value.frame[0]),
+                          static_cast<double>(ce.value.frame[1]),
+                          static_cast<double>(ce.value.frame[2]));
+        const Vector3d fy(static_cast<double>(ce.value.frame[3]),
+                          static_cast<double>(ce.value.frame[4]),
+                          static_cast<double>(ce.value.frame[5]));
+        const Vector3d fz(static_cast<double>(ce.value.frame[6]),
+                          static_cast<double>(ce.value.frame[7]),
+                          static_cast<double>(ce.value.frame[8]));
+        const Vector3d fc_world = best_sign * (fx * static_cast<double>(ce.force[0]) +
+                                               fy * static_cast<double>(ce.force[1]) +
+                                               fz * static_cast<double>(ce.force[2]));
+        const Vector3d tc_world = best_sign * (fx * static_cast<double>(ce.force[3]) +
+                                               fy * static_cast<double>(ce.force[4]) +
+                                               fz * static_cast<double>(ce.force[5]));
+        const Vector3d lever = c_pos - winner.last_pad_origin_world;
+        const Vector3d total_tc_world = tc_world + lever.cross(fc_world);
+        if (!fc_world.allFinite() || !total_tc_world.allFinite()) {
+            winner.last_direct_contact_valid = false;
+            continue;
+        }
+        winner.last_direct_contact_force_world += fc_world;
+        winner.last_direct_contact_torque_pad_origin_world += total_tc_world;
+        ++winner.last_direct_contact_count;
+    }
+
+    // Pass 3 (hot path, zero heap allocs): decompose constraint wrench, attach direct/combined
+    // contact wrenches, and evaluate overload strictly on the pure constraint wrench.
+    for (std::size_t p = 0; p < pad_slots.size(); ++p) {
+        const MuJoCoAttachmentPadBinding& binding = attachment_pad_bindings_[p];
+        MuJoCoAttachmentPadRuntimeSlot& runtime_pad = pad_slots[p];
+        const bool frame_ok =
+                runtime_pad.attached ? runtime_pad.has_measured_pad_frame
+                                     : ReadMuJoCoPadWorldFrame(model,
+                                                               data,
+                                                               binding.host_body_id,
+                                                               binding.pad_in_link_position,
+                                                               binding.pad_in_link_rotation,
+                                                               binding.pad_normal_local,
+                                                               &runtime_pad.last_pad_origin_world,
+                                                               &runtime_pad.last_pad_rotation_world,
+                                                               nullptr);
+        const Vector3d pad_origin_world = runtime_pad.last_pad_origin_world;
+        const Eigen::Matrix3d pad_rot_world = runtime_pad.last_pad_rotation_world;
 
         if (!runtime_pad.attached) {
             runtime_pad.has_measured_pad_frame = false;
@@ -2381,6 +2601,7 @@ void MuJoCoPhysicsWorld::EvaluateAttachmentPadsAfterStep(std::size_t environment
         MuJoCoDynamicAttachmentSlot& dyn_slot = dyn_slots[slot];
         if (slot >= cached.size()) {
             runtime_pad.has_measured_pad_frame = false;
+            runtime_pad.last_direct_contact_valid = false;
             runtime_pad.wrench = {};
             runtime_pad.wrench.constraint_type = dyn_slot.type;
             runtime_pad.wrench.wrench_validity = AttachmentWrenchValidity::Invalid;
@@ -2399,6 +2620,7 @@ void MuJoCoPhysicsWorld::EvaluateAttachmentPadsAfterStep(std::size_t environment
         const auto& w = cached[slot];
         if (!frame_ok) {
             runtime_pad.has_measured_pad_frame = false;
+            runtime_pad.last_direct_contact_valid = false;
             runtime_pad.wrench = {};
             runtime_pad.wrench.constraint_type = dyn_slot.type;
             runtime_pad.wrench.wrench_validity = AttachmentWrenchValidity::Invalid;
@@ -2413,10 +2635,6 @@ void MuJoCoPhysicsWorld::EvaluateAttachmentPadsAfterStep(std::size_t environment
                     runtime_pad.overload);
             continue;
         }
-
-        runtime_pad.has_measured_pad_frame = true;
-        runtime_pad.last_pad_origin_world = pad_origin_world;
-        runtime_pad.last_pad_rotation_world = pad_rot_world;
 
         AttachmentWrenchValidity source_validity =
                 w.valid ? AttachmentWrenchValidity::Valid : AttachmentWrenchValidity::Invalid;
@@ -2441,6 +2659,14 @@ void MuJoCoPhysicsWorld::EvaluateAttachmentPadsAfterStep(std::size_t environment
                 Vector3d(w.anchor_a_world[0], w.anchor_a_world[1], w.anchor_a_world[2]),
                 Vector3d(w.force_world[0], w.force_world[1], w.force_world[2]),
                 Vector3d(w.torque_world[0], w.torque_world[1], w.torque_world[2]));
+
+        ApplyAttachmentPadDirectContactWrench(
+                runtime_pad.wrench,
+                pad_rot_world,
+                runtime_pad.last_direct_contact_count,
+                runtime_pad.last_direct_contact_force_world,
+                runtime_pad.last_direct_contact_torque_pad_origin_world,
+                runtime_pad.last_direct_contact_valid);
 
         const bool should_break = EvaluateAttachmentPadOverloadStep(
                 true,
@@ -2471,6 +2697,10 @@ void MuJoCoPhysicsWorld::EvaluateAttachmentPadsAfterStep(std::size_t environment
             runtime_pad.attached_body.link_name.clear();
             runtime_pad.attached_at_time_s = 0.0;
             runtime_pad.has_measured_pad_frame = false;
+            runtime_pad.last_direct_contact_valid = false;
+            runtime_pad.last_direct_contact_count = 0;
+            runtime_pad.last_direct_contact_force_world.setZero();
+            runtime_pad.last_direct_contact_torque_pad_origin_world.setZero();
             runtime_pad.wrench = DecomposeAttachmentPadWrench(
                     binding.constraint_type,
                     AttachmentWrenchValidity::Unattached,
@@ -2519,6 +2749,10 @@ void MuJoCoPhysicsWorld::SyncAttachmentPadStatesFromMuJoCo(std::size_t environme
                 runtime_pad.attached_body.link_name.clear();
                 runtime_pad.attached_at_time_s = 0.0;
                 runtime_pad.has_measured_pad_frame = false;
+                runtime_pad.last_direct_contact_valid = false;
+                runtime_pad.last_direct_contact_count = 0;
+                runtime_pad.last_direct_contact_force_world.setZero();
+                runtime_pad.last_direct_contact_torque_pad_origin_world.setZero();
             }
         }
         if (pub.attached != runtime_pad.attached || pub.active_handle != runtime_pad.active_handle) {
@@ -2533,6 +2767,10 @@ void MuJoCoPhysicsWorld::SyncAttachmentPadStatesFromMuJoCo(std::size_t environme
 
         if (!runtime_pad.attached) {
             runtime_pad.has_measured_pad_frame = false;
+            runtime_pad.last_direct_contact_valid = false;
+            runtime_pad.last_direct_contact_count = 0;
+            runtime_pad.last_direct_contact_force_world.setZero();
+            runtime_pad.last_direct_contact_torque_pad_origin_world.setZero();
             Vector3d pad_origin_world = Vector3d::Zero();
             Eigen::Matrix3d pad_rot_world = Eigen::Matrix3d::Identity();
             const bool frame_ok = ReadMuJoCoPadWorldFrame(
@@ -2595,6 +2833,10 @@ void MuJoCoPhysicsWorld::SyncAttachmentPadStatesFromMuJoCo(std::size_t environme
         const MuJoCoDynamicAttachmentSlot& dyn_slot = dyn_slots[slot];
         if (dyn_slot.pending_first_step) {
             runtime_pad.has_measured_pad_frame = false;
+            runtime_pad.last_direct_contact_valid = false;
+            runtime_pad.last_direct_contact_count = 0;
+            runtime_pad.last_direct_contact_force_world.setZero();
+            runtime_pad.last_direct_contact_torque_pad_origin_world.setZero();
             Vector3d pad_origin_world = Vector3d::Zero();
             Eigen::Matrix3d pad_rot_world = Eigen::Matrix3d::Identity();
             const Vector3d anchor_a_world =
@@ -2681,6 +2923,15 @@ void MuJoCoPhysicsWorld::SyncAttachmentPadStatesFromMuJoCo(std::size_t environme
                         dyn_pub.anchor_a_world,
                         dyn_pub.force_world,
                         dyn_pub.torque_world);
+                if (runtime_pad.last_direct_contact_valid) {
+                    ApplyAttachmentPadDirectContactWrench(
+                            runtime_pad.wrench,
+                            pad_rot_world,
+                            runtime_pad.last_direct_contact_count,
+                            runtime_pad.last_direct_contact_force_world,
+                            runtime_pad.last_direct_contact_torque_pad_origin_world,
+                            true);
+                }
                 EvaluateAttachmentPadOverloadStep(
                         true,
                         runtime_pad.wrench,
@@ -2723,6 +2974,10 @@ void MuJoCoPhysicsWorld::NotifyDynamicAttachmentReleasedOrCleared(
             runtime_pad.attached_body.link_name.clear();
             runtime_pad.attached_at_time_s = 0.0;
             runtime_pad.has_measured_pad_frame = false;
+            runtime_pad.last_direct_contact_valid = false;
+            runtime_pad.last_direct_contact_count = 0;
+            runtime_pad.last_direct_contact_force_world.setZero();
+            runtime_pad.last_direct_contact_torque_pad_origin_world.setZero();
             runtime_pad.wrench = {};
             runtime_pad.wrench.constraint_type = binding.constraint_type;
             runtime_pad.wrench.wrench_validity =
@@ -2781,6 +3036,10 @@ void MuJoCoPhysicsWorld::NotifyDynamicAttachmentRebound(
             runtime_pad.attached_body = spec.body_b;
             runtime_pad.attached_at_time_s = attached_at_time_s;
             runtime_pad.has_measured_pad_frame = false;
+            runtime_pad.last_direct_contact_valid = false;
+            runtime_pad.last_direct_contact_count = 0;
+            runtime_pad.last_direct_contact_force_world.setZero();
+            runtime_pad.last_direct_contact_torque_pad_origin_world.setZero();
             runtime_pad.wrench = {};
             runtime_pad.wrench.constraint_type = spec.type;
             runtime_pad.wrench.wrench_validity =
@@ -2808,6 +3067,10 @@ void MuJoCoPhysicsWorld::NotifyDynamicAttachmentRebound(
             runtime_pad.attached_body.link_name.clear();
             runtime_pad.attached_at_time_s = 0.0;
             runtime_pad.has_measured_pad_frame = false;
+            runtime_pad.last_direct_contact_valid = false;
+            runtime_pad.last_direct_contact_count = 0;
+            runtime_pad.last_direct_contact_force_world.setZero();
+            runtime_pad.last_direct_contact_torque_pad_origin_world.setZero();
             runtime_pad.wrench = {};
             runtime_pad.wrench.constraint_type = binding.constraint_type;
             runtime_pad.wrench.wrench_validity =
@@ -3373,6 +3636,10 @@ DynamicAttachmentHandle MuJoCoPhysicsWorld::AttachAttachmentPad(
     runtime_pad.attached_body = spec.body_b;
     runtime_pad.attached_at_time_s = attached_at_time_s;
     runtime_pad.has_measured_pad_frame = false;
+    runtime_pad.last_direct_contact_valid = false;
+    runtime_pad.last_direct_contact_count = 0;
+    runtime_pad.last_direct_contact_force_world.setZero();
+    runtime_pad.last_direct_contact_torque_pad_origin_world.setZero();
     {
         mujoco_detail::MuJoCoBatch::Lease runtime_access(
                 batch_runtime_.get(), static_cast<int>(environment_index));
@@ -3674,7 +3941,7 @@ AttachmentPadWrench MuJoCoPhysicsWorld::QueryAttachmentPadWrench(
         return runtime_pad.wrench;
     }
     if (runtime_pad.has_measured_pad_frame) {
-        return DecomposeAttachmentPadWrench(
+        AttachmentPadWrench shifted = DecomposeAttachmentPadWrench(
                 dyn_slot.type,
                 runtime_pad.wrench.wrench_validity,
                 runtime_pad.wrench.invalid_reason,
@@ -3686,6 +3953,16 @@ AttachmentPadWrench MuJoCoPhysicsWorld::QueryAttachmentPadWrench(
                 runtime_pad.wrench.force_world,
                 runtime_pad.wrench.direct_constraint_torque_world,
                 reference_point_world);
+        if (runtime_pad.last_direct_contact_valid || runtime_pad.wrench.direct_contact_observable) {
+            ApplyAttachmentPadDirectContactWrench(
+                    shifted,
+                    runtime_pad.last_pad_rotation_world,
+                    runtime_pad.last_direct_contact_count,
+                    runtime_pad.last_direct_contact_force_world,
+                    runtime_pad.last_direct_contact_torque_pad_origin_world,
+                    runtime_pad.last_direct_contact_valid);
+        }
+        return shifted;
     }
 
     mujoco_detail::MuJoCoBatch::Lease runtime_access(

@@ -536,4 +536,139 @@ TEST(TestDynamicAttachmentsZeroAlloc, S32d_OverloadBreakInSteppingHotPathZeroAll
     }
 }
 
+TEST(TestDynamicAttachmentsZeroAlloc, S43b_DirectContactWrenchAttributionZeroAlloc) {
+    if (!MuJoCoPhysicsWorld::IsBackendAvailable()) GTEST_SKIP();
+
+    PhysicsSceneSnapshot snap;
+    snap.scene_name = "attachment_pad_direct_contact_zero_alloc_scene";
+
+    // Fixed upward-facing tool palm (0 driven joints so joint controller scratch vectors are excluded,
+    // isolating contact sync + direct contact attribution + overload evaluation on the stepping hot path).
+    // A 2 kg payload rests directly atop the palm plate under gravity while attached by two co-hosted pads,
+    // producing steady unilateral palm<->payload contacts on every step across all 4 environments.
+    PhysicsRobotSnapshot tool;
+    tool.name = "gantry_contact_press_robot_long_identifier_01";
+    tool.scene_path = "/" + tool.name;
+    tool.standalone_rigid_body = false;
+    const Affine3 palm_tf(Eigen::Translation<RealType, 3>(0.0, 0.0, 0.80));
+    tool.global_transform = palm_tf;
+
+    PhysicsLinkSnapshot palm;
+    palm.name = "palm_link_long_identifier_01";
+    palm.scene_path = tool.scene_path + "/" + palm.name;
+    palm.role = PhysicsLinkRole::Physical;
+    palm.has_inertial = true;
+    palm.mass = 20.0;
+    palm.inertia_diagonal = Vector3(0.2, 0.2, 0.2);
+    palm.global_transform = palm_tf;
+    PhysicsShapeSnapshot palm_col;
+    palm_col.name = "palm_collision_plate_long_identifier_01";
+    palm_col.scene_path = palm.scene_path + "/plate";
+    palm_col.type = PhysicsShapeType::Box;
+    palm_col.box_size = Vector3(0.24, 0.24, 0.04); // top face at z = 0.82
+    palm_col.global_transform = palm_tf;
+    palm.collision_shapes.push_back(std::move(palm_col));
+    tool.links.push_back(std::move(palm));
+
+    auto make_pad = [&](const std::string& name, RealType x_off) {
+        PhysicsAttachmentPadSnapshot pad;
+        pad.name = name;
+        pad.scene_path = tool.scene_path + "/" + name;
+        pad.robot_name = tool.name;
+        pad.link_name = "palm_link_long_identifier_01";
+        pad.local_transform = Affine3(Eigen::Translation<RealType, 3>(x_off, 0.0, 0.02));
+        pad.global_transform = palm_tf * pad.local_transform;
+        pad.enabled = true;
+        pad.mechanism = AttachmentPadMechanism::Vacuum;
+        pad.constraint_type = DynamicAttachmentType::Weld;
+        pad.pad_normal = Vector3d(0.0, 0.0, 1.0);
+        pad.contact_point_offsets = {Vector3d::Zero()};
+        pad.engagement_distance = 0.02;
+        pad.max_alignment_angle_deg = 25.0;
+        pad.min_engaged_points = 1;
+        pad.max_normal_tension_n = 200.0;
+        pad.max_tangential_shear_n = 200.0;
+        pad.max_peel_moment_nm = 50.0;
+        pad.max_twist_moment_nm = 50.0;
+        pad.overload_break_time_s = 0.05;
+        return pad;
+    };
+    tool.attachment_pads.push_back(make_pad("cohosted_vacuum_pad_alpha_long_identifier_01", -0.04f));
+    tool.attachment_pads.push_back(make_pad("cohosted_vacuum_pad_beta_long_identifier_02", 0.04f));
+    snap.robots.push_back(std::move(tool));
+
+    // MakeSuspendedPayload builds a 0.16 m tall box -> center z = 0.90 puts bottom flush on z = 0.82!
+    snap.robots.push_back(MakeSuspendedPayload(
+            "resting_payload_contact_target_long_identifier_01", Vector3(0.0, 0.0, 0.90), 2.0));
+
+    Ref<PhysicsWorld> world = PhysicsServer::CreateWorld(PhysicsBackendType::MuJoCoCpu);
+    ASSERT_TRUE(world.IsValid());
+    PhysicsWorldSettings settings;
+    settings.gravity = Vector3(0.0, 0.0, -9.81);
+    settings.fixed_time_step = 0.002;
+    settings.dynamic_attachment_pool = DynamicAttachmentPoolSettings::Auto();
+    world->SetSettings(settings);
+    ASSERT_TRUE(world->Build(snap)) << world->GetLastError();
+    ASSERT_TRUE(world->ConfigureEnvironmentBatch(4)) << world->GetLastError();
+
+    const AttachmentPadRef pad_a{
+            "gantry_contact_press_robot_long_identifier_01",
+            "cohosted_vacuum_pad_alpha_long_identifier_01"};
+    const AttachmentPadRef pad_b{
+            "gantry_contact_press_robot_long_identifier_01",
+            "cohosted_vacuum_pad_beta_long_identifier_02"};
+    std::string err;
+    for (std::size_t env = 0; env < 4; ++env) {
+        ASSERT_TRUE(world->AttachAttachmentPad(pad_a, {}, env, nullptr, &err).IsValid()) << err;
+        ASSERT_TRUE(world->AttachAttachmentPad(pad_b, {}, env, nullptr, &err).IsValid()) << err;
+    }
+
+    // Warm up until unilateral palm<->payload contacts are settled across all 4 environments.
+    ASSERT_TRUE(world->StepEnvironmentBatch(0.002, 120, 2));
+    ASSERT_TRUE(world->Step(0.002).completed);
+    for (std::size_t env = 0; env < 4; ++env) {
+        const auto* sa = world->GetAttachmentPadState(pad_a, env);
+        const auto* sb = world->GetAttachmentPadState(pad_b, env);
+        ASSERT_NE(sa, nullptr);
+        ASSERT_NE(sb, nullptr);
+        ASSERT_GT(sa->wrench.direct_contact_count + sb->wrench.direct_contact_count, 0u);
+        ASSERT_LT(sa->wrench.direct_contact_force_world.z() + sb->wrench.direct_contact_force_world.z(), -1.0);
+    }
+
+    const Vector3d custom_ref(0.03, -0.02, 0.94);
+    {
+        ScopedAllocCounter counter;
+        for (int i = 0; i < 60; ++i) {
+            ASSERT_TRUE(world->Step(0.002).completed);
+            const auto* sa = world->GetAttachmentPadState(pad_a, 0);
+            const auto* sb = world->GetAttachmentPadState(pad_b, 0);
+            ASSERT_NE(sa, nullptr);
+            ASSERT_NE(sb, nullptr);
+            ASSERT_TRUE(sa->wrench.direct_contact_observable);
+            ASSERT_GT(sa->wrench.direct_contact_count + sb->wrench.direct_contact_count, 0u);
+            const auto shifted = world->QueryAttachmentPadWrench(pad_a, custom_ref, 0);
+            ASSERT_TRUE(shifted.direct_contact_observable);
+        }
+        EXPECT_EQ(counter.Count(), 0u)
+                << "Single-env Step() with active direct contact wrench attribution allocated "
+                << counter.Count() << " time(s).";
+    }
+    {
+        ScopedAllocCounter counter;
+        for (int i = 0; i < 30; ++i) {
+            ASSERT_TRUE(world->StepEnvironmentBatch(0.002, 4, 2));
+            for (std::size_t env = 0; env < 4; ++env) {
+                const auto* sa = world->GetAttachmentPadState(pad_a, env);
+                const auto* sb = world->GetAttachmentPadState(pad_b, env);
+                ASSERT_NE(sa, nullptr);
+                ASSERT_NE(sb, nullptr);
+                ASSERT_GT(sa->wrench.direct_contact_count + sb->wrench.direct_contact_count, 0u);
+            }
+        }
+        EXPECT_EQ(counter.Count(), 0u)
+                << "Multi-env StepEnvironmentBatch() with active direct contact wrench attribution allocated "
+                << counter.Count() << " time(s).";
+    }
+}
+
 } // namespace

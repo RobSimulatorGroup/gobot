@@ -784,6 +784,20 @@ py::dict AttachmentPadWrenchToPythonDict(const AttachmentPadWrench& wrench) {
     out["twist_moment_signed_nm"] = wrench.twist_moment_signed_nm;
     out["twist_moment_nm"] = wrench.twist_moment_nm;
     out["peel_moment_nm"] = wrench.peel_moment_nm;
+    out["direct_contact_observable"] = wrench.direct_contact_observable;
+    out["direct_contact_count"] = wrench.direct_contact_count;
+    out["direct_contact_force_world"] = Vector3dToPythonList(wrench.direct_contact_force_world);
+    out["direct_contact_force_pad"] = Vector3dToPythonList(wrench.direct_contact_force_pad);
+    out["direct_contact_torque_at_ref_world"] =
+            Vector3dToPythonList(wrench.direct_contact_torque_at_ref_world);
+    out["direct_contact_torque_pad"] = Vector3dToPythonList(wrench.direct_contact_torque_pad);
+    out["combined_force_observable"] = wrench.combined_force_observable;
+    out["combined_torque_observable"] = wrench.combined_torque_observable;
+    out["combined_force_world"] = Vector3dToPythonList(wrench.combined_force_world);
+    out["combined_force_pad"] = Vector3dToPythonList(wrench.combined_force_pad);
+    out["combined_torque_at_ref_world"] =
+            Vector3dToPythonList(wrench.combined_torque_at_ref_world);
+    out["combined_torque_pad"] = Vector3dToPythonList(wrench.combined_torque_pad);
     return out;
 }
 

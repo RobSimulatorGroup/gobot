@@ -704,6 +704,7 @@ bool MuJoCoPhysicsWorld::ConfigureEnvironmentBatch(std::size_t environment_count
     }
 
     environment_states_.assign(environment_count, scene_state_);
+    env_contact_recycle_pools_.assign(environment_count, {});
     env_dynamic_attachments_.assign(
             environment_count,
             std::vector<MuJoCoDynamicAttachmentSlot>(dynamic_attachment_eq_ids_.size()));
@@ -927,6 +928,11 @@ bool MuJoCoPhysicsWorld::RestoreCheckpoint(
                     dst.has_measured_pad_frame = src.has_measured_pad_frame;
                     dst.last_pad_origin_world = src.last_pad_origin_world;
                     dst.last_pad_rotation_world = src.last_pad_rotation_world;
+                    dst.last_direct_contact_valid = src.wrench.direct_contact_observable;
+                    dst.last_direct_contact_count = src.wrench.direct_contact_count;
+                    dst.last_direct_contact_force_world = src.wrench.direct_contact_force_world;
+                    dst.last_direct_contact_torque_pad_origin_world =
+                            src.wrench.direct_contact_torque_at_ref_world;
                     dst.wrench = src.wrench;
                     dst.overload = src.overload;
                 } else {
@@ -1929,6 +1935,7 @@ void MuJoCoPhysicsWorld::FreeModel() {
 
     batch_runtime_.reset();
     environment_states_.clear();
+    env_contact_recycle_pools_.clear();
 
     if (model_) {
         mj_deleteModel(static_cast<mjModel*>(model_));

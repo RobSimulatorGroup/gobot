@@ -179,6 +179,14 @@ def test_python_dual_arm_pick_carry_release_and_sync_observations() -> None:
         w_l = ctx.query_attachment_pad_wrench("DualArmBot", "left_pad")
         w_r = ctx.query_attachment_pad_wrench("DualArmBot", "right_pad")
         assert w_l["wrench_validity"] == "valid" and w_r["wrench_validity"] == "valid"
+        for w in (w_l, w_r):
+            assert w["direct_contact_observable"] is True
+            assert w["direct_contact_count"] == 0
+            assert w["combined_force_observable"] is True
+            assert w["combined_torque_observable"] is True
+            assert np.allclose(w["combined_force_world"], np.add(w["force_world"], w["direct_contact_force_world"]), atol=1e-12)
+            assert np.allclose(w["combined_force_pad"], np.add(w["force_pad"], w["direct_contact_force_pad"]), atol=1e-12)
+            assert np.allclose(w["combined_torque_pad"], np.add(w["torque_pad"], w["direct_contact_torque_pad"]), atol=1e-12)
         total_down_n = -(w_l["force_world"][2] + w_r["force_world"][2])
         assert abs(total_down_n - 9.81) < 0.7, f"expected ~9.81 N, got {total_down_n:.3f} N"
 

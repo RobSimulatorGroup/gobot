@@ -66,6 +66,8 @@ struct DualArmWorkstationConfig {
     double overload_break_time_s = 0.05;
     Vector3 payload_com_offset = Vector3::Zero();
     bool roundtrip_jscn = true;
+    bool palm_collision_plate = false;
+    double constraint_time_constant = 0.004;
 };
 
 struct DualArmWorkstation {
@@ -194,6 +196,19 @@ Robot3D* MakeSharedSuctionToolModule(const DualArmWorkstationConfig& cfg) {
     palm_vis->SetMesh(palm_mesh);
     palm->AddChild(palm_vis);
 
+    if (cfg.palm_collision_plate) {
+        // Optional backing collision plate 0.5 mm behind the pad face (x = -0.0105, size_x = 0.02 -> front at -0.0005)
+        // so free-air carry at 1 mm pad standoff (1.5 mm plate clearance) has 0 unilateral contact while
+        // opposing inward touchdown squeeze compresses the compliant weld into unilateral contact.
+        auto* palm_col = Object::New<CollisionShape3D>();
+        palm_col->SetName("palm_col");
+        palm_col->SetPosition({-0.0105, 0.0, 0.0});
+        auto palm_box = MakeRef<BoxShape3D>();
+        palm_box->SetSize({0.02, 0.08, 0.08});
+        palm_col->SetShape(palm_box);
+        palm->AddChild(palm_col);
+    }
+
     // 4-point vacuum attachment pad facing +X in local tool coordinates.
     auto* pad = Object::New<AttachmentPad3D>();
     pad->SetName("suction_pad");
@@ -216,9 +231,13 @@ Robot3D* MakeSharedSuctionToolModule(const DualArmWorkstationConfig& cfg) {
     pad->SetMaxPeelMomentNm(static_cast<RealType>(cfg.max_peel_moment_nm));
     pad->SetMaxTwistMomentNm(4.0);
     pad->SetOverloadBreakTimeS(static_cast<RealType>(cfg.overload_break_time_s));
-    pad->SetConstraintTimeConstant(0.004);
+    pad->SetConstraintTimeConstant(static_cast<RealType>(cfg.constraint_time_constant));
     pad->SetConstraintDampingRatio(1.0);
-    pad->SetConstraintImpedance({0.95, 0.99, 0.001, 0.5, 2.0});
+    if (cfg.palm_collision_plate) {
+        pad->SetConstraintImpedance({0.80, 0.90, 0.005, 0.5, 2.0});
+    } else {
+        pad->SetConstraintImpedance({0.95, 0.99, 0.001, 0.5, 2.0});
+    }
     pad->SetConstraintTorqueScale(1.0);
     palm->AddChild(pad);
 
@@ -1383,6 +1402,131 @@ TEST(TestDualArmManipulationE2E, AsyncWorkerHistoricalSnapshotFreezesVisionAndAt
 
     sim.ClearWorld();
     ASSERT_TRUE(wait_until([&] { return !sim.IsWorkerRetiring(); }));
+    ws.Destroy();
+}
+
+TEST(TestDualArmManipulationE2E, S43b_DualArmDynamicCarryTouchdownContactWrenchAndRelease) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) GTEST_SKIP();
+
+    DualArmWorkstationConfig cfg;
+    cfg.max_peel_moment_nm = 4.0;
+    cfg.overload_break_time_s = 0.05;
+    cfg.palm_collision_plate = true;
+    cfg.constraint_time_constant = 0.015;
+    DualArmWorkstation ws = BuildDualArmWorkstation("s43b_dynamic_carry_contact", cfg);
+
+    SimulationServer sim(PhysicsBackendType::MuJoCoCpu, false);
+    PhysicsWorldSettings settings;
+    settings.gravity = {0.0, 0.0, -static_cast<RealType>(kGravity)};
+    settings.fixed_time_step = static_cast<RealType>(kFixedDt);
+    settings.dynamic_attachment_pool = DynamicAttachmentPoolSettings::Auto();
+    sim.SetPhysicsWorldSettings(settings);
+    sim.SetPaused(false);
+    ASSERT_TRUE(sim.BuildWorldFromScene(ws.world_root)) << sim.GetLastError();
+
+    auto drive = [&](int steps, RealType lx, RealType lz, RealType rx, RealType rz) {
+        auto* rt = sim.GetRuntimeScene();
+        ASSERT_NE(rt, nullptr);
+        ASSERT_TRUE(rt->SetJointPositionTarget("DualArmBot", "left_x", lx));
+        ASSERT_TRUE(rt->SetJointPositionTarget("DualArmBot", "left_z", lz));
+        ASSERT_TRUE(rt->SetJointPositionTarget("DualArmBot", "right_x", rx));
+        ASSERT_TRUE(rt->SetJointPositionTarget("DualArmBot", "right_z", rz));
+        for (int i = 0; i < steps; ++i) {
+            ASSERT_TRUE(sim.StepOnce()) << sim.GetLastError();
+        }
+    };
+
+    // 1. Approach smoothly (220 steps) to 1.0 mm pad standoff (1.5 mm palm_col clearance) and engage both pads.
+    const RealType close_lx = kLeftEngageX + static_cast<RealType>(0.004);
+    const RealType close_rx = kRightEngageX - static_cast<RealType>(0.004);
+    DriveEnvSteps(sim, 0, 220, close_lx, 0.0f, 0.0f, close_rx, 0.0f, 0.0f);
+    std::string err;
+    ASSERT_TRUE(sim.GetWorld()->AttachAttachmentPad(DualArmWorkstation::LeftPad(), {}, 0, nullptr, &err).IsValid())
+            << err;
+    ASSERT_TRUE(sim.GetWorld()->AttachAttachmentPad(DualArmWorkstation::RightPad(), {}, 0, nullptr, &err).IsValid())
+            << err;
+
+    // 2. Lift-off (+0.18 m Z) and dynamic lateral carry (+0.56 m X over drop_table).
+    for (int s = 1; s <= 10; ++s) {
+        const RealType z = static_cast<RealType>(0.18 * static_cast<double>(s) / 10.0);
+        drive(20, close_lx, z, close_rx, z);
+    }
+    for (int s = 1; s <= 20; ++s) {
+        const RealType dx = static_cast<RealType>(kDropTableCenterX * static_cast<double>(s) / 20.0);
+        drive(20, close_lx + dx, 0.18f, close_rx + dx, 0.18f);
+    }
+    drive(80, close_lx + static_cast<RealType>(kDropTableCenterX), 0.18f,
+          close_rx + static_cast<RealType>(kDropTableCenterX), 0.18f);
+
+    // Free-air carry: zero unilateral palm<->payload contact; combined == constraint!
+    const auto* lp_air = sim.GetWorld()->GetAttachmentPadState(DualArmWorkstation::LeftPad(), 0);
+    const auto* rp_air = sim.GetWorld()->GetAttachmentPadState(DualArmWorkstation::RightPad(), 0);
+    ASSERT_NE(lp_air, nullptr);
+    ASSERT_NE(rp_air, nullptr);
+    EXPECT_TRUE(lp_air->attached && rp_air->attached);
+    EXPECT_TRUE(lp_air->wrench.direct_contact_observable && rp_air->wrench.direct_contact_observable);
+    EXPECT_EQ(lp_air->wrench.direct_contact_count, 0u);
+    EXPECT_EQ(rp_air->wrench.direct_contact_count, 0u);
+    EXPECT_NEAR((lp_air->wrench.combined_force_world - lp_air->wrench.force_world).norm(), 0.0, 1e-12);
+    EXPECT_NEAR((rp_air->wrench.combined_force_world - rp_air->wrench.force_world).norm(), 0.0, 1e-12);
+
+    // 3. Controlled touchdown onto drop_table + slight inward palm squeeze (+0.008 m per side) so
+    //    both palm collision plates exert unilateral contact on payload while payload rests on drop_table.
+    const RealType drop_lx = close_lx + static_cast<RealType>(kDropTableCenterX);
+    const RealType drop_rx = close_rx + static_cast<RealType>(kDropTableCenterX);
+    for (int s = 1; s <= 10; ++s) {
+        const RealType z = static_cast<RealType>(0.18 * (1.0 - static_cast<double>(s) / 10.0));
+        drive(20, drop_lx, z, drop_rx, z);
+    }
+    drive(120, drop_lx + 0.030f, -0.002f, drop_rx - 0.030f, -0.002f);
+
+    const auto* lp_td = sim.GetWorld()->GetAttachmentPadState(DualArmWorkstation::LeftPad(), 0);
+    const auto* rp_td = sim.GetWorld()->GetAttachmentPadState(DualArmWorkstation::RightPad(), 0);
+    ASSERT_NE(lp_td, nullptr);
+    ASSERT_NE(rp_td, nullptr);
+    ASSERT_TRUE(lp_td->attached && rp_td->attached);
+    EXPECT_EQ(lp_td->overload.overload_break_count, 0u);
+    EXPECT_EQ(rp_td->overload.overload_break_count, 0u);
+    EXPECT_GT(lp_td->wrench.direct_contact_count, 0u);
+    EXPECT_GT(rp_td->wrench.direct_contact_count, 0u);
+    // Left palm pushes +X -> payload reacts -X on left palm; right palm pushes -X -> payload reacts +X on right palm.
+    EXPECT_LT(lp_td->wrench.direct_contact_force_world.x(), -1.0);
+    EXPECT_GT(rp_td->wrench.direct_contact_force_world.x(), 1.0);
+    for (const auto* st : {lp_td, rp_td}) {
+        EXPECT_TRUE(st->wrench.combined_force_observable && st->wrench.combined_torque_observable);
+        EXPECT_NEAR((st->wrench.combined_force_world -
+                     (st->wrench.force_world + st->wrench.direct_contact_force_world))
+                            .norm(),
+                    0.0, 1e-11);
+        EXPECT_NEAR((st->wrench.combined_torque_at_ref_world -
+                     (st->wrench.total_torque_at_ref_world + st->wrench.direct_contact_torque_at_ref_world))
+                            .norm(),
+                    0.0, 1e-11);
+    }
+
+    // Frozen ObservationSceneSnapshot at touchdown preserves exact direct_contact & combined wrenches!
+    const ObservationSceneSnapshot td_obs = CaptureObs(sim, 0);
+    const AttachmentPadState* snap_lp = td_obs.FindAttachmentPad(DualArmWorkstation::LeftPad());
+    ASSERT_NE(snap_lp, nullptr);
+    EXPECT_EQ(snap_lp->wrench.direct_contact_count, lp_td->wrench.direct_contact_count);
+    EXPECT_NEAR((snap_lp->wrench.combined_force_world - lp_td->wrench.combined_force_world).norm(), 0.0, 1e-12);
+
+    // 4. Active release, retract, and settle on drop_table.
+    ASSERT_TRUE(sim.GetWorld()->ReleaseAttachmentPad(DualArmWorkstation::LeftPad(), 0));
+    ASSERT_TRUE(sim.GetWorld()->ReleaseAttachmentPad(DualArmWorkstation::RightPad(), 0));
+    drive(180, drop_lx - 0.10f, 0.05f, drop_rx + 0.10f, 0.05f);
+
+    const PhysicsLinkState* final_payload = nullptr;
+    for (const auto& r : sim.GetWorld()->GetSceneState().robots) {
+        if (r.name == "payload" && !r.links.empty()) {
+            final_payload = &r.links[0];
+        }
+    }
+    ASSERT_NE(final_payload, nullptr);
+    EXPECT_NEAR(final_payload->global_transform.translation().x(), kDropTableCenterX, 0.04);
+    EXPECT_NEAR(final_payload->global_transform.translation().z(), kTableTopZ + kPayloadHalfZ, 0.02);
+
+    sim.ClearWorld();
     ws.Destroy();
 }
 
