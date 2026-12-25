@@ -183,7 +183,13 @@ public:
                            std::string* out_error = nullptr);
 
     struct SaveBranchTestHooksForTesting {
+        std::function<void(const std::string& stage_global_path, const std::string& target_global_path)>
+                before_target_publish;
         std::function<void(const std::string& target_global_path)> after_target_saved;
+        std::function<void(const std::string& stage_global_path, const std::string& parent_global_path)>
+                before_parent_publish;
+        std::function<void(const std::string& parent_global_path)> after_parent_saved;
+        std::function<std::string()> inject_post_parent_save_failure;
         std::function<std::string(const std::string& file_global_path)> inject_rollback_failure;
     };
     static void SetSaveBranchTestHooksForTesting(SaveBranchTestHooksForTesting hooks);

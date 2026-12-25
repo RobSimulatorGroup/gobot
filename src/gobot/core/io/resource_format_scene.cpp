@@ -1221,8 +1221,39 @@ bool ResourceFormatLoaderScene::HandlesType(const std::string& type) const {
 
 ///////////////////////////////////////////////////////////////////
 
-bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<Resource> &resource, ResourceSaverFlags flags)
+bool ResourceFormatSaverSceneInstance::SerializeToString(
+        const std::string &path,
+        const Ref<Resource> &resource,
+        std::string* out_payload,
+        ResourceSaverFlags flags,
+        std::string* out_error,
+        std::vector<std::pair<Ref<Resource>, std::string>>* out_pending_takeover_paths)
 {
+    auto fail = [&](const std::string& msg) {
+        if (out_error != nullptr) {
+            *out_error = msg;
+        }
+        return false;
+    };
+    if (out_payload == nullptr) {
+        return fail("Output serialization buffer is null.");
+    }
+    out_payload->clear();
+    if (out_pending_takeover_paths != nullptr) {
+        out_pending_takeover_paths->clear();
+    }
+
+    takeover_paths_ = false;
+    has_self_reference_ = false;
+    packed_scene_.Reset();
+    local_path_.clear();
+    external_resources_.clear();
+    external_resource_ids_by_key_.clear();
+    external_resource_entries_.clear();
+    internal_resources_.clear();
+    saved_resources_.clear();
+    resource_set_.clear();
+
     if (ToLower(GetFileExtension(path)) == "jscn") {
         packed_scene_ = gobot::dynamic_pointer_cast<PackedScene>(resource);
     }
@@ -1231,18 +1262,6 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
     auto global_path = path.starts_with("res://")
             ? ProjectSettings::GetInstance()->GlobalizePath(local_path_)
             : ProjectSettings::GetInstance()->GlobalizePath(path);
-    auto base_dir = GetBaseDir(global_path);
-    if (!base_dir.empty()) {
-        std::error_code dir_error;
-        if (!std::filesystem::exists(base_dir, dir_error)) {
-            if (!std::filesystem::create_directories(base_dir, dir_error) && dir_error) {
-                LOG_ERROR("Cannot create directory '{}' for scene resource '{}': {}",
-                          base_dir, global_path, dir_error.message());
-                return false;
-            }
-        }
-    }
-
 
     USING_ENUM_BITWISE_OPERATORS;
     takeover_paths_ = static_cast<bool>(flags & ResourceSaverFlags::ReplaceSubResourcePaths);
@@ -1255,7 +1274,7 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
         FindResources(resource, true);
     }
     if (has_self_reference_) {
-        return false;
+        return fail("Circular reference to resource being saved found: " + local_path_);
     }
 
     std::string cycle_target_path = global_path;
@@ -1278,7 +1297,8 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
                     const std::string node_name = node_data != nullptr ? node_data->name : std::string();
                     LOG_ERROR("Cannot save scene instance node '{}': referenced PackedScene has no resource path.",
                               node_name);
-                    return false;
+                    return fail("Cannot save scene instance node '" + node_name +
+                                "': referenced PackedScene has no resource path.");
                 }
                 RegisterExternalResource(instance);
             }
@@ -1387,7 +1407,7 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
         std::string validation_error;
         if (!PackedScene::ValidateSerializedDocumentForSave(cycle_target_path, root, &validation_error)) {
             LOG_ERROR("Cannot save scene/resource '{}': {}", local_path_, validation_error);
-            return false;
+            return fail("Cannot save scene/resource '" + local_path_ + "': " + validation_error);
         }
     }
     if (packed_scene_.IsValid()) {
@@ -1396,15 +1416,45 @@ bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<R
             LOG_ERROR("Cannot save scene '{}': invalid or cyclic scene instance dependency detected ({}).",
                       local_path_,
                       cycle_chain);
-            return false;
+            return fail("Cannot save scene '" + local_path_ +
+                        "': invalid or cyclic scene instance dependency detected (" + cycle_chain + ").");
+        }
+    }
+
+    try {
+        *out_payload = root.dump(4);
+    } catch (const Json::exception& e) {
+        LOG_ERROR("Failed to serialize scene resource '{}': {}", global_path, e.what());
+        return fail("Failed to serialize scene resource '" + global_path + "': " + e.what());
+    }
+
+    if (out_pending_takeover_paths != nullptr) {
+        *out_pending_takeover_paths = std::move(pending_takeover_paths);
+    }
+    return true;
+}
+
+bool ResourceFormatSaverSceneInstance::Save(const std::string &path, const Ref<Resource> &resource, ResourceSaverFlags flags)
+{
+    const std::string localized_path = ProjectSettings::GetInstance()->LocalizePath(path);
+    auto global_path = path.starts_with("res://")
+            ? ProjectSettings::GetInstance()->GlobalizePath(localized_path)
+            : ProjectSettings::GetInstance()->GlobalizePath(path);
+    auto base_dir = GetBaseDir(global_path);
+    if (!base_dir.empty()) {
+        std::error_code dir_error;
+        if (!std::filesystem::exists(base_dir, dir_error)) {
+            if (!std::filesystem::create_directories(base_dir, dir_error) && dir_error) {
+                LOG_ERROR("Cannot create directory '{}' for scene resource '{}': {}",
+                          base_dir, global_path, dir_error.message());
+                return false;
+            }
         }
     }
 
     std::string serialized_payload;
-    try {
-        serialized_payload = root.dump(4);
-    } catch (const Json::exception& e) {
-        LOG_ERROR("Failed to serialize scene resource '{}': {}", global_path, e.what());
+    std::vector<std::pair<Ref<Resource>, std::string>> pending_takeover_paths;
+    if (!SerializeToString(path, resource, &serialized_payload, flags, nullptr, &pending_takeover_paths)) {
         return false;
     }
 

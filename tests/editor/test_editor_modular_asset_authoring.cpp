@@ -909,6 +909,270 @@ TEST(TestEditorModularAssetAuthoring, S44c_1b_SaveBranchRollbackExclusiveTempBac
     }
 }
 
+TEST(TestEditorModularAssetAuthoring, S44c_1c_SaveBranchPrePublishAndPostPublishOwnershipWindowGuards) {
+    ModularAuthoringFixture f("gobot_s44c_1c_ownership_window_guards");
+    ASSERT_NE(f.Root(), nullptr);
+    ASSERT_NE(f.Context(), nullptr);
+
+    struct ScopedCleanup {
+        std::vector<std::filesystem::path> cleanup_backups;
+        ~ScopedCleanup() {
+            Editor::SetSaveBranchTestHooksForTesting({});
+            std::error_code ec;
+            for (const auto& b : cleanup_backups) {
+                std::filesystem::remove(b, ec);
+            }
+        }
+    } guard;
+
+    auto* prop = Object::New<Node3D>();
+    prop->SetName("OwnershipProp");
+    prop->SetStableId("ownership_prop");
+    prop->SetPosition(Vector3(0.25, 0.5, 0.75));
+    f.Root()->AddChild(prop);
+
+    const std::string parent_scene_path = "res://workstation/parent.jscn";
+    const std::filesystem::path parent_dir = f.temp_dir / "workstation";
+    const std::filesystem::path parent_fs = parent_dir / "parent.jscn";
+    std::filesystem::create_directories(parent_dir);
+    ASSERT_TRUE(f.editor->SaveEditedScene(parent_scene_path));
+    ASSERT_TRUE(f.editor->OpenSceneFromPath(parent_scene_path));
+    prop = Object::PointerCastTo<Node3D>(f.Root()->GetNodeOrNull(NodePath("OwnershipProp")));
+    ASSERT_NE(prop, nullptr);
+
+    auto assert_no_stray_staging_files = [](const std::filesystem::path& dir) {
+        for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+            const std::string fname = entry.path().filename().string();
+            EXPECT_FALSE(fname.starts_with(".gobot-stage-")) << fname;
+        }
+    };
+
+    // Case 4a: Brand-new target created concurrently AFTER staging/verification and BEFORE publish.
+    //          Must refuse to publish, keep the external file untouched, and leave no staging temp files.
+    {
+        const std::string target_path = "res://assets/prepub_new_race.jscn";
+        const std::filesystem::path target_dir = f.temp_dir / "assets";
+        const std::filesystem::path target_fs = target_dir / "prepub_new_race.jscn";
+        const std::string external_bytes = "{\"external_new_file\":\"do_not_clobber\"}";
+        bool saw_stage_file = false;
+
+        Editor::SaveBranchTestHooksForTesting hooks;
+        hooks.before_target_publish = [&](const std::string& stage_path, const std::string& target_global) {
+            saw_stage_file = std::filesystem::exists(stage_path);
+            EXPECT_NE(std::filesystem::path(stage_path), std::filesystem::path(target_global));
+            EXPECT_FALSE(std::filesystem::exists(target_global));
+            std::ofstream out(target_global, std::ios::binary | std::ios::trunc);
+            out << external_bytes;
+        };
+        Editor::SetSaveBranchTestHooksForTesting(hooks);
+
+        SaveBranchAsSceneOptions opts;
+        opts.replace_with_instance = true;
+        opts.allow_overwrite = false;
+        opts.save_parent_scene = false;
+        SaveBranchAsSceneReport report;
+        std::string err;
+        EXPECT_FALSE(f.editor->SaveBranchAsScene(prop, target_path, opts, &report, &err));
+        Editor::SetSaveBranchTestHooksForTesting({});
+
+        EXPECT_TRUE(saw_stage_file);
+        EXPECT_FALSE(report.rollback_attempted);
+        EXPECT_EQ(ReadWholeFile(target_fs), external_bytes);
+        EXPECT_NE(err.find("created concurrently before publish"), std::string::npos) << err;
+        EXPECT_FALSE(prop->GetSceneInstance().IsValid());
+        assert_no_stray_staging_files(target_dir);
+    }
+
+    // Case 4b: Pre-existing target (allow_overwrite=true) modified concurrently BEFORE publish.
+    //          Pre-publish initial-snapshot check must reject overwrite and preserve external edit.
+    {
+        const std::string target_path = "res://assets/prepub_overwrite_race.jscn";
+        const std::filesystem::path target_dir = f.temp_dir / "assets";
+        const std::filesystem::path target_fs = target_dir / "prepub_overwrite_race.jscn";
+        const std::string initial_bytes = "{\"version\":\"v1\"}";
+        const std::string concurrent_bytes = "{\"version\":\"v2_external_before_publish\"}";
+        {
+            std::ofstream out(target_fs, std::ios::binary);
+            out << initial_bytes;
+        }
+
+        Editor::SaveBranchTestHooksForTesting hooks;
+        hooks.before_target_publish = [&](const std::string&, const std::string& target_global) {
+            std::ofstream out(target_global, std::ios::binary | std::ios::trunc);
+            out << concurrent_bytes;
+        };
+        Editor::SetSaveBranchTestHooksForTesting(hooks);
+
+        SaveBranchAsSceneOptions opts;
+        opts.replace_with_instance = true;
+        opts.allow_overwrite = true;
+        opts.save_parent_scene = false;
+        SaveBranchAsSceneReport report;
+        std::string err;
+        EXPECT_FALSE(f.editor->SaveBranchAsScene(prop, target_path, opts, &report, &err));
+        Editor::SetSaveBranchTestHooksForTesting({});
+
+        EXPECT_FALSE(report.rollback_attempted);
+        EXPECT_EQ(ReadWholeFile(target_fs), concurrent_bytes);
+        EXPECT_NE(err.find("modified concurrently before publish"), std::string::npos) << err;
+        EXPECT_FALSE(prop->GetSceneInstance().IsValid());
+        assert_no_stray_staging_files(target_dir);
+    }
+
+    // Case 4c: Parent scene modified concurrently BEFORE Stage 4 parent publish.
+    //          Stage 4 must refuse to overwrite parent_fs, preserve external parent edit untouched,
+    //          cancel live scene transaction, and cleanly roll back the newly published target .jscn!
+    {
+        const std::string original_parent_bytes = ReadWholeFile(parent_fs);
+        const std::string external_parent_bytes = original_parent_bytes + "\n  \n";
+        const std::string target_path = "res://assets/prepub_parent_race_target.jscn";
+        const std::filesystem::path target_dir = f.temp_dir / "assets";
+        const std::filesystem::path target_fs = target_dir / "prepub_parent_race_target.jscn";
+
+        Editor::SaveBranchTestHooksForTesting hooks;
+        hooks.before_parent_publish = [&](const std::string& stage_path, const std::string& parent_global) {
+            EXPECT_TRUE(std::filesystem::exists(stage_path));
+            EXPECT_EQ(std::filesystem::path(parent_global), parent_fs);
+            std::ofstream out(parent_global, std::ios::binary | std::ios::trunc);
+            out << external_parent_bytes;
+        };
+        Editor::SetSaveBranchTestHooksForTesting(hooks);
+
+        SaveBranchAsSceneOptions opts;
+        opts.replace_with_instance = true;
+        opts.allow_overwrite = false;
+        opts.save_parent_scene = true;
+        SaveBranchAsSceneReport report;
+        std::string err;
+        EXPECT_FALSE(f.editor->SaveBranchAsScene(prop, target_path, opts, &report, &err));
+        Editor::SetSaveBranchTestHooksForTesting({});
+
+        EXPECT_TRUE(report.rollback_attempted);
+        EXPECT_TRUE(report.rollback_succeeded);
+        EXPECT_TRUE(report.rollback_errors.empty());
+        EXPECT_FALSE(std::filesystem::exists(target_fs));
+        EXPECT_EQ(ReadWholeFile(parent_fs), external_parent_bytes);
+        EXPECT_NE(err.find("modified concurrently before publish"), std::string::npos) << err;
+        EXPECT_FALSE(f.Context()->CanRedoSceneCommand());
+        prop = Object::PointerCastTo<Node3D>(f.Root()->GetNodeOrNull(NodePath("OwnershipProp")));
+        ASSERT_NE(prop, nullptr);
+        EXPECT_FALSE(prop->GetSceneInstance().IsValid());
+        assert_no_stray_staging_files(target_dir);
+        assert_no_stray_staging_files(parent_dir);
+
+        // Restore clean parent bytes for subsequent test cases.
+        std::ofstream out(parent_fs, std::ios::binary | std::ios::trunc);
+        out << original_parent_bytes;
+    }
+
+    // Case 4d: Immediate post-publish concurrent edit of pre-existing target with valid JSON
+    //          (right after atomic publish, eliminating the historical save->re-read ownership window).
+    //          Stage 3 succeeds on valid JSON, then Stage 4 fails -> rollback MUST detect the
+    //          external edit against the deterministic in-memory serialized bytes, preserve the
+    //          external edit on disk, and emit a recoverable backup of the original target bytes.
+    {
+        const std::string target_path = "res://assets/postpub_target_valid_json.jscn";
+        const std::filesystem::path target_fs = f.temp_dir / "assets/postpub_target_valid_json.jscn";
+        const std::string initial_target_bytes = "{\"sentinel\":\"original_pre_postpub\"}";
+        std::string concurrent_valid_bytes;
+        {
+            std::ofstream out(target_fs, std::ios::binary);
+            out << initial_target_bytes;
+        }
+
+        Editor::SaveBranchTestHooksForTesting hooks;
+        hooks.after_target_saved = [&](const std::string& saved_path) {
+            std::string written = ReadWholeFile(saved_path);
+            written += "\n  \n";  // Distinct bytes, still valid .jscn so Stage 3 reload succeeds.
+            concurrent_valid_bytes = written;
+            std::ofstream out(saved_path, std::ios::binary | std::ios::trunc);
+            out << written;
+        };
+        hooks.before_parent_publish = [&](const std::string&, const std::string& parent_global) {
+            // Trigger clean parent pre-publish abort so rollback runs on target_snap.
+            std::string p = ReadWholeFile(parent_global);
+            std::ofstream out(parent_global, std::ios::binary | std::ios::trunc);
+            out << (p + "\n");
+        };
+        const std::string original_parent_bytes = ReadWholeFile(parent_fs);
+        Editor::SetSaveBranchTestHooksForTesting(hooks);
+
+        SaveBranchAsSceneOptions opts;
+        opts.replace_with_instance = true;
+        opts.allow_overwrite = true;
+        opts.save_parent_scene = true;
+        SaveBranchAsSceneReport report;
+        std::string err;
+        EXPECT_FALSE(f.editor->SaveBranchAsScene(prop, target_path, opts, &report, &err));
+        Editor::SetSaveBranchTestHooksForTesting({});
+
+        EXPECT_TRUE(report.rollback_attempted);
+        EXPECT_FALSE(report.rollback_succeeded);
+        EXPECT_EQ(ReadWholeFile(target_fs), concurrent_valid_bytes);
+        ASSERT_EQ(report.recovery_backup_paths.size(), 1u);
+        const std::filesystem::path backup_path(report.recovery_backup_paths.front());
+        guard.cleanup_backups.push_back(backup_path);
+        EXPECT_EQ(ReadWholeFile(backup_path), initial_target_bytes);
+        EXPECT_NE(err.find("concurrently modified"), std::string::npos) << err;
+
+        std::ofstream out(parent_fs, std::ios::binary | std::ios::trunc);
+        out << original_parent_bytes;
+        prop = Object::PointerCastTo<Node3D>(f.Root()->GetNodeOrNull(NodePath("OwnershipProp")));
+        ASSERT_NE(prop, nullptr);
+    }
+
+    // Case 4e: Immediate post-publish concurrent edit of parent scene right after Stage 4 publish,
+    //          followed by a post-publish commit failure. Proves parent ownership is also anchored
+    //          strictly in deterministic serialized bytes (zero save->re-read window): parent rollback
+    //          refuses to overwrite external parent edit, writes recoverable backup of original parent,
+    //          and cleanly rolls back the newly created target .jscn!
+    {
+        const std::string original_parent_bytes = ReadWholeFile(parent_fs);
+        const std::string target_path = "res://assets/postpub_parent_race_target.jscn";
+        const std::filesystem::path target_fs = f.temp_dir / "assets/postpub_parent_race_target.jscn";
+        std::string concurrent_parent_bytes;
+
+        Editor::SaveBranchTestHooksForTesting hooks;
+        hooks.after_parent_saved = [&](const std::string& parent_global) {
+            std::string written = ReadWholeFile(parent_global);
+            written += "\n    \n";
+            concurrent_parent_bytes = written;
+            std::ofstream out(parent_global, std::ios::binary | std::ios::trunc);
+            out << written;
+        };
+        hooks.inject_post_parent_save_failure = []() -> std::string {
+            return "simulated post-parent-publish transaction abort";
+        };
+        Editor::SetSaveBranchTestHooksForTesting(hooks);
+
+        SaveBranchAsSceneOptions opts;
+        opts.replace_with_instance = true;
+        opts.allow_overwrite = false;
+        opts.save_parent_scene = true;
+        SaveBranchAsSceneReport report;
+        std::string err;
+        EXPECT_FALSE(f.editor->SaveBranchAsScene(prop, target_path, opts, &report, &err));
+        Editor::SetSaveBranchTestHooksForTesting({});
+
+        EXPECT_TRUE(report.rollback_attempted);
+        EXPECT_FALSE(report.rollback_succeeded);
+        EXPECT_FALSE(std::filesystem::exists(target_fs));
+        EXPECT_EQ(ReadWholeFile(parent_fs), concurrent_parent_bytes);
+        ASSERT_EQ(report.recovery_backup_paths.size(), 1u);
+        const std::filesystem::path parent_backup(report.recovery_backup_paths.front());
+        guard.cleanup_backups.push_back(parent_backup);
+        EXPECT_EQ(ReadWholeFile(parent_backup), original_parent_bytes);
+        EXPECT_NE(err.find("concurrently modified"), std::string::npos) << err;
+        EXPECT_NE(err.find(parent_backup.string()), std::string::npos) << err;
+        EXPECT_FALSE(f.Context()->CanRedoSceneCommand());
+        prop = Object::PointerCastTo<Node3D>(f.Root()->GetNodeOrNull(NodePath("OwnershipProp")));
+        ASSERT_NE(prop, nullptr);
+        EXPECT_FALSE(prop->GetSceneInstance().IsValid());
+        assert_no_stray_staging_files(f.temp_dir / "assets");
+        assert_no_stray_staging_files(parent_dir);
+    }
+}
+
 TEST(TestEditorModularAssetAuthoring, S44c_2_ResolvedIdentityScopeValidationDuplicateDetectionAndBatchAssign) {
     ModularAuthoringFixture f("gobot_s44c_2_resolved_identity");
     ASSERT_NE(f.Root(), nullptr);

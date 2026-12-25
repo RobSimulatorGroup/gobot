@@ -36,6 +36,7 @@
 
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/io/python_script.hpp"
+#include "gobot/core/io/resource_format_scene.hpp"
 #include "gobot/core/io/resource_loader.hpp"
 #include "gobot/core/io/resource_saver.hpp"
 #include "gobot/core/os/input.hpp"
@@ -304,7 +305,8 @@ ExclusiveTempWriteResult WriteBytesToUniqueExclusiveFile(
         std::string_view prefix,
         std::string_view suffix,
         const std::string& bytes,
-        std::optional<std::filesystem::perms> desired_perms) {
+        std::optional<std::filesystem::perms> desired_perms,
+        bool use_default_create_mode = false) {
     ExclusiveTempWriteResult result;
     if (dir.empty()) {
         result.error = "Target directory path is empty.";
@@ -324,7 +326,8 @@ ExclusiveTempWriteResult WriteBytesToUniqueExclusiveFile(
 #ifdef _WIN32
         fd = ::_wopen(candidate.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
 #else
-        fd = ::open(candidate.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        const mode_t create_mode = (!desired_perms.has_value() && use_default_create_mode) ? 0666 : 0600;
+        fd = ::open(candidate.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, create_mode);
 #endif
         if (fd >= 0) {
             break;
@@ -422,6 +425,66 @@ bool AtomicReplaceFile(const std::filesystem::path& temp_path,
     }
     if (out_error != nullptr) {
         *out_error = std::generic_category().message(errno);
+    }
+    return false;
+#endif
+}
+
+bool PublishNewFileExclusive(const std::filesystem::path& stage_path,
+                             const std::filesystem::path& target_path,
+                             bool* out_already_exists,
+                             std::string* out_error) {
+    if (out_already_exists != nullptr) {
+        *out_already_exists = false;
+    }
+#ifdef _WIN32
+    if (::MoveFileExW(stage_path.c_str(), target_path.c_str(), MOVEFILE_WRITE_THROUGH) != 0) {
+        return true;
+    }
+    const DWORD err = ::GetLastError();
+    if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) {
+        if (out_already_exists != nullptr) {
+            *out_already_exists = true;
+        }
+        if (out_error != nullptr) {
+            *out_error = "target path was created concurrently before publish";
+        }
+        return false;
+    }
+    if (out_error != nullptr) {
+        *out_error = "MoveFileExW failed with error code " + std::to_string(err);
+    }
+    return false;
+#else
+    if (::link(stage_path.c_str(), target_path.c_str()) == 0) {
+        ::unlink(stage_path.c_str());
+        return true;
+    }
+    const int link_err = errno;
+    if (link_err == EEXIST) {
+        if (out_already_exists != nullptr) {
+            *out_already_exists = true;
+        }
+        if (out_error != nullptr) {
+            *out_error = "target path was created concurrently before publish";
+        }
+        return false;
+    }
+    if (link_err == EPERM || link_err == EXDEV || link_err == ENOTSUP || link_err == EOPNOTSUPP) {
+        struct stat st{};
+        if (::lstat(target_path.c_str(), &st) == 0 || errno != ENOENT) {
+            if (out_already_exists != nullptr) {
+                *out_already_exists = true;
+            }
+            if (out_error != nullptr) {
+                *out_error = "target path was created concurrently before publish";
+            }
+            return false;
+        }
+        return AtomicReplaceFile(stage_path, target_path, out_error);
+    }
+    if (out_error != nullptr) {
+        *out_error = std::generic_category().message(link_err);
     }
     return false;
 #endif
@@ -630,6 +693,170 @@ FileRollbackResult RollbackManagedDiskFile(
 
     res.ok = true;
     return res;
+}
+
+bool StageVerifyAndPublishSceneToDisk(
+        const Ref<PackedScene>& packed_scene,
+        const std::string& logical_scene_path,
+        ResourceSaverFlags flags,
+        ManagedDiskFileSnapshot* snap,
+        const std::function<void(const std::string&, const std::string&)>& pre_publish_hook,
+        std::string* out_error) {
+    auto fail = [&](const std::string& msg) {
+        if (out_error != nullptr) {
+            *out_error = msg;
+        }
+        return false;
+    };
+    if (!packed_scene.IsValid() || snap == nullptr || snap->path.empty()) {
+        return fail("Invalid scene or destination path for transactional publish.");
+    }
+
+    // 1. Serialize deterministically in memory FIRST so transaction ownership bytes come
+    //    strictly from this transaction's own serialized artifact (never re-read from target_path).
+    USING_ENUM_BITWISE_OPERATORS;
+    const std::string old_resource_path = packed_scene->GetPath();
+    const bool change_path = static_cast<bool>(flags & ResourceSaverFlags::ChangePath);
+    if (change_path && ProjectSettings::HasInstance()) {
+        packed_scene->SetPath(ProjectSettings::GetInstance()->LocalizePath(logical_scene_path));
+    }
+    std::string serialized_payload;
+    std::string serialize_err;
+    std::vector<std::pair<Ref<Resource>, std::string>> pending_takeovers;
+    ResourceFormatSaverSceneInstance saver;
+    const bool serialized = saver.SerializeToString(
+            logical_scene_path, packed_scene, &serialized_payload, flags, &serialize_err, &pending_takeovers);
+    if (change_path) {
+        packed_scene->SetPath(old_resource_path);
+    }
+    if (!serialized) {
+        return fail(serialize_err.empty()
+                            ? ("Failed to serialize scene '" + logical_scene_path + "'")
+                            : serialize_err);
+    }
+
+    // 2. Ensure destination parent directory exists before creating exclusive staging file.
+    const std::filesystem::path target_dir = snap->path.parent_path();
+    if (!target_dir.empty()) {
+        std::error_code dir_ec;
+        if (!std::filesystem::exists(target_dir, dir_ec)) {
+            if (!std::filesystem::create_directories(target_dir, dir_ec) && dir_ec) {
+                return fail("Cannot create directory '" + target_dir.string() + "' for '" +
+                            logical_scene_path + "': " + dir_ec.message());
+            }
+        }
+    }
+
+    // 3. Write deterministic payload to a unique exclusive .jscn staging file in the same directory.
+    const std::string base_name = snap->path.filename().string();
+    const ExclusiveTempWriteResult stage_res = WriteBytesToUniqueExclusiveFile(
+            target_dir,
+            ".gobot-stage-" + base_name + "-",
+            ".jscn",
+            serialized_payload,
+            snap->existed_before ? snap->original_perms : std::nullopt,
+            /*use_default_create_mode=*/!snap->existed_before);
+    if (!stage_res.ok) {
+        return fail("Failed to stage scene '" + logical_scene_path + "': " + stage_res.error);
+    }
+    struct ScopedStageCleanup {
+        std::filesystem::path path;
+        bool active{true};
+        ~ScopedStageCleanup() {
+            if (active && !path.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            }
+        }
+    } stage_cleanup{stage_res.path, true};
+
+    // 4. Verify staged .jscn round-trips cleanly BEFORE touching the live target path.
+    {
+        Ref<Resource> verify_res = ResourceLoader::Load(
+                stage_res.path.string(), "PackedScene", ResourceFormatLoader::CacheMode::Ignore);
+        Ref<PackedScene> verify_packed = dynamic_pointer_cast<PackedScene>(verify_res);
+        if (!verify_packed.IsValid()) {
+            return fail("Round-trip verification failed: staged scene for '" + logical_scene_path +
+                        "' could not be reloaded");
+        }
+        Node* verify_inst = verify_packed->InstantiateDeferred(nullptr);
+        if (verify_inst == nullptr) {
+            return fail("Round-trip verification failed: staged scene for '" + logical_scene_path +
+                        "' could not be instantiated");
+        }
+        Object::Delete(verify_inst);
+    }
+
+    if (pre_publish_hook) {
+        pre_publish_hook(stage_res.path.string(), snap->path.string());
+    }
+
+    // 5. Re-verify target path still matches the initial pre-transaction snapshot before publishing.
+    {
+        std::string live_bytes;
+        bool live_not_found = false;
+        bool live_not_regular = false;
+        std::string live_read_err;
+        const bool live_read_ok = ReadRegularFileBytesNoFollow(
+                snap->path, &live_bytes, &live_not_found, &live_not_regular, nullptr, &live_read_err);
+        if (!snap->existed_before) {
+            if (!live_not_found) {
+                return fail("Refused to publish scene '" + logical_scene_path +
+                            "': target path was created concurrently before publish.");
+            }
+        } else {
+            if (live_not_found) {
+                return fail("Refused to publish scene '" + logical_scene_path +
+                            "': target file disappeared concurrently before publish.");
+            }
+            if (live_not_regular) {
+                return fail("Refused to publish scene '" + logical_scene_path +
+                            "': target path was concurrently replaced by a non-regular entry before publish.");
+            }
+            if (!live_read_ok) {
+                return fail("Refused to publish scene '" + logical_scene_path +
+                            "': failed to verify target snapshot before publish (" + live_read_err + ").");
+            }
+            if (live_bytes != snap->original_bytes) {
+                return fail("Refused to publish scene '" + logical_scene_path +
+                            "': target file was modified concurrently before publish.");
+            }
+        }
+    }
+
+    // 6. Anchor transaction ownership bytes strictly from our in-memory serialized artifact BEFORE publish.
+    snap->transaction_written_bytes = std::move(serialized_payload);
+
+    // 7. Publish atomically: non-overwriting exclusive publish for new targets; atomic rename for overwrites.
+    std::string publish_err;
+    bool published = false;
+    if (!snap->existed_before) {
+        bool already_exists = false;
+        published = PublishNewFileExclusive(stage_res.path, snap->path, &already_exists, &publish_err);
+        if (published) {
+            stage_cleanup.active = false;
+        }
+    } else {
+        published = AtomicReplaceFile(stage_res.path, snap->path, &publish_err);
+        if (published) {
+            stage_cleanup.active = false;
+        }
+    }
+
+    if (!published) {
+        snap->transaction_written_bytes.clear();
+        snap->written_by_transaction = false;
+        return fail("Failed to publish scene '" + logical_scene_path + "': " + publish_err);
+    }
+
+    snap->written_by_transaction = true;
+    if (static_cast<bool>(flags & ResourceSaverFlags::ReplaceSubResourcePaths)) {
+        for (const auto& [saved_resource, sub_id] : pending_takeovers) {
+            saved_resource->SetUniqueId(sub_id);
+            saved_resource->SetPathWithoutCache(logical_scene_path + "::" + sub_id);
+        }
+    }
+    return true;
 }
 
 std::string NativeScenePathForImport(const std::filesystem::path& selected_path) {
@@ -1782,56 +2009,68 @@ bool Editor::SaveBranchAsScene(Node* branch_root,
     };
 
     USING_ENUM_BITWISE_OPERATORS;
-    if (!ResourceSaver::Save(branch_packed,
-                             preview.normalized_target_path,
-                             ResourceSaverFlags::ReplaceSubResourcePaths | ResourceSaverFlags::ChangePath)) {
-        return rollback_disk_and_fail(
-                "Failed to save extracted scene to '" + preview.normalized_target_path + "'", false);
-    }
-
-    // Record exact bytes written by this save transaction so any rollback can verify ownership.
     {
-        bool not_found = false;
-        bool not_regular = false;
-        std::string read_err;
-        if (!ReadRegularFileBytesNoFollow(target_snap.path,
-                                          &target_snap.transaction_written_bytes,
-                                          &not_found,
-                                          &not_regular,
-                                          nullptr,
-                                          &read_err)) {
-            return rollback_disk_and_fail(
-                    "Failed to record transaction ownership of saved scene '" +
-                            preview.normalized_target_path + "': " + read_err,
-                    false);
+        std::string target_publish_err;
+        if (!StageVerifyAndPublishSceneToDisk(
+                    branch_packed,
+                    preview.normalized_target_path,
+                    ResourceSaverFlags::ReplaceSubResourcePaths | ResourceSaverFlags::ChangePath,
+                    &target_snap,
+                    g_save_branch_test_hooks.before_target_publish,
+                    &target_publish_err)) {
+            if (target_snap.written_by_transaction) {
+                return rollback_disk_and_fail(target_publish_err, false);
+            }
+            return fail(target_publish_err);
         }
-        target_snap.written_by_transaction = true;
-    }
-
-    // Verify saved .jscn round-trips cleanly from disk before mutating live scene or cache.
-    {
-        Ref<Resource> verify_res = ResourceLoader::Load(
-                preview.normalized_target_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore);
-        Ref<PackedScene> verify_packed = dynamic_pointer_cast<PackedScene>(verify_res);
-        if (!verify_packed.IsValid()) {
-            return rollback_disk_and_fail(
-                    "Round-trip verification failed: saved scene '" +
-                            preview.normalized_target_path + "' could not be reloaded",
-                    false);
-        }
-        Node* verify_inst = verify_packed->InstantiateDeferred(nullptr);
-        if (verify_inst == nullptr) {
-            return rollback_disk_and_fail(
-                    "Round-trip verification failed: saved scene '" +
-                            preview.normalized_target_path + "' could not be instantiated",
-                    false);
-        }
-        Object::Delete(verify_inst);
     }
 
     if (g_save_branch_test_hooks.after_target_saved) {
         g_save_branch_test_hooks.after_target_saved(target_snap.path.string());
     }
+
+    auto save_parent_transactional = [&](std::string* out_parent_err) -> bool {
+        SaveCurrentSceneViewState(true);
+        if (edited_scene_ == nullptr) {
+            if (out_parent_err != nullptr) {
+                *out_parent_err = "Failed to save parent scene '" + current_scene_path_ + "': edited scene is null.";
+            }
+            return false;
+        }
+        Ref<PackedScene> parent_packed = edited_scene_->Pack(PackedScene::PackMode::Authoring);
+        if (!parent_packed.IsValid()) {
+            if (out_parent_err != nullptr) {
+                *out_parent_err = "Failed to pack parent scene '" + current_scene_path_ + "'.";
+            }
+            return false;
+        }
+        std::string stage_err;
+        if (!StageVerifyAndPublishSceneToDisk(
+                    parent_packed,
+                    current_scene_path_,
+                    ResourceSaverFlags::ReplaceSubResourcePaths | ResourceSaverFlags::ChangePath,
+                    &parent_snap,
+                    g_save_branch_test_hooks.before_parent_publish,
+                    &stage_err)) {
+            if (out_parent_err != nullptr) {
+                *out_parent_err = "Failed to save parent scene '" + current_scene_path_ + "': " + stage_err;
+            }
+            return false;
+        }
+        if (g_save_branch_test_hooks.after_parent_saved) {
+            g_save_branch_test_hooks.after_parent_saved(parent_snap.path.string());
+        }
+        if (g_save_branch_test_hooks.inject_post_parent_save_failure) {
+            const std::string injected = g_save_branch_test_hooks.inject_post_parent_save_failure();
+            if (!injected.empty()) {
+                if (out_parent_err != nullptr) {
+                    *out_parent_err = "Failed after saving parent scene '" + current_scene_path_ + "': " + injected;
+                }
+                return false;
+            }
+        }
+        return true;
+    };
 
     // Stage 3: Optionally replace live branch with a linked instance via atomic SceneCommand.
     if (options.replace_with_instance) {
@@ -1900,26 +2139,13 @@ bool Editor::SaveBranchAsScene(Node* branch_root,
         // If multi-file atomic save is requested, execute Stage 4 BEFORE committing the transaction
         // so any failure rolls back live scene without leaving a dangling Redo entry!
         if (options.save_parent_scene) {
-            if (!SaveEditedScene(current_scene_path_)) {
+            std::string parent_err;
+            if (!save_parent_transactional(&parent_err)) {
                 engine_context_->CancelSceneTransaction();
                 if (auto* restored = Object::PointerCastTo<Node>(ObjectDB::GetInstance(local_report.old_node_id))) {
                     SetSelected(restored);
                 }
-                return rollback_disk_and_fail(
-                        "Failed to save parent scene '" + current_scene_path_ + "'", true);
-            }
-            if (!parent_snap.path.empty()) {
-                bool not_found = false;
-                bool not_regular = false;
-                std::string read_err;
-                if (ReadRegularFileBytesNoFollow(parent_snap.path,
-                                                 &parent_snap.transaction_written_bytes,
-                                                 &not_found,
-                                                 &not_regular,
-                                                 nullptr,
-                                                 &read_err)) {
-                    parent_snap.written_by_transaction = true;
-                }
+                return rollback_disk_and_fail(parent_err, parent_snap.written_by_transaction);
             }
             local_report.saved_parent_scene = true;
         }
@@ -1927,7 +2153,7 @@ bool Editor::SaveBranchAsScene(Node* branch_root,
         if (needs_transaction && !engine_context_->CommitSceneTransaction()) {
             engine_context_->CancelSceneTransaction();
             return rollback_disk_and_fail(
-                    "Failed to commit branch extraction transaction", options.save_parent_scene);
+                    "Failed to commit branch extraction transaction", parent_snap.written_by_transaction);
         }
         if (local_report.saved_parent_scene) {
             ClearSceneDirty();
@@ -1970,9 +2196,9 @@ bool Editor::SaveBranchAsScene(Node* branch_root,
 
     // Stage 4 (when replace_with_instance is false): save parent scene with disk rollback on failure.
     if (options.save_parent_scene && !local_report.saved_parent_scene) {
-        if (!SaveEditedScene(current_scene_path_)) {
-            return rollback_disk_and_fail(
-                    "Failed to save parent scene '" + current_scene_path_ + "'", true);
+        std::string parent_err;
+        if (!save_parent_transactional(&parent_err)) {
+            return rollback_disk_and_fail(parent_err, parent_snap.written_by_transaction);
         }
         ClearSceneDirty();
         local_report.saved_parent_scene = true;

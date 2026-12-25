@@ -67,6 +67,13 @@ public:
 
 class GOBOT_EXPORT ResourceFormatSaverSceneInstance {
 public:
+    bool SerializeToString(const std::string &path,
+                           const Ref<Resource> &resource,
+                           std::string* out_payload,
+                           ResourceSaverFlags flags = ResourceSaverFlags::None,
+                           std::string* out_error = nullptr,
+                           std::vector<std::pair<Ref<Resource>, std::string>>* out_pending_takeover_paths = nullptr);
+
     bool Save(const std::string &path, const Ref<Resource> &resource, ResourceSaverFlags flags = ResourceSaverFlags::None);
 
 private:
