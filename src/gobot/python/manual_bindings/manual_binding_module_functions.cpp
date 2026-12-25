@@ -471,7 +471,54 @@ void RegisterManualModuleFunctions(py::module_& module) {
                     return CapturedCameraPoseToPythonDict(*by_name);
                 }
                 return py::none();
-            }, py::arg("path_or_name"));
+            }, py::arg("path_or_name"))
+            .def_property_readonly("attachment_pads", [](const ObservationSceneSnapshot& s) {
+                py::list result;
+                if (s.physics_state) {
+                    for (const AttachmentPadState& pad : s.physics_state->attachment_pads) {
+                        result.append(AttachmentPadStateToPythonDict(pad));
+                    }
+                }
+                return result;
+            })
+            .def("find_attachment_pad", [](const ObservationSceneSnapshot& s,
+                                           const std::string& robot_name,
+                                           const std::string& pad_name) -> py::object {
+                if (const AttachmentPadState* pad = s.FindAttachmentPad(robot_name, pad_name)) {
+                    return AttachmentPadStateToPythonDict(*pad);
+                }
+                return py::none();
+            }, py::arg("robot_name"), py::arg("pad_name"))
+            .def_property_readonly("dynamic_attachments", [](const ObservationSceneSnapshot& s) {
+                py::list result;
+                if (s.physics_state) {
+                    for (const DynamicAttachmentState& att : s.physics_state->dynamic_attachments) {
+                        result.append(DynamicAttachmentStateToPythonDict(att));
+                    }
+                }
+                return result;
+            })
+            .def("find_dynamic_attachment", [](const ObservationSceneSnapshot& s,
+                                               const std::string& attachment_id) -> py::object {
+                if (const DynamicAttachmentState* att = s.FindDynamicAttachmentById(attachment_id)) {
+                    return DynamicAttachmentStateToPythonDict(*att);
+                }
+                return py::none();
+            }, py::arg("attachment_id"))
+            .def("find_link_state", [](const ObservationSceneSnapshot& s,
+                                       const std::string& robot_name,
+                                       const std::string& link_name) -> py::object {
+                if (const PhysicsLinkState* link = s.FindLinkState(robot_name, link_name)) {
+                    return LinkStateToPythonDict(*link);
+                }
+                return py::none();
+            }, py::arg("robot_name"), py::arg("link_name"))
+            .def_property_readonly("physics_state", [](const ObservationSceneSnapshot& s) -> py::object {
+                if (!s.physics_state) {
+                    return py::none();
+                }
+                return RuntimeStateToPythonDict(*s.physics_state, nullptr);
+            });
 
     py::class_<RenderFrame, std::shared_ptr<RenderFrame>>(module, "RenderFrame")
             .def_property_readonly("frame_index", &RenderFrame::GetFrameIndex)

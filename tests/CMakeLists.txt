@@ -416,6 +416,7 @@ add_dependencies(test_ipc_solver
         gobot_test_ipc_solver_bad_abi)
 
 package_add_test(test_simulation_server simulation/test_simulation_server.cpp)
+package_add_test(test_dual_arm_manipulation_e2e simulation/test_dual_arm_manipulation_e2e.cpp)
 package_add_test(test_simulation_scene_sync simulation/test_simulation_scene_sync.cpp)
 package_add_test(test_locomotion_command_runtime simulation/test_locomotion_command_runtime.cpp)
 package_add_test(test_locomotion_batch_runtime simulation/test_locomotion_batch_runtime.cpp)
@@ -564,6 +565,15 @@ add_test(
         COMMAND ${Python3_EXECUTABLE} -S ${CMAKE_CURRENT_SOURCE_DIR}/python/test_camera_observations.py
 )
 set_tests_properties(test_python_camera_observations
+        PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV}"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
+add_test(
+        NAME test_python_dual_arm_manipulation_e2e
+        COMMAND ${Python3_EXECUTABLE} -S ${CMAKE_CURRENT_SOURCE_DIR}/python/test_dual_arm_manipulation_e2e.py
+)
+set_tests_properties(test_python_dual_arm_manipulation_e2e
         PROPERTIES
             ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV}"
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"

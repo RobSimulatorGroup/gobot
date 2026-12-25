@@ -32,6 +32,7 @@ class PhysicsWorldExecutor;
 struct GOBOT_EXPORT SimulationPoseSnapshot {
     const Node* scene_root{nullptr};
     std::unordered_map<const Node3D*, Affine3> world_transform_overrides;
+    std::shared_ptr<const PhysicsSceneState> physics_state;
     double simulation_time{0.0};
     std::uint64_t simulation_tick{0};
     std::uint64_t simulation_epoch{0};

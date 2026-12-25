@@ -761,6 +761,70 @@ const CapturedCameraPose* ObservationSceneSnapshot::FindCameraByName(std::string
     return nullptr;
 }
 
+const AttachmentPadState* ObservationSceneSnapshot::FindAttachmentPad(
+        const AttachmentPadRef& pad) const {
+    return FindAttachmentPad(pad.robot_name, pad.pad_name);
+}
+
+const AttachmentPadState* ObservationSceneSnapshot::FindAttachmentPad(
+        std::string_view robot_name,
+        std::string_view pad_name) const {
+    if (!physics_state) {
+        return nullptr;
+    }
+    for (const AttachmentPadState& pad : physics_state->attachment_pads) {
+        if (pad.pad.robot_name == robot_name && pad.pad.pad_name == pad_name) {
+            return &pad;
+        }
+    }
+    return nullptr;
+}
+
+const DynamicAttachmentState* ObservationSceneSnapshot::FindDynamicAttachment(
+        DynamicAttachmentHandle handle) const {
+    if (!physics_state || !handle.IsValid()) {
+        return nullptr;
+    }
+    for (const DynamicAttachmentState& attachment : physics_state->dynamic_attachments) {
+        if (attachment.active && attachment.handle == handle) {
+            return &attachment;
+        }
+    }
+    return nullptr;
+}
+
+const DynamicAttachmentState* ObservationSceneSnapshot::FindDynamicAttachmentById(
+        std::string_view attachment_id) const {
+    if (!physics_state || attachment_id.empty()) {
+        return nullptr;
+    }
+    for (const DynamicAttachmentState& attachment : physics_state->dynamic_attachments) {
+        if (attachment.active && attachment.attachment_id == attachment_id) {
+            return &attachment;
+        }
+    }
+    return nullptr;
+}
+
+const PhysicsLinkState* ObservationSceneSnapshot::FindLinkState(
+        std::string_view robot_name,
+        std::string_view link_name) const {
+    if (!physics_state) {
+        return nullptr;
+    }
+    for (const PhysicsRobotState& robot : physics_state->robots) {
+        if (robot.name != robot_name) {
+            continue;
+        }
+        for (const PhysicsLinkState& link : robot.links) {
+            if (link.link_name == link_name) {
+                return &link;
+            }
+        }
+    }
+    return nullptr;
+}
+
 SceneRenderItems CollectSceneRenderItems(const Node* scene_root) {
     SceneRenderItems items;
     StableIdAllocator instance_ids;
@@ -812,7 +876,8 @@ ObservationSceneSnapshot CaptureObservationSnapshotWithOverrides(
         std::uint64_t simulation_epoch,
         std::uint32_t environment_id,
         bool has_simulation_state,
-        std::uint64_t environment_epoch) {
+        std::uint64_t environment_epoch,
+        std::shared_ptr<const PhysicsSceneState> physics_state) {
     ObservationSceneSnapshot obs;
     obs.simulation_time = simulation_time;
     obs.simulation_tick = simulation_tick;
@@ -820,6 +885,7 @@ ObservationSceneSnapshot CaptureObservationSnapshotWithOverrides(
     obs.environment_epoch = environment_epoch;
     obs.environment_id = environment_id;
     obs.has_simulation_state = has_simulation_state;
+    obs.physics_state = std::move(physics_state);
     const auto* overrides_ptr = world_transform_overrides.empty() ? nullptr : &world_transform_overrides;
     obs.render_scene = BuildRenderSceneSnapshotInternal(scene_root, overrides_ptr, &obs.cameras);
     return obs;
