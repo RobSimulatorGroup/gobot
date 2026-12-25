@@ -1,5 +1,7 @@
 #![cfg(feature = "scene-manifest")]
 
+mod common;
+
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1407,22 +1409,90 @@ fn contract_verification_aggregates_all_violations_and_fails_closed() {
 }
 
 #[test]
-fn optional_live_bundle_semantic_queries_and_generic_contract() {
-    let required = matches!(
-        std::env::var("GOBOT_TEST_SCENE_BUNDLE_REQUIRED").as_deref(),
-        Ok("1") | Ok("true") | Ok("TRUE") | Ok("yes")
+fn live_bundle_env_resolver_handles_required_optional_and_missing_paths() {
+    use std::env::VarError;
+
+    // Optional & unset => skip (Ok(None)).
+    assert_eq!(
+        common::resolve_live_scene_bundle_path_from(
+            Err(VarError::NotPresent),
+            Err(VarError::NotPresent),
+        )
+        .unwrap(),
+        None
     );
-    let bundle_path = match std::env::var("GOBOT_TEST_SCENE_BUNDLE") {
-        Ok(p) if !p.trim().is_empty() => p,
-        Ok(_) => {
-            panic!("GOBOT_TEST_SCENE_BUNDLE is set but empty; pass a valid exported bundle directory")
-        }
-        Err(_) if required => {
-            panic!(
-                "GOBOT_TEST_SCENE_BUNDLE_REQUIRED is enabled, but GOBOT_TEST_SCENE_BUNDLE is not set"
-            )
-        }
-        Err(_) => return,
+    assert_eq!(
+        common::resolve_live_scene_bundle_path_from(
+            Err(VarError::NotPresent),
+            Ok("0".to_string()),
+        )
+        .unwrap(),
+        None
+    );
+
+    // Required & unset => Err.
+    let err = common::resolve_live_scene_bundle_path_from(
+        Err(VarError::NotPresent),
+        Ok("1".to_string()),
+    )
+    .unwrap_err();
+    assert!(err.contains("GOBOT_TEST_SCENE_BUNDLE_REQUIRED"));
+
+    // Set to whitespace-only => Err even when optional.
+    let err = common::resolve_live_scene_bundle_path_from(
+        Ok("   ".to_string()),
+        Err(VarError::NotPresent),
+    )
+    .unwrap_err();
+    assert!(err.contains("empty"));
+
+    // Invalid required flag => Err.
+    let err = common::resolve_live_scene_bundle_path_from(
+        Err(VarError::NotPresent),
+        Ok("maybe".to_string()),
+    )
+    .unwrap_err();
+    assert!(err.contains("invalid GOBOT_TEST_SCENE_BUNDLE_REQUIRED"));
+
+    // Non-existent path => Err in both optional and required modes.
+    let tmp = TempDirGuard::new("env_resolver_paths");
+    let missing = tmp.path.join("does_not_exist");
+    let err = common::resolve_live_scene_bundle_path_from(
+        Ok(missing.display().to_string()),
+        Err(VarError::NotPresent),
+    )
+    .unwrap_err();
+    assert!(err.contains("non-existent"));
+    let err = common::resolve_live_scene_bundle_path_from(
+        Ok(missing.display().to_string()),
+        Ok("1".to_string()),
+    )
+    .unwrap_err();
+    assert!(err.contains("non-existent"));
+
+    // Regular file instead of directory => Err.
+    let file_path = tmp.path.join("not_a_dir.txt");
+    fs::write(&file_path, "hello").unwrap();
+    let err = common::resolve_live_scene_bundle_path_from(
+        Ok(file_path.display().to_string()),
+        Ok("1".to_string()),
+    )
+    .unwrap_err();
+    assert!(err.contains("non-directory"));
+
+    // Existing directory => Ok(Some(path)).
+    let resolved = common::resolve_live_scene_bundle_path_from(
+        Ok(tmp.path.display().to_string()),
+        Ok("1".to_string()),
+    )
+    .unwrap();
+    assert_eq!(resolved.as_deref(), Some(tmp.path.as_path()));
+}
+
+#[test]
+fn optional_live_bundle_semantic_queries_and_generic_contract() {
+    let Some(bundle_path) = common::resolve_live_scene_bundle_path() else {
+        return;
     };
 
     let bundle = SceneBundle::load_verified(&bundle_path, VerifyOptions::default())

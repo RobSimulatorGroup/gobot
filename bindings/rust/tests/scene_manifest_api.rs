@@ -1,5 +1,7 @@
 #![cfg(feature = "scene-manifest")]
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -647,7 +649,7 @@ fn fail_closed_on_tamper_precision_schema_path_traversal_and_invalid_geometry() 
 
 #[test]
 fn optional_live_exported_bundle_verification() {
-    let Ok(bundle_path) = std::env::var("GOBOT_TEST_SCENE_BUNDLE") else {
+    let Some(bundle_path) = common::resolve_live_scene_bundle_path() else {
         return;
     };
     let bundle = SceneBundle::load_verified(&bundle_path, VerifyOptions::default())
