@@ -41,6 +41,7 @@ enum class ReadOnlySceneExportErrorCode : std::uint8_t {
     ArtifactCompileFailed = 10,
     IoError = 11,
     UnsupportedJointType = 12,
+    PathFallbackIdentityNotAllowed = 13,
 };
 
 GOBOT_EXPORT const char* ToString(ReadOnlySceneExportErrorCode code) noexcept;
@@ -408,6 +409,28 @@ struct ReferencedSceneProvenance {
     std::string sha256;
 };
 
+struct ReferencedResourceProvenance {
+    std::string path;
+    std::string sha256;
+    std::string type;
+    std::uint64_t bytes{0};
+};
+
+struct SceneInstanceProvenance {
+    std::uint64_t stable_id{0};
+    std::string stable_key;
+    StableIdentitySource stable_id_source{StableIdentitySource::PathFallback};
+    std::string name;
+    std::string scene_path;
+    std::string parent_scene_path;
+    std::string source_scene_path;
+};
+
+struct SceneDependencyClosure {
+    std::vector<ReferencedSceneProvenance> referenced_scenes;
+    std::vector<ReferencedResourceProvenance> referenced_resources;
+};
+
 struct StagedAssetProvenance {
     std::string relpath;
     std::string sha256;
@@ -422,6 +445,8 @@ struct SceneProvenanceDescriptor {
     bool allow_f32_preview{false};
     std::string source_scene_path;
     std::vector<ReferencedSceneProvenance> referenced_scenes;
+    std::vector<ReferencedResourceProvenance> referenced_resources;
+    std::vector<SceneInstanceProvenance> scene_instances;
     std::vector<StagedAssetProvenance> staged_assets;
 };
 
@@ -457,6 +482,8 @@ struct ReadOnlySceneExportOptions {
     bool stage_external_mesh_assets{true};
     // Treat non-fatal compiler warnings as hard errors.
     bool fail_on_compile_warnings{false};
+    // Optional strict gate: reject scenes containing any exported entity with PathFallback identity.
+    bool require_authored_stable_ids{false};
 };
 
 struct ReadOnlySceneBundleWriteOptions {
@@ -495,6 +522,32 @@ public:
     static ReadOnlySceneExportResult LoadAndExtractFromPath(
             const std::string& scene_path,
             const ReadOnlySceneExportOptions& options = {});
+
+    // Audits the complete transitive dependency closure of a .jscn scene on disk:
+    //   - all referenced .jscn sub-scenes (with cycle detection)
+    //   - all external non-scene resources (meshes: STL/OBJ/PLY/GLB/GLTF/DAE/FBX, materials/textures,
+    //     external .jres resources and their nested __EXT_RESOURCES__, .obj mtllib/.mtl textures,
+    //     and .gltf external buffers/images).
+    // Fails closed on missing dependencies or cycles without mutating any project files.
+    static bool CollectSceneDependencyClosure(
+            const std::string& scene_path,
+            SceneDependencyClosure* out_closure,
+            ReadOnlySceneExportErrorCode* out_error_code = nullptr,
+            std::string* out_error = nullptr,
+            std::string* out_offending_path = nullptr,
+            bool* out_offending_is_scene = nullptr);
+
+    // Populates descriptor.provenance.referenced_scenes and referenced_resources from an on-disk
+    // scene path using CollectSceneDependencyClosure (shared by CLI, Python, and Editor).
+    static bool PopulateOnDiskDependencyProvenance(
+            const std::string& scene_path,
+            ReadOnlySceneExportResult* io_result);
+
+    // Verifies on-disk cryptographic integrity and strict file inventory of an existing bundle
+    // directory (no symlinks, no untracked files/dirs, exact manifest.json + manifest.sha256 match).
+    static bool VerifyBundleDirectoryIntegrity(
+            const std::string& bundle_dir,
+            std::string* out_error = nullptr);
 
     // Converts a ReadOnlySceneDescriptor to canonical deterministic JSON.
     static Json ToJson(const ReadOnlySceneDescriptor& descriptor);

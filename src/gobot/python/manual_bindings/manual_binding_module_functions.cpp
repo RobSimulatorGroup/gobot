@@ -3,6 +3,7 @@
 #include <dlpack/dlpack.h>
 
 #include "gobot/core/sha256.hpp"
+#include "gobot/scene/scene_bundle_workflow.hpp"
 #include "gobot/scene/scene_descriptor.hpp"
 
 namespace gobot {
@@ -1028,13 +1029,15 @@ void RegisterManualModuleFunctions(py::module_& module) {
                   bool require_double_precision,
                   bool include_compiled_mujoco_artifact,
                   bool fail_on_unresolved_overrides,
-                  bool fail_on_compile_warnings) {
+                  bool fail_on_compile_warnings,
+                  bool require_authored_stable_ids) {
                    EnsureRuntimeContext();
                    ReadOnlySceneExportOptions options;
                    options.require_double_precision = require_double_precision;
                    options.include_compiled_mujoco_artifact = include_compiled_mujoco_artifact;
                    options.fail_on_unresolved_overrides = fail_on_unresolved_overrides;
                    options.fail_on_compile_warnings = fail_on_compile_warnings;
+                   options.require_authored_stable_ids = require_authored_stable_ids;
                    const ReadOnlySceneExportResult result =
                            ReadOnlySceneExtractor::LoadAndExtractFromPath(scene_path, options);
                    if (!result.ok) {
@@ -1048,7 +1051,34 @@ void RegisterManualModuleFunctions(py::module_& module) {
                py::arg("require_double_precision") = true,
                py::arg("include_compiled_mujoco_artifact") = false,
                py::arg("fail_on_unresolved_overrides") = true,
-               py::arg("fail_on_compile_warnings") = false);
+               py::arg("fail_on_compile_warnings") = false,
+               py::arg("require_authored_stable_ids") = false);
+
+    module.def("validate_readonly_scene",
+               [](const std::string& scene_path,
+                  bool require_double_precision,
+                  bool include_compiled_mujoco_artifact,
+                  bool fail_on_unresolved_overrides,
+                  bool fail_on_compile_warnings,
+                  bool require_authored_stable_ids) {
+                   EnsureRuntimeContext();
+                   ReadOnlySceneExportOptions options;
+                   options.require_double_precision = require_double_precision;
+                   options.include_compiled_mujoco_artifact = include_compiled_mujoco_artifact;
+                   options.fail_on_unresolved_overrides = fail_on_unresolved_overrides;
+                   options.fail_on_compile_warnings = fail_on_compile_warnings;
+                   options.require_authored_stable_ids = require_authored_stable_ids;
+                   const SceneValidationReport report =
+                           SceneBundleWorkflow::ValidateSceneFromPath(scene_path, options);
+                   const std::string json_text = SceneBundleWorkflow::ToJson(report).dump();
+                   return py::module_::import("json").attr("loads")(json_text);
+               },
+               py::arg("scene_path"),
+               py::arg("require_double_precision") = true,
+               py::arg("include_compiled_mujoco_artifact") = false,
+               py::arg("fail_on_unresolved_overrides") = true,
+               py::arg("fail_on_compile_warnings") = false,
+               py::arg("require_authored_stable_ids") = false);
 
     module.def("export_readonly_scene_bundle",
                [](const std::string& scene_path,
@@ -1057,40 +1087,25 @@ void RegisterManualModuleFunctions(py::module_& module) {
                   bool include_compiled_mujoco_artifact,
                   bool fail_on_unresolved_overrides,
                   bool fail_on_compile_warnings,
-                  bool overwrite) {
+                  bool overwrite,
+                  bool require_authored_stable_ids) {
                    EnsureRuntimeContext();
                    ReadOnlySceneExportOptions options;
                    options.require_double_precision = require_double_precision;
                    options.include_compiled_mujoco_artifact = include_compiled_mujoco_artifact;
                    options.fail_on_unresolved_overrides = fail_on_unresolved_overrides;
                    options.fail_on_compile_warnings = fail_on_compile_warnings;
-                   const ReadOnlySceneExportResult result =
-                           ReadOnlySceneExtractor::LoadAndExtractFromPath(scene_path, options);
-                   if (!result.ok) {
-                       throw std::runtime_error(
-                               std::string("[") + ToString(result.error_code) + "] " + result.error);
-                   }
+                   options.require_authored_stable_ids = require_authored_stable_ids;
                    ReadOnlySceneBundleWriteOptions write_options;
                    write_options.overwrite_existing = overwrite;
-                   std::string write_err;
-                   if (!ReadOnlySceneExtractor::WriteBundle(result, output_dir, &write_err, write_options)) {
-                       throw std::runtime_error("[io_error] " + write_err);
+                   const SceneBundleExportReport report = SceneBundleWorkflow::ExportSceneBundleFromPath(
+                           scene_path, output_dir, options, write_options);
+                   if (!report.ok) {
+                       throw std::runtime_error(
+                               std::string("[") + ToString(report.error_code) + "] " + report.error);
                    }
-                   const std::string desc_text =
-                           ReadOnlySceneExtractor::ToJson(result.descriptor).dump(2) + "\n";
-                   py::dict summary;
-                   summary["ok"] = true;
-                   summary["schema_version"] = result.descriptor.schema_version;
-                   summary["build_real_precision"] = result.descriptor.provenance.build_real_precision;
-                   summary["allow_f32_preview"] = result.descriptor.provenance.allow_f32_preview;
-                   summary["source_scene_path"] = result.descriptor.provenance.source_scene_path;
-                   summary["descriptor_sha256"] = Sha256Hex(desc_text);
-                   summary["output_dir"] = output_dir;
-                   summary["has_compiled_mujoco_artifact"] =
-                           result.descriptor.compiled_physics_artifact.has_value();
-                   summary["robot_count"] = result.descriptor.robots.size();
-                   summary["camera_count"] = result.descriptor.cameras.size();
-                   return summary;
+                   const std::string json_text = SceneBundleWorkflow::ToJson(report).dump();
+                   return py::module_::import("json").attr("loads")(json_text);
                },
                py::arg("scene_path"),
                py::arg("output_dir"),
@@ -1098,7 +1113,94 @@ void RegisterManualModuleFunctions(py::module_& module) {
                py::arg("include_compiled_mujoco_artifact") = false,
                py::arg("fail_on_unresolved_overrides") = true,
                py::arg("fail_on_compile_warnings") = false,
-               py::arg("overwrite") = false);
+               py::arg("overwrite") = false,
+               py::arg("require_authored_stable_ids") = false);
+
+    module.def("verify_readonly_scene_bundle",
+               [](const std::string& bundle_dir,
+                  bool require_double_precision,
+                  bool verify_sha256,
+                  const std::string& against_project_dir,
+                  const std::string& source_scene_override) {
+                   EnsureRuntimeContext();
+                   SceneBundleVerifyOptions options;
+                   options.require_double_precision = require_double_precision;
+                   options.verify_sha256 = verify_sha256;
+                   options.against_project_dir = against_project_dir;
+                   options.source_scene_override = source_scene_override;
+                   const SceneBundleVerifyReport report =
+                           SceneBundleWorkflow::VerifySceneBundle(bundle_dir, options);
+                   const std::string json_text = SceneBundleWorkflow::ToJson(report).dump();
+                   return py::module_::import("json").attr("loads")(json_text);
+               },
+               py::arg("bundle_dir"),
+               py::arg("require_double_precision") = true,
+               py::arg("verify_sha256") = true,
+               py::arg("against_project_dir") = "",
+               py::arg("source_scene_override") = "");
+
+    module.def("run_scene_catalog_batch",
+               [](const std::string& catalog_path,
+                  const std::string& mode,
+                  bool overwrite,
+                  bool allow_f32_override,
+                  bool fail_on_warnings_override,
+                  bool require_authored_stable_ids_override) {
+                   EnsureRuntimeContext();
+                   SceneCatalogBatchOptions options;
+                   if (mode == "validate") {
+                       options.mode = SceneCatalogBatchMode::Validate;
+                   } else if (mode == "export") {
+                       options.mode = SceneCatalogBatchMode::Export;
+                   } else if (mode == "verify") {
+                       options.mode = SceneCatalogBatchMode::Verify;
+                   } else {
+                       throw std::invalid_argument(
+                               "mode must be 'validate', 'export', or 'verify', got '" + mode + "'");
+                   }
+                   options.overwrite_existing = overwrite;
+                   options.allow_f32_override = allow_f32_override;
+                   options.fail_on_warnings_override = fail_on_warnings_override;
+                   options.require_authored_stable_ids_override = require_authored_stable_ids_override;
+                   const SceneCatalogBatchReport report =
+                           SceneBundleWorkflow::RunSceneCatalogBatch(catalog_path, options);
+                   const std::string json_text = SceneBundleWorkflow::ToJson(report).dump();
+                   return py::module_::import("json").attr("loads")(json_text);
+               },
+               py::arg("catalog_path"),
+               py::arg("mode") = "validate",
+               py::arg("overwrite") = false,
+               py::arg("allow_f32_override") = false,
+               py::arg("fail_on_warnings_override") = false,
+               py::arg("require_authored_stable_ids_override") = false);
+
+    module.def("diff_readonly_scene_bundles",
+               [](const std::string& before_bundle_dir,
+                  const std::string& after_bundle_dir,
+                  bool require_double_precision,
+                  double position_tolerance_m,
+                  double angle_tolerance_deg,
+                  double mass_tolerance_kg,
+                  double param_tolerance) {
+                   EnsureRuntimeContext();
+                   SceneBundleDiffOptions options;
+                   options.require_double_precision = require_double_precision;
+                   options.position_tolerance_m = position_tolerance_m;
+                   options.angle_tolerance_deg = angle_tolerance_deg;
+                   options.mass_tolerance_kg = mass_tolerance_kg;
+                   options.param_tolerance = param_tolerance;
+                   const SceneBundleDiffReport report = SceneBundleWorkflow::DiffSceneBundles(
+                           before_bundle_dir, after_bundle_dir, options);
+                   const std::string json_text = SceneBundleWorkflow::ToJson(report).dump();
+                   return py::module_::import("json").attr("loads")(json_text);
+               },
+               py::arg("before_bundle_dir"),
+               py::arg("after_bundle_dir"),
+               py::arg("require_double_precision") = true,
+               py::arg("position_tolerance_m") = 1e-6,
+               py::arg("angle_tolerance_deg") = 1e-4,
+               py::arg("mass_tolerance_kg") = 1e-6,
+               py::arg("param_tolerance") = 1e-9);
 
 }
 

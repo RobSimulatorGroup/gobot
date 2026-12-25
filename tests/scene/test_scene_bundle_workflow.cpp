@@ -1,0 +1,1036 @@
+/*
+ * The gobot is a robot simulation platform.
+ * Copyright(c) 2021-2026, RobSimulatorGroup, Qiqi Wu<1258552199@qq.com>.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
+
+#include "gobot/core/config/project_setting.hpp"
+#include "gobot/core/io/resource_format_scene.hpp"
+#include "gobot/core/io/resource_loader.hpp"
+#include "gobot/core/io/resource_saver.hpp"
+#include "gobot/core/sha256.hpp"
+#include "gobot/scene/attachment_pad_3d.hpp"
+#include "gobot/scene/camera_3d.hpp"
+#include "gobot/scene/collision_shape_3d.hpp"
+#include "gobot/scene/joint_3d.hpp"
+#include "gobot/scene/link_3d.hpp"
+#include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/physics_settings.hpp"
+#include "gobot/scene/resources/array_mesh.hpp"
+#include "gobot/scene/resources/box_shape_3d.hpp"
+#include "gobot/scene/resources/convex_mesh_shape_3d.hpp"
+#include "gobot/scene/resources/packed_scene.hpp"
+#include "gobot/scene/resources/physics_material_3d.hpp"
+#include "gobot/scene/rigid_body_3d.hpp"
+#include "gobot/scene/robot_3d.hpp"
+#include "gobot/scene/scene_bundle_workflow.hpp"
+#include "gobot/scene/scene_descriptor.hpp"
+#include "gobot/scene/scene_initializer.hpp"
+
+namespace {
+
+using namespace gobot;
+
+int ExtractExitCode(int raw_status) {
+#ifdef _WIN32
+    return raw_status;
+#else
+    if (WIFEXITED(raw_status)) {
+        return WEXITSTATUS(raw_status);
+    }
+    return raw_status;
+#endif
+}
+
+struct WorkflowTempProject {
+    std::filesystem::path dir;
+    ProjectSettings settings;
+
+    explicit WorkflowTempProject(const std::string& tag) {
+        dir = std::filesystem::temp_directory_path() / ("gobot_s44a_" + tag);
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        EXPECT_TRUE(settings.SetProjectPath(dir.string()));
+        SceneInitializer::Init();
+    }
+
+    ~WorkflowTempProject() {
+        SceneInitializer::Destroy();
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+std::string ReadFileBytes(const std::filesystem::path& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    EXPECT_TRUE(ifs.is_open()) << "Failed to open " << path;
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return oss.str();
+}
+
+void WriteFileBytes(const std::filesystem::path& path, const std::string& content) {
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(ofs.is_open()) << "Failed to write " << path;
+    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    ASSERT_TRUE(ofs.good());
+}
+
+void SaveSceneTree(Node* root, const std::filesystem::path& fs_path) {
+    std::filesystem::create_directories(fs_path.parent_path());
+    auto packed = MakeRef<PackedScene>();
+    ASSERT_TRUE(packed->Pack(root));
+    ASSERT_TRUE(ResourceSaver::Save(packed, fs_path.string()));
+}
+
+ReadOnlySceneExportOptions DefaultTestExportOptions(bool with_mujoco = false) {
+    ReadOnlySceneExportOptions opts;
+    opts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    opts.include_compiled_mujoco_artifact = with_mujoco;
+    return opts;
+}
+
+SceneBundleVerifyOptions DefaultTestVerifyOptions(const std::string& against_project = {}) {
+    SceneBundleVerifyOptions opts;
+    opts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    opts.verify_sha256 = true;
+    opts.against_project_dir = against_project;
+    return opts;
+}
+
+SceneBundleDiffOptions DefaultTestDiffOptions() {
+    SceneBundleDiffOptions opts;
+    opts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    return opts;
+}
+
+std::string MakeMinimalValidPng1x1() {
+    // Valid 1x1 RGBA PNG (67 bytes, precomputed valid CRC/zlib stream).
+    static constexpr unsigned char kPngBytes[] = {
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+            0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+            0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41,
+            0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+            0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d,
+            0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+            0x44, 0xae, 0x42, 0x60, 0x82,
+    };
+    return std::string(reinterpret_cast<const char*>(kPngBytes), sizeof(kPngBytes));
+}
+
+std::string MakeMinimalValidGltfBin(float scale = 0.05f) {
+    // 3 vertices (float32 x 3 = 36 bytes) + 3 uint16 indices (6 bytes) + 2 bytes pad = 44 bytes.
+    const float verts[9] = {0.0f, 0.0f, 0.0f, scale, 0.0f, 0.0f, 0.0f, scale, 0.0f};
+    const std::uint16_t idx[4] = {0, 1, 2, 0};
+    std::string out(44, '\0');
+    std::memcpy(out.data(), verts, sizeof(verts));
+    std::memcpy(out.data() + 36, idx, sizeof(idx));
+    return out;
+}
+
+std::string MakeMinimalValidGltfJson(const std::string& bin_uri) {
+    Json doc = {
+            {"asset", {{"version", "2.0"}}},
+            {"scene", 0},
+            {"scenes", Json::array({{{"nodes", Json::array({0})}}})},
+            {"nodes", Json::array({{{"mesh", 0}}})},
+            {"meshes", Json::array({{{"primitives", Json::array({{{"attributes", {{"POSITION", 0}}}, {"indices", 1}}})}}})},
+            {"buffers", Json::array({{{"uri", bin_uri}, {"byteLength", 44}}})},
+            {"bufferViews", Json::array({
+                    {{"buffer", 0}, {"byteOffset", 0}, {"byteLength", 36}, {"target", 34962}},
+                    {{"buffer", 0}, {"byteOffset", 36}, {"byteLength", 6}, {"target", 34963}},
+            })},
+            {"accessors", Json::array({
+                    {{"bufferView", 0}, {"componentType", 5126}, {"count", 3}, {"type", "VEC3"},
+                     {"min", Json::array({0.0, 0.0, 0.0})}, {"max", Json::array({0.1, 0.1, 0.0})}},
+                    {{"bufferView", 1}, {"componentType", 5123}, {"count", 3}, {"type", "SCALAR"}},
+            })},
+    };
+    return doc.dump(2) + "\n";
+}
+
+std::string MakeMinimalObjWithMtl(const std::string& mtl_name, double scale = 0.05) {
+    std::ostringstream oss;
+    oss << "mtllib " << mtl_name << "\n"
+        << "v 0 0 0\n"
+        << "v " << scale << " 0 0\n"
+        << "v 0 " << scale << " 0\n"
+        << "v 0 0 " << scale << "\n"
+        << "f 1 3 2\n"
+        << "f 1 2 4\n"
+        << "f 2 3 4\n"
+        << "f 3 1 4\n";
+    return oss.str();
+}
+
+std::string MakeMinimalAsciiStl(double scale = 0.04) {
+    std::ostringstream oss;
+    oss << "solid tetra\n"
+        << "  facet normal 0 0 -1\n    outer loop\n"
+        << "      vertex 0 0 0\n      vertex 0 " << scale << " 0\n      vertex " << scale << " 0 0\n"
+        << "    endloop\n  endfacet\n"
+        << "  facet normal 0 -1 0\n    outer loop\n"
+        << "      vertex 0 0 0\n      vertex " << scale << " 0 0\n      vertex 0 0 " << scale << "\n"
+        << "    endloop\n  endfacet\n"
+        << "  facet normal 1 1 1\n    outer loop\n"
+        << "      vertex " << scale << " 0 0\n      vertex 0 " << scale << " 0\n      vertex 0 0 " << scale << "\n"
+        << "    endloop\n  endfacet\n"
+        << "  facet normal -1 0 0\n    outer loop\n"
+        << "      vertex 0 " << scale << " 0\n      vertex 0 0 0\n      vertex 0 0 " << scale << "\n"
+        << "    endloop\n  endfacet\n"
+        << "endsolid tetra\n";
+    return oss.str();
+}
+
+void BuildToolScene(const std::filesystem::path& path,
+                    const std::string& root_name,
+                    const std::string& pad_name,
+                    double pad_peel_nm = 4.0,
+                    double palm_mass = 0.4,
+                    const std::string& external_mesh_res_path = {},
+                    const std::string& external_phys_mat_res_path = {}) {
+    auto* tool = Object::New<Robot3D>();
+    tool->SetName(root_name);
+    tool->SetStableId("tool_root");
+
+    auto* palm = Object::New<Link3D>();
+    palm->SetName("palm");
+    palm->SetStableId("palm_link");
+    palm->SetHasInertial(true);
+    palm->SetMass(static_cast<RealType>(palm_mass));
+    palm->SetInertiaDiagonal(Vector3{0.002, 0.002, 0.002});
+
+    auto* palm_col = Object::New<CollisionShape3D>();
+    palm_col->SetName("palm_col");
+    palm_col->SetStableId("palm_col");
+    if (!external_mesh_res_path.empty()) {
+        Ref<Mesh> loaded_mesh = dynamic_pointer_cast<Mesh>(
+                ResourceLoader::Load(external_mesh_res_path, "Mesh", ResourceFormatLoader::CacheMode::Replace));
+        if (loaded_mesh.IsValid()) {
+            auto mesh_shape = MakeRef<ConvexMeshShape3D>();
+            mesh_shape->SetMesh(loaded_mesh);
+            palm_col->SetShape(mesh_shape);
+        } else {
+            auto box = MakeRef<BoxShape3D>();
+            box->SetSize(Vector3{0.08, 0.08, 0.04});
+            palm_col->SetShape(box);
+        }
+    } else {
+        auto box = MakeRef<BoxShape3D>();
+        box->SetSize(Vector3{0.08, 0.08, 0.04});
+        palm_col->SetShape(box);
+    }
+    if (!external_phys_mat_res_path.empty()) {
+        Ref<PhysicsMaterial3D> loaded_mat = dynamic_pointer_cast<PhysicsMaterial3D>(
+                ResourceLoader::Load(external_phys_mat_res_path, "PhysicsMaterial3D",
+                                     ResourceFormatLoader::CacheMode::Replace));
+        ASSERT_TRUE(loaded_mat.IsValid());
+        palm_col->SetPhysicsMaterial(loaded_mat);
+    }
+    palm->AddChild(palm_col);
+
+    auto* pad = Object::New<AttachmentPad3D>();
+    pad->SetName(pad_name);
+    pad->SetStableId("main_pad");
+    pad->SetPosition(Vector3{0.0, 0.0, -0.05});
+    pad->SetMechanism(AttachmentPadMechanism::Vacuum);
+    pad->SetConstraintType(AttachmentPadConstraintType::Weld);
+    pad->SetPadNormal(Vector3{0.0, 0.0, -1.0});
+    pad->SetPadRadius(0.03);
+    pad->SetContactPointOffsets({
+            Vector3{-0.015, -0.015, 0.0},
+            Vector3{0.015, -0.015, 0.0},
+            Vector3{0.0, 0.015, 0.0},
+    });
+    pad->SetMaxNormalTensionN(80.0);
+    pad->SetMaxTangentialShearN(40.0);
+    pad->SetMaxPeelMomentNm(pad_peel_nm);
+    pad->SetMaxTwistMomentNm(4.0);
+    pad->SetOverloadBreakTimeS(0.05);
+    palm->AddChild(pad);
+
+    tool->AddChild(palm);
+    SaveSceneTree(tool, path);
+    Object::Delete(tool);
+}
+
+struct ModularProjectVariant {
+    std::string robot_name{"ArmSystem"};
+    std::string base_link_name{"base_link"};
+    std::string arm_link_name{"arm_link"};
+    std::string joint_name{"shoulder_joint"};
+    std::string tool_scene_res{"res://tools/tool_v1.jscn"};
+    std::string tool_instance_name{"EndEffector"};
+    std::string pad_name{"suction_pad"};
+    std::string cargo_name{"CargoBox"};
+    double arm_mass{1.0};
+    double cargo_mass{1.2};
+    Vector3 cargo_pos{0.4, 0.0, 0.5};
+    double pad_peel_nm{4.0};
+    double camera_fov_deg{60.0};
+    double fixed_dt{0.002};
+    bool include_extra_obstacle{false};
+    bool omit_cargo_stable_id{false};
+    bool include_static_box{true};
+    std::string cargo_semantic_label{"payload"};
+};
+
+std::string BuildModularSceneVariant(WorkflowTempProject& project,
+                                     const std::string& rel_scene_path,
+                                     const ModularProjectVariant& v) {
+    // Save robot scene.
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName(v.robot_name);
+    robot->SetStableId("arm_robot_id");
+
+    auto* base = Object::New<Link3D>();
+    base->SetName(v.base_link_name);
+    base->SetStableId("base_link_id");
+    base->SetHasInertial(true);
+    base->SetMass(static_cast<RealType>(4.0));
+    base->SetInertiaDiagonal(Vector3{0.05, 0.05, 0.05});
+    auto* base_col = Object::New<CollisionShape3D>();
+    base_col->SetName("base_col");
+    base_col->SetStableId("base_col_id");
+    auto base_box = MakeRef<BoxShape3D>();
+    base_box->SetSize(Vector3{0.2, 0.2, 0.2});
+    base_col->SetShape(base_box);
+    base->AddChild(base_col);
+
+    auto* joint = Object::New<Joint3D>();
+    joint->SetName(v.joint_name);
+    joint->SetStableId("shoulder_joint_id");
+    joint->SetJointType(JointType::Revolute);
+    joint->SetAxis(Vector3{0.0, 1.0, 0.0});
+    joint->SetLowerLimit(static_cast<RealType>(-1.5));
+    joint->SetUpperLimit(static_cast<RealType>(1.5));
+    joint->SetInitialPosition(static_cast<RealType>(0.25));
+    joint->SetPosition(Vector3{0.0, 0.0, 0.2});
+
+    auto* arm = Object::New<Link3D>();
+    arm->SetName(v.arm_link_name);
+    arm->SetStableId("arm_link_id");
+    arm->SetHasInertial(true);
+    arm->SetMass(static_cast<RealType>(v.arm_mass));
+    arm->SetInertiaDiagonal(Vector3{0.01, 0.01, 0.01});
+    auto* arm_col = Object::New<CollisionShape3D>();
+    arm_col->SetName("arm_col");
+    arm_col->SetStableId("arm_col_id");
+    auto arm_box = MakeRef<BoxShape3D>();
+    arm_box->SetSize(Vector3{0.08, 0.08, 0.3});
+    arm_col->SetShape(arm_box);
+    arm->AddChild(arm_col);
+
+    auto* cam = Object::New<Camera3D>();
+    cam->SetName("wrist_cam");
+    cam->SetStableId("wrist_cam_id");
+    cam->SetPosition(Vector3{0.05, 0.0, 0.1});
+    cam->SetImageWidth(640);
+    cam->SetImageHeight(480);
+    cam->SetFovy(static_cast<RealType>(v.camera_fov_deg));
+    arm->AddChild(cam);
+
+    auto* mount = Object::New<Joint3D>();
+    mount->SetName("tool_mount");
+    mount->SetStableId("tool_mount_id");
+    mount->SetJointType(JointType::Fixed);
+    mount->SetPosition(Vector3{0.0, 0.0, 0.2});
+
+    Ref<PackedScene> tool_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(v.tool_scene_res, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    EXPECT_TRUE(tool_scene.IsValid());
+    Node* tool_inst = tool_scene->Instantiate();
+    EXPECT_NE(tool_inst, nullptr);
+    tool_inst->SetName(v.tool_instance_name);
+    tool_inst->SetSceneInstance(tool_scene);
+    EXPECT_TRUE(tool_inst->SetPropertyOverride(
+            NodePath("."), "stable_id", Variant(std::string("mounted_tool_id"))));
+    mount->AddChild(tool_inst);
+
+    arm->AddChild(mount);
+    joint->AddChild(arm);
+    base->AddChild(joint);
+    robot->AddChild(base);
+
+    const std::filesystem::path robot_fs = project.dir / "robots" / "arm_robot.jscn";
+    SaveSceneTree(robot, robot_fs);
+    Object::Delete(robot);
+
+    // Save world scene.
+    auto* world = Object::New<Node3D>();
+    world->SetName("World");
+
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetFixedTimeStep(static_cast<RealType>(v.fixed_dt));
+    world->AddChild(ps);
+
+    Ref<PackedScene> loaded_robot = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load("res://robots/arm_robot.jscn", "PackedScene",
+                                 ResourceFormatLoader::CacheMode::Replace));
+    EXPECT_TRUE(loaded_robot.IsValid());
+    Node* robot_inst = loaded_robot->Instantiate();
+    EXPECT_NE(robot_inst, nullptr);
+    robot_inst->SetName(v.robot_name);
+    robot_inst->SetSceneInstance(loaded_robot);
+    EXPECT_TRUE(robot_inst->SetPropertyOverride(
+            NodePath("."), "stable_id", Variant(std::string("station_arm"))));
+    world->AddChild(robot_inst);
+
+    auto* cargo = Object::New<RigidBody3D>();
+    cargo->SetName(v.cargo_name);
+    if (!v.omit_cargo_stable_id) {
+        cargo->SetStableId("cargo_01");
+    }
+    cargo->SetSemanticLabel(v.cargo_semantic_label);
+    cargo->SetPosition(v.cargo_pos);
+    cargo->SetMass(static_cast<RealType>(v.cargo_mass));
+    auto* cargo_col = Object::New<CollisionShape3D>();
+    cargo_col->SetName("cargo_col");
+    if (!v.omit_cargo_stable_id) {
+        cargo_col->SetStableId("cargo_01_col");
+    }
+    auto cbox = MakeRef<BoxShape3D>();
+    cbox->SetSize(Vector3{0.2, 0.2, 0.2});
+    cargo_col->SetShape(cbox);
+    cargo->AddChild(cargo_col);
+    world->AddChild(cargo);
+
+    if (v.include_static_box) {
+        auto* table_col = Object::New<CollisionShape3D>();
+        table_col->SetName("work_table");
+        table_col->SetStableId("work_table_id");
+        table_col->SetPosition(Vector3{0.4, 0.0, 0.2});
+        auto tbox = MakeRef<BoxShape3D>();
+        tbox->SetSize(Vector3{0.8, 0.8, 0.05});
+        table_col->SetShape(tbox);
+        world->AddChild(table_col);
+    }
+
+    if (v.include_extra_obstacle) {
+        auto* extra = Object::New<CollisionShape3D>();
+        extra->SetName("guard_post");
+        extra->SetStableId("guard_post_id");
+        extra->SetPosition(Vector3{0.9, 0.3, 0.5});
+        auto ebox = MakeRef<BoxShape3D>();
+        ebox->SetSize(Vector3{0.1, 0.1, 0.5});
+        extra->SetShape(ebox);
+        world->AddChild(extra);
+    }
+
+    const std::filesystem::path world_fs = project.dir / rel_scene_path;
+    SaveSceneTree(world, world_fs);
+    Object::Delete(world);
+    return "res://" + rel_scene_path;
+}
+
+TEST(TestSceneBundleWorkflow, validate_zero_write_and_authored_stable_id_gate) {
+    WorkflowTempProject project("validate_gate");
+    ProjectSettings::Scope scope(&project.settings);
+
+    BuildToolScene(project.dir / "tools" / "tool_v1.jscn", "EndEffector", "suction_pad");
+    ModularProjectVariant v;
+    v.omit_cargo_stable_id = true;
+    const std::string scene_res = BuildModularSceneVariant(project, "worlds/station.jscn", v);
+
+    // 1. Standard validate passes and reports PathFallback entities without writing any files.
+    ReadOnlySceneExportOptions opts = DefaultTestExportOptions();
+    const SceneValidationReport vr = SceneBundleWorkflow::ValidateSceneFromPath(scene_res, opts);
+    ASSERT_TRUE(vr.ok) << vr.error;
+    EXPECT_EQ(vr.robot_count, 2u); // ArmSystem + standalone CargoBox
+    EXPECT_EQ(vr.camera_count, 1u);
+    EXPECT_EQ(vr.attachment_pad_count, 1u);
+    EXPECT_EQ(vr.referenced_scene_count, 3u);
+    EXPECT_FALSE(vr.path_fallback_entity_paths.empty());
+
+    // 2. Strict authored stable_id gate fails closed on PathFallback entities.
+    opts.require_authored_stable_ids = true;
+    const SceneValidationReport strict_fail = SceneBundleWorkflow::ValidateSceneFromPath(scene_res, opts);
+    EXPECT_FALSE(strict_fail.ok);
+    EXPECT_EQ(strict_fail.error_code, ReadOnlySceneExportErrorCode::PathFallbackIdentityNotAllowed);
+
+    // 3. Authoring stable_ids makes strict gate pass.
+    v.omit_cargo_stable_id = false;
+    const std::string strict_scene_res = BuildModularSceneVariant(project, "worlds/station_strict.jscn", v);
+    const SceneValidationReport strict_ok = SceneBundleWorkflow::ValidateSceneFromPath(strict_scene_res, opts);
+    ASSERT_TRUE(strict_ok.ok) << strict_ok.error;
+    EXPECT_TRUE(strict_ok.path_fallback_entity_paths.empty());
+}
+
+TEST(TestSceneBundleWorkflow, verify_bundle_full_resource_staleness_p1_1) {
+    WorkflowTempProject project("staleness_p1_1");
+    ProjectSettings::Scope scope(&project.settings);
+
+    // Author external mesh + companion .mtl + texture + external PhysicsMaterial3D .jres + .stl + .gltf/.bin.
+    const std::filesystem::path obj_path = project.dir / "assets" / "meshes" / "palm.obj";
+    const std::filesystem::path mtl_path = project.dir / "assets" / "meshes" / "palm.mtl";
+    const std::filesystem::path tex_path = project.dir / "assets" / "meshes" / "palm_albedo.png";
+    const std::filesystem::path stl_path = project.dir / "assets" / "meshes" / "bracket.stl";
+    const std::filesystem::path gltf_path = project.dir / "assets" / "meshes" / "sensor_pod.gltf";
+    const std::filesystem::path bin_path = project.dir / "assets" / "meshes" / "sensor_pod.bin";
+    const std::filesystem::path phys_mat_path = project.dir / "assets" / "materials" / "rubber.jres";
+
+    WriteFileBytes(tex_path, MakeMinimalValidPng1x1());
+    WriteFileBytes(mtl_path, "newmtl palm_mat\nKd 0.8 0.8 0.8\nmap_Kd palm_albedo.png\n");
+    WriteFileBytes(obj_path, MakeMinimalObjWithMtl("palm.mtl", 0.05));
+    WriteFileBytes(stl_path, MakeMinimalAsciiStl(0.04));
+    WriteFileBytes(bin_path, MakeMinimalValidGltfBin(0.05f));
+    WriteFileBytes(gltf_path, MakeMinimalValidGltfJson("sensor_pod.bin"));
+
+    auto phys_mat = MakeRef<PhysicsMaterial3D>();
+    phys_mat->SetSlidingFriction(static_cast<RealType>(1.1));
+    std::filesystem::create_directories(phys_mat_path.parent_path());
+    ASSERT_TRUE(ResourceSaver::Save(phys_mat, phys_mat_path.string()));
+
+    // Build tool referencing external OBJ (if Assimp available) and external .jres PhysicsMaterial3D.
+    BuildToolScene(project.dir / "tools" / "tool_v1.jscn",
+                   "EndEffector",
+                   "suction_pad",
+                   4.0,
+                   0.4,
+                   "res://assets/meshes/palm.obj",
+                   "res://assets/materials/rubber.jres");
+
+    // Also explicitly attach .obj, .stl, and .gltf into tool_v1.jscn __EXT_RESOURCES__ so P1-1
+    // coverage is deterministic regardless of optional Assimp build flags.
+    {
+        const std::filesystem::path tool_fs = project.dir / "tools" / "tool_v1.jscn";
+        Json tool_doc = Json::parse(ReadFileBytes(tool_fs));
+        ASSERT_TRUE(tool_doc.contains("__EXT_RESOURCES__") && tool_doc["__EXT_RESOURCES__"].is_array());
+        auto ensure_ext = [&](const std::string& id, const std::string& path, const std::string& type) {
+            for (const auto& entry : tool_doc["__EXT_RESOURCES__"]) {
+                if (entry.value("__PATH__", std::string{}) == path) {
+                    return;
+                }
+            }
+            tool_doc["__EXT_RESOURCES__"].push_back(Json{
+                    {"__ID__", id},
+                    {"__PATH__", path},
+                    {"__TYPE__", type},
+            });
+        };
+        ensure_ext("ext_obj", "res://assets/meshes/palm.obj", "ArrayMesh");
+        ensure_ext("ext_stl", "res://assets/meshes/bracket.stl", "ArrayMesh");
+        ensure_ext("ext_gltf", "res://assets/meshes/sensor_pod.gltf", "ArrayMesh");
+        WriteFileBytes(tool_fs, tool_doc.dump(4) + "\n");
+    }
+
+    ModularProjectVariant v;
+    const std::string scene_res = BuildModularSceneVariant(project, "worlds/station.jscn", v);
+
+    const std::filesystem::path bundle_dir = project.dir / "out_bundle";
+    const SceneBundleExportReport exp = SceneBundleWorkflow::ExportSceneBundleFromPath(
+            scene_res, bundle_dir.string(), DefaultTestExportOptions());
+    ASSERT_TRUE(exp.ok) << exp.error;
+    EXPECT_EQ(exp.referenced_scene_count, 3u);
+    EXPECT_GE(exp.referenced_resource_count, 7u); // obj + mtl + png + stl + gltf + bin + jres
+
+    // Baseline verification against live project passes.
+    const SceneBundleVerifyReport fresh = SceneBundleWorkflow::VerifySceneBundle(
+            bundle_dir.string(), DefaultTestVerifyOptions(project.dir.string()));
+    ASSERT_TRUE(fresh.ok) << fresh.error;
+    EXPECT_FALSE(fresh.stale);
+    EXPECT_EQ(fresh.checked_scene_count, 3u);
+    EXPECT_GE(fresh.checked_resource_count, 7u);
+
+    auto expect_stale_on_mutation = [&](const std::filesystem::path& file_to_mutate,
+                                        const std::string& new_content,
+                                        const std::string& expected_kind,
+                                        const std::string& expected_path_substr) {
+        const std::string orig = ReadFileBytes(file_to_mutate);
+        WriteFileBytes(file_to_mutate, new_content);
+        const SceneBundleVerifyReport rep = SceneBundleWorkflow::VerifySceneBundle(
+                bundle_dir.string(), DefaultTestVerifyOptions(project.dir.string()));
+        EXPECT_FALSE(rep.ok);
+        EXPECT_TRUE(rep.stale);
+        EXPECT_EQ(rep.error_code, "stale_bundle");
+        bool matched = false;
+        for (const auto& s : rep.stale_dependencies) {
+            if (s.kind == expected_kind && s.reason == "modified" &&
+                s.path.find(expected_path_substr) != std::string::npos) {
+                matched = true;
+            }
+        }
+        EXPECT_TRUE(matched) << "Expected stale dependency containing '" << expected_path_substr << "'";
+        WriteFileBytes(file_to_mutate, orig);
+    };
+
+    // Mutate ONLY .stl collision mesh (no .jscn modified) -> MUST flag stale_bundle!
+    expect_stale_on_mutation(stl_path, MakeMinimalAsciiStl(0.09), "resource", "bracket.stl");
+    // Mutate ONLY .obj mesh -> MUST flag stale_bundle!
+    expect_stale_on_mutation(obj_path, MakeMinimalObjWithMtl("palm.mtl", 0.08), "resource", "palm.obj");
+    // Mutate ONLY .mtl material sidecar -> MUST flag stale_bundle!
+    expect_stale_on_mutation(mtl_path, "newmtl palm_mat\nKd 0.1 0.2 0.3\nmap_Kd palm_albedo.png\n",
+                             "resource", "palm.mtl");
+    // Mutate ONLY texture referenced by .mtl -> MUST flag stale_bundle!
+    expect_stale_on_mutation(tex_path, MakeMinimalValidPng1x1() + " ", "resource", "palm_albedo.png");
+    // Mutate ONLY external .jres PhysicsMaterial3D -> MUST flag stale_bundle!
+    expect_stale_on_mutation(phys_mat_path, ReadFileBytes(phys_mat_path) + "\n", "resource", "rubber.jres");
+    // Mutate ONLY .gltf external .bin buffer -> MUST flag stale_bundle!
+    expect_stale_on_mutation(bin_path, MakeMinimalValidGltfBin(0.09f), "resource", "sensor_pod.bin");
+    // Mutate sub-scene .jscn -> MUST flag stale_bundle (kind=scene)!
+    expect_stale_on_mutation(project.dir / "tools" / "tool_v1.jscn",
+                             ReadFileBytes(project.dir / "tools" / "tool_v1.jscn") + " ",
+                             "scene", "tool_v1.jscn");
+
+    // Restoring everything passes again.
+    const SceneBundleVerifyReport restored = SceneBundleWorkflow::VerifySceneBundle(
+            bundle_dir.string(), DefaultTestVerifyOptions(project.dir.string()));
+    ASSERT_TRUE(restored.ok) << restored.error;
+
+    // Deleting an external resource referenced by the scene MUST fail closed as stale_bundle (missing).
+    const std::string saved_stl = ReadFileBytes(stl_path);
+    std::filesystem::remove(stl_path);
+    const SceneBundleVerifyReport missing_res = SceneBundleWorkflow::VerifySceneBundle(
+            bundle_dir.string(), DefaultTestVerifyOptions(project.dir.string()));
+    EXPECT_FALSE(missing_res.ok);
+    EXPECT_TRUE(missing_res.stale);
+    EXPECT_EQ(missing_res.error_code, "stale_bundle");
+    WriteFileBytes(stl_path, saved_stl);
+
+    // Simulate legacy S4.2 bundle (no provenance.referenced_resources) -> MUST fail closed when
+    // external resources exist in the live project.
+    const std::filesystem::path legacy_dir = project.dir / "legacy_bundle";
+    std::filesystem::copy(bundle_dir, legacy_dir, std::filesystem::copy_options::recursive);
+    {
+        Json desc = Json::parse(ReadFileBytes(legacy_dir / "scene_descriptor.v1.json"));
+        desc["provenance"].erase("referenced_resources");
+        const std::string new_desc = desc.dump(2) + "\n";
+        WriteFileBytes(legacy_dir / "scene_descriptor.v1.json", new_desc);
+        const std::string new_desc_sha = Sha256Hex(new_desc);
+
+        Json manifest = Json::parse(ReadFileBytes(legacy_dir / "manifest.json"));
+        manifest["descriptor_sha256"] = new_desc_sha;
+        for (auto& f : manifest["files"]) {
+            if (f["relpath"] == "scene_descriptor.v1.json") {
+                f["sha256"] = new_desc_sha;
+                f["bytes"] = static_cast<std::uint64_t>(new_desc.size());
+            }
+        }
+        const std::string new_manifest = manifest.dump(2) + "\n";
+        WriteFileBytes(legacy_dir / "manifest.json", new_manifest);
+
+        std::map<std::string, std::string> shas;
+        shas["manifest.json"] = Sha256Hex(new_manifest);
+        for (const auto& f : manifest["files"]) {
+            shas[f["relpath"].get<std::string>()] = f["sha256"].get<std::string>();
+        }
+        std::ostringstream sha_out;
+        for (const auto& [rel, sha] : shas) {
+            sha_out << sha << "  " << rel << "\n";
+        }
+        WriteFileBytes(legacy_dir / "manifest.sha256", sha_out.str());
+    }
+    const SceneBundleVerifyReport legacy_rep = SceneBundleWorkflow::VerifySceneBundle(
+            legacy_dir.string(), DefaultTestVerifyOptions(project.dir.string()));
+    EXPECT_FALSE(legacy_rep.ok);
+    EXPECT_TRUE(legacy_rep.stale);
+    EXPECT_EQ(legacy_rep.error_code, "stale_bundle");
+    ASSERT_FALSE(legacy_rep.stale_dependencies.empty());
+    EXPECT_EQ(legacy_rep.stale_dependencies.front().reason, "missing_resource_provenance");
+
+    // Tampering with bundle file triggers integrity_mismatch (not stale).
+    WriteFileBytes(bundle_dir / "scene_descriptor.v1.json",
+                   ReadFileBytes(bundle_dir / "scene_descriptor.v1.json") + " ");
+    const SceneBundleVerifyReport tampered = SceneBundleWorkflow::VerifySceneBundle(
+            bundle_dir.string(), DefaultTestVerifyOptions());
+    EXPECT_FALSE(tampered.ok);
+    EXPECT_FALSE(tampered.stale);
+    EXPECT_EQ(tampered.error_code, "integrity_mismatch");
+}
+
+TEST(TestSceneBundleWorkflow, diff_bundles_instance_scoped_stable_id_semantics_p1_2) {
+    WorkflowTempProject project("diff_p1_2");
+    ProjectSettings::Scope scope(&project.settings);
+
+    BuildToolScene(project.dir / "tools" / "tool_v1.jscn", "EndEffector", "suction_pad", 4.0, 0.4);
+    BuildToolScene(project.dir / "tools" / "tool_v2.jscn", "AltEffector", "alt_pad", 6.0, 0.7);
+
+    ModularProjectVariant base_v;
+    const std::string base_scene = BuildModularSceneVariant(project, "worlds/base.jscn", base_v);
+    const std::filesystem::path b_base = project.dir / "b_base";
+    ASSERT_TRUE(SceneBundleWorkflow::ExportSceneBundleFromPath(
+            base_scene, b_base.string(), DefaultTestExportOptions()).ok);
+
+    // 1. Pure Rename (robot, link, joint, tool pad, cargo) -> ZERO physics changes, ZERO moves, NOT breaking!
+    BuildToolScene(project.dir / "tools" / "tool_v1.jscn", "EndEffector", "vacuum_pad_renamed", 4.0, 0.4);
+    ModularProjectVariant rename_v = base_v;
+    rename_v.robot_name = "ArmSystemRenamed";
+    rename_v.base_link_name = "chassis_link_renamed";
+    rename_v.arm_link_name = "forearm_link_renamed";
+    rename_v.joint_name = "pitch_joint_renamed";
+    rename_v.cargo_name = "CargoBoxRenamed";
+    const std::string rename_scene = BuildModularSceneVariant(project, "worlds/renamed.jscn", rename_v);
+    const std::filesystem::path b_renamed = project.dir / "b_renamed";
+    ASSERT_TRUE(SceneBundleWorkflow::ExportSceneBundleFromPath(
+            rename_scene, b_renamed.string(), DefaultTestExportOptions()).ok);
+
+    const SceneBundleDiffReport d_rename = SceneBundleWorkflow::DiffSceneBundles(
+            b_base.string(), b_renamed.string(), DefaultTestDiffOptions());
+    ASSERT_TRUE(d_rename.ok) << d_rename.error;
+    EXPECT_GT(d_rename.renamed_count, 0u);
+    EXPECT_EQ(d_rename.moved_count, 0u);
+    EXPECT_EQ(d_rename.physics_changed_count, 0u);
+    EXPECT_EQ(d_rename.instance_replaced_count, 0u);
+    EXPECT_EQ(d_rename.added_count, 0u);
+    EXPECT_EQ(d_rename.removed_count, 0u);
+    EXPECT_FALSE(d_rename.initial_state_changed);
+    EXPECT_FALSE(d_rename.has_breaking_changes);
+
+    // Restore original tool_v1.jscn for subsequent comparisons.
+    BuildToolScene(project.dir / "tools" / "tool_v1.jscn", "EndEffector", "suction_pad", 4.0, 0.4);
+
+    // 2. Node Move (cargo translated by +0.05m) -> moved_count > 0, breaking=true.
+    ModularProjectVariant moved_v = base_v;
+    moved_v.cargo_pos = Vector3{0.45, 0.0, 0.5};
+    const std::string moved_scene = BuildModularSceneVariant(project, "worlds/moved.jscn", moved_v);
+    const std::filesystem::path b_moved = project.dir / "b_moved";
+    ASSERT_TRUE(SceneBundleWorkflow::ExportSceneBundleFromPath(
+            moved_scene, b_moved.string(), DefaultTestExportOptions()).ok);
+
+    const SceneBundleDiffReport d_moved = SceneBundleWorkflow::DiffSceneBundles(
+            b_base.string(), b_moved.string(), DefaultTestDiffOptions());
+    ASSERT_TRUE(d_moved.ok) << d_moved.error;
+    EXPECT_GT(d_moved.moved_count, 0u);
+    EXPECT_EQ(d_moved.physics_changed_count, 0u);
+    EXPECT_TRUE(d_moved.has_breaking_changes);
+
+    // 3. Physics parameter changes (arm mass, pad peel moment, camera FOV, PhysicsSettings dt).
+    BuildToolScene(project.dir / "tools" / "tool_v1.jscn", "EndEffector", "suction_pad", 3.1, 0.4);
+    ModularProjectVariant phys_v = base_v;
+    phys_v.arm_mass = 1.75;
+    phys_v.camera_fov_deg = 72.0;
+    phys_v.fixed_dt = 0.004;
+    const std::string phys_scene = BuildModularSceneVariant(project, "worlds/phys.jscn", phys_v);
+    const std::filesystem::path b_phys = project.dir / "b_phys";
+    ASSERT_TRUE(SceneBundleWorkflow::ExportSceneBundleFromPath(
+            phys_scene, b_phys.string(), DefaultTestExportOptions()).ok);
+
+    const SceneBundleDiffReport d_phys = SceneBundleWorkflow::DiffSceneBundles(
+            b_base.string(), b_phys.string(), DefaultTestDiffOptions());
+    ASSERT_TRUE(d_phys.ok) << d_phys.error;
+    EXPECT_GE(d_phys.physics_changed_count, 3u); // arm link + pad + camera
+    EXPECT_TRUE(d_phys.physics_settings_changed);
+    EXPECT_TRUE(d_phys.has_breaking_changes);
+
+    // Restore original tool_v1.jscn.
+    BuildToolScene(project.dir / "tools" / "tool_v1.jscn", "EndEffector", "suction_pad", 4.0, 0.4);
+
+    // 4. Mounted Instance Replacement (tool_v1.jscn -> tool_v2.jscn).
+    ModularProjectVariant swap_v = base_v;
+    swap_v.tool_scene_res = "res://tools/tool_v2.jscn";
+    swap_v.tool_instance_name = "AltEffector";
+    const std::string swap_scene = BuildModularSceneVariant(project, "worlds/swapped.jscn", swap_v);
+    const std::filesystem::path b_swap = project.dir / "b_swap";
+    ASSERT_TRUE(SceneBundleWorkflow::ExportSceneBundleFromPath(
+            swap_scene, b_swap.string(), DefaultTestExportOptions()).ok);
+
+    const SceneBundleDiffReport d_swap = SceneBundleWorkflow::DiffSceneBundles(
+            b_base.string(), b_swap.string(), DefaultTestDiffOptions());
+    ASSERT_TRUE(d_swap.ok) << d_swap.error;
+    EXPECT_GE(d_swap.instance_replaced_count, 1u);
+    ASSERT_FALSE(d_swap.instance_replacements.empty());
+    EXPECT_EQ(d_swap.instance_replacements.front().before_source_scene, "res://tools/tool_v1.jscn");
+    EXPECT_EQ(d_swap.instance_replacements.front().after_source_scene, "res://tools/tool_v2.jscn");
+    EXPECT_TRUE(d_swap.has_breaking_changes);
+
+    // 5. Add vs Remove entities.
+    ModularProjectVariant add_v = base_v;
+    add_v.include_extra_obstacle = true;
+    const std::string add_scene = BuildModularSceneVariant(project, "worlds/added.jscn", add_v);
+    const std::filesystem::path b_add = project.dir / "b_add";
+    ASSERT_TRUE(SceneBundleWorkflow::ExportSceneBundleFromPath(
+            add_scene, b_add.string(), DefaultTestExportOptions()).ok);
+    const SceneBundleDiffReport d_add = SceneBundleWorkflow::DiffSceneBundles(
+            b_base.string(), b_add.string(), DefaultTestDiffOptions());
+    ASSERT_TRUE(d_add.ok) << d_add.error;
+    EXPECT_EQ(d_add.added_count, 1u);
+    EXPECT_EQ(d_add.removed_count, 0u);
+    EXPECT_FALSE(d_add.has_breaking_changes);
+
+    ModularProjectVariant rem_v = base_v;
+    rem_v.include_static_box = false;
+    const std::string rem_scene = BuildModularSceneVariant(project, "worlds/removed.jscn", rem_v);
+    const std::filesystem::path b_rem = project.dir / "b_rem";
+    ASSERT_TRUE(SceneBundleWorkflow::ExportSceneBundleFromPath(
+            rem_scene, b_rem.string(), DefaultTestExportOptions()).ok);
+    const SceneBundleDiffReport d_rem = SceneBundleWorkflow::DiffSceneBundles(
+            b_base.string(), b_rem.string(), DefaultTestDiffOptions());
+    ASSERT_TRUE(d_rem.ok) << d_rem.error;
+    EXPECT_EQ(d_rem.removed_count, 1u);
+    EXPECT_TRUE(d_rem.has_breaking_changes);
+}
+
+TEST(TestSceneBundleWorkflow, single_authoritative_export_parity_p1_3) {
+    WorkflowTempProject project("parity_p1_3");
+    ProjectSettings::Scope scope(&project.settings);
+
+    BuildToolScene(project.dir / "tools" / "tool_v1.jscn", "EndEffector", "suction_pad");
+    ModularProjectVariant v;
+    const std::string scene_res = BuildModularSceneVariant(project, "worlds/station.jscn", v);
+
+    // Path A: C++ ExportSceneBundleFromPath.
+    const std::filesystem::path b_path = project.dir / "b_path";
+    const SceneBundleExportReport r_path = SceneBundleWorkflow::ExportSceneBundleFromPath(
+            scene_res, b_path.string(), DefaultTestExportOptions());
+    ASSERT_TRUE(r_path.ok) << r_path.error;
+
+    // Path B: C++ ExportSceneBundleFromNode (Editor entry point).
+    Ref<PackedScene> packed = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_res, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(packed.IsValid());
+    Node* root = packed->Instantiate();
+    ASSERT_NE(root, nullptr);
+    const std::filesystem::path b_node = project.dir / "b_node";
+    const SceneBundleExportReport r_node = SceneBundleWorkflow::ExportSceneBundleFromNode(
+            root, scene_res, b_node.string(), DefaultTestExportOptions());
+    Object::Delete(root);
+    ASSERT_TRUE(r_node.ok) << r_node.error;
+
+    EXPECT_EQ(r_path.descriptor_sha256, r_node.descriptor_sha256);
+    EXPECT_EQ(ReadFileBytes(b_path / "scene_descriptor.v1.json"),
+              ReadFileBytes(b_node / "scene_descriptor.v1.json"));
+    EXPECT_EQ(ReadFileBytes(b_path / "manifest.json"),
+              ReadFileBytes(b_node / "manifest.json"));
+    EXPECT_EQ(ReadFileBytes(b_path / "manifest.sha256"),
+              ReadFileBytes(b_node / "manifest.sha256"));
+
+#ifdef GOBOT_SCENE_EXPORT_BIN
+    // Path C: Headless CLI `gobot_scene_export export`.
+    const std::filesystem::path b_cli = project.dir / "b_cli";
+    std::string cmd = std::string("\"") + GOBOT_SCENE_EXPORT_BIN + "\"" +
+                      " export --project \"" + project.dir.string() + "\"" +
+                      " --scene \"" + scene_res + "\"" +
+                      " --out \"" + b_cli.string() + "\"";
+    if (!ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
+        cmd += " --allow-f32";
+    }
+    const int rc = ExtractExitCode(std::system((cmd + " >/dev/null 2>&1").c_str()));
+    ASSERT_EQ(rc, 0);
+    EXPECT_EQ(ReadFileBytes(b_path / "scene_descriptor.v1.json"),
+              ReadFileBytes(b_cli / "scene_descriptor.v1.json"));
+    EXPECT_EQ(ReadFileBytes(b_path / "manifest.json"),
+              ReadFileBytes(b_cli / "manifest.json"));
+    EXPECT_EQ(ReadFileBytes(b_path / "manifest.sha256"),
+              ReadFileBytes(b_cli / "manifest.sha256"));
+#endif
+}
+
+TEST(TestSceneBundleWorkflow, batch_catalog_failure_isolation_p2) {
+    WorkflowTempProject project("batch_p2");
+    ProjectSettings::Scope scope(&project.settings);
+
+    BuildToolScene(project.dir / "tools" / "tool_v1.jscn", "EndEffector", "suction_pad");
+    ModularProjectVariant v;
+    const std::string s1 = BuildModularSceneVariant(project, "worlds/s1.jscn", v);
+    const std::string s2 = BuildModularSceneVariant(project, "worlds/s2.jscn", v);
+    const std::string s3 = BuildModularSceneVariant(project, "worlds/s3.jscn", v);
+
+    // Pre-export a valid bundle for s2 BEFORE breaking s2, to verify P2 preserves prior valid bundles on failure.
+    const std::filesystem::path b2 = project.dir / "bundles" / "s2";
+    const SceneBundleExportReport s2_initial = SceneBundleWorkflow::ExportSceneBundleFromPath(
+            s2, b2.string(), DefaultTestExportOptions());
+    ASSERT_TRUE(s2_initial.ok) << s2_initial.error;
+    const std::string s2_preserved_manifest = ReadFileBytes(b2 / "manifest.json");
+
+    // Break s2 by referencing a nonexistent sub-scene in __EXT_RESOURCES__.
+    const std::string s2_original_bytes = ReadFileBytes(project.dir / "worlds" / "s2.jscn");
+    {
+        Json s2_doc = Json::parse(s2_original_bytes);
+        s2_doc["__EXT_RESOURCES__"].push_back(Json{
+                {"__ID__", "broken_dep"},
+                {"__PATH__", "res://tools/does_not_exist.jscn"},
+                {"__TYPE__", "PackedScene"},
+        });
+        WriteFileBytes(project.dir / "worlds" / "s2.jscn", s2_doc.dump(2) + "\n");
+    }
+
+    const std::filesystem::path catalog_path = project.dir / "gobot_scene_catalog.v1.json";
+    Json catalog = {
+            {"schema_version", 1},
+            {"project_root", "."},
+            {"default_export_options", {
+                    {"require_double_precision", ReadOnlySceneExtractor::IsDoublePrecisionBuild()},
+                    {"with_mujoco_artifact", false},
+            }},
+            {"scenes", Json::array({
+                    {{"id", "scene_1"}, {"scene", s1}, {"bundle_dir", "bundles/s1"}},
+                    {{"id", "scene_2_broken"}, {"scene", s2}, {"bundle_dir", "bundles/s2"}},
+                    {{"id", "scene_3"}, {"scene", s3}, {"bundle_dir", "bundles/s3"}},
+            })},
+    };
+    WriteFileBytes(catalog_path, catalog.dump(2) + "\n");
+
+    // 1. Batch export: s1 and s3 MUST succeed; s2 fails cleanly; s2's existing valid bundle MUST stay intact!
+    SceneCatalogBatchOptions b_opts;
+    b_opts.mode = SceneCatalogBatchMode::Export;
+    b_opts.overwrite_existing = true;
+    const SceneCatalogBatchReport export_rep =
+            SceneBundleWorkflow::RunSceneCatalogBatch(catalog_path.string(), b_opts);
+    EXPECT_FALSE(export_rep.ok);
+    EXPECT_FALSE(export_rep.catalog_error);
+    EXPECT_EQ(export_rep.total_count, 3u);
+    EXPECT_EQ(export_rep.passed_count, 2u);
+    EXPECT_EQ(export_rep.failed_count, 1u);
+    EXPECT_EQ(export_rep.results[0].status, "passed");
+    EXPECT_EQ(export_rep.results[1].status, "failed");
+    EXPECT_EQ(export_rep.results[1].error_code, "missing_dependency");
+    EXPECT_EQ(export_rep.results[2].status, "passed");
+    EXPECT_TRUE(std::filesystem::is_regular_file(project.dir / "bundles" / "s1" / "manifest.json"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(project.dir / "bundles" / "s3" / "manifest.json"));
+    // Existing valid bundle for s2 was NOT corrupted or deleted!
+    EXPECT_EQ(ReadFileBytes(b2 / "manifest.json"), s2_preserved_manifest);
+    EXPECT_TRUE(SceneBundleWorkflow::VerifySceneBundle(b2.string(), DefaultTestVerifyOptions()).ok);
+
+    // 2. Restore s2, re-run batch export -> 3/3 PASS, batch verify -> 3/3 PASS.
+    WriteFileBytes(project.dir / "worlds" / "s2.jscn", s2_original_bytes);
+    const SceneCatalogBatchReport export_ok =
+            SceneBundleWorkflow::RunSceneCatalogBatch(catalog_path.string(), b_opts);
+    ASSERT_TRUE(export_ok.ok) << export_ok.error;
+    EXPECT_EQ(export_ok.passed_count, 3u);
+
+    b_opts.mode = SceneCatalogBatchMode::Verify;
+    const SceneCatalogBatchReport verify_ok =
+            SceneBundleWorkflow::RunSceneCatalogBatch(catalog_path.string(), b_opts);
+    ASSERT_TRUE(verify_ok.ok) << verify_ok.error;
+    EXPECT_EQ(verify_ok.passed_count, 3u);
+
+    // 3. Mutate s3 only -> batch verify isolates staleness to s3 while s1 & s2 remain passed.
+    WriteFileBytes(project.dir / "worlds" / "s3.jscn",
+                   ReadFileBytes(project.dir / "worlds" / "s3.jscn") + " ");
+    const SceneCatalogBatchReport verify_stale =
+            SceneBundleWorkflow::RunSceneCatalogBatch(catalog_path.string(), b_opts);
+    EXPECT_FALSE(verify_stale.ok);
+    EXPECT_EQ(verify_stale.passed_count, 2u);
+    EXPECT_EQ(verify_stale.stale_count, 1u);
+    EXPECT_EQ(verify_stale.failed_count, 0u);
+    EXPECT_EQ(verify_stale.error_code, "stale_bundle");
+    EXPECT_EQ(verify_stale.results[2].status, "stale");
+}
+
+#ifdef GOBOT_SCENE_EXPORT_BIN
+TEST(TestSceneBundleWorkflow, cli_subcommands_exit_codes_and_pure_json_stdout) {
+    WorkflowTempProject project("cli_subcmds");
+    ProjectSettings::Scope scope(&project.settings);
+
+    BuildToolScene(project.dir / "tools" / "tool_v1.jscn", "EndEffector", "suction_pad");
+    ModularProjectVariant v1;
+    const std::string s1 = BuildModularSceneVariant(project, "worlds/s1.jscn", v1);
+    ModularProjectVariant v2 = v1;
+    v2.cargo_pos = Vector3{0.55, 0.0, 0.5};
+    const std::string s2 = BuildModularSceneVariant(project, "worlds/s2.jscn", v2);
+
+    const std::string f32_flag = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? "" : " --allow-f32";
+    const std::string bin = std::string("\"") + GOBOT_SCENE_EXPORT_BIN + "\"";
+    const std::filesystem::path out_json = project.dir / "cli_out.json";
+
+    auto run_cli = [&](const std::string& args) -> std::pair<int, Json> {
+        const std::string env_pfx =
+#ifndef _WIN32
+                "HOME=/proc ";
+#else
+                "";
+#endif
+        const std::string full = env_pfx + bin + " " + args + " >\"" + out_json.string() + "\" 2>/dev/null";
+        const int rc = ExtractExitCode(std::system(full.c_str()));
+        return {rc, Json::parse(ReadFileBytes(out_json))};
+    };
+
+    // validate -> exit 0
+    {
+        auto [rc, doc] = run_cli("validate --project \"" + project.dir.string() + "\" --scene \"" + s1 + "\"" + f32_flag);
+        EXPECT_EQ(rc, 0);
+        EXPECT_TRUE(doc.at("ok").get<bool>());
+    }
+
+    // export s1 and s2 -> exit 0
+    const std::filesystem::path b1 = project.dir / "b1";
+    const std::filesystem::path b2 = project.dir / "b2";
+    {
+        auto [rc, doc] = run_cli("export --project \"" + project.dir.string() + "\" --scene \"" + s1 +
+                                 "\" --out \"" + b1.string() + "\"" + f32_flag);
+        EXPECT_EQ(rc, 0);
+        EXPECT_TRUE(doc.at("ok").get<bool>());
+    }
+    {
+        auto [rc, doc] = run_cli("export --project \"" + project.dir.string() + "\" --scene \"" + s2 +
+                                 "\" --out \"" + b2.string() + "\"" + f32_flag);
+        EXPECT_EQ(rc, 0);
+        EXPECT_TRUE(doc.at("ok").get<bool>());
+    }
+
+    // verify-bundle -> exit 0 fresh, exit 3 when stale
+    {
+        auto [rc, doc] = run_cli("verify-bundle --bundle \"" + b1.string() +
+                                 "\" --against-project \"" + project.dir.string() + "\"" + f32_flag);
+        EXPECT_EQ(rc, 0);
+        EXPECT_TRUE(doc.at("ok").get<bool>());
+        EXPECT_FALSE(doc.at("stale").get<bool>());
+    }
+    {
+        const std::string orig = ReadFileBytes(project.dir / "tools" / "tool_v1.jscn");
+        WriteFileBytes(project.dir / "tools" / "tool_v1.jscn", orig + " ");
+        auto [rc, doc] = run_cli("verify-bundle --bundle \"" + b1.string() +
+                                 "\" --against-project \"" + project.dir.string() + "\"" + f32_flag);
+        EXPECT_EQ(rc, 3);
+        EXPECT_FALSE(doc.at("ok").get<bool>());
+        EXPECT_TRUE(doc.at("stale").get<bool>());
+        WriteFileBytes(project.dir / "tools" / "tool_v1.jscn", orig);
+    }
+
+    // diff-bundles --fail-on-breaking -> exit 4 on moved cargo, exit 0 on identical bundles
+    {
+        auto [rc, doc] = run_cli("diff-bundles --before \"" + b1.string() + "\" --after \"" + b2.string() +
+                                 "\" --fail-on-breaking" + f32_flag);
+        EXPECT_EQ(rc, 4);
+        EXPECT_TRUE(doc.at("ok").get<bool>());
+        EXPECT_TRUE(doc.at("has_breaking_changes").get<bool>());
+        EXPECT_GT(doc.at("moved_count").get<std::uint64_t>(), 0u);
+    }
+    {
+        auto [rc, doc] = run_cli("diff-bundles --before \"" + b1.string() + "\" --after \"" + b1.string() +
+                                 "\" --fail-on-breaking" + f32_flag);
+        EXPECT_EQ(rc, 0);
+        EXPECT_FALSE(doc.at("has_changes").get<bool>());
+    }
+
+    // batch verify -> exit 0
+    const std::filesystem::path cat_path = project.dir / "catalog.json";
+    Json cat = {
+            {"schema_version", 1},
+            {"project_root", "."},
+            {"default_export_options", {{"require_double_precision", ReadOnlySceneExtractor::IsDoublePrecisionBuild()}}},
+            {"scenes", Json::array({
+                    {{"id", "s1"}, {"scene", s1}, {"bundle_dir", "b1"}},
+                    {{"id", "s2"}, {"scene", s2}, {"bundle_dir", "b2"}},
+            })},
+    };
+    WriteFileBytes(cat_path, cat.dump(2) + "\n");
+    {
+        auto [rc, doc] = run_cli("batch --catalog \"" + cat_path.string() + "\" --mode verify" + f32_flag);
+        EXPECT_EQ(rc, 0);
+        EXPECT_TRUE(doc.at("ok").get<bool>());
+        EXPECT_EQ(doc.at("passed_count").get<std::uint64_t>(), 2u);
+    }
+}
+#endif
+
+} // namespace

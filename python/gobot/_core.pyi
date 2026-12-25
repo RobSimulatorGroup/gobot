@@ -1153,6 +1153,15 @@ def extract_scene_descriptor(
     include_compiled_mujoco_artifact: bool = ...,
     fail_on_unresolved_overrides: bool = ...,
     fail_on_compile_warnings: bool = ...,
+    require_authored_stable_ids: bool = ...,
+) -> dict[str, Any]: ...
+def validate_readonly_scene(
+    scene_path: str,
+    require_double_precision: bool = ...,
+    include_compiled_mujoco_artifact: bool = ...,
+    fail_on_unresolved_overrides: bool = ...,
+    fail_on_compile_warnings: bool = ...,
+    require_authored_stable_ids: bool = ...,
 ) -> dict[str, Any]: ...
 def export_readonly_scene_bundle(
     scene_path: str,
@@ -1162,6 +1171,31 @@ def export_readonly_scene_bundle(
     fail_on_unresolved_overrides: bool = ...,
     fail_on_compile_warnings: bool = ...,
     overwrite: bool = ...,
+    require_authored_stable_ids: bool = ...,
+) -> dict[str, Any]: ...
+def verify_readonly_scene_bundle(
+    bundle_dir: str,
+    require_double_precision: bool = ...,
+    verify_sha256: bool = ...,
+    against_project_dir: str = ...,
+    source_scene_override: str = ...,
+) -> dict[str, Any]: ...
+def run_scene_catalog_batch(
+    catalog_path: str,
+    mode: str = ...,
+    overwrite: bool = ...,
+    allow_f32_override: bool = ...,
+    fail_on_warnings_override: bool = ...,
+    require_authored_stable_ids_override: bool = ...,
+) -> dict[str, Any]: ...
+def diff_readonly_scene_bundles(
+    before_bundle_dir: str,
+    after_bundle_dir: str,
+    require_double_precision: bool = ...,
+    position_tolerance_m: float = ...,
+    angle_tolerance_deg: float = ...,
+    mass_tolerance_kg: float = ...,
+    param_tolerance: float = ...,
 ) -> dict[str, Any]: ...
 def set_debug_arrows(debug_arrows: object) -> None: ...
 def clear_debug_arrows() -> None: ...

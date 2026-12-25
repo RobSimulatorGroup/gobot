@@ -644,28 +644,88 @@ bool ValidateMaterial(const PhysicsMaterialDescriptor& m, std::string* out_reaso
     return true;
 }
 
-std::string NormalizeSourceSceneLabel(const std::string& raw_path) {
+std::string NormalizeSourceSceneLabel(const std::string& raw_path,
+                                      const std::filesystem::path& fallback_root_dir = {}) {
     if (raw_path.empty()) {
         return {};
     }
     if (raw_path.rfind("res://", 0) == 0) {
-        return raw_path;
+        std::string normalized = raw_path;
+        std::replace(normalized.begin(), normalized.end(), '\\', '/');
+        return normalized;
     }
     if (ProjectSettings::HasInstance()) {
         const std::string localized = ProjectSettings::GetInstance()->LocalizePath(raw_path);
         if (localized.rfind("res://", 0) == 0) {
-            return localized;
+            std::string normalized = localized;
+            std::replace(normalized.begin(), normalized.end(), '\\', '/');
+            return normalized;
+        }
+    }
+    const std::filesystem::path p(raw_path);
+    if (!fallback_root_dir.empty()) {
+        std::error_code ec;
+        const std::filesystem::path canon_root = std::filesystem::weakly_canonical(fallback_root_dir, ec);
+        std::error_code ec2;
+        const std::filesystem::path canon_p = std::filesystem::weakly_canonical(p, ec2);
+        if (!ec && !ec2) {
+            const std::filesystem::path rel = canon_p.lexically_relative(canon_root);
+            const std::string rel_str = rel.generic_string();
+            if (!rel_str.empty() && rel_str != "." && rel_str.rfind("..", 0) != 0) {
+                return rel_str;
+            }
         }
     }
     // Never leak host absolute paths into deterministic bundle provenance.
-    return std::filesystem::path(raw_path).filename().string();
+    return p.filename().string();
 }
 
-std::filesystem::path ResolveFilesystemPath(const std::string& path) {
+std::filesystem::path ResolveFilesystemPath(const std::string& path,
+                                            const std::filesystem::path& referrer_dir = {}) {
     if (path.rfind("res://", 0) == 0 && ProjectSettings::HasInstance()) {
         return std::filesystem::path(ProjectSettings::GetInstance()->GlobalizePath(path));
     }
-    return std::filesystem::path(path);
+    const std::filesystem::path p(path);
+    if (p.is_relative() && !referrer_dir.empty()) {
+        return (referrer_dir / p).lexically_normal();
+    }
+    return p;
+}
+
+std::string TrimAsciiWhitespace(std::string_view sv) {
+    std::size_t start = 0;
+    while (start < sv.size() && std::isspace(static_cast<unsigned char>(sv[start])) != 0) {
+        ++start;
+    }
+    std::size_t end = sv.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(sv[end - 1])) != 0) {
+        --end;
+    }
+    return std::string(sv.substr(start, end - start));
+}
+
+std::string DecodeUriPercentEncoding(std::string_view uri) {
+    std::string out;
+    out.reserve(uri.size());
+    auto hex_val = [](char ch) -> int {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+        if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+        return -1;
+    };
+    for (std::size_t i = 0; i < uri.size(); ++i) {
+        if (uri[i] == '%' && i + 2 < uri.size()) {
+            const int hi = hex_val(uri[i + 1]);
+            const int lo = hex_val(uri[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(uri[i]);
+    }
+    return out;
 }
 
 bool EndsWithCaseInsensitive(std::string_view text, std::string_view suffix) {
@@ -685,36 +745,66 @@ bool EndsWithCaseInsensitive(std::string_view text, std::string_view suffix) {
     return true;
 }
 
-bool AuditJscnDependenciesRecursive(
-        const std::string& raw_scene_path,
-        std::vector<std::string>& active_stack,
-        std::map<std::string, std::string>& visited_sha256_by_label,
-        ReadOnlySceneExportErrorCode* out_error_code,
-        std::string* out_error) {
-    const std::filesystem::path fs_path = ResolveFilesystemPath(raw_scene_path);
-    std::error_code ec;
-    const std::filesystem::path canonical_key_path = std::filesystem::weakly_canonical(fs_path, ec);
-    const std::string key = ec ? fs_path.lexically_normal().string() : canonical_key_path.string();
-
-    if (std::find(active_stack.begin(), active_stack.end(), key) != active_stack.end()) {
-        if (out_error_code) *out_error_code = ReadOnlySceneExportErrorCode::CyclicDependency;
-        if (out_error) {
-            *out_error = "Cyclic scene dependency detected involving '" +
-                         NormalizeSourceSceneLabel(raw_scene_path) + "'.";
-        }
+bool StartsWithCaseInsensitive(std::string_view text, std::string_view prefix) {
+    if (text.size() < prefix.size()) {
         return false;
     }
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        const unsigned char a = static_cast<unsigned char>(text[i]);
+        const unsigned char b = static_cast<unsigned char>(prefix[i]);
+        const char la = (a >= 'A' && a <= 'Z') ? static_cast<char>(a - 'A' + 'a') : static_cast<char>(a);
+        const char lb = (b >= 'A' && b <= 'Z') ? static_cast<char>(b - 'A' + 'a') : static_cast<char>(b);
+        if (la != lb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct DependencyAuditState {
+    std::filesystem::path fallback_root_dir;
+    std::vector<std::string> active_stack;
+    std::map<std::string, ReferencedSceneProvenance> scenes_by_label;
+    std::map<std::string, ReferencedResourceProvenance> resources_by_label;
+    std::unordered_set<std::string> scanned_resource_keys;
+};
+
+bool AuditSceneOrResourceRecursive(
+        const std::string& raw_path,
+        const std::filesystem::path& referrer_dir,
+        const std::string& declared_type,
+        bool is_scene,
+        DependencyAuditState& state,
+        ReadOnlySceneExportErrorCode* out_error_code,
+        std::string* out_error,
+        std::string* out_offending_path,
+        bool* out_offending_is_scene);
+
+bool RecordExternalResourceAndCompanions(
+        const std::filesystem::path& fs_path,
+        const std::string& label,
+        const std::string& resource_type,
+        DependencyAuditState& state,
+        ReadOnlySceneExportErrorCode* out_error_code,
+        std::string* out_error,
+        std::string* out_offending_path,
+        bool* out_offending_is_scene) {
+    std::error_code ec;
+    const std::filesystem::path canon_path = std::filesystem::weakly_canonical(fs_path, ec);
+    const std::string key = ec ? fs_path.lexically_normal().string() : canon_path.string();
+    ec.clear();
 
     if (!std::filesystem::is_regular_file(fs_path, ec) || ec) {
         if (out_error_code) *out_error_code = ReadOnlySceneExportErrorCode::MissingDependency;
         if (out_error) {
-            *out_error = "Missing required scene file '" + NormalizeSourceSceneLabel(raw_scene_path) + "'.";
+            *out_error = "Missing required external resource '" + label + "'.";
         }
+        if (out_offending_path) *out_offending_path = label;
+        if (out_offending_is_scene) *out_offending_is_scene = false;
         return false;
     }
 
-    const std::string label = NormalizeSourceSceneLabel(raw_scene_path);
-    if (visited_sha256_by_label.contains(label)) {
+    if (state.scanned_resource_keys.contains(key)) {
         return true;
     }
 
@@ -723,13 +813,255 @@ bool AuditJscnDependenciesRecursive(
     if (!Sha256FileHex(fs_path, &digest_hex, &sha_err)) {
         if (out_error_code) *out_error_code = ReadOnlySceneExportErrorCode::IoError;
         if (out_error) *out_error = sha_err;
+        if (out_offending_path) *out_offending_path = label;
+        if (out_offending_is_scene) *out_offending_is_scene = false;
         return false;
+    }
+    const std::uint64_t file_bytes = static_cast<std::uint64_t>(std::filesystem::file_size(fs_path, ec));
+    if (ec) {
+        if (out_error_code) *out_error_code = ReadOnlySceneExportErrorCode::IoError;
+        if (out_error) *out_error = "Failed to stat external resource '" + label + "': " + ec.message();
+        if (out_offending_path) *out_offending_path = label;
+        if (out_offending_is_scene) *out_offending_is_scene = false;
+        return false;
+    }
+
+    ReferencedResourceProvenance rec;
+    rec.path = label;
+    rec.sha256 = digest_hex;
+    rec.type = resource_type.empty() ? "Resource" : resource_type;
+    rec.bytes = file_bytes;
+    state.resources_by_label.emplace(label, std::move(rec));
+    state.scanned_resource_keys.insert(key);
+
+    const std::filesystem::path parent_dir = fs_path.parent_path();
+
+    // 1. Gobot .jres resources are JSON documents that may themselves declare __EXT_RESOURCES__.
+    if (EndsWithCaseInsensitive(fs_path.string(), ".jres")) {
+        return AuditSceneOrResourceRecursive(
+                fs_path.string(),
+                parent_dir,
+                resource_type,
+                /*is_scene=*/false,
+                state,
+                out_error_code,
+                out_error,
+                out_offending_path,
+                out_offending_is_scene);
+    }
+
+    // 2. Wavefront .obj meshes may reference companion .mtl files (which in turn reference textures).
+    if (EndsWithCaseInsensitive(fs_path.string(), ".obj")) {
+        std::ifstream ifs(fs_path);
+        std::string line;
+        while (std::getline(ifs, line)) {
+            const std::string trimmed = TrimAsciiWhitespace(line);
+            if (!StartsWithCaseInsensitive(trimmed, "mtllib")) {
+                continue;
+            }
+            if (trimmed.size() <= 6 || std::isspace(static_cast<unsigned char>(trimmed[6])) == 0) {
+                continue;
+            }
+            const std::string rest = TrimAsciiWhitespace(std::string_view(trimmed).substr(6));
+            if (rest.empty()) {
+                continue;
+            }
+            // Handle either a single filename (possibly with spaces) or whitespace-separated list.
+            std::vector<std::string> candidates;
+            const std::filesystem::path single_path = ResolveFilesystemPath(rest, parent_dir);
+            if (std::filesystem::is_regular_file(single_path, ec) && !ec) {
+                candidates.push_back(rest);
+            } else {
+                ec.clear();
+                std::istringstream iss(rest);
+                std::string token;
+                while (iss >> token) {
+                    candidates.push_back(token);
+                }
+            }
+            for (const std::string& mtl_ref : candidates) {
+                const std::filesystem::path mtl_fs = ResolveFilesystemPath(mtl_ref, parent_dir);
+                ec.clear();
+                if (!std::filesystem::is_regular_file(mtl_fs, ec) || ec) {
+                    continue; // Optional CAD/collision OBJ without .mtl sidecar on disk.
+                }
+                const std::string mtl_label = NormalizeSourceSceneLabel(mtl_fs.string(), state.fallback_root_dir);
+                if (!RecordExternalResourceAndCompanions(
+                            mtl_fs, mtl_label, "obj_mtl", state,
+                            out_error_code, out_error, out_offending_path, out_offending_is_scene)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // 3. Wavefront .mtl files may reference texture maps.
+    if (EndsWithCaseInsensitive(fs_path.string(), ".mtl")) {
+        static const std::unordered_set<std::string> kMtlTextureDirectives = {
+                "map_kd", "map_ka", "map_ks", "map_ns", "map_d", "map_bump", "bump", "disp",
+                "decal", "norm", "refl", "map_pr", "map_pm", "map_ps", "map_ke", "map_ao",
+        };
+        std::ifstream ifs(fs_path);
+        std::string line;
+        while (std::getline(ifs, line)) {
+            const std::string trimmed = TrimAsciiWhitespace(line);
+            if (trimmed.empty() || trimmed[0] == '#') {
+                continue;
+            }
+            std::istringstream iss(trimmed);
+            std::string directive;
+            iss >> directive;
+            std::string lower_dir = directive;
+            std::transform(lower_dir.begin(), lower_dir.end(), lower_dir.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (!kMtlTextureDirectives.contains(lower_dir)) {
+                continue;
+            }
+            // Collect tokens; the texture path is the trailing non-option token(s).
+            std::string rest;
+            std::getline(iss, rest);
+            rest = TrimAsciiWhitespace(rest);
+            if (rest.empty()) {
+                continue;
+            }
+            std::string tex_ref;
+            {
+                std::istringstream tok_ss(rest);
+                std::vector<std::string> tokens;
+                std::string t;
+                while (tok_ss >> t) {
+                    tokens.push_back(t);
+                }
+                if (!tokens.empty()) {
+                    tex_ref = tokens.back();
+                }
+            }
+            if (tex_ref.empty()) {
+                continue;
+            }
+            const std::filesystem::path tex_fs = ResolveFilesystemPath(tex_ref, parent_dir);
+            ec.clear();
+            if (!std::filesystem::is_regular_file(tex_fs, ec) || ec) {
+                continue;
+            }
+            const std::string tex_label = NormalizeSourceSceneLabel(tex_fs.string(), state.fallback_root_dir);
+            if (!RecordExternalResourceAndCompanions(
+                        tex_fs, tex_label, "mtl_texture", state,
+                        out_error_code, out_error, out_offending_path, out_offending_is_scene)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // 4. glTF 2.0 JSON files may reference external buffers (.bin) and images (.png/.jpg/...).
+    if (EndsWithCaseInsensitive(fs_path.string(), ".gltf")) {
+        std::ifstream ifs(fs_path);
+        Json gltf_doc;
+        try {
+            ifs >> gltf_doc;
+        } catch (const std::exception&) {
+            return true; // Let mesh loader emit parse error if truly malformed.
+        }
+        auto scan_uri_array = [&](const char* key_name, const char* dep_kind) -> bool {
+            if (!gltf_doc.is_object() || !gltf_doc.contains(key_name) || !gltf_doc[key_name].is_array()) {
+                return true;
+            }
+            for (const auto& item : gltf_doc[key_name]) {
+                if (!item.is_object() || !item.contains("uri") || !item["uri"].is_string()) {
+                    continue;
+                }
+                const std::string raw_uri = item["uri"].get<std::string>();
+                if (raw_uri.empty() || StartsWithCaseInsensitive(raw_uri, "data:")) {
+                    continue;
+                }
+                const std::string decoded_uri = DecodeUriPercentEncoding(raw_uri);
+                const std::filesystem::path dep_fs = ResolveFilesystemPath(decoded_uri, parent_dir);
+                const std::string dep_label = NormalizeSourceSceneLabel(dep_fs.string(), state.fallback_root_dir);
+                if (!RecordExternalResourceAndCompanions(
+                            dep_fs, dep_label, dep_kind, state,
+                            out_error_code, out_error, out_offending_path, out_offending_is_scene)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (!scan_uri_array("buffers", "gltf_buffer")) {
+            return false;
+        }
+        if (!scan_uri_array("images", "gltf_image")) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool AuditSceneOrResourceRecursive(
+        const std::string& raw_path,
+        const std::filesystem::path& referrer_dir,
+        const std::string& declared_type,
+        bool is_scene,
+        DependencyAuditState& state,
+        ReadOnlySceneExportErrorCode* out_error_code,
+        std::string* out_error,
+        std::string* out_offending_path,
+        bool* out_offending_is_scene) {
+    (void)declared_type;
+    const std::filesystem::path fs_path = ResolveFilesystemPath(raw_path, referrer_dir);
+    std::error_code ec;
+    const std::filesystem::path canonical_key_path = std::filesystem::weakly_canonical(fs_path, ec);
+    const std::string key = ec ? fs_path.lexically_normal().string() : canonical_key_path.string();
+    const std::string label = NormalizeSourceSceneLabel(raw_path, state.fallback_root_dir);
+
+    if (std::find(state.active_stack.begin(), state.active_stack.end(), key) != state.active_stack.end()) {
+        if (out_error_code) *out_error_code = ReadOnlySceneExportErrorCode::CyclicDependency;
+        if (out_error) {
+            *out_error = std::string(is_scene ? "Cyclic scene dependency detected involving '"
+                                              : "Cyclic resource dependency detected involving '") +
+                         label + "'.";
+        }
+        if (out_offending_path) *out_offending_path = label;
+        if (out_offending_is_scene) *out_offending_is_scene = is_scene;
+        return false;
+    }
+
+    ec.clear();
+    if (!std::filesystem::is_regular_file(fs_path, ec) || ec) {
+        if (out_error_code) *out_error_code = ReadOnlySceneExportErrorCode::MissingDependency;
+        if (out_error) {
+            *out_error = std::string(is_scene ? "Missing required scene file '"
+                                              : "Missing required resource file '") +
+                         label + "'.";
+        }
+        if (out_offending_path) *out_offending_path = label;
+        if (out_offending_is_scene) *out_offending_is_scene = is_scene;
+        return false;
+    }
+
+    if (is_scene && state.scenes_by_label.contains(label)) {
+        return true;
+    }
+
+    std::string digest_hex;
+    std::string sha_err;
+    if (is_scene) {
+        if (!Sha256FileHex(fs_path, &digest_hex, &sha_err)) {
+            if (out_error_code) *out_error_code = ReadOnlySceneExportErrorCode::IoError;
+            if (out_error) *out_error = sha_err;
+            if (out_offending_path) *out_offending_path = label;
+            if (out_offending_is_scene) *out_offending_is_scene = true;
+            return false;
+        }
     }
 
     std::ifstream ifs(fs_path);
     if (!ifs.is_open()) {
         if (out_error_code) *out_error_code = ReadOnlySceneExportErrorCode::IoError;
-        if (out_error) *out_error = "Failed to open scene file '" + label + "'.";
+        if (out_error) *out_error = "Failed to open file '" + label + "'.";
+        if (out_offending_path) *out_offending_path = label;
+        if (out_offending_is_scene) *out_offending_is_scene = is_scene;
         return false;
     }
     Json doc;
@@ -737,13 +1069,18 @@ bool AuditJscnDependenciesRecursive(
         ifs >> doc;
     } catch (const std::exception& e) {
         if (out_error_code) *out_error_code = ReadOnlySceneExportErrorCode::SceneLoadFailed;
-        if (out_error) *out_error = "Failed to parse scene JSON '" + label + "': " + e.what();
+        if (out_error) *out_error = "Failed to parse JSON document '" + label + "': " + e.what();
+        if (out_offending_path) *out_offending_path = label;
+        if (out_offending_is_scene) *out_offending_is_scene = is_scene;
         return false;
     }
 
-    visited_sha256_by_label.emplace(label, digest_hex);
-    active_stack.push_back(key);
+    if (is_scene) {
+        state.scenes_by_label.emplace(label, ReferencedSceneProvenance{label, digest_hex});
+    }
+    state.active_stack.push_back(key);
 
+    const std::filesystem::path doc_dir = fs_path.parent_path();
     if (doc.is_object() && doc.contains("__EXT_RESOURCES__") && doc["__EXT_RESOURCES__"].is_array()) {
         for (const auto& entry : doc["__EXT_RESOURCES__"]) {
             if (!entry.is_object() || !entry.contains("__PATH__") || !entry["__PATH__"].is_string()) {
@@ -756,27 +1093,43 @@ bool AuditJscnDependenciesRecursive(
             const std::string dep_type = entry.contains("__TYPE__") && entry["__TYPE__"].is_string()
                                                  ? entry["__TYPE__"].get<std::string>()
                                                  : std::string{};
-            const std::filesystem::path dep_fs = ResolveFilesystemPath(dep_path);
+            const std::filesystem::path dep_fs = ResolveFilesystemPath(dep_path, doc_dir);
+            const std::string dep_label = NormalizeSourceSceneLabel(
+                    dep_path.rfind("res://", 0) == 0 ? dep_path : dep_fs.string(),
+                    state.fallback_root_dir);
+            ec.clear();
             if (!std::filesystem::is_regular_file(dep_fs, ec) || ec) {
-                active_stack.pop_back();
+                state.active_stack.pop_back();
                 if (out_error_code) *out_error_code = ReadOnlySceneExportErrorCode::MissingDependency;
                 if (out_error) {
                     *out_error = "Scene '" + label + "' references missing external resource '" +
-                                 NormalizeSourceSceneLabel(dep_path) + "'.";
+                                 dep_label + "'.";
+                }
+                if (out_offending_path) *out_offending_path = dep_label;
+                if (out_offending_is_scene) {
+                    *out_offending_is_scene = (dep_type == "PackedScene" || EndsWithCaseInsensitive(dep_path, ".jscn"));
                 }
                 return false;
             }
             if (dep_type == "PackedScene" || EndsWithCaseInsensitive(dep_path, ".jscn")) {
-                if (!AuditJscnDependenciesRecursive(
-                            dep_path, active_stack, visited_sha256_by_label, out_error_code, out_error)) {
-                    active_stack.pop_back();
+                if (!AuditSceneOrResourceRecursive(
+                            dep_path, doc_dir, dep_type, /*is_scene=*/true, state,
+                            out_error_code, out_error, out_offending_path, out_offending_is_scene)) {
+                    state.active_stack.pop_back();
+                    return false;
+                }
+            } else {
+                if (!RecordExternalResourceAndCompanions(
+                            dep_fs, dep_label, dep_type, state,
+                            out_error_code, out_error, out_offending_path, out_offending_is_scene)) {
+                    state.active_stack.pop_back();
                     return false;
                 }
             }
         }
     }
 
-    active_stack.pop_back();
+    state.active_stack.pop_back();
     return true;
 }
 
@@ -1248,6 +1601,8 @@ const char* ToString(ReadOnlySceneExportErrorCode code) noexcept {
         case ReadOnlySceneExportErrorCode::ArtifactCompileFailed: return "artifact_compile_failed";
         case ReadOnlySceneExportErrorCode::IoError: return "io_error";
         case ReadOnlySceneExportErrorCode::UnsupportedJointType: return "unsupported_joint_type";
+        case ReadOnlySceneExportErrorCode::PathFallbackIdentityNotAllowed:
+            return "path_fallback_identity_not_allowed";
     }
     return "unknown";
 }
@@ -1325,8 +1680,10 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
         return fail(ReadOnlySceneExportErrorCode::PhysicsCompileFailed, settings_err);
     }
 
-    // Index all nodes by canonical path relative to scene_root (and root-to-node absolute path).
+    // Index all nodes by canonical path relative to scene_root (and root-to-node absolute path),
+    // and collect instantiated PackedScene nodes for semantic instance-replacement provenance.
     std::unordered_map<std::string, const Node*> path_to_node;
+    std::vector<SceneInstanceProvenance> collected_instances;
     auto index_nodes = [&](const Node* node, auto&& self_ref) -> void {
         if (node == nullptr) {
             return;
@@ -1335,6 +1692,24 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
         const std::string rooted = CanonicalScenePath(node, scene_root);
         if (!rooted.empty()) {
             path_to_node.emplace(rooted, node);
+        }
+        if (node->GetSceneInstance().IsValid()) {
+            const std::string src_path = NormalizeSourceSceneLabel(node->GetSceneInstance()->GetPath());
+            if (!src_path.empty()) {
+                const ResolvedStableIdentity inst_id = ResolveNodeStableIdentity(node, scene_root);
+                SceneInstanceProvenance inst;
+                inst.stable_id = inst_id.stable_id;
+                inst.stable_key = inst_id.stable_key;
+                inst.stable_id_source = inst_id.source;
+                inst.name = node->GetName();
+                inst.scene_path = rooted;
+                inst.parent_scene_path =
+                        (node->GetParent() != nullptr && node != scene_root)
+                                ? CanonicalScenePath(node->GetParent(), scene_root)
+                                : std::string{};
+                inst.source_scene_path = src_path;
+                collected_instances.push_back(std::move(inst));
+            }
         }
         for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
             self_ref(node->GetChild(static_cast<int>(i)), self_ref);
@@ -1350,6 +1725,7 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
     desc.provenance.build_real_precision = GetBuildRealPrecision();
     desc.provenance.allow_f32_preview = !IsDoublePrecisionBuild();
     desc.provenance.source_scene_path = NormalizeSourceSceneLabel(source_scene_path);
+    desc.provenance.scene_instances = std::move(collected_instances);
     desc.diagnostics = compiled.diagnostics;
 
     // Effective physics settings (complete S4.1 settings).
@@ -1406,6 +1782,14 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
         if (id.stable_id == 0 || id.stable_key.empty()) {
             result.error_code = ReadOnlySceneExportErrorCode::DuplicateStableIdentity;
             result.error = std::string(kind) + " '" + id.scene_path + "' has empty or zero stable identity.";
+            return false;
+        }
+        if (options.require_authored_stable_ids &&
+            id.stable_id_source == StableIdentitySource::PathFallback) {
+            result.error_code = ReadOnlySceneExportErrorCode::PathFallbackIdentityNotAllowed;
+            result.error = std::string(kind) + " '" + id.scene_path +
+                           "' uses PathFallback stable identity; author stable_id on the node or enclosing "
+                           "scene instance when require_authored_stable_ids is enabled.";
             return false;
         }
         if (const auto it = seen_stable_ids.find(id.stable_id); it != seen_stable_ids.end()) {
@@ -2016,6 +2400,95 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
     return result;
 }
 
+bool ReadOnlySceneExtractor::CollectSceneDependencyClosure(
+        const std::string& scene_path,
+        SceneDependencyClosure* out_closure,
+        ReadOnlySceneExportErrorCode* out_error_code,
+        std::string* out_error,
+        std::string* out_offending_path,
+        bool* out_offending_is_scene) {
+    if (out_closure != nullptr) {
+        out_closure->referenced_scenes.clear();
+        out_closure->referenced_resources.clear();
+    }
+    if (scene_path.empty()) {
+        if (out_error_code) *out_error_code = ReadOnlySceneExportErrorCode::InvalidArgument;
+        if (out_error) *out_error = "Scene path must not be empty.";
+        return false;
+    }
+
+    const std::filesystem::path root_fs = ResolveFilesystemPath(scene_path);
+    DependencyAuditState state;
+    state.fallback_root_dir = root_fs.parent_path();
+
+    if (!AuditSceneOrResourceRecursive(
+                scene_path,
+                {},
+                "PackedScene",
+                /*is_scene=*/true,
+                state,
+                out_error_code,
+                out_error,
+                out_offending_path,
+                out_offending_is_scene)) {
+        return false;
+    }
+
+    if (out_closure != nullptr) {
+        out_closure->referenced_scenes.reserve(state.scenes_by_label.size());
+        for (auto& [_, entry] : state.scenes_by_label) {
+            out_closure->referenced_scenes.push_back(std::move(entry));
+        }
+        out_closure->referenced_resources.reserve(state.resources_by_label.size());
+        for (auto& [_, entry] : state.resources_by_label) {
+            out_closure->referenced_resources.push_back(std::move(entry));
+        }
+    }
+    return true;
+}
+
+bool ReadOnlySceneExtractor::PopulateOnDiskDependencyProvenance(
+        const std::string& scene_path,
+        ReadOnlySceneExportResult* io_result) {
+    if (io_result == nullptr || !io_result->ok || scene_path.empty()) {
+        return false;
+    }
+    SceneDependencyClosure closure;
+    ReadOnlySceneExportErrorCode audit_code = ReadOnlySceneExportErrorCode::Ok;
+    std::string audit_error;
+    if (!CollectSceneDependencyClosure(scene_path, &closure, &audit_code, &audit_error)) {
+        io_result->ok = false;
+        io_result->error_code = audit_code;
+        io_result->error = std::move(audit_error);
+        return false;
+    }
+    io_result->descriptor.provenance.referenced_scenes = std::move(closure.referenced_scenes);
+    io_result->descriptor.provenance.referenced_resources = std::move(closure.referenced_resources);
+    return true;
+}
+
+bool ReadOnlySceneExtractor::VerifyBundleDirectoryIntegrity(
+        const std::string& bundle_dir,
+        std::string* out_error) {
+    if (bundle_dir.empty()) {
+        if (out_error) *out_error = "Bundle directory path must not be empty.";
+        return false;
+    }
+    std::error_code ec;
+    const std::filesystem::path abs_dir = std::filesystem::absolute(std::filesystem::path(bundle_dir), ec);
+    if (ec) {
+        if (out_error) *out_error = "Failed to resolve bundle directory '" + bundle_dir + "': " + ec.message();
+        return false;
+    }
+    const auto st = std::filesystem::symlink_status(abs_dir, ec);
+    if (ec || st.type() != std::filesystem::file_type::directory) {
+        if (out_error) *out_error = "Bundle path '" + bundle_dir + "' does not exist or is not a directory.";
+        return false;
+    }
+    ExistingBundleSnapshot snapshot;
+    return ValidateExistingGobotBundleDirectory(abs_dir, &snapshot, out_error);
+}
+
 ReadOnlySceneExportResult ReadOnlySceneExtractor::LoadAndExtractFromPath(
         const std::string& scene_path,
         const ReadOnlySceneExportOptions& options) {
@@ -2034,13 +2507,11 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::LoadAndExtractFromPath(
         return result;
     }
 
-    // 1. Audit recursive .jscn dependency closure, missing external files, and cycles before loading.
-    std::vector<std::string> active_stack;
-    std::map<std::string, std::string> visited_sha256_by_label;
+    // 1. Audit recursive .jscn + external resource dependency closure and acyclicity before loading.
+    SceneDependencyClosure closure;
     ReadOnlySceneExportErrorCode audit_code = ReadOnlySceneExportErrorCode::Ok;
     std::string audit_error;
-    if (!AuditJscnDependenciesRecursive(
-                scene_path, active_stack, visited_sha256_by_label, &audit_code, &audit_error)) {
+    if (!CollectSceneDependencyClosure(scene_path, &closure, &audit_code, &audit_error)) {
         result.error_code = audit_code;
         result.error = std::move(audit_error);
         return result;
@@ -2076,10 +2547,8 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::LoadAndExtractFromPath(
         return result;
     }
 
-    result.descriptor.provenance.referenced_scenes.clear();
-    for (const auto& [label, sha] : visited_sha256_by_label) {
-        result.descriptor.provenance.referenced_scenes.push_back({label, sha});
-    }
+    result.descriptor.provenance.referenced_scenes = std::move(closure.referenced_scenes);
+    result.descriptor.provenance.referenced_resources = std::move(closure.referenced_resources);
     return result;
 }
 
@@ -2087,6 +2556,27 @@ Json ReadOnlySceneExtractor::ToJson(const ReadOnlySceneDescriptor& d) {
     Json ref_scenes = Json::array();
     for (const auto& r : d.provenance.referenced_scenes) {
         ref_scenes.push_back(Json{{"path", r.path}, {"sha256", r.sha256}});
+    }
+    Json ref_resources = Json::array();
+    for (const auto& r : d.provenance.referenced_resources) {
+        ref_resources.push_back(Json{
+                {"bytes", r.bytes},
+                {"path", r.path},
+                {"sha256", r.sha256},
+                {"type", r.type},
+        });
+    }
+    Json scene_instances = Json::array();
+    for (const auto& inst : d.provenance.scene_instances) {
+        scene_instances.push_back(Json{
+                {"name", inst.name},
+                {"parent_scene_path", inst.parent_scene_path},
+                {"scene_path", inst.scene_path},
+                {"source_scene_path", inst.source_scene_path},
+                {"stable_id", inst.stable_id},
+                {"stable_id_source", ToString(inst.stable_id_source)},
+                {"stable_key", inst.stable_key},
+        });
     }
     Json staged_assets = Json::array();
     for (const auto& a : d.provenance.staged_assets) {
@@ -2098,7 +2588,9 @@ Json ReadOnlySceneExtractor::ToJson(const ReadOnlySceneDescriptor& d) {
             {"build_real_precision", d.provenance.build_real_precision},
             {"gobot_commit", d.provenance.gobot_commit},
             {"gobot_version", d.provenance.gobot_version},
+            {"referenced_resources", std::move(ref_resources)},
             {"referenced_scenes", std::move(ref_scenes)},
+            {"scene_instances", std::move(scene_instances)},
             {"schema_version", d.provenance.schema_version},
             {"source_scene_path", d.provenance.source_scene_path},
             {"staged_assets", std::move(staged_assets)},
