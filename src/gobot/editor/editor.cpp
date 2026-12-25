@@ -2081,7 +2081,7 @@ void Editor::DrawSceneReferencesDialog() {
 
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, {0.5f, 0.5f});
-    ImGui::SetNextWindowSize({760.0f, 520.0f}, ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize({820.0f, 520.0f}, ImGuiCond_Appearing);
 
     scene_references_dialog_open_ = false;
     if (!ImGui::BeginPopupModal("Scene References", nullptr, ImGuiWindowFlags_NoCollapse)) {
@@ -2121,8 +2121,53 @@ void Editor::DrawSceneReferencesDialog() {
         }
         return s;
     };
+    auto format_node_path_tail = [](const std::string& full_path) -> std::string {
+        constexpr std::size_t kMaxInlineLen = 48;
+        if (full_path.size() <= kMaxInlineLen) {
+            return full_path;
+        }
+        std::vector<std::string_view> segments;
+        const std::string_view sv(full_path);
+        std::size_t pos = 0;
+        while (pos < sv.size()) {
+            const std::size_t slash = sv.find('/', pos);
+            const std::string_view part =
+                    (slash == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, slash - pos);
+            if (!part.empty()) {
+                segments.push_back(part);
+            }
+            if (slash == std::string_view::npos) {
+                break;
+            }
+            pos = slash + 1;
+        }
+        if (segments.size() <= 3) {
+            return full_path;
+        }
+        const std::string prefix = (!full_path.empty() && full_path[0] == '/')
+                ? ("/" + std::string(segments.front()))
+                : std::string(segments.front());
+        return prefix + "/.../" + std::string(segments[segments.size() - 2]) + "/" +
+               std::string(segments.back());
+    };
+    auto show_full_path_tooltip = [](const SceneReferenceOccurrence& occ) {
+        if (!ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay)) {
+            return;
+        }
+        ImGui::BeginTooltip();
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 38.0f);
+        if (!occ.node_path.empty()) {
+            ImGui::Text("Node Path: %s", occ.node_path.c_str());
+        }
+        if (!occ.node_stable_id.empty()) {
+            ImGui::Text("Stable ID: %s", occ.node_stable_id.c_str());
+        }
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    };
 
-    ImGui::BeginChild("SceneReferencesScroll", {0.0f, -36.0f}, true);
+    ImGui::BeginChild(
+            "SceneReferencesScroll", {0.0f, -36.0f}, true, ImGuiWindowFlags_HorizontalScrollbar);
 
     if (ImGui::CollapsingHeader(
                 fmt::format("Used By — Reverse References ({} direct, {} transitive)###RevRefsHeader",
@@ -2142,7 +2187,16 @@ void Editor::DrawSceneReferencesDialog() {
             ImGui::SameLine();
             ImGui::TextColored({0.38f, 0.78f, 1.0f, 1.0f}, "[Direct]");
             ImGui::SameLine();
-            ImGui::Text("%s  (%s)", occ.referrer_scene_path.c_str(), occ.node_path.c_str());
+            const std::string short_path = format_node_path_tail(occ.node_path);
+            if (!occ.node_stable_id.empty()) {
+                ImGui::Text("%s  (%s)  [%s]",
+                            occ.referrer_scene_path.c_str(),
+                            short_path.c_str(),
+                            occ.node_stable_id.c_str());
+            } else {
+                ImGui::Text("%s  (%s)", occ.referrer_scene_path.c_str(), short_path.c_str());
+            }
+            show_full_path_tooltip(occ);
             ImGui::PopID();
         }
         for (const SceneReferenceOccurrence& occ : report.reverse_transitive) {
@@ -2186,7 +2240,16 @@ void Editor::DrawSceneReferencesDialog() {
                 ImGui::TextColored({0.35f, 0.90f, 0.56f, 1.0f}, "[Direct]");
             }
             ImGui::SameLine();
-            ImGui::Text("%s  (%s)", occ.target_scene_path.c_str(), occ.node_path.c_str());
+            const std::string short_path = format_node_path_tail(occ.node_path);
+            if (!occ.node_stable_id.empty()) {
+                ImGui::Text("%s  (%s)  [%s]",
+                            occ.target_scene_path.c_str(),
+                            short_path.c_str(),
+                            occ.node_stable_id.c_str());
+            } else {
+                ImGui::Text("%s  (%s)", occ.target_scene_path.c_str(), short_path.c_str());
+            }
+            show_full_path_tooltip(occ);
             ImGui::PopID();
         }
         for (const SceneReferenceOccurrence& occ : report.forward_transitive) {
