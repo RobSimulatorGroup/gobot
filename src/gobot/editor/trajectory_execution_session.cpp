@@ -808,8 +808,19 @@ bool TrajectoryExecutionSession::Start(Editor* editor, MotionPlanningSession* pl
     start_paused_after_init_ = config_.start_paused;
 
     // 2. Launch Play Mode runtime SceneTree with NodeScripts disabled & MuJoCoCpu forced.
-    //    We start ONLY ScenePlaySession first so we can validate actuator topologies and align
-    //    the runtime clone's joints BEFORE BuildWorldFromScene(runtime_root).
+    //    Start ScenePlaySession BEFORE mutating SimulationServer::SetFixedTimeStep so ScenePlaySession
+    //    snapshots the true pre-play imperative settings and override mask (not this run's temporary dt),
+    //    then apply config_.fixed_time_step before BuildWorldFromScene(runtime_root).
+    ScenePlayStartOptions play_opts;
+    play_opts.run_node_scripts = false;
+    play_opts.override_backend = PhysicsBackendType::MuJoCoCpu;
+    if (!editor->StartScenePlaySession(play_opts)) {
+        const std::string err = editor->GetScenePlaySessionLastError();
+        CleanupFailedStart(editor, simulation,
+                           err.empty() ? "Failed to start isolated Play runtime scene." : err);
+        return false;
+    }
+
     saved_fixed_time_step_ = simulation->GetFixedTimeStep();
     simulation->SetFixedTimeStep(static_cast<RealType>(config_.fixed_time_step));
     bound_fixed_time_step_ = simulation->GetFixedTimeStep();
@@ -818,16 +829,6 @@ bool TrajectoryExecutionSession::Start(Editor* editor, MotionPlanningSession* pl
         std::abs(static_cast<double>(bound_fixed_time_step_) - config_.fixed_time_step) > applied_dt_tol) {
         CleanupFailedStart(editor, simulation,
                            "Failed to apply configured fixed time step to SimulationServer.");
-        return false;
-    }
-
-    ScenePlayStartOptions play_opts;
-    play_opts.run_node_scripts = false;
-    play_opts.override_backend = PhysicsBackendType::MuJoCoCpu;
-    if (!editor->StartScenePlaySession(play_opts)) {
-        const std::string err = editor->GetScenePlaySessionLastError();
-        CleanupFailedStart(editor, simulation,
-                           err.empty() ? "Failed to start isolated Play runtime scene." : err);
         return false;
     }
 
