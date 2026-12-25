@@ -357,6 +357,14 @@ void RegisterManualIpcSceneBindings(
                         SetNodeValue(handle, "disable_nativeccd", value);
                     })
             .def_property(
+                    "disable_gravity",
+                    [](const PyPhysicsSettingsHandle& handle) {
+                        return handle.ResolveAs<PhysicsSettings>()->GetDisableGravity();
+                    },
+                    [](PyPhysicsSettingsHandle& handle, bool value) {
+                        SetNodeValue(handle, "disable_gravity", value);
+                    })
+            .def_property(
                     "enable_sleep",
                     [](const PyPhysicsSettingsHandle& handle) {
                         return handle.ResolveAs<PhysicsSettings>()->GetEnableSleep();

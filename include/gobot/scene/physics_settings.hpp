@@ -77,6 +77,9 @@ public:
     void SetDisableNativeCcd(bool disabled);
     [[nodiscard]] bool GetDisableNativeCcd() const;
 
+    void SetDisableGravity(bool disabled);
+    [[nodiscard]] bool GetDisableGravity() const;
+
     void SetEnableSleep(bool enabled);
     [[nodiscard]] bool GetEnableSleep() const;
 
@@ -137,6 +140,7 @@ private:
     RealType impedance_ratio_{static_cast<RealType>(1.0)};
     bool enable_multiccd_{true};
     bool disable_nativeccd_{false};
+    bool disable_gravity_{false};
     bool enable_sleep_{false};
     bool enable_contact_override_{false};
     RealType override_margin_{static_cast<RealType>(0.0)};

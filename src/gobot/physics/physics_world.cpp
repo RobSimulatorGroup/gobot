@@ -934,6 +934,10 @@ DynamicAttachmentPoolCapacity PhysicsWorld::GetDynamicAttachmentPoolCapacity() c
     return {};
 }
 
+std::uint64_t PhysicsWorld::GetArenaMemoryBytes() const {
+    return 0;
+}
+
 DynamicAttachmentHandle PhysicsWorld::CreateDynamicAttachment(
         const DynamicAttachmentSpec& spec,
         std::size_t environment_index,
@@ -1626,6 +1630,7 @@ GOBOT_REGISTRATION {
             .property("impedance_ratio", &MuJoCoSolverSettings::impedance_ratio)
             .property("enable_multiccd", &MuJoCoSolverSettings::enable_multiccd)
             .property("disable_nativeccd", &MuJoCoSolverSettings::disable_nativeccd)
+            .property("disable_gravity", &MuJoCoSolverSettings::disable_gravity)
             .property("enable_sleep", &MuJoCoSolverSettings::enable_sleep)
             .property("enable_contact_override", &MuJoCoSolverSettings::enable_contact_override)
             .property("override_margin", &MuJoCoSolverSettings::override_margin)

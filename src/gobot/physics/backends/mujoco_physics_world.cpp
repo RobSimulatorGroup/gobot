@@ -344,8 +344,15 @@ const PhysicsSceneArtifact* MuJoCoPhysicsWorld::GetSceneArtifact() const {
 }
 
 void MuJoCoPhysicsWorld::SetSettings(const PhysicsWorldSettings& settings) {
-    PhysicsWorld::SetSettings(settings);
 #ifdef GOBOT_HAS_MUJOCO
+    PhysicsWorldSettings effective = settings;
+    if (model_ != nullptr) {
+        // Build-time allocations (arena memory budget & pre-allocated dynamic equality slots)
+        // cannot be resized on an already-compiled mjModel without rebuilding the world.
+        effective.mujoco_solver.memory_size_mb = settings_.mujoco_solver.memory_size_mb;
+        effective.dynamic_attachment_pool = settings_.dynamic_attachment_pool;
+    }
+    PhysicsWorld::SetSettings(effective);
     if (auto* template_model = static_cast<mjModel*>(model_)) {
         ApplyMuJoCoOptions(&template_model->opt, settings_);
     }
@@ -359,6 +366,8 @@ void MuJoCoPhysicsWorld::SetSettings(const PhysicsWorldSettings& settings) {
             ApplyMuJoCoOptions(&model->opt, settings_);
         }
     }
+#else
+    PhysicsWorld::SetSettings(settings);
 #endif
 }
 
@@ -505,6 +514,7 @@ MuJoCoPhysicsWorld::Diagnostics MuJoCoPhysicsWorld::GetDiagnostics() const {
     diagnostics.impedance_ratio = static_cast<RealType>(model->opt.impratio);
     diagnostics.enable_multiccd = (model->opt.disableflags & mjDSBL_MULTICCD) == 0;
     diagnostics.disable_nativeccd = (model->opt.disableflags & mjDSBL_NATIVECCD) != 0;
+    diagnostics.disable_gravity = (model->opt.disableflags & mjDSBL_GRAVITY) != 0;
     diagnostics.enable_sleep = (model->opt.enableflags & mjENBL_SLEEP) != 0;
     diagnostics.enable_contact_override = (model->opt.enableflags & mjENBL_OVERRIDE) != 0;
     diagnostics.override_margin = static_cast<RealType>(model->opt.o_margin);
@@ -571,6 +581,10 @@ MuJoCoPhysicsWorld::Diagnostics MuJoCoPhysicsWorld::GetDiagnostics() const {
     }
 #endif
     return diagnostics;
+}
+
+std::uint64_t MuJoCoPhysicsWorld::GetArenaMemoryBytes() const {
+    return GetDiagnostics().arena_memory_bytes;
 }
 
 bool MuJoCoPhysicsWorld::RestoreCompatibleState(const PhysicsSceneState& previous_state) {

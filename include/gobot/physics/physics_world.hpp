@@ -172,6 +172,8 @@ public:
 
     virtual DynamicAttachmentPoolCapacity GetDynamicAttachmentPoolCapacity() const;
 
+    virtual std::uint64_t GetArenaMemoryBytes() const;
+
     virtual DynamicAttachmentHandle CreateDynamicAttachment(
             const DynamicAttachmentSpec& spec,
             std::size_t environment_index = 0,

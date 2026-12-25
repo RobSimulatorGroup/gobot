@@ -79,6 +79,13 @@ public:
 
     const PhysicsWorldSettings& GetEffectivePhysicsSettings() const;
 
+    // Next-build resolved settings (includes any build-time settings modified after BuildWorldFromScene).
+    const PhysicsWorldSettings& GetConfiguredPhysicsSettings() const;
+
+    [[nodiscard]] bool HasPendingBuildTimePhysicsSettings() const;
+
+    [[nodiscard]] const std::vector<std::string>& GetPendingBuildTimePhysicsSettingNames() const;
+
     bool HasSceneAuthoredPhysicsSettings() const;
 
     const std::string& GetSceneAuthoredPhysicsSettingsPath() const;
@@ -320,7 +327,11 @@ private:
     PhysicsWorldSettingsOverrideMask imperative_override_mask_;
     std::optional<PhysicsWorldSettings> scene_authored_world_settings_;
     std::string scene_authored_world_settings_path_;
+    PhysicsWorldSettings configured_physics_world_settings_;
     PhysicsWorldSettings physics_world_settings_;
+    std::optional<int> built_memory_size_mb_;
+    std::optional<DynamicAttachmentPoolSettings> built_dynamic_attachment_pool_;
+    std::vector<std::string> pending_rebuild_fields_;
     Ref<PhysicsWorld> world_;
     Ref<ExternalSimulationDriver> external_driver_;
     ObjectID external_scene_root_id_{};

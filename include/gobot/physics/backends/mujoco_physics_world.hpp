@@ -44,6 +44,7 @@ public:
         RealType impedance_ratio{0.0};
         bool enable_multiccd{true};
         bool disable_nativeccd{false};
+        bool disable_gravity{false};
         bool enable_sleep{false};
         bool enable_contact_override{false};
         RealType override_margin{0.0};
@@ -203,6 +204,8 @@ public:
     void ClearExternalForces() override;
 
     DynamicAttachmentPoolCapacity GetDynamicAttachmentPoolCapacity() const override;
+
+    std::uint64_t GetArenaMemoryBytes() const override;
 
     DynamicAttachmentHandle CreateDynamicAttachment(
             const DynamicAttachmentSpec& spec,

@@ -337,6 +337,18 @@ const PhysicsWorldSettings& SimulationServer::GetEffectivePhysicsSettings() cons
     return physics_world_settings_;
 }
 
+const PhysicsWorldSettings& SimulationServer::GetConfiguredPhysicsSettings() const {
+    return configured_physics_world_settings_;
+}
+
+bool SimulationServer::HasPendingBuildTimePhysicsSettings() const {
+    return !pending_rebuild_fields_.empty();
+}
+
+const std::vector<std::string>& SimulationServer::GetPendingBuildTimePhysicsSettingNames() const {
+    return pending_rebuild_fields_;
+}
+
 bool SimulationServer::HasSceneAuthoredPhysicsSettings() const {
     return scene_authored_world_settings_.has_value();
 }
@@ -370,10 +382,40 @@ PhysicsWorldSettings SimulationServer::ResolveEffectiveSettingsForSnapshot(
 }
 
 void SimulationServer::RecomputeEffectivePhysicsWorldSettings() {
-    physics_world_settings_ = ResolveEffectivePhysicsWorldSettings(
+    configured_physics_world_settings_ = ResolveEffectivePhysicsWorldSettings(
             imperative_world_settings_,
             imperative_override_mask_,
             scene_authored_world_settings_);
+    PhysicsWorldSettings active = configured_physics_world_settings_;
+    std::vector<std::string> next_pending;
+    if (world_.IsValid() &&
+        built_memory_size_mb_.has_value() &&
+        built_dynamic_attachment_pool_.has_value()) {
+        // Keep build-time-only settings pinned to the live world's actual compiled configuration
+        // until BuildWorldFromScene / RebuildWorldFromScene is invoked.
+        active.mujoco_solver.memory_size_mb = *built_memory_size_mb_;
+        active.dynamic_attachment_pool = *built_dynamic_attachment_pool_;
+        if (configured_physics_world_settings_.mujoco_solver.memory_size_mb != *built_memory_size_mb_) {
+            next_pending.emplace_back("mujoco_solver.memory_size_mb");
+        }
+        const auto& cfg_pool = configured_physics_world_settings_.dynamic_attachment_pool;
+        const auto& built_pool = *built_dynamic_attachment_pool_;
+        if (cfg_pool.mode != built_pool.mode ||
+            cfg_pool.weld_slot_capacity != built_pool.weld_slot_capacity ||
+            cfg_pool.connect_slot_capacity != built_pool.connect_slot_capacity) {
+            next_pending.emplace_back("dynamic_attachment_pool");
+        }
+        for (const std::string& field : next_pending) {
+            if (std::find(pending_rebuild_fields_.begin(), pending_rebuild_fields_.end(), field) ==
+                pending_rebuild_fields_.end()) {
+                LOG_WARN("Build-time physics setting '{}' modified while a physics world is already built; "
+                         "rebuild the physics world (BuildWorldFromScene / build_world) for it to take effect.",
+                         field);
+            }
+        }
+    }
+    pending_rebuild_fields_ = std::move(next_pending);
+    physics_world_settings_ = std::move(active);
     if (world_.IsValid()) {
         world_->SetSettings(physics_world_settings_);
     }
@@ -409,11 +451,11 @@ void SimulationServer::SetPhysicsWorldSettings(const PhysicsWorldSettings& setti
         imperative_world_settings_.fixed_time_step = settings.fixed_time_step;
         imperative_override_mask_.fixed_time_step = true;
     }
-    if (settings.dynamic_attachment_pool.mode != physics_world_settings_.dynamic_attachment_pool.mode ||
+    if (settings.dynamic_attachment_pool.mode != configured_physics_world_settings_.dynamic_attachment_pool.mode ||
         settings.dynamic_attachment_pool.weld_slot_capacity !=
-                physics_world_settings_.dynamic_attachment_pool.weld_slot_capacity ||
+                configured_physics_world_settings_.dynamic_attachment_pool.weld_slot_capacity ||
         settings.dynamic_attachment_pool.connect_slot_capacity !=
-                physics_world_settings_.dynamic_attachment_pool.connect_slot_capacity) {
+                configured_physics_world_settings_.dynamic_attachment_pool.connect_slot_capacity) {
         imperative_world_settings_.dynamic_attachment_pool = settings.dynamic_attachment_pool;
         imperative_override_mask_.dynamic_attachment_pool = true;
     }
@@ -443,13 +485,14 @@ void SimulationServer::SetPhysicsWorldSettings(const PhysicsWorldSettings& setti
     sync_field(src.impedance_ratio, cur.impedance_ratio, dst.impedance_ratio, mask.impedance_ratio);
     sync_field(src.enable_multiccd, cur.enable_multiccd, dst.enable_multiccd, mask.enable_multiccd);
     sync_field(src.disable_nativeccd, cur.disable_nativeccd, dst.disable_nativeccd, mask.disable_nativeccd);
+    sync_field(src.disable_gravity, cur.disable_gravity, dst.disable_gravity, mask.disable_gravity);
     sync_field(src.enable_sleep, cur.enable_sleep, dst.enable_sleep, mask.enable_sleep);
     sync_field(src.enable_contact_override, cur.enable_contact_override, dst.enable_contact_override, mask.enable_contact_override);
     sync_field(src.override_margin, cur.override_margin, dst.override_margin, mask.override_margin);
     sync_field(src.override_solref, cur.override_solref, dst.override_solref, mask.override_solref);
     sync_field(src.override_solimp, cur.override_solimp, dst.override_solimp, mask.override_solimp);
     sync_field(src.override_friction, cur.override_friction, dst.override_friction, mask.override_friction);
-    sync_field(src.memory_size_mb, cur.memory_size_mb, dst.memory_size_mb, mask.memory_size_mb);
+    sync_field(src.memory_size_mb, configured_physics_world_settings_.mujoco_solver.memory_size_mb, dst.memory_size_mb, mask.memory_size_mb);
 
     RecomputeEffectivePhysicsWorldSettings();
     if (!faulted_) {
@@ -507,6 +550,7 @@ void SimulationServer::SetMuJoCoSolverSettingsMasked(
     apply_field(mask.impedance_ratio, settings.impedance_ratio, dst.impedance_ratio, dst_mask.impedance_ratio);
     apply_field(mask.enable_multiccd, settings.enable_multiccd, dst.enable_multiccd, dst_mask.enable_multiccd);
     apply_field(mask.disable_nativeccd, settings.disable_nativeccd, dst.disable_nativeccd, dst_mask.disable_nativeccd);
+    apply_field(mask.disable_gravity, settings.disable_gravity, dst.disable_gravity, dst_mask.disable_gravity);
     apply_field(mask.enable_sleep, settings.enable_sleep, dst.enable_sleep, dst_mask.enable_sleep);
     apply_field(mask.enable_contact_override, settings.enable_contact_override, dst.enable_contact_override, dst_mask.enable_contact_override);
     apply_field(mask.override_margin, settings.override_margin, dst.override_margin, dst_mask.override_margin);
@@ -854,8 +898,12 @@ bool SimulationServer::BuildWorldFromScene(const Node* scene_root) {
 
     scene_authored_world_settings_ = compiled_scene.snapshot.authored_world_settings;
     scene_authored_world_settings_path_ = compiled_scene.snapshot.authored_world_settings_path;
-    physics_world_settings_ = ResolveEffectivePhysicsWorldSettings(
+    built_memory_size_mb_.reset();
+    built_dynamic_attachment_pool_.reset();
+    pending_rebuild_fields_.clear();
+    configured_physics_world_settings_ = ResolveEffectivePhysicsWorldSettings(
             imperative_world_settings_, imperative_override_mask_, scene_authored_world_settings_);
+    physics_world_settings_ = configured_physics_world_settings_;
 
     world_ = async_stepping_enabled_ ? Ref<PhysicsWorld>(MakeRef<NullPhysicsWorld>())
                                     : PhysicsServer::CreateWorld(backend_type_, physics_world_settings_);
@@ -885,11 +933,17 @@ bool SimulationServer::BuildWorldFromScene(const Node* scene_root) {
         RecomputeEffectivePhysicsWorldSettings();
         return false;
     }
+    built_memory_size_mb_ = physics_world_settings_.mujoco_solver.memory_size_mb;
+    built_dynamic_attachment_pool_ = physics_world_settings_.dynamic_attachment_pool;
+    pending_rebuild_fields_.clear();
     scene_bindings_ = std::move(compiled_scene.bindings);
 
     ResetClock();
     if (!AttachWorker()) {
         world_.Reset();
+        built_memory_size_mb_.reset();
+        built_dynamic_attachment_pool_.reset();
+        pending_rebuild_fields_.clear();
         scene_authored_world_settings_.reset();
         scene_authored_world_settings_path_.clear();
         RecomputeEffectivePhysicsWorldSettings();
@@ -945,8 +999,12 @@ bool SimulationServer::RebuildWorldFromScene(const Node* scene_root, bool preser
 
     scene_authored_world_settings_ = compiled_scene.snapshot.authored_world_settings;
     scene_authored_world_settings_path_ = compiled_scene.snapshot.authored_world_settings_path;
-    physics_world_settings_ = ResolveEffectivePhysicsWorldSettings(
+    built_memory_size_mb_.reset();
+    built_dynamic_attachment_pool_.reset();
+    pending_rebuild_fields_.clear();
+    configured_physics_world_settings_ = ResolveEffectivePhysicsWorldSettings(
             imperative_world_settings_, imperative_override_mask_, scene_authored_world_settings_);
+    physics_world_settings_ = configured_physics_world_settings_;
 
     world_ = PhysicsServer::CreateWorld(backend_type_, physics_world_settings_);
     if (!world_.IsValid()) {
@@ -973,11 +1031,17 @@ bool SimulationServer::RebuildWorldFromScene(const Node* scene_root, bool preser
         RecomputeEffectivePhysicsWorldSettings();
         return false;
     }
+    built_memory_size_mb_ = physics_world_settings_.mujoco_solver.memory_size_mb;
+    built_dynamic_attachment_pool_ = physics_world_settings_.dynamic_attachment_pool;
+    pending_rebuild_fields_.clear();
     scene_bindings_ = std::move(compiled_scene.bindings);
 
     if (preserve_state && !world_->RestoreCompatibleState(previous_state)) {
         SetLastError(world_->GetLastError());
         world_.Reset();
+        built_memory_size_mb_.reset();
+        built_dynamic_attachment_pool_.reset();
+        pending_rebuild_fields_.clear();
         scene_authored_world_settings_.reset();
         scene_authored_world_settings_path_.clear();
         RecomputeEffectivePhysicsWorldSettings();
@@ -987,6 +1051,9 @@ bool SimulationServer::RebuildWorldFromScene(const Node* scene_root, bool preser
     if (!runtime_scene_.Initialize(world_, scene_root)) {
         SetLastError(runtime_scene_.GetLastError());
         world_.Reset();
+        built_memory_size_mb_.reset();
+        built_dynamic_attachment_pool_.reset();
+        pending_rebuild_fields_.clear();
         scene_authored_world_settings_.reset();
         scene_authored_world_settings_path_.clear();
         RecomputeEffectivePhysicsWorldSettings();
@@ -1017,6 +1084,9 @@ void SimulationServer::ClearWorld() {
     runtime_scene_.Clear();
     scene_bindings_ = {};
     world_.Reset();
+    built_memory_size_mb_.reset();
+    built_dynamic_attachment_pool_.reset();
+    pending_rebuild_fields_.clear();
     scene_authored_world_settings_.reset();
     scene_authored_world_settings_path_.clear();
     RecomputeEffectivePhysicsWorldSettings();

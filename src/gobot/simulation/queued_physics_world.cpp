@@ -14,6 +14,7 @@ QueuedPhysicsWorld::QueuedPhysicsWorld(PhysicsBackendType backend, const Physics
     if (!ResolveDynamicAttachmentPoolCapacity(scene_snapshot_, settings_, &dynamic_attachment_capacity_, nullptr)) {
         dynamic_attachment_capacity_ = preview.GetDynamicAttachmentPoolCapacity();
     }
+    arena_memory_bytes_ = preview.GetArenaMemoryBytes();
     attachment_slots_.resize(dynamic_attachment_capacity_.TotalSlots());
     for (std::size_t i = 0; i < dynamic_attachment_capacity_.TotalSlots(); ++i) {
         attachment_slots_[i].type = i < dynamic_attachment_capacity_.weld_slots
@@ -225,6 +226,10 @@ void QueuedPhysicsWorld::ClearDeformableExternalForces() { QueueCommands({Physic
 
 DynamicAttachmentPoolCapacity QueuedPhysicsWorld::GetDynamicAttachmentPoolCapacity() const {
     return dynamic_attachment_capacity_;
+}
+
+std::uint64_t QueuedPhysicsWorld::GetArenaMemoryBytes() const {
+    return arena_memory_bytes_;
 }
 
 void QueuedPhysicsWorld::SyncAttachmentMirrorFromFrame() {

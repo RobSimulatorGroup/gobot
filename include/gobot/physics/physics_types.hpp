@@ -813,9 +813,10 @@ struct MuJoCoSolverSettings {
     RealType no_slip_tolerance{static_cast<RealType>(1.0e-6)};
     RealType convex_collision_tolerance{static_cast<RealType>(1.0e-6)};
     RealType impedance_ratio{static_cast<RealType>(1.0)};
-    // Matches MuJoCo 3.17.0 defaults: multiccd & nativeccd enabled, sleep & contact override disabled.
+    // Matches MuJoCo 3.17.0 defaults: multiccd & nativeccd enabled, gravity enabled, sleep & contact override disabled.
     bool enable_multiccd{true};
     bool disable_nativeccd{false};
+    bool disable_gravity{false};
     bool enable_sleep{false};
     bool enable_contact_override{false};
     RealType override_margin{static_cast<RealType>(0.0)};
@@ -900,6 +901,7 @@ struct PhysicsWorldSettingsOverrideMask {
     bool impedance_ratio{false};
     bool enable_multiccd{false};
     bool disable_nativeccd{false};
+    bool disable_gravity{false};
     bool enable_sleep{false};
     bool enable_contact_override{false};
     bool override_margin{false};
@@ -924,6 +926,7 @@ struct PhysicsWorldSettingsOverrideMask {
         impedance_ratio = value;
         enable_multiccd = value;
         disable_nativeccd = value;
+        disable_gravity = value;
         enable_sleep = value;
         enable_contact_override = value;
         override_margin = value;
@@ -943,7 +946,7 @@ struct PhysicsWorldSettingsOverrideMask {
                iterations || line_search_iterations || no_slip_iterations ||
                convex_collision_iterations || tolerance || line_search_tolerance ||
                no_slip_tolerance || convex_collision_tolerance || impedance_ratio ||
-               enable_multiccd || disable_nativeccd || enable_sleep ||
+               enable_multiccd || disable_nativeccd || disable_gravity || enable_sleep ||
                enable_contact_override || override_margin || override_solref ||
                override_solimp || override_friction || memory_size_mb;
     }
@@ -968,6 +971,7 @@ struct PhysicsWorldSettingsOverrideMask {
         if (impedance_ratio) names.emplace_back("mujoco_solver.impedance_ratio");
         if (enable_multiccd) names.emplace_back("mujoco_solver.enable_multiccd");
         if (disable_nativeccd) names.emplace_back("mujoco_solver.disable_nativeccd");
+        if (disable_gravity) names.emplace_back("mujoco_solver.disable_gravity");
         if (enable_sleep) names.emplace_back("mujoco_solver.enable_sleep");
         if (enable_contact_override) names.emplace_back("mujoco_solver.enable_contact_override");
         if (override_margin) names.emplace_back("mujoco_solver.override_margin");
@@ -1101,6 +1105,9 @@ inline PhysicsWorldSettings ResolveEffectivePhysicsWorldSettings(
     }
     if (mask.disable_nativeccd) {
         effective.mujoco_solver.disable_nativeccd = imperative.mujoco_solver.disable_nativeccd;
+    }
+    if (mask.disable_gravity) {
+        effective.mujoco_solver.disable_gravity = imperative.mujoco_solver.disable_gravity;
     }
     if (mask.enable_sleep) effective.mujoco_solver.enable_sleep = imperative.mujoco_solver.enable_sleep;
     if (mask.enable_contact_override) {

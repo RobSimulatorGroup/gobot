@@ -614,6 +614,7 @@ class PhysicsSettings(Node):
     impedance_ratio: float
     enable_multiccd: bool
     disable_nativeccd: bool
+    disable_gravity: bool
     enable_sleep: bool
     enable_contact_override: bool
     override_margin: float

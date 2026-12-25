@@ -579,7 +579,7 @@ void RegisterManualAppContextBindings(py::module_& module) {
                     throw std::runtime_error("active Gobot app context has no SimulationServer");
                 }
                 const MuJoCoSolverSettings merged = MergeDictIntoReflected<MuJoCoSolverSettings>(
-                        simulation->GetEffectivePhysicsSettings().mujoco_solver, settings);
+                        simulation->GetConfiguredPhysicsSettings().mujoco_solver, settings);
                 PhysicsWorldSettingsOverrideMask mask;
                 for (const auto& item : settings) {
                     const std::string key = py::cast<std::string>(item.first);
@@ -598,6 +598,7 @@ void RegisterManualAppContextBindings(py::module_& module) {
                     else if (key == "impedance_ratio") mask.impedance_ratio = true;
                     else if (key == "enable_multiccd") mask.enable_multiccd = true;
                     else if (key == "disable_nativeccd") mask.disable_nativeccd = true;
+                    else if (key == "disable_gravity") mask.disable_gravity = true;
                     else if (key == "enable_sleep") mask.enable_sleep = true;
                     else if (key == "enable_contact_override") mask.enable_contact_override = true;
                     else if (key == "override_margin") mask.override_margin = true;
@@ -650,12 +651,47 @@ void RegisterManualAppContextBindings(py::module_& module) {
                     const auto cap = world->GetDynamicAttachmentPoolCapacity();
                     pool_dict["allocated_weld_slots"] = cap.weld_slots;
                     pool_dict["allocated_connect_slots"] = cap.connect_slots;
+                    if (const std::uint64_t arena_bytes = world->GetArenaMemoryBytes(); arena_bytes > 0) {
+                        out["arena_memory_bytes"] = arena_bytes;
+                    }
                 }
                 out["dynamic_attachment_pool"] = std::move(pool_dict);
                 out["has_scene_authored_settings"] = simulation->HasSceneAuthoredPhysicsSettings();
                 out["source_scene_path"] = simulation->GetSceneAuthoredPhysicsSettingsPath();
                 out["imperative_overrides"] =
                         simulation->GetPhysicsSettingsOverrideMask().ListActiveNames();
+                const bool requires_rebuild = simulation->HasPendingBuildTimePhysicsSettings();
+                out["requires_rebuild"] = requires_rebuild;
+                out["pending_rebuild_fields"] = simulation->GetPendingBuildTimePhysicsSettingNames();
+                py::dict pending_build_settings;
+                if (requires_rebuild) {
+                    const PhysicsWorldSettings& configured = simulation->GetConfiguredPhysicsSettings();
+                    for (const std::string& field : simulation->GetPendingBuildTimePhysicsSettingNames()) {
+                        if (field == "mujoco_solver.memory_size_mb") {
+                            pending_build_settings["memory_size_mb"] =
+                                    configured.mujoco_solver.memory_size_mb;
+                        } else if (field == "dynamic_attachment_pool") {
+                            py::dict pending_pool;
+                            switch (configured.dynamic_attachment_pool.mode) {
+                                case DynamicAttachmentPoolMode::Auto:
+                                    pending_pool["mode"] = "auto";
+                                    break;
+                                case DynamicAttachmentPoolMode::Disabled:
+                                    pending_pool["mode"] = "disabled";
+                                    break;
+                                case DynamicAttachmentPoolMode::Explicit:
+                                    pending_pool["mode"] = "explicit";
+                                    break;
+                            }
+                            pending_pool["weld_slot_capacity"] =
+                                    configured.dynamic_attachment_pool.weld_slot_capacity;
+                            pending_pool["connect_slot_capacity"] =
+                                    configured.dynamic_attachment_pool.connect_slot_capacity;
+                            pending_build_settings["dynamic_attachment_pool"] = std::move(pending_pool);
+                        }
+                    }
+                }
+                out["pending_build_settings"] = std::move(pending_build_settings);
                 return out;
             })
             .def("clear_physics_settings_overrides", [](EngineContext& context) {

@@ -718,6 +718,7 @@ void CaptureAuxiliaryNode(const Node* node, PhysicsSceneSnapshot* snapshot,
         ws.mujoco_solver.impedance_ratio = physics_settings->GetImpedanceRatio();
         ws.mujoco_solver.enable_multiccd = physics_settings->GetEnableMultiCcd();
         ws.mujoco_solver.disable_nativeccd = physics_settings->GetDisableNativeCcd();
+        ws.mujoco_solver.disable_gravity = physics_settings->GetDisableGravity();
         ws.mujoco_solver.enable_sleep = physics_settings->GetEnableSleep();
         ws.mujoco_solver.enable_contact_override = physics_settings->GetEnableContactOverride();
         ws.mujoco_solver.override_margin = physics_settings->GetOverrideMargin();

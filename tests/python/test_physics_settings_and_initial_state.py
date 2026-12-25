@@ -273,8 +273,87 @@ def test_import_mjcf_scene_physics_settings_opt_in_and_split():
         ctx.clear_world()
 
 
+def test_build_time_settings_require_rebuild_and_disable_gravity_python():
+    with tempfile.TemporaryDirectory(prefix="gobot_s41_py_p1_p2_") as tmpdir:
+        tmp = Path(tmpdir)
+        gobot.set_project_path(tmpdir)
+        ctx = gobot.app.create_context()
+        ctx.set_project_path(tmpdir)
+
+        # 1. Verify MJCF disable_gravity, iterations=0, and stand keyframe qvel import end-to-end in Python.
+        xml_path = tmp / "zero_g_qvel.xml"
+        xml_path.write_text(
+            """<mujoco model="zero_g_qvel">
+  <compiler angle="radian"/>
+  <option timestep="0.002" gravity="0 0 -9.81" iterations="0">
+    <flag gravity="disable"/>
+  </option>
+  <worldbody>
+    <body name="slider" pos="0 0 1">
+      <joint name="slide_z" type="slide" axis="0 0 1"/>
+      <geom name="box" type="box" size="0.1 0.1 0.1" mass="1.0"/>
+    </body>
+  </worldbody>
+  <keyframe>
+    <key name="stand" qpos="0.2" qvel="0.6"/>
+  </keyframe>
+</mujoco>
+""",
+            encoding="utf-8",
+        )
+        gobot.import_mjcf_scene(
+            str(xml_path), str(tmp / "zero_g_qvel.jscn"), import_physics_settings=True
+        )
+        root = ctx.load_scene("res://zero_g_qvel.jscn")
+        ps = root.find("PhysicsSettings")
+        assert isinstance(ps, gobot.PhysicsSettings)
+        assert ps.disable_gravity is True
+        assert ps.iterations == 0
+        ps.memory_size_mb = 8
+        ctx.build_world(gobot.PhysicsBackendType.MuJoCoCpu)
+
+        eff = ctx.get_effective_physics_settings()
+        assert eff["mujoco_solver"]["disable_gravity"] is True
+        assert eff["mujoco_solver"]["iterations"] == 0
+        assert eff["mujoco_solver"]["memory_size_mb"] == 8
+        assert eff["requires_rebuild"] is False
+        assert eff["pending_rebuild_fields"] == []
+        assert eff["pending_build_settings"] == {}
+        assert eff["arena_memory_bytes"] >= 8 * 1024 * 1024
+
+        # Zero gravity + qpos=0.2 + qvel=0.6 -> after 50 steps (0.1 s), position == 0.2 + 0.06 == 0.26!
+        ctx.step(50)
+        st = ctx.get_physics_state()
+        assert math.isclose(st["robots"][0]["joints"][0]["position"], 0.26, abs_tol=1e-5)
+
+        # 2. Modifying build-time settings on a live world marks requires_rebuild without lying about live state!
+        ctx.set_mujoco_solver_settings({"memory_size_mb": 32})
+        ctx.set_dynamic_attachment_pool("explicit", 4, 2)
+        eff_pending = ctx.get_effective_physics_settings()
+        assert eff_pending["mujoco_solver"]["memory_size_mb"] == 8  # live world is still 8 MiB!
+        assert eff_pending["requires_rebuild"] is True
+        assert set(eff_pending["pending_rebuild_fields"]) == {
+            "mujoco_solver.memory_size_mb",
+            "dynamic_attachment_pool",
+        }
+        assert eff_pending["pending_build_settings"]["memory_size_mb"] == 32
+        assert eff_pending["pending_build_settings"]["dynamic_attachment_pool"]["weld_slot_capacity"] == 4
+
+        # Rebuilding applies staged build-time settings cleanly and clears requires_rebuild.
+        ctx.build_world(gobot.PhysicsBackendType.MuJoCoCpu)
+        eff_rebuilt = ctx.get_effective_physics_settings()
+        assert eff_rebuilt["requires_rebuild"] is False
+        assert eff_rebuilt["pending_rebuild_fields"] == []
+        assert eff_rebuilt["mujoco_solver"]["memory_size_mb"] == 32
+        assert eff_rebuilt["arena_memory_bytes"] >= 32 * 1024 * 1024
+        assert eff_rebuilt["dynamic_attachment_pool"]["allocated_weld_slots"] == 4
+        assert eff_rebuilt["dynamic_attachment_pool"]["allocated_connect_slots"] == 2
+        ctx.clear_world()
+
+
 if __name__ == "__main__":
     test_physics_settings_roundtrip_effective_query_and_partial_merge()
     test_initial_velocities_and_explicit_zero_override_python()
     test_import_mjcf_scene_physics_settings_opt_in_and_split()
+    test_build_time_settings_require_rebuild_and_disable_gravity_python()
     print("test_physics_settings_and_initial_state: PASS")

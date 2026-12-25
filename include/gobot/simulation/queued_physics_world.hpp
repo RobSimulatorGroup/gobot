@@ -75,6 +75,7 @@ public:
     void ClearDeformableExternalForces() override;
 
     DynamicAttachmentPoolCapacity GetDynamicAttachmentPoolCapacity() const override;
+    std::uint64_t GetArenaMemoryBytes() const override;
     DynamicAttachmentHandle CreateDynamicAttachment(
             const DynamicAttachmentSpec& spec,
             std::size_t environment_index = 0,
@@ -150,6 +151,7 @@ private:
     std::optional<PhysicsSceneArtifact> artifact_;
     std::shared_ptr<const SimulationStateFrame> frame_;
     DynamicAttachmentPoolCapacity dynamic_attachment_capacity_{};
+    std::uint64_t arena_memory_bytes_{0};
     std::vector<QueuedAttachmentSlot> attachment_slots_;
     bool has_pending_attachment_commands_ = false;
     PhysicsCommands commands_;

@@ -182,6 +182,9 @@ bool PhysicsSettings::GetEnableMultiCcd() const { return enable_multiccd_; }
 void PhysicsSettings::SetDisableNativeCcd(bool disabled) { disable_nativeccd_ = disabled; }
 bool PhysicsSettings::GetDisableNativeCcd() const { return disable_nativeccd_; }
 
+void PhysicsSettings::SetDisableGravity(bool disabled) { disable_gravity_ = disabled; }
+bool PhysicsSettings::GetDisableGravity() const { return disable_gravity_; }
+
 void PhysicsSettings::SetEnableSleep(bool enabled) { enable_sleep_ = enabled; }
 bool PhysicsSettings::GetEnableSleep() const { return enable_sleep_; }
 
@@ -265,6 +268,9 @@ PropertySerializationAction PhysicsSettings::ResolveSerializedProperty(
         return PropertySerializationAction::Skip;
     }
     if (property_name == "disable_nativeccd" && !disable_nativeccd_) {
+        return PropertySerializationAction::Skip;
+    }
+    if (property_name == "disable_gravity" && !disable_gravity_) {
         return PropertySerializationAction::Skip;
     }
     if (property_name == "enable_sleep" && !enable_sleep_) {
@@ -491,6 +497,9 @@ GOBOT_REGISTRATION {
                     AddMetaPropertyInfo(PropertyInfo().SetGroup("MuJoCo Flags", false)))
             .property("disable_nativeccd", &gobot::PhysicsSettings::GetDisableNativeCcd,
                       &gobot::PhysicsSettings::SetDisableNativeCcd)(
+                    AddMetaPropertyInfo(PropertyInfo().SetGroup("MuJoCo Flags", false)))
+            .property("disable_gravity", &gobot::PhysicsSettings::GetDisableGravity,
+                      &gobot::PhysicsSettings::SetDisableGravity)(
                     AddMetaPropertyInfo(PropertyInfo().SetGroup("MuJoCo Flags", false)))
             .property("enable_sleep", &gobot::PhysicsSettings::GetEnableSleep,
                       &gobot::PhysicsSettings::SetEnableSleep)(

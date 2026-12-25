@@ -239,6 +239,7 @@ inline void ApplyMuJoCoOptions(mjOption* option, const PhysicsWorldSettings& set
     };
     set_bit(option->disableflags, mjDSBL_MULTICCD, !settings.mujoco_solver.enable_multiccd);
     set_bit(option->disableflags, mjDSBL_NATIVECCD, settings.mujoco_solver.disable_nativeccd);
+    set_bit(option->disableflags, mjDSBL_GRAVITY, settings.mujoco_solver.disable_gravity);
     set_bit(option->enableflags, mjENBL_SLEEP, settings.mujoco_solver.enable_sleep);
     set_bit(option->enableflags, mjENBL_OVERRIDE, settings.mujoco_solver.enable_contact_override);
 

@@ -1281,4 +1281,350 @@ TEST(TestPhysicsSettingsAndInitialState, mjcf_import_physics_settings_opt_in_and
 #endif
 }
 
+TEST(TestPhysicsSettingsAndInitialState, mjcf_disable_gravity_zero_iterations_and_unsupported_flag_diagnostics) {
+#ifdef GOBOT_HAS_MUJOCO
+    TempProjectGuard project("mjcf_p1_p21_flags");
+    ProjectSettings::Scope scope(&project.settings);
+
+    const std::filesystem::path xml_path = project.dir / "zero_g_zero_iter.xml";
+    const std::string orig_xml = R"(<mujoco model="zero_g_bot">
+  <compiler angle="radian"/>
+  <option timestep="0.002" gravity="0 0 -9.81" iterations="0" ls_iterations="0" noslip_iterations="0" ccd_iterations="0">
+    <flag gravity="disable"/>
+  </option>
+  <worldbody>
+    <body name="slider" pos="0 0 1">
+      <joint name="slide_z" type="slide" axis="0 0 1"/>
+      <geom name="box" type="box" size="0.1 0.1 0.1" mass="1.0"/>
+    </body>
+  </worldbody>
+</mujoco>
+)";
+    {
+        std::ofstream ofs(xml_path);
+        ofs << orig_xml;
+    }
+
+    // 1. Default loader (import_physics_settings == false) emits explicit warning about skipped disable_gravity.
+    Ref<ResourceFormatLoaderMJCF> default_loader = MakeRef<ResourceFormatLoaderMJCF>();
+    Ref<PackedScene> skipped_scene = dynamic_pointer_cast<PackedScene>(
+            default_loader->Load(xml_path.string(), xml_path.string(), ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(skipped_scene.IsValid());
+    bool saw_gravity_skip_warning = false;
+    for (const std::string& w : default_loader->GetLastWarnings()) {
+        if (w.find("gravity=\"disable\"") != std::string::npos) {
+            saw_gravity_skip_warning = true;
+        }
+    }
+    EXPECT_TRUE(saw_gravity_skip_warning);
+
+    // 2. Opt-in import_physics_settings == true preserves disable_gravity=true AND iterations=0 across .jscn roundtrip.
+    Ref<ResourceFormatLoaderMJCF> loader = MakeRef<ResourceFormatLoaderMJCF>();
+    loader->SetImportPhysicsSettings(true);
+    Ref<PackedScene> imported = dynamic_pointer_cast<PackedScene>(
+            loader->Load(xml_path.string(), xml_path.string(), ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(imported.IsValid()) << loader->GetLastError();
+    Node* imported_root = imported->Instantiate();
+    ASSERT_NE(imported_root, nullptr);
+
+    Ref<PackedScene> saved = MakeRef<PackedScene>();
+    ASSERT_TRUE(saved->Pack(imported_root));
+    ASSERT_TRUE(ResourceSaver::Save(saved, "res://zero_g_zero_iter.jscn", ResourceSaverFlags::None));
+    Object::Delete(imported_root);
+
+    Ref<PackedScene> reloaded = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load("res://zero_g_zero_iter.jscn", "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(reloaded.IsValid());
+    Node* root = reloaded->Instantiate();
+    ASSERT_NE(root, nullptr);
+
+    auto* ps = Object::PointerCastTo<PhysicsSettings>(FindNodeRecursive(root, "PhysicsSettings"));
+    ASSERT_NE(ps, nullptr);
+    EXPECT_TRUE(ps->GetDisableGravity());
+    EXPECT_NEAR(ps->GetGravity().z(), -9.81, 1e-5);
+    EXPECT_EQ(ps->GetIterations(), 0);
+    EXPECT_EQ(ps->GetLineSearchIterations(), 0);
+    EXPECT_EQ(ps->GetNoSlipIterations(), 0);
+    EXPECT_EQ(ps->GetConvexCollisionIterations(), 0);
+
+    // Compare 50 steps (0.1 s) against native MuJoCo 3.17 -> both must stay at exact 0 mm displacement!
+    std::string err;
+    UniqueMjModel orig_model = CompileMuJoCoXml(orig_xml, &err);
+    ASSERT_NE(orig_model, nullptr) << err;
+    std::unique_ptr<mjData, decltype(&mj_deleteData)> orig_data(mj_makeData(orig_model.get()), mj_deleteData);
+    for (int i = 0; i < 50; ++i) {
+        mj_step(orig_model.get(), orig_data.get());
+    }
+    EXPECT_NEAR(orig_data->qpos[0], 0.0, 1e-12);
+
+    SimulationServer sim(PhysicsBackendType::MuJoCoCpu, false);
+    sim.SetPaused(false);
+    ASSERT_TRUE(sim.BuildWorldFromScene(root)) << sim.GetLastError();
+    EXPECT_TRUE(sim.GetEffectivePhysicsSettings().mujoco_solver.disable_gravity);
+    EXPECT_EQ(sim.GetEffectivePhysicsSettings().mujoco_solver.iterations, 0);
+
+    auto mj_world = dynamic_pointer_cast<MuJoCoPhysicsWorld>(sim.GetWorld());
+    ASSERT_TRUE(mj_world.IsValid());
+    const MuJoCoPhysicsWorld::Diagnostics diag = mj_world->GetDiagnostics();
+    EXPECT_TRUE(diag.disable_gravity);
+    EXPECT_EQ(diag.iterations, 0);
+
+    for (int i = 0; i < 50; ++i) {
+        ASSERT_TRUE(sim.StepOnce()) << sim.GetLastError();
+    }
+    EXPECT_NEAR(sim.GetWorld()->GetSceneState().robots[0].joints[0].position, orig_data->qpos[0], 1e-7);
+
+    // Re-enabling gravity at runtime immediately restores downward acceleration.
+    MuJoCoSolverSettings enable_g = sim.GetEffectivePhysicsSettings().mujoco_solver;
+    enable_g.disable_gravity = false;
+    PhysicsWorldSettingsOverrideMask g_mask;
+    g_mask.disable_gravity = true;
+    sim.SetMuJoCoSolverSettingsMasked(enable_g, g_mask);
+    EXPECT_FALSE(mj_world->GetDiagnostics().disable_gravity);
+    for (int i = 0; i < 50; ++i) {
+        ASSERT_TRUE(sim.StepOnce()) << sim.GetLastError();
+    }
+    EXPECT_LT(sim.GetWorld()->GetSceneState().robots[0].joints[0].position, -0.04);
+
+    sim.ClearWorld();
+    Object::Delete(root);
+
+    // 3. Unsupported dynamics-affecting flags emit explicit import warnings (no silent loss).
+    const std::filesystem::path warn_xml_path = project.dir / "unsupported_flags.xml";
+    {
+        std::ofstream ofs(warn_xml_path);
+        ofs << R"(<mujoco model="flag_warn_bot">
+  <option>
+    <flag contact="disable" warmstart="disable" energy="enable"/>
+  </option>
+  <worldbody>
+    <body name="base" pos="0 0 0.5">
+      <geom name="g" type="box" size="0.1 0.1 0.1" mass="1.0"/>
+    </body>
+  </worldbody>
+</mujoco>
+)";
+    }
+    Ref<ResourceFormatLoaderMJCF> warn_loader = MakeRef<ResourceFormatLoaderMJCF>();
+    warn_loader->SetImportPhysicsSettings(true);
+    Ref<PackedScene> warn_scene = dynamic_pointer_cast<PackedScene>(
+            warn_loader->Load(warn_xml_path.string(), warn_xml_path.string(), ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(warn_scene.IsValid());
+    std::string combined_warnings;
+    for (const std::string& w : warn_loader->GetLastWarnings()) {
+        combined_warnings += w + "\n";
+    }
+    EXPECT_NE(combined_warnings.find("contact=\"disable\""), std::string::npos) << combined_warnings;
+    EXPECT_NE(combined_warnings.find("warmstart=\"disable\""), std::string::npos) << combined_warnings;
+    EXPECT_NE(combined_warnings.find("energy=\"enable\""), std::string::npos) << combined_warnings;
+#else
+    GTEST_SKIP() << "MuJoCo backend disabled in this build.";
+#endif
+}
+
+TEST(TestPhysicsSettingsAndInitialState, mjcf_stand_keyframe_qvel_articulated_and_rotated_floating_base) {
+#ifdef GOBOT_HAS_MUJOCO
+    TempProjectGuard project("mjcf_p22_qvel");
+    ProjectSettings::Scope scope(&project.settings);
+
+    // Part A: Articulated slide joint with stand keyframe qpos=0.2, qvel=0.6 under gravity=-9.81.
+    const std::filesystem::path slide_xml_path = project.dir / "slide_qvel.xml";
+    const std::string slide_xml = R"(<mujoco model="slide_qvel_bot">
+  <compiler angle="radian"/>
+  <option timestep="0.002" gravity="0 0 -9.81"/>
+  <worldbody>
+    <body name="slider" pos="0 0 1">
+      <joint name="slide_z" type="slide" axis="0 0 1"/>
+      <geom name="box" type="box" size="0.1 0.1 0.1" mass="1.0"/>
+    </body>
+  </worldbody>
+  <keyframe>
+    <key name="stand" qpos="0.2" qvel="0.6"/>
+  </keyframe>
+</mujoco>
+)";
+    {
+        std::ofstream ofs(slide_xml_path);
+        ofs << slide_xml;
+    }
+
+    std::string err;
+    UniqueMjModel orig_slide = CompileMuJoCoXml(slide_xml, &err);
+    ASSERT_NE(orig_slide, nullptr) << err;
+    std::unique_ptr<mjData, decltype(&mj_deleteData)> orig_slide_data(mj_makeData(orig_slide.get()), mj_deleteData);
+    mj_resetDataKeyframe(orig_slide.get(), orig_slide_data.get(), 0);
+    for (int i = 0; i < 50; ++i) {
+        mj_step(orig_slide.get(), orig_slide_data.get());
+    }
+
+    Ref<ResourceFormatLoaderMJCF> loader = MakeRef<ResourceFormatLoaderMJCF>();
+    loader->SetImportPhysicsSettings(true);
+    Ref<PackedScene> slide_scene = dynamic_pointer_cast<PackedScene>(
+            loader->Load(slide_xml_path.string(), slide_xml_path.string(), ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(slide_scene.IsValid());
+    Node* slide_root = slide_scene->Instantiate();
+    ASSERT_NE(slide_root, nullptr);
+
+    auto* slide_j = Object::PointerCastTo<Joint3D>(FindNodeRecursive(slide_root, "slide_z"));
+    ASSERT_NE(slide_j, nullptr);
+    EXPECT_NEAR(slide_j->GetInitialPosition(), 0.2, 1e-6);
+    EXPECT_NEAR(slide_j->GetInitialVelocity(), 0.6, 1e-6);
+
+    SimulationServer sim(PhysicsBackendType::MuJoCoCpu, false);
+    sim.SetPaused(false);
+    ASSERT_TRUE(sim.BuildWorldFromScene(slide_root)) << sim.GetLastError();
+    EXPECT_NEAR(sim.GetWorld()->GetSceneState().robots[0].joints[0].velocity, 0.6, 1e-6);
+    for (int i = 0; i < 50; ++i) {
+        ASSERT_TRUE(sim.StepOnce()) << sim.GetLastError();
+    }
+    EXPECT_NEAR(sim.GetWorld()->GetSceneState().robots[0].joints[0].position, orig_slide_data->qpos[0], 1e-5);
+    EXPECT_NEAR(sim.GetWorld()->GetSceneState().robots[0].joints[0].velocity, orig_slide_data->qvel[0], 1e-5);
+    sim.ClearWorld();
+    Object::Delete(slide_root);
+
+    // Part B: Rotated floating base (90 deg yaw) with body-frame angular qvel & world-frame linear qvel.
+    // Verifies MuJoCo mjJNT_FREE qvel (linear=world, angular=body) <-> Gobot Link3D (both=world) conversion!
+    const std::filesystem::path free_xml_path = project.dir / "free_qvel.xml";
+    const std::string free_xml = R"(<mujoco model="free_qvel_bot">
+  <compiler angle="radian"/>
+  <option timestep="0.002" gravity="0 0 0"/>
+  <worldbody>
+    <body name="trunk" pos="0 0 1">
+      <freejoint name="root_free"/>
+      <inertial pos="0 0 0" mass="2.0" diaginertia="0.1 0.1 0.1"/>
+      <geom name="trunk_box" type="box" size="0.2 0.1 0.1"/>
+    </body>
+  </worldbody>
+  <keyframe>
+    <key name="stand" qpos="0 0 1 0.7071067811865476 0 0 0.7071067811865476" qvel="1.2 -0.4 0.5 0.3 0.0 0.8"/>
+  </keyframe>
+</mujoco>
+)";
+    {
+        std::ofstream ofs(free_xml_path);
+        ofs << free_xml;
+    }
+
+    UniqueMjModel orig_free = CompileMuJoCoXml(free_xml, &err);
+    ASSERT_NE(orig_free, nullptr) << err;
+    std::unique_ptr<mjData, decltype(&mj_deleteData)> orig_free_data(mj_makeData(orig_free.get()), mj_deleteData);
+    mj_resetDataKeyframe(orig_free.get(), orig_free_data.get(), 0);
+    for (int i = 0; i < 50; ++i) {
+        mj_step(orig_free.get(), orig_free_data.get());
+    }
+
+    Ref<PackedScene> free_scene = dynamic_pointer_cast<PackedScene>(
+            loader->Load(free_xml_path.string(), free_xml_path.string(), ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(free_scene.IsValid());
+    Node* free_root = free_scene->Instantiate();
+    ASSERT_NE(free_root, nullptr);
+
+    auto* trunk = Object::PointerCastTo<Link3D>(FindNodeRecursive(free_root, "trunk"));
+    ASSERT_NE(trunk, nullptr);
+    // Linear velocity stays world frame: (1.2, -0.4, 0.5).
+    EXPECT_TRUE(trunk->GetInitialLinearVelocity().isApprox(
+            Vector3{static_cast<RealType>(1.2), static_cast<RealType>(-0.4), static_cast<RealType>(0.5)}, 1e-5));
+    // Body-local angular velocity (0.3, 0, 0.8) rotated +90 deg around Z -> world frame (0.0, 0.3, 0.8)!
+    EXPECT_TRUE(trunk->GetInitialAngularVelocity().isApprox(
+            Vector3{static_cast<RealType>(0.0), static_cast<RealType>(0.3), static_cast<RealType>(0.8)}, 1e-5));
+
+    ASSERT_TRUE(sim.BuildWorldFromScene(free_root)) << sim.GetLastError();
+    for (int i = 0; i < 50; ++i) {
+        ASSERT_TRUE(sim.StepOnce()) << sim.GetLastError();
+    }
+    const PhysicsLinkState& final_trunk = sim.GetWorld()->GetSceneState().robots[0].links[0];
+    EXPECT_NEAR(final_trunk.global_transform.translation().x(), orig_free_data->qpos[0], 1e-4);
+    EXPECT_NEAR(final_trunk.global_transform.translation().y(), orig_free_data->qpos[1], 1e-4);
+    EXPECT_NEAR(final_trunk.global_transform.translation().z(), orig_free_data->qpos[2], 1e-4);
+    const Quaternion gobot_q(final_trunk.global_transform.linear());
+    const Quaternion orig_q(
+            static_cast<RealType>(orig_free_data->qpos[3]),
+            static_cast<RealType>(orig_free_data->qpos[4]),
+            static_cast<RealType>(orig_free_data->qpos[5]),
+            static_cast<RealType>(orig_free_data->qpos[6]));
+    EXPECT_NEAR(std::abs(gobot_q.normalized().dot(orig_q.normalized())), 1.0, 1e-5);
+
+    sim.ClearWorld();
+    Object::Delete(free_root);
+#else
+    GTEST_SKIP() << "MuJoCo backend disabled in this build.";
+#endif
+}
+
+TEST(TestPhysicsSettingsAndInitialState, build_time_settings_require_rebuild_and_effective_query_honesty) {
+#ifdef GOBOT_HAS_MUJOCO
+    auto* world = Object::New<Node3D>();
+    world->SetName("rebuild_world");
+    world->AddChild(CreateSimplePendulumRobot("pendulum_rb"));
+
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetMemorySizeMb(8);
+    ps->SetDynamicAttachmentPoolMode(DynamicAttachmentPoolMode::Explicit);
+    ps->SetWeldSlotCapacity(2);
+    ps->SetConnectSlotCapacity(1);
+    world->AddChild(ps);
+
+    SimulationServer sim(PhysicsBackendType::MuJoCoCpu, false);
+    ASSERT_TRUE(sim.BuildWorldFromScene(world)) << sim.GetLastError();
+    auto mj_world = dynamic_pointer_cast<MuJoCoPhysicsWorld>(sim.GetWorld());
+    ASSERT_TRUE(mj_world.IsValid());
+
+    EXPECT_EQ(sim.GetEffectivePhysicsSettings().mujoco_solver.memory_size_mb, 8);
+    EXPECT_EQ(sim.GetEffectivePhysicsSettings().dynamic_attachment_pool.weld_slot_capacity, 2u);
+    EXPECT_FALSE(sim.HasPendingBuildTimePhysicsSettings());
+    EXPECT_TRUE(sim.GetPendingBuildTimePhysicsSettingNames().empty());
+    const std::uint64_t initial_arena = mj_world->GetDiagnostics().arena_memory_bytes;
+    EXPECT_GE(initial_arena, 8ULL * 1024ULL * 1024ULL);
+
+    // Modify build-time settings AFTER world is built -> live effective settings MUST stay honest
+    // (still reporting built 8 MiB and 2/1 slots), while pending rebuild flags report staged 32 MiB and 4/2 slots!
+    MuJoCoSolverSettings mem_override = sim.GetConfiguredPhysicsSettings().mujoco_solver;
+    mem_override.memory_size_mb = 32;
+    PhysicsWorldSettingsOverrideMask mem_mask;
+    mem_mask.memory_size_mb = true;
+    sim.SetMuJoCoSolverSettingsMasked(mem_override, mem_mask);
+    sim.SetDynamicAttachmentPoolSettings(DynamicAttachmentPoolSettings::Explicit(4, 2));
+
+    EXPECT_EQ(sim.GetEffectivePhysicsSettings().mujoco_solver.memory_size_mb, 8);
+    EXPECT_EQ(sim.GetEffectivePhysicsSettings().dynamic_attachment_pool.weld_slot_capacity, 2u);
+    EXPECT_EQ(sim.GetEffectivePhysicsSettings().dynamic_attachment_pool.connect_slot_capacity, 1u);
+    EXPECT_EQ(mj_world->GetSettings().mujoco_solver.memory_size_mb, 8);
+    EXPECT_TRUE(sim.HasPendingBuildTimePhysicsSettings());
+    EXPECT_EQ(sim.GetConfiguredPhysicsSettings().mujoco_solver.memory_size_mb, 32);
+    EXPECT_EQ(sim.GetConfiguredPhysicsSettings().dynamic_attachment_pool.weld_slot_capacity, 4u);
+    const auto& pending = sim.GetPendingBuildTimePhysicsSettingNames();
+    EXPECT_NE(std::find(pending.begin(), pending.end(), "mujoco_solver.memory_size_mb"), pending.end());
+    EXPECT_NE(std::find(pending.begin(), pending.end(), "dynamic_attachment_pool"), pending.end());
+
+    // Meanwhile, runtime-mutable settings (e.g. iterations=42) apply immediately without losing pending rebuild state.
+    MuJoCoSolverSettings iter_override = sim.GetConfiguredPhysicsSettings().mujoco_solver;
+    iter_override.iterations = 42;
+    PhysicsWorldSettingsOverrideMask iter_mask;
+    iter_mask.iterations = true;
+    sim.SetMuJoCoSolverSettingsMasked(iter_override, iter_mask);
+    EXPECT_EQ(sim.GetEffectivePhysicsSettings().mujoco_solver.iterations, 42);
+    EXPECT_EQ(mj_world->GetDiagnostics().iterations, 42);
+    EXPECT_EQ(sim.GetEffectivePhysicsSettings().mujoco_solver.memory_size_mb, 8);
+    EXPECT_TRUE(sim.HasPendingBuildTimePhysicsSettings());
+
+    // Rebuilding applies both staged build-time settings and clears requires_rebuild.
+    ASSERT_TRUE(sim.BuildWorldFromScene(world)) << sim.GetLastError();
+    mj_world = dynamic_pointer_cast<MuJoCoPhysicsWorld>(sim.GetWorld());
+    ASSERT_TRUE(mj_world.IsValid());
+    EXPECT_FALSE(sim.HasPendingBuildTimePhysicsSettings());
+    EXPECT_TRUE(sim.GetPendingBuildTimePhysicsSettingNames().empty());
+    EXPECT_EQ(sim.GetEffectivePhysicsSettings().mujoco_solver.memory_size_mb, 32);
+    EXPECT_EQ(sim.GetEffectivePhysicsSettings().mujoco_solver.iterations, 42);
+    EXPECT_GE(mj_world->GetDiagnostics().arena_memory_bytes, 32ULL * 1024ULL * 1024ULL);
+    EXPECT_EQ(mj_world->GetDynamicAttachmentPoolCapacity().weld_slots, 4u);
+    EXPECT_EQ(mj_world->GetDynamicAttachmentPoolCapacity().connect_slots, 2u);
+
+    sim.ClearWorld();
+    Object::Delete(world);
+#else
+    GTEST_SKIP() << "MuJoCo backend disabled in this build.";
+#endif
+}
+
 } // namespace
