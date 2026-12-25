@@ -182,6 +182,12 @@ public:
                            SaveBranchAsSceneReport* out_report = nullptr,
                            std::string* out_error = nullptr);
 
+    // Non-destructively assign deterministic stable_id slugs to physical/semantic entities missing
+    // a stable_id under scope_root (defaults to edited scene root), wrapped in a single Undo command.
+    bool AssignMissingStableIds(Node* scope_root = nullptr,
+                                std::size_t* out_assigned_count = nullptr,
+                                std::string* out_error = nullptr);
+
     // Unified UI entry point for replacing a scene instance (from Inspector drag-drop, Inspector modal,
     // or SceneTree context modal): executes immediately when lossless, or queues an explicit confirmation
     // modal when incompatible overrides or local children would be dropped/detached.

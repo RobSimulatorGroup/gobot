@@ -12,6 +12,7 @@
 #include "gobot/physics/physics_scene_compiler.hpp"
 #include "gobot/scene/attachment_pad_3d.hpp"
 #include "gobot/scene/camera_3d.hpp"
+#include "gobot/scene/collision_shape_3d.hpp"
 #include "gobot/scene/joint_3d.hpp"
 #include "gobot/scene/link_3d.hpp"
 #include "gobot/scene/node.hpp"
@@ -21,6 +22,7 @@
 #include "gobot/scene/rigid_body_3d.hpp"
 #include "gobot/scene/robot_3d.hpp"
 #include "gobot/scene/sensor_3d.hpp"
+#include "gobot/scene/terrain_3d.hpp"
 
 #include "imgui.h"
 
@@ -1546,6 +1548,162 @@ bool SceneAuthoring::PackBranchForSave(
 
     *out_packed = std::move(packed);
     return true;
+}
+
+namespace {
+
+bool HasLinkOrRigidBodyAncestor(const Node* node, const Node* stop_at_root) {
+    for (const Node* cursor = node != nullptr ? node->GetParent() : nullptr;
+         cursor != nullptr;
+         cursor = cursor->GetParent()) {
+        if (Object::PointerCastTo<Link3D>(cursor) != nullptr ||
+            Object::PointerCastTo<RigidBody3D>(cursor) != nullptr) {
+            return true;
+        }
+        if (cursor == stop_at_root) {
+            break;
+        }
+    }
+    return false;
+}
+
+bool IsEligibleAutoStableIdEntity(const Node* node, const Node* edited_scene_root) {
+    if (node == nullptr) {
+        return false;
+    }
+    if (node->GetSceneInstance().IsValid() &&
+        !Node::IsInheritedSceneInstanceNode(node, edited_scene_root)) {
+        return true;
+    }
+    if (Object::PointerCastTo<Robot3D>(node) != nullptr ||
+        Object::PointerCastTo<Link3D>(node) != nullptr ||
+        Object::PointerCastTo<Joint3D>(node) != nullptr ||
+        Object::PointerCastTo<AttachmentPad3D>(node) != nullptr ||
+        Object::PointerCastTo<Camera3D>(node) != nullptr ||
+        Object::PointerCastTo<Sensor3D>(node) != nullptr ||
+        Object::PointerCastTo<RigidBody3D>(node) != nullptr ||
+        Object::PointerCastTo<Terrain3D>(node) != nullptr) {
+        return true;
+    }
+    if (Object::PointerCastTo<CollisionShape3D>(node) != nullptr) {
+        return !HasLinkOrRigidBodyAncestor(node, edited_scene_root);
+    }
+    return false;
+}
+
+std::string SanitizeStableIdSlug(std::string_view name) {
+    std::string out;
+    out.reserve(name.size() + 4);
+    bool last_underscore = true;
+    for (std::size_t i = 0; i < name.size(); ++i) {
+        const unsigned char ch = static_cast<unsigned char>(name[i]);
+        if (std::isalnum(ch)) {
+            const bool is_upper = std::isupper(ch) != 0;
+            if (is_upper && !out.empty() && !last_underscore) {
+                const unsigned char prev = static_cast<unsigned char>(name[i - 1]);
+                const bool prev_lower_or_digit = std::islower(prev) != 0 || std::isdigit(prev) != 0;
+                const bool next_lower = (i + 1 < name.size()) &&
+                                        (std::islower(static_cast<unsigned char>(name[i + 1])) != 0);
+                if (prev_lower_or_digit || (std::isupper(prev) != 0 && next_lower)) {
+                    out.push_back('_');
+                }
+            }
+            out.push_back(static_cast<char>(std::tolower(ch)));
+            last_underscore = false;
+        } else if (!last_underscore) {
+            out.push_back('_');
+            last_underscore = true;
+        }
+    }
+    while (!out.empty() && out.back() == '_') {
+        out.pop_back();
+    }
+    if (out.empty()) {
+        out = "entity";
+    }
+    constexpr std::size_t kMaxBaseLen = Node::kMaxStableIdLength > 16 ? (Node::kMaxStableIdLength - 16) : 32;
+    if (out.size() > kMaxBaseLen) {
+        out.resize(kMaxBaseLen);
+        while (!out.empty() && out.back() == '_') {
+            out.pop_back();
+        }
+        if (out.empty()) {
+            out = "entity";
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+AssignStableIdsPlan SceneAuthoring::PlanAssignMissingStableIds(
+        const Node* scope_root,
+        const Node* edited_scene_root,
+        bool include_inherited_descendants) {
+    AssignStableIdsPlan plan;
+    if (scope_root == nullptr || edited_scene_root == nullptr) {
+        return plan;
+    }
+
+    // Collect every existing authored stable_id and resolved stable_key across the scene
+    // so newly assigned slugs are guaranteed globally unique.
+    std::unordered_set<std::string> used_tokens;
+    std::unordered_set<std::uint64_t> used_hashes;
+    auto collect_existing = [&](const Node* node, auto&& self_ref) -> void {
+        if (node == nullptr) {
+            return;
+        }
+        if (!node->GetStableId().empty()) {
+            used_tokens.insert(node->GetStableId());
+        }
+        const ResolvedStableIdentity resolved = ResolveNodeStableIdentity(node, edited_scene_root);
+        if (!resolved.stable_key.empty()) {
+            used_tokens.insert(resolved.stable_key);
+        }
+        if (resolved.stable_id != 0) {
+            used_hashes.insert(resolved.stable_id);
+        }
+        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+            self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+        }
+    };
+    collect_existing(edited_scene_root, collect_existing);
+
+    auto visit_scope = [&](const Node* node, auto&& self_ref) -> void {
+        if (node == nullptr) {
+            return;
+        }
+        const bool is_inherited = Node::IsInheritedSceneInstanceNode(node, edited_scene_root);
+        if (IsEligibleAutoStableIdEntity(node, edited_scene_root)) {
+            if (!node->GetStableId().empty()) {
+                ++plan.skipped_already_authored;
+            } else if (is_inherited && !include_inherited_descendants) {
+                ++plan.skipped_inherited_descendants;
+            } else if (node->CanEditProperty("stable_id")) {
+                const std::string base = SanitizeStableIdSlug(node->GetName());
+                std::string candidate = base;
+                std::size_t suffix = 2;
+                while (!Node::IsValidStableId(candidate) ||
+                       used_tokens.contains(candidate) ||
+                       used_hashes.contains(HashStableIdentityFnv1a64("uid:" + candidate))) {
+                    candidate = base + "_" + std::to_string(suffix++);
+                }
+                used_tokens.insert(candidate);
+                used_hashes.insert(HashStableIdentityFnv1a64("uid:" + candidate));
+                plan.assignments.push_back({
+                        node->GetInstanceId(),
+                        CanonicalScenePath(node, edited_scene_root),
+                        node->GetName(),
+                        std::string(node->GetClassStringName()),
+                        std::move(candidate)});
+            }
+        }
+        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+            self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+        }
+    };
+    visit_scope(scope_root, visit_scope);
+    return plan;
 }
 
 } // namespace gobot

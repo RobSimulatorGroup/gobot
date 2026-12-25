@@ -19,6 +19,7 @@
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/node_3d.hpp"
 #include "gobot/scene/scene_command.hpp"
+#include "gobot/scene/scene_identity.hpp"
 #include "gobot/scene/scene_tree.hpp"
 #include "gobot/type_categroy.hpp"
 #include "imgui_stdlib.h"
@@ -650,6 +651,7 @@ void EditorInspector::OnImGuiContent() {
     DrawOverrideWarningsSection();
     DrawInstanceOverridesSection();
     DrawGroupsSection();
+    DrawIdentitySection();
 }
 
 std::vector<ActiveOverrideEntry> EditorInspector::CollectActiveOverrides(
@@ -2747,6 +2749,557 @@ void EditorInspector::DrawGroupsSection() {
 
     if (!groups_error_notice_.empty()) {
         ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "%s", groups_error_notice_.c_str());
+    }
+
+    ImGui::Separator();
+    ImGui::PopID();
+}
+
+namespace {
+
+std::string ExtractInspectorFilename(const std::string& path) {
+    const std::size_t slash = path.find_last_of("/\\");
+    if (slash == std::string::npos || slash + 1 >= path.size()) {
+        return path;
+    }
+    return path.substr(slash + 1);
+}
+
+const char* StableIdentitySourceLabel(StableIdentitySource source) {
+    switch (source) {
+        case StableIdentitySource::Authored:
+            return "Authored";
+        case StableIdentitySource::InstanceScoped:
+            return "InstanceScoped";
+        case StableIdentitySource::PathFallback:
+            return "PathFallback";
+    }
+    return "PathFallback";
+}
+
+} // namespace
+
+InspectorEditScopeInfo EditorInspector::DescribeEditScope(
+        const std::vector<Node*>& nodes,
+        const Node* edited_scene_root,
+        bool is_runtime_or_play) {
+    InspectorEditScopeInfo info;
+    if (nodes.empty()) {
+        return info;
+    }
+    if (is_runtime_or_play) {
+        info.kind = InspectorEditScopeKind::RuntimeReadOnly;
+        info.badge_text = "Runtime Clone (Read-Only)";
+        info.detail_text = "Play Mode is active. Scene authoring edits are disabled.";
+        return info;
+    }
+
+    auto describe_single = [&](Node* node) -> InspectorEditScopeInfo {
+        InspectorEditScopeInfo single;
+        if (node == nullptr) {
+            return single;
+        }
+        const SceneInstanceOverrideTarget override_target =
+                Node::ResolvePropertyOverrideTarget(node, edited_scene_root);
+        if (!override_target.IsValid() || override_target.instance_root == nullptr) {
+            single.kind = InspectorEditScopeKind::SourceLocalNode;
+            single.badge_text = "Source Scene (Direct Edit)";
+            single.detail_text = "Edits modify this node directly in the current scene file.";
+            return single;
+        }
+
+        const Node* owner = override_target.instance_root;
+        single.owning_instance_name = owner->GetName();
+        if (owner->GetSceneInstance().IsValid()) {
+            single.source_scene_path = owner->GetSceneInstance()->GetPath();
+        }
+        single.relative_override_path = static_cast<std::string>(override_target.target_path);
+        const std::string file_label = single.source_scene_path.empty()
+                ? std::string("source scene")
+                : ExtractInspectorFilename(single.source_scene_path);
+        if (owner == node) {
+            single.kind = InspectorEditScopeKind::InstanceRootOverride;
+            single.badge_text = "Instance Override: " + owner->GetName();
+            single.detail_text =
+                    "Edits apply ONLY to instance '" + owner->GetName() + "'. Source '" +
+                    file_label + "' and sibling instances remain untouched.";
+        } else {
+            single.kind = InspectorEditScopeKind::InheritedNodeOverride;
+            single.badge_text = "Instance Override: " + owner->GetName() + " -> " +
+                                single.relative_override_path;
+            single.detail_text =
+                    "Inherited from '" + file_label + "'. Edits are stored as instance-only overrides on '" +
+                    owner->GetName() + "'; source asset and sibling instances remain untouched.";
+        }
+        return single;
+    };
+
+    if (nodes.size() == 1) {
+        return describe_single(nodes.front());
+    }
+
+    const InspectorEditScopeInfo first = describe_single(nodes.front());
+    bool all_same_kind = true;
+    bool all_same_owner = true;
+    for (std::size_t i = 1; i < nodes.size(); ++i) {
+        const InspectorEditScopeInfo cur = describe_single(nodes[i]);
+        if (cur.kind != first.kind) {
+            all_same_kind = false;
+        }
+        if (cur.owning_instance_name != first.owning_instance_name ||
+            cur.source_scene_path != first.source_scene_path) {
+            all_same_owner = false;
+        }
+    }
+    if (all_same_kind && first.kind == InspectorEditScopeKind::SourceLocalNode) {
+        info.kind = InspectorEditScopeKind::SourceLocalNode;
+        info.badge_text = fmt::format("Source Scene ({} Local Nodes)", nodes.size());
+        info.detail_text = "Edits modify all selected local nodes directly in the current scene.";
+        return info;
+    }
+    if (all_same_kind && all_same_owner &&
+        (first.kind == InspectorEditScopeKind::InstanceRootOverride ||
+         first.kind == InspectorEditScopeKind::InheritedNodeOverride)) {
+        info = first;
+        info.badge_text = fmt::format("Instance Override: {} ({} nodes)", first.owning_instance_name, nodes.size());
+        return info;
+    }
+    info.kind = InspectorEditScopeKind::MixedMultiSelection;
+    info.badge_text = fmt::format("Mixed Edit Scope ({} nodes)", nodes.size());
+    info.detail_text =
+            "Selection mixes local nodes and/or multiple scene instances. Local nodes edit directly; "
+            "instance nodes write isolated per-instance overrides without modifying source assets.";
+    return info;
+}
+
+InspectorIdentitySummary EditorInspector::InspectIdentity(const Node* scope_root) const {
+    InspectorIdentitySummary summary;
+    const std::vector<Node*> nodes = CollectGroupTargetNodes();
+    if (nodes.empty()) {
+        return summary;
+    }
+
+    Editor* editor = Editor::GetInstanceOrNull();
+    const Node* edited_scene_root =
+            scope_root != nullptr
+                    ? scope_root
+                    : (editor != nullptr ? editor->GetEditedSceneRoot() : nullptr);
+
+    bool read_only = false;
+    EngineContext* context = editor != nullptr ? editor->GetEngineContext() : nullptr;
+    if ((editor != nullptr && editor->IsPlayActiveOrResetPending()) ||
+        (context != nullptr && context->IsScenePlayActive())) {
+        read_only = true;
+    }
+    for (const Node* node : nodes) {
+        if (node == nullptr || node->IsDeletedInUndo() ||
+            (editor != nullptr && editor->IsRuntimeNode(node)) ||
+            !node->CanEditProperty("stable_id")) {
+            read_only = true;
+            break;
+        }
+    }
+
+    summary.visible = true;
+    summary.read_only = read_only;
+    summary.is_multi_target = nodes.size() > 1;
+    summary.target_count = nodes.size();
+    summary.edit_scope = DescribeEditScope(nodes, edited_scene_root, read_only);
+
+    for (const Node* node : nodes) {
+        if (node->GetStableId().empty()) {
+            ++summary.missing_stable_id_count;
+        }
+        const ResolvedStableIdentity resolved = ResolveNodeStableIdentity(node, edited_scene_root);
+        if (resolved.source == StableIdentitySource::PathFallback) {
+            ++summary.path_fallback_count;
+        }
+    }
+
+    if (nodes.size() == 1) {
+        Node* node = nodes.front();
+        summary.authored_stable_id = node->GetStableId();
+        const ResolvedStableIdentity resolved = ResolveNodeStableIdentity(node, edited_scene_root);
+        summary.resolved_stable_key = resolved.stable_key;
+        summary.resolved_stable_id = resolved.stable_id;
+        summary.resolved_stable_id_hex = fmt::format("0x{:016x}", resolved.stable_id);
+        summary.source = resolved.source;
+
+        const bool is_runtime = editor != nullptr && editor->IsRuntimeNode(node);
+        SceneInstanceOverrideTarget override_target;
+        if (!is_runtime) {
+            override_target = Node::ResolvePropertyOverrideTarget(node, edited_scene_root);
+        }
+        if (override_target.IsValid()) {
+            summary.is_scene_instance_property = true;
+            PropertyOverride record;
+            if (override_target.instance_root->TryGetPropertyOverrideRecord(
+                        override_target.target_path, "stable_id", &record)) {
+                if (record.status == PropertyOverrideStatus::Applied) {
+                    summary.stable_id_provenance = PropertyProvenance::AuthoredOverride;
+                    summary.can_revert_stable_id_to_source = !read_only;
+                } else if (record.status == PropertyOverrideStatus::Rejected) {
+                    summary.stable_id_provenance = PropertyProvenance::RejectedOverride;
+                    summary.can_revert_stable_id_to_source = !read_only;
+                }
+            } else if (!summary.authored_stable_id.empty()) {
+                summary.stable_id_provenance = PropertyProvenance::InheritedValue;
+            }
+        } else if (!summary.authored_stable_id.empty()) {
+            summary.stable_id_provenance = PropertyProvenance::ModifiedFromDefault;
+        }
+
+        // Check duplicate resolved stable_id across edited_scene_root so collisions surface immediately.
+        if (edited_scene_root != nullptr && resolved.stable_id != 0) {
+            auto scan_dups = [&](const Node* cursor, auto&& self_ref) -> void {
+                if (cursor == nullptr) {
+                    return;
+                }
+                if (cursor != node) {
+                    const ResolvedStableIdentity other = ResolveNodeStableIdentity(cursor, edited_scene_root);
+                    if (other.stable_id == resolved.stable_id ||
+                        (!resolved.stable_key.empty() && other.stable_key == resolved.stable_key)) {
+                        summary.duplicate_node_paths.push_back(CanonicalScenePath(cursor, edited_scene_root));
+                    }
+                }
+                for (std::size_t i = 0; i < cursor->GetChildCount(); ++i) {
+                    self_ref(cursor->GetChild(static_cast<int>(i)), self_ref);
+                }
+            };
+            scan_dups(edited_scene_root, scan_dups);
+            summary.has_duplicate_resolved_id = !summary.duplicate_node_paths.empty();
+        }
+    }
+
+    return summary;
+}
+
+bool EditorInspector::SetStableIdOnTargets(std::string_view stable_id, EngineContext* context) {
+    identity_error_notice_.clear();
+    const std::vector<Node*> nodes = CollectGroupTargetNodes();
+    if (nodes.empty()) {
+        identity_error_notice_ = "No target node selected.";
+        return false;
+    }
+    Editor* editor = Editor::GetInstanceOrNull();
+    EngineContext* effective_context =
+            context != nullptr ? context : (editor != nullptr ? editor->GetEngineContext() : nullptr);
+    if ((editor != nullptr && editor->IsPlayActiveOrResetPending()) ||
+        (effective_context != nullptr && effective_context->IsScenePlayActive())) {
+        identity_error_notice_ = "Stable ID is read-only while Play Mode is active.";
+        return false;
+    }
+    if (!Node::IsValidStableId(stable_id)) {
+        identity_error_notice_ =
+                "Invalid stable_id (<= 128 bytes, no leading/trailing spaces, no '::', no control characters).";
+        return false;
+    }
+
+    const std::string value_str(stable_id);
+    std::vector<std::unique_ptr<SceneCommand>> commands;
+    commands.reserve(nodes.size());
+    for (Node* node : nodes) {
+        if (node == nullptr || node->IsDeletedInUndo() ||
+            (editor != nullptr && editor->IsRuntimeNode(node))) {
+            identity_error_notice_ = "Target node is read-only.";
+            return false;
+        }
+        std::string edit_err;
+        if (!node->CanEditProperty("stable_id", &edit_err)) {
+            identity_error_notice_ = edit_err.empty() ? "Stable ID is read-only." : edit_err;
+            return false;
+        }
+        if (node->GetStableId() == value_str) {
+            continue;
+        }
+        commands.push_back(std::make_unique<SetNodePropertyCommand>(
+                node->GetInstanceId(),
+                "stable_id",
+                Variant(value_str),
+                /*allow_merge=*/false,
+                value_str.empty() ? "Clear Stable ID" : fmt::format("Set Stable ID '{}'", value_str)));
+    }
+    if (commands.empty()) {
+        return true;
+    }
+
+    std::unique_ptr<SceneCommand> command =
+            commands.size() == 1
+                    ? std::move(commands.front())
+                    : std::make_unique<CompoundSceneCommand>(
+                              fmt::format("Set Stable ID ({} nodes)", commands.size()),
+                              std::move(commands),
+                              /*allow_merge=*/false,
+                              /*merge_group_id=*/0);
+    const bool ok = effective_context != nullptr
+                            ? effective_context->ExecuteSceneCommand(std::move(command))
+                            : command->Do();
+    if (!ok) {
+        identity_error_notice_ = "Failed to set stable_id.";
+    }
+    return ok;
+}
+
+bool EditorInspector::RevertStableIdToSource(EngineContext* context) {
+    identity_error_notice_.clear();
+    const std::vector<Node*> nodes = CollectGroupTargetNodes();
+    if (nodes.empty()) {
+        return false;
+    }
+    Editor* editor = Editor::GetInstanceOrNull();
+    EngineContext* effective_context =
+            context != nullptr ? context : (editor != nullptr ? editor->GetEngineContext() : nullptr);
+    if ((editor != nullptr && editor->IsPlayActiveOrResetPending()) ||
+        (effective_context != nullptr && effective_context->IsScenePlayActive())) {
+        identity_error_notice_ = "Stable ID is read-only while Play Mode is active.";
+        return false;
+    }
+    const Node* edited_scene_root = editor != nullptr ? editor->GetEditedSceneRoot() : nullptr;
+
+    std::vector<std::unique_ptr<SceneCommand>> commands;
+    for (Node* node : nodes) {
+        const SceneInstanceOverrideTarget resolved =
+                Node::ResolvePropertyOverrideTarget(node, edited_scene_root);
+        if (!resolved.IsValid()) {
+            continue;
+        }
+        PropertyOverride record;
+        if (!resolved.instance_root->TryGetPropertyOverrideRecord(
+                    resolved.target_path, "stable_id", &record)) {
+            continue;
+        }
+        if (record.status != PropertyOverrideStatus::Applied &&
+            record.status != PropertyOverrideStatus::Rejected) {
+            continue;
+        }
+        commands.push_back(std::make_unique<ClearPropertyOverrideCommand>(
+                resolved.instance_root->GetInstanceId(),
+                resolved.target_path,
+                "stable_id"));
+    }
+    if (commands.empty()) {
+        return false;
+    }
+
+    std::unique_ptr<SceneCommand> command =
+            commands.size() == 1
+                    ? std::move(commands.front())
+                    : std::make_unique<CompoundSceneCommand>(
+                              fmt::format("Revert Stable ID ({} nodes)", commands.size()),
+                              std::move(commands),
+                              /*allow_merge=*/false,
+                              /*merge_group_id=*/0);
+    const bool ok = effective_context != nullptr
+                            ? effective_context->ExecuteSceneCommand(std::move(command))
+                            : command->Do();
+    if (!ok) {
+        identity_error_notice_ = "Failed to revert stable_id override.";
+    }
+    return ok;
+}
+
+void EditorInspector::DrawIdentitySection() {
+    const InspectorIdentitySummary summary = InspectIdentity();
+    if (!summary.visible) {
+        return;
+    }
+
+    if (!property_filter_.empty()) {
+        const bool matches =
+                ContainsPropertyFilterCaseInsensitive("identity", property_filter_) ||
+                ContainsPropertyFilterCaseInsensitive("stable_id", property_filter_) ||
+                ContainsPropertyFilterCaseInsensitive(summary.resolved_stable_key, property_filter_) ||
+                ContainsPropertyFilterCaseInsensitive(summary.authored_stable_id, property_filter_);
+        if (!matches) {
+            return;
+        }
+    }
+
+    Editor* editor = Editor::GetInstanceOrNull();
+    ImGui::PushID("InspectorIdentitySection");
+    if (!ImGui::CollapsingHeader("Identity", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::PopID();
+        return;
+    }
+
+    // 1. Explicit Editing Scope banner distinguishing Source Scene direct edit vs Instance Override.
+    if (summary.edit_scope.kind != InspectorEditScopeKind::None) {
+        ImVec4 scope_color(0.70f, 0.74f, 0.78f, 1.0f);
+        const char* scope_icon = ICON_MDI_INFORMATION_OUTLINE;
+        switch (summary.edit_scope.kind) {
+            case InspectorEditScopeKind::SourceLocalNode:
+                scope_color = ImVec4(0.42f, 0.88f, 0.56f, 1.0f);
+                scope_icon = ICON_MDI_FILE_DOCUMENT_EDIT_OUTLINE;
+                break;
+            case InspectorEditScopeKind::InstanceRootOverride:
+            case InspectorEditScopeKind::InheritedNodeOverride:
+                scope_color = ImVec4(0.38f, 0.74f, 1.0f, 1.0f);
+                scope_icon = ICON_MDI_LINK_VARIANT;
+                break;
+            case InspectorEditScopeKind::MixedMultiSelection:
+                scope_color = ImVec4(0.95f, 0.74f, 0.30f, 1.0f);
+                scope_icon = ICON_MDI_LAYERS_OUTLINE;
+                break;
+            case InspectorEditScopeKind::RuntimeReadOnly:
+            case InspectorEditScopeKind::None:
+                scope_color = ImVec4(0.68f, 0.70f, 0.74f, 1.0f);
+                scope_icon = ICON_MDI_LOCK_OUTLINE;
+                break;
+        }
+        ImGui::TextColored(scope_color, "%s %s", scope_icon, summary.edit_scope.badge_text.c_str());
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay) &&
+            !summary.edit_scope.detail_text.empty()) {
+            ImGui::BeginTooltip();
+            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 28.0f);
+            ImGui::TextUnformatted(summary.edit_scope.detail_text.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
+    }
+
+    if (summary.is_multi_target) {
+        ImGui::TextDisabled("%zu selected: %zu missing stable_id, %zu PathFallback",
+                            summary.target_count,
+                            summary.missing_stable_id_count,
+                            summary.path_fallback_count);
+    } else {
+        auto* node = cache_.object != nullptr ? Object::PointerCastTo<Node>(cache_.object) : nullptr;
+        const ObjectID node_id = node != nullptr ? node->GetInstanceId() : ObjectID{};
+        if (node_id != identity_input_node_id_ ||
+            summary.authored_stable_id != identity_synced_authored_id_) {
+            identity_input_node_id_ = node_id;
+            identity_input_buffer_ = summary.authored_stable_id;
+            identity_synced_authored_id_ = summary.authored_stable_id;
+            identity_error_notice_.clear();
+        }
+
+        // Editable stable_id input with live validation and optional Revert to Source button.
+        const bool invalid_draft = !Node::IsValidStableId(identity_input_buffer_);
+        if (summary.read_only) {
+            ImGui::BeginDisabled();
+        }
+        if (invalid_draft) {
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.95f, 0.30f, 0.30f, 1.0f));
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.5f);
+        }
+        const float revert_w = summary.can_revert_stable_id_to_source
+                ? (ImGui::CalcTextSize("Revert").x + ImGui::GetStyle().FramePadding.x * 2.0f +
+                   ImGui::GetStyle().ItemSpacing.x)
+                : 0.0f;
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Stable ID");
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(std::max(72.0f, ImGui::GetContentRegionAvail().x - revert_w));
+        const bool submitted = ImGui::InputTextWithHint(
+                "##StableIdInput",
+                "<unset: PathFallback>",
+                &identity_input_buffer_,
+                ImGuiInputTextFlags_EnterReturnsTrue);
+        const bool deactivated = ImGui::IsItemDeactivatedAfterEdit();
+        if (invalid_draft) {
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
+        }
+        if (summary.read_only) {
+            ImGui::EndDisabled();
+        }
+
+        if (!summary.read_only && (submitted || deactivated)) {
+            if (SetStableIdOnTargets(identity_input_buffer_)) {
+                identity_synced_authored_id_ = identity_input_buffer_;
+            }
+        }
+
+        if (summary.can_revert_stable_id_to_source) {
+            ImGui::SameLine();
+            if (SmallLiteralTextButton("StableIdRevert", "Revert")) {
+                if (RevertStableIdToSource()) {
+                    identity_synced_authored_id_.clear();
+                    identity_input_node_id_ = ObjectID{};
+                }
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay)) {
+                ImGui::SetTooltip("Revert stable_id override to source scene value");
+            }
+        }
+
+        if (invalid_draft) {
+            ImGui::TextColored(
+                    ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
+                    "Invalid stable_id (no leading/trailing whitespace, '::', or control chars).");
+        } else if (!identity_error_notice_.empty()) {
+            ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "%s", identity_error_notice_.c_str());
+        }
+
+        // Source badge (Authored / InstanceScoped / PathFallback).
+        ImVec4 src_color(0.95f, 0.74f, 0.28f, 1.0f);
+        const char* src_tip =
+                "Derived from canonical scene path. Renaming or reparenting will drift downstream IDs.";
+        if (summary.source == StableIdentitySource::Authored) {
+            src_color = ImVec4(0.35f, 0.90f, 0.56f, 1.0f);
+            src_tip = "Directly authored stable_id (invariant to node renames and remounts).";
+        } else if (summary.source == StableIdentitySource::InstanceScoped) {
+            src_color = ImVec4(0.38f, 0.76f, 1.0f, 1.0f);
+            src_tip = "Composed from enclosing scene instance identity + local identity (isolated per instance).";
+        }
+        ImGui::TextDisabled("Source:");
+        ImGui::SameLine();
+        ImGui::TextColored(src_color, "%s", StableIdentitySourceLabel(summary.source));
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay)) {
+            ImGui::SetTooltip("%s", src_tip);
+        }
+
+        // Resolved Key + Copy button.
+        ImGui::TextDisabled("Key:");
+        ImGui::SameLine();
+        if (SmallLiteralTextButton("CopyResolvedKey", ICON_MDI_CONTENT_COPY)) {
+            ImGui::SetClipboardText(summary.resolved_stable_key.c_str());
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay)) {
+            ImGui::SetTooltip("Copy resolved stable_key");
+        }
+        ImGui::SameLine();
+        ImGui::TextUnformatted(summary.resolved_stable_key.c_str());
+
+        // Resolved u64 ID (hex) + Copy button.
+        ImGui::TextDisabled("ID (u64):");
+        ImGui::SameLine();
+        if (SmallLiteralTextButton("CopyResolvedId", ICON_MDI_CONTENT_COPY)) {
+            ImGui::SetClipboardText(summary.resolved_stable_id_hex.c_str());
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay)) {
+            ImGui::SetTooltip("Copy 64-bit FNV-1a stable_id (%llu)",
+                              static_cast<unsigned long long>(summary.resolved_stable_id));
+        }
+        ImGui::SameLine();
+        ImGui::TextUnformatted(summary.resolved_stable_id_hex.c_str());
+
+        if (summary.has_duplicate_resolved_id) {
+            ImGui::TextColored(ImVec4(0.96f, 0.34f, 0.34f, 1.0f),
+                               "%s Duplicate resolved stable_id with %zu other node(s)!",
+                               ICON_MDI_ALERT_CIRCLE,
+                               summary.duplicate_node_paths.size());
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay)) {
+                ImGui::BeginTooltip();
+                ImGui::TextUnformatted("Colliding node(s):");
+                for (const std::string& p : summary.duplicate_node_paths) {
+                    ImGui::Text("  - %s", p.c_str());
+                }
+                ImGui::EndTooltip();
+            }
+        }
+
+        if (!summary.read_only && editor != nullptr && node != nullptr) {
+            if (SmallLiteralTextButton("AssignMissingIdsSubtree", ICON_MDI_FINGERPRINT " Assign Missing IDs")) {
+                editor->AssignMissingStableIds(node);
+                identity_input_node_id_ = ObjectID{};
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay)) {
+                ImGui::SetTooltip(
+                        "Non-destructively assign readable stable_id slugs to entities missing an ID in this subtree "
+                        "(never overwrites existing IDs; Ctrl+Z to undo).");
+            }
+        }
     }
 
     ImGui::Separator();

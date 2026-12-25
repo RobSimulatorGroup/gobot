@@ -179,6 +179,20 @@ struct GOBOT_EXPORT SaveBranchAsSceneReport {
     std::string resolved_mount_child_link;
 };
 
+struct GOBOT_EXPORT AssignStableIdEntry {
+    ObjectID node_id{};
+    std::string scene_path;
+    std::string node_name;
+    std::string node_type;
+    std::string assigned_stable_id;
+};
+
+struct GOBOT_EXPORT AssignStableIdsPlan {
+    std::vector<AssignStableIdEntry> assignments;
+    std::size_t skipped_already_authored{0};
+    std::size_t skipped_inherited_descendants{0};
+};
+
 class GOBOT_EXPORT SceneAuthoring {
 public:
     static constexpr float kViewportMountSnapRadiusPx = 28.0f;
@@ -250,6 +264,13 @@ public:
             bool normalize_root_transform,
             Ref<PackedScene>* out_packed,
             std::string* out_error = nullptr);
+
+    // Build a deterministic, non-destructive plan assigning readable stable_id slugs to
+    // physical/semantic entities missing a stable_id under scope_root (never overwriting existing IDs).
+    static AssignStableIdsPlan PlanAssignMissingStableIds(
+            const Node* scope_root,
+            const Node* edited_scene_root,
+            bool include_inherited_descendants = false);
 };
 
 } // namespace gobot

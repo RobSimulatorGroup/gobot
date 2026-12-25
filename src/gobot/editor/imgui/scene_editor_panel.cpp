@@ -2302,6 +2302,15 @@ bool SceneEditorPanel::DrawNode(Node* node)
             if (!can_save_branch_as_scene) {
                 ImGui::EndDisabled();
             }
+            if (read_only) {
+                ImGui::BeginDisabled();
+            }
+            if (ImGui::MenuItem(ICON_MDI_FINGERPRINT " Assign Missing Stable IDs")) {
+                editor->AssignMissingStableIds(node);
+            }
+            if (read_only) {
+                ImGui::EndDisabled();
+            }
             const std::size_t revertible_override_count =
                     display_info.subtree_override_count + display_info.rejected_override_count;
             const bool can_revert_all_overrides =

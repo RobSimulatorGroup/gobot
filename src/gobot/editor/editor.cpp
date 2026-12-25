@@ -1394,6 +1394,76 @@ bool Editor::SaveBranchAsScene(Node* branch_root,
     return true;
 }
 
+bool Editor::AssignMissingStableIds(Node* scope_root,
+                                    std::size_t* out_assigned_count,
+                                    std::string* out_error) {
+    if (out_assigned_count != nullptr) {
+        *out_assigned_count = 0;
+    }
+    auto fail = [&](const std::string& msg) {
+        if (out_error != nullptr) {
+            *out_error = msg;
+        }
+        SetAuthoringStatusNotice(true, msg);
+        return false;
+    };
+
+    if (IsPlayActiveOrResetPending()) {
+        return fail("Cannot assign stable IDs while Scene Play is active.");
+    }
+    Node3D* edited_root = GetEditedSceneRoot();
+    if (edited_root == nullptr || engine_context_ == nullptr) {
+        return fail("No active edited scene.");
+    }
+    Node* effective_scope = scope_root != nullptr ? scope_root : edited_root;
+    if (effective_scope != edited_root && !edited_root->IsAncestorOf(effective_scope)) {
+        return fail("Selected scope node does not belong to the active edited scene.");
+    }
+
+    const AssignStableIdsPlan plan = SceneAuthoring::PlanAssignMissingStableIds(
+            effective_scope, edited_root, /*include_inherited_descendants=*/false);
+    if (plan.assignments.empty()) {
+        std::string msg = "No missing stable IDs to assign";
+        if (plan.skipped_inherited_descendants > 0) {
+            msg += fmt::format(" ({} inherited descendant(s) inherit from source scene)",
+                               plan.skipped_inherited_descendants);
+        }
+        SetAuthoringStatusNotice(false, std::move(msg));
+        return true;
+    }
+
+    std::vector<std::unique_ptr<SceneCommand>> commands;
+    commands.reserve(plan.assignments.size());
+    for (const AssignStableIdEntry& entry : plan.assignments) {
+        commands.push_back(std::make_unique<SetNodePropertyCommand>(
+                entry.node_id,
+                "stable_id",
+                Variant(entry.assigned_stable_id),
+                /*allow_merge=*/false,
+                fmt::format("Assign stable_id '{}'", entry.assigned_stable_id)));
+    }
+
+    std::unique_ptr<SceneCommand> cmd =
+            commands.size() == 1
+                    ? std::move(commands.front())
+                    : std::make_unique<CompoundSceneCommand>(
+                              fmt::format("Assign Missing Stable IDs ({} nodes)", commands.size()),
+                              std::move(commands),
+                              /*allow_merge=*/false,
+                              /*merge_group_id=*/0);
+    if (!engine_context_->ExecuteSceneCommand(std::move(cmd))) {
+        return fail("Failed to execute Assign Missing Stable IDs command.");
+    }
+
+    if (out_assigned_count != nullptr) {
+        *out_assigned_count = plan.assignments.size();
+    }
+    SetAuthoringStatusNotice(
+            false,
+            fmt::format("Assigned {} missing stable ID(s) (Ctrl+Z to undo).", plan.assignments.size()));
+    return true;
+}
+
 bool Editor::RequestReplaceSceneInstance(Node* instance_root,
                                          const std::string& new_scene_path,
                                          bool* out_awaiting_confirmation,
@@ -2869,6 +2939,9 @@ void Editor::DrawMenuBar() {
             ImGui::Separator();
             if (ImGui::MenuItem("Add Ground", nullptr, false, !play_running)) {
                 AddGroundToEditedScene();
+            }
+            if (ImGui::MenuItem("Assign Missing Stable IDs (Scene)", nullptr, false, !play_running)) {
+                AssignMissingStableIds(GetEditedSceneRoot());
             }
             ImGui::EndMenu();
         }

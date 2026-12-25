@@ -600,3 +600,185 @@ TEST(TestEditorModularAssetAuthoring, S44c_1_SaveBranchPrechecksExternalRefsAndR
                                  std::filesystem::perm_options::replace,
                                  perm_ec);
 }
+
+TEST(TestEditorModularAssetAuthoring, S44c_2_ResolvedIdentityScopeValidationDuplicateDetectionAndBatchAssign) {
+    ModularAuthoringFixture f("gobot_s44c_2_resolved_identity");
+    ASSERT_NE(f.Root(), nullptr);
+    ASSERT_NE(f.Context(), nullptr);
+
+    // 1. Create a reusable tool .jscn with authored child stable_ids (empty root stable_id).
+    const std::string tool_path = "res://assets/vacuum_tool.jscn";
+    {
+        auto* tool = Object::New<Robot3D>();
+        tool->SetName("VacuumTool");
+        tool->SetMode(RobotMode::Assembly);
+
+        auto* palm = Object::New<Link3D>();
+        palm->SetName("palm");
+        palm->SetStableId("palm");
+        palm->SetMass(static_cast<RealType>(0.5));
+        palm->SetInertiaDiagonal(Vector3(0.002, 0.002, 0.002));
+        tool->AddChild(palm);
+
+        auto* pad = Object::New<AttachmentPad3D>();
+        pad->SetName("main_pad");
+        pad->SetStableId("main_pad");
+        palm->AddChild(pad);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(tool));
+        ASSERT_TRUE(ResourceSaver::Save(packed, tool_path));
+        Object::Delete(tool);
+    }
+
+    // 2. Build a scene with local unnamed entities + two instances of the SAME tool (LeftTool & RightTool).
+    auto* pedestal = Object::New<Node3D>();
+    pedestal->SetName("Pedestal");
+    auto* table_col = Object::New<CollisionShape3D>();
+    table_col->SetName("Work Surface!");
+    auto* existing_cam = Object::New<Camera3D>();
+    existing_cam->SetName("OverheadCam");
+    existing_cam->SetStableId("keep_my_custom_cam_id");
+    pedestal->AddChild(table_col);
+    pedestal->AddChild(existing_cam);
+    f.Root()->AddChild(pedestal);
+
+    ASSERT_TRUE(f.editor->AddSceneToEditedScene(tool_path, f.Root()));
+    ASSERT_TRUE(f.editor->AddSceneToEditedScene(tool_path, f.Root()));
+    auto* left_tool = Object::PointerCastTo<Robot3D>(f.Root()->GetChild(1));
+    auto* right_tool = Object::PointerCastTo<Robot3D>(f.Root()->GetChild(2));
+    ASSERT_NE(left_tool, nullptr);
+    ASSERT_NE(right_tool, nullptr);
+    left_tool->SetName("LeftTool");
+    right_tool->SetName("RightTool");
+    f.Context()->MarkSceneClean();
+
+    // 3. Before assigning IDs: local static collider is PathFallback with SourceLocalNode scope;
+    //    inherited pad inside LeftTool reports InheritedNodeOverride scope.
+    {
+        Variant var_col(table_col);
+        auto* insp = Object::New<EditorInspector>(var_col);
+        const InspectorIdentitySummary id_sum = insp->InspectIdentity(f.Root());
+        EXPECT_TRUE(id_sum.visible);
+        EXPECT_FALSE(id_sum.read_only);
+        EXPECT_EQ(id_sum.edit_scope.kind, InspectorEditScopeKind::SourceLocalNode);
+        EXPECT_EQ(id_sum.source, StableIdentitySource::PathFallback);
+        EXPECT_EQ(id_sum.resolved_stable_key, "/Scene/Pedestal/WorkSurface!");
+        EXPECT_FALSE(id_sum.has_duplicate_resolved_id);
+
+        // Invalid stable_ids must fail closed without mutating node or dirtying scene!
+        EXPECT_FALSE(insp->SetStableIdOnTargets("bad::id"));
+        EXPECT_FALSE(insp->GetIdentityErrorNotice().empty());
+        EXPECT_FALSE(insp->SetStableIdOnTargets(" leading"));
+        EXPECT_TRUE(table_col->GetStableId().empty());
+        EXPECT_FALSE(f.Context()->IsSceneDirty());
+        Object::Delete(insp);
+    }
+
+    // 4. Non-destructive Assign Missing Stable IDs on whole scene:
+    //    - Preserves existing_cam's authored "keep_my_custom_cam_id".
+    //    - Assigns deterministic slugs to table_col ("work_surface"), LeftTool ("left_tool"), RightTool ("right_tool").
+    //    - Skips inherited children inside LeftTool/RightTool (zero noisy child overrides!).
+    //    - Immediately upgrades inherited pads to unique InstanceScoped keys ("left_tool::main_pad" vs "right_tool::main_pad").
+    std::size_t assigned_count = 0;
+    std::string assign_err;
+    ASSERT_TRUE(f.editor->AssignMissingStableIds(f.Root(), &assigned_count, &assign_err)) << assign_err;
+    EXPECT_EQ(assigned_count, 3u);
+    EXPECT_EQ(existing_cam->GetStableId(), "keep_my_custom_cam_id");
+    EXPECT_EQ(table_col->GetStableId(), "work_surface");
+    EXPECT_EQ(left_tool->GetStableId(), "left_tool");
+    EXPECT_EQ(right_tool->GetStableId(), "right_tool");
+
+    auto* left_pad = Object::PointerCastTo<AttachmentPad3D>(left_tool->GetNodeOrNull(NodePath("palm/main_pad")));
+    auto* right_pad = Object::PointerCastTo<AttachmentPad3D>(right_tool->GetNodeOrNull(NodePath("palm/main_pad")));
+    ASSERT_NE(left_pad, nullptr);
+    ASSERT_NE(right_pad, nullptr);
+    EXPECT_FALSE(left_tool->HasPropertyOverride(NodePath("palm/main_pad"), "stable_id"));
+    EXPECT_FALSE(right_tool->HasPropertyOverride(NodePath("palm/main_pad"), "stable_id"));
+
+    {
+        Variant var_lpad(left_pad);
+        auto* insp_lpad = Object::New<EditorInspector>(var_lpad);
+        const InspectorIdentitySummary l_sum = insp_lpad->InspectIdentity(f.Root());
+        EXPECT_EQ(l_sum.edit_scope.kind, InspectorEditScopeKind::InheritedNodeOverride);
+        EXPECT_EQ(l_sum.edit_scope.owning_instance_name, "LeftTool");
+        EXPECT_EQ(l_sum.edit_scope.source_scene_path, tool_path);
+        EXPECT_EQ(l_sum.source, StableIdentitySource::InstanceScoped);
+        EXPECT_EQ(l_sum.resolved_stable_key, "left_tool::main_pad");
+        EXPECT_FALSE(l_sum.has_duplicate_resolved_id);
+
+        // Editing stable_id on LeftTool's inherited pad writes an instance-only override on LeftTool
+        // and MUST NOT modify RightTool's pad!
+        ASSERT_TRUE(insp_lpad->SetStableIdOnTargets("custom_left_pad"));
+        const InspectorIdentitySummary l_ov = insp_lpad->InspectIdentity(f.Root());
+        EXPECT_EQ(l_ov.source, StableIdentitySource::Authored);
+        EXPECT_EQ(l_ov.resolved_stable_key, "custom_left_pad");
+        EXPECT_TRUE(l_ov.can_revert_stable_id_to_source);
+        EXPECT_EQ(ResolveNodeStableIdentity(right_pad, f.Root()).stable_key, "right_tool::main_pad");
+
+        // Revert restores inherited InstanceScoped identity!
+        ASSERT_TRUE(insp_lpad->RevertStableIdToSource());
+        EXPECT_EQ(ResolveNodeStableIdentity(left_pad, f.Root()).stable_key, "left_tool::main_pad");
+        Object::Delete(insp_lpad);
+    }
+
+    // 5. Duplicate resolved stable_id collision detection!
+    {
+        Variant var_rt(right_tool);
+        auto* insp_rt = Object::New<EditorInspector>(var_rt);
+        ASSERT_TRUE(insp_rt->SetStableIdOnTargets("left_tool"));
+        const InspectorIdentitySummary dup_sum = insp_rt->InspectIdentity(f.Root());
+        EXPECT_TRUE(dup_sum.has_duplicate_resolved_id);
+        ASSERT_FALSE(dup_sum.duplicate_node_paths.empty());
+        // Undo duplicate edit.
+        ASSERT_TRUE(f.Context()->UndoSceneCommand());
+        EXPECT_FALSE(insp_rt->InspectIdentity(f.Root()).has_duplicate_resolved_id);
+        Object::Delete(insp_rt);
+    }
+
+    // 6. Headless ImGui render check on Identity section with ID-conflict checking enabled!
+    {
+        ImGuiIO& io = ImGui::GetIO();
+        const bool prev_conflict = io.ConfigDebugHighlightIdConflicts;
+        io.ConfigDebugHighlightIdConflicts = true;
+        io.DisplaySize = ImVec2(1280.0f, 720.0f);
+        io.DeltaTime = 1.0f / 60.0f;
+        if (!io.Fonts->IsBuilt()) {
+            unsigned char* pixels = nullptr;
+            int w = 0;
+            int h = 0;
+            io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
+        }
+
+        f.editor->SetSelected(left_pad);
+        auto* inspector_panel = Object::New<InspectorPanel>();
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos({10.0f, 10.0f}, ImGuiCond_Always);
+        ImGui::SetNextWindowSize({380.0f, 600.0f}, ImGuiCond_Always);
+        if (ImGui::Begin("InspectorS44c2")) {
+            inspector_panel->OnImGuiContent();
+            if (auto* ei = inspector_panel->GetEditorInspector()) {
+                ei->OnImGuiContent();
+            }
+        }
+        ImGui::End();
+        ImGui::Render();
+
+        io.ConfigDebugHighlightIdConflicts = prev_conflict;
+        Object::Delete(inspector_panel);
+    }
+
+    // 7. 1-step Undo of AssignMissingStableIds reverts all 3 assigned IDs cleanly (existing_cam untouched).
+    // Note: Undo twice for the override+revert commands above, or check undo back to Assign Missing Stable IDs.
+    ASSERT_TRUE(f.Context()->UndoSceneCommand()); // undo revert
+    ASSERT_TRUE(f.Context()->UndoSceneCommand()); // undo SetStableId("custom_left_pad")
+    ASSERT_TRUE(f.Context()->UndoSceneCommand()); // undo Assign Missing Stable IDs (3 nodes)
+    EXPECT_TRUE(table_col->GetStableId().empty());
+    EXPECT_TRUE(left_tool->GetStableId().empty());
+    EXPECT_TRUE(right_tool->GetStableId().empty());
+    EXPECT_EQ(existing_cam->GetStableId(), "keep_my_custom_cam_id");
+    ASSERT_TRUE(f.Context()->RedoSceneCommand());
+    EXPECT_EQ(table_col->GetStableId(), "work_surface");
+    EXPECT_EQ(left_tool->GetStableId(), "left_tool");
+    EXPECT_EQ(right_tool->GetStableId(), "right_tool");
+}
