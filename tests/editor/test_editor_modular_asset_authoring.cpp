@@ -1,0 +1,602 @@
+/*
+ * The gobot is a robot simulation platform.
+ * Copyright(c) 2021-2026, RobSimulatorGroup, Qiqi Wu<1258552199@qq.com>.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "editor_test_helpers.hpp"
+
+#include <gobot/editor/scene_authoring.hpp>
+#include <gobot/physics/physics_scene_compiler.hpp>
+#include <gobot/scene/attachment_pad_3d.hpp>
+#include <gobot/scene/camera_3d.hpp>
+#include <gobot/scene/collision_shape_3d.hpp>
+#include <gobot/scene/deformable_attachment_3d.hpp>
+#include <gobot/scene/rigid_body_3d.hpp>
+#include <gobot/scene/scene_identity.hpp>
+
+#include <fstream>
+#include <sstream>
+#include <unordered_map>
+
+namespace {
+
+using namespace gobot;
+
+void AddBoxVisualAndCollision(Node3D* parent,
+                              const std::string& prefix,
+                              const Vector3& size,
+                              const Vector3& local_pos = Vector3::Zero()) {
+    auto* visual = Object::New<MeshInstance3D>();
+    visual->SetName(prefix + "_visual");
+    auto mesh = MakeRef<BoxMesh>();
+    mesh->SetSize(size);
+    visual->SetMesh(mesh);
+    visual->SetPosition(local_pos);
+    parent->AddChild(visual);
+
+    auto* collision = Object::New<CollisionShape3D>();
+    collision->SetName(prefix + "_collision");
+    auto shape = MakeRef<BoxShape3D>();
+    shape->SetSize(size);
+    collision->SetShape(shape);
+    collision->SetPosition(local_pos);
+    parent->AddChild(collision);
+}
+
+std::string ReadWholeFile(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+struct ModularAuthoringFixture {
+    std::filesystem::path temp_dir;
+    ProjectSettings settings;
+    SimulationServer simulation_server;
+    RenderServer render_server;
+    Ref<ResourceFormatLoaderScene> scene_loader;
+    Ref<ResourceFormatSaverScene> scene_saver;
+    SceneTree* tree{nullptr};
+    Editor* editor{nullptr};
+    Node* edited_parent{nullptr};
+
+    explicit ModularAuthoringFixture(const std::string& folder_name) {
+        temp_dir = std::filesystem::temp_directory_path() / folder_name;
+        std::error_code ec;
+        std::filesystem::remove_all(temp_dir, ec);
+        std::filesystem::create_directories(temp_dir / "assets", ec);
+        EXPECT_FALSE(ec);
+        EXPECT_TRUE(settings.SetProjectPath(temp_dir.string()));
+
+        scene_loader = MakeRef<ResourceFormatLoaderScene>();
+        scene_saver = MakeRef<ResourceFormatSaverScene>();
+        ResourceLoader::AddResourceFormatLoader(scene_loader, true);
+        ResourceSaver::AddResourceFormatSaver(scene_saver, true);
+
+        tree = Object::New<SceneTree>();
+        tree->Initialize();
+        editor = Object::New<Editor>();
+        tree->GetRoot()->AddChild(editor);
+
+        Node* edited_root = editor->GetEditedSceneRoot();
+        EXPECT_NE(edited_root, nullptr);
+        if (edited_root != nullptr) {
+            edited_parent = edited_root->GetParent();
+            if (edited_parent != nullptr) {
+                editor->RemoveChild(edited_parent);
+                tree->GetRoot()->AddChild(edited_parent);
+            }
+        }
+    }
+
+    ~ModularAuthoringFixture() {
+        if (editor != nullptr) {
+            editor->StopScenePlaySession();
+            if (edited_parent != nullptr && tree != nullptr) {
+                tree->GetRoot()->RemoveChild(edited_parent);
+                editor->AddChild(edited_parent);
+            }
+            Object::Delete(editor);
+        }
+        if (tree != nullptr) {
+            tree->Finalize();
+            Object::Delete(tree);
+        }
+        SceneAuthoring::InvalidateAssetCache();
+        if (scene_saver.IsValid()) {
+            ResourceSaver::RemoveResourceFormatSaver(scene_saver);
+        }
+        if (scene_loader.IsValid()) {
+            ResourceLoader::RemoveResourceFormatLoader(scene_loader);
+        }
+        std::error_code ec;
+        std::filesystem::permissions(temp_dir,
+                                     std::filesystem::perms::owner_all,
+                                     std::filesystem::perm_options::add,
+                                     ec);
+        std::filesystem::remove_all(temp_dir, ec);
+    }
+
+    Node3D* Root() const { return editor->GetEditedSceneRoot(); }
+    EngineContext* Context() const { return editor->GetEngineContext(); }
+};
+
+Robot3D* BuildLocalDualArmBotWithLocalGripper(Node3D* parent,
+                                              Joint3D** out_left_mount = nullptr,
+                                              Joint3D** out_right_mount = nullptr,
+                                              Robot3D** out_local_gripper = nullptr) {
+    auto* bot = Object::New<Robot3D>();
+    bot->SetName("DualArmBot");
+    bot->SetStableId("dual_arm_bot");
+    bot->SetMode(RobotMode::Assembly);
+
+    auto* torso = Object::New<Link3D>();
+    torso->SetName("torso");
+    torso->SetStableId("torso");
+    torso->SetMass(static_cast<RealType>(12.0));
+    torso->SetInertiaDiagonal(Vector3(0.4, 0.4, 0.4));
+    AddBoxVisualAndCollision(torso, "torso", Vector3(0.30, 0.30, 0.80), Vector3(0.0, 0.0, 0.40));
+    bot->AddChild(torso);
+
+    auto build_arm = [&](const std::string& side, RealType y_sign) -> Joint3D* {
+        auto* shoulder = Object::New<Joint3D>();
+        shoulder->SetName(side + "_shoulder");
+        shoulder->SetStableId(side + "_shoulder");
+        shoulder->SetJointType(JointType::Revolute);
+        shoulder->SetAxis(Vector3(0.0, 1.0, 0.0));
+        shoulder->SetPosition(Vector3(0.15, y_sign * 0.22, 0.72));
+        shoulder->SetLowerLimit(static_cast<RealType>(-1.5));
+        shoulder->SetUpperLimit(static_cast<RealType>(1.5));
+        shoulder->SetDriveStiffness(static_cast<RealType>(80.0));
+        shoulder->SetDriveDamping(static_cast<RealType>(8.0));
+        shoulder->SetChildLink(side + "_arm");
+        torso->AddChild(shoulder);
+
+        auto* arm = Object::New<Link3D>();
+        arm->SetName(side + "_arm");
+        arm->SetStableId(side + "_arm");
+        arm->SetMass(static_cast<RealType>(2.2));
+        arm->SetInertiaDiagonal(Vector3(0.02, 0.02, 0.02));
+        AddBoxVisualAndCollision(arm, side + "_arm", Vector3(0.32, 0.08, 0.08), Vector3(0.16, 0.0, 0.0));
+        shoulder->AddChild(arm);
+
+        auto* mount = Object::New<Joint3D>();
+        mount->SetName(side + "_tool_mount");
+        mount->SetStableId(side + "_tool_mount");
+        mount->SetJointType(JointType::Fixed);
+        mount->SetPosition(Vector3(0.32, 0.0, 0.0));
+        arm->AddChild(mount);
+        return mount;
+    };
+
+    Joint3D* left_mount = build_arm("left", static_cast<RealType>(1.0));
+    Joint3D* right_mount = build_arm("right", static_cast<RealType>(-1.0));
+
+    // Build a rich local end-effector Robot3D mounted on left_tool_mount:
+    // non-zero local offset + authored stable_ids + actuated jaw + mimic follower + pad + wrist camera.
+    auto* gripper = Object::New<Robot3D>();
+    gripper->SetName("LeftEndEffector");
+    gripper->SetStableId("left_end_effector");
+    gripper->SetMode(RobotMode::Assembly);
+    gripper->SetPosition(Vector3(0.02, 0.01, -0.01));
+    gripper->SetEulerDegree(Vector3(0.0, 0.0, 15.0));
+    gripper->SetSemanticLabel("end_effector");
+    gripper->AddToGroup("manipulator_tools", true);
+
+    auto* palm = Object::New<Link3D>();
+    palm->SetName("palm");
+    palm->SetStableId("left_palm_role");
+    palm->SetMass(static_cast<RealType>(0.65));
+    palm->SetInertiaDiagonal(Vector3(0.004, 0.004, 0.004));
+    AddBoxVisualAndCollision(palm, "palm", Vector3(0.08, 0.12, 0.06), Vector3(0.04, 0.0, 0.0));
+    gripper->AddChild(palm);
+
+    auto* jaw_joint = Object::New<Joint3D>();
+    jaw_joint->SetName("jaw_joint");
+    jaw_joint->SetStableId("left_jaw_actuator");
+    jaw_joint->SetJointType(JointType::Prismatic);
+    jaw_joint->SetAxis(Vector3(0.0, 1.0, 0.0));
+    jaw_joint->SetPosition(Vector3(0.08, 0.03, 0.0));
+    jaw_joint->SetLowerLimit(static_cast<RealType>(-0.02));
+    jaw_joint->SetUpperLimit(static_cast<RealType>(0.04));
+    jaw_joint->SetDriveStiffness(static_cast<RealType>(120.0));
+    jaw_joint->SetDriveDamping(static_cast<RealType>(12.0));
+    jaw_joint->SetChildLink("moving_jaw");
+    palm->AddChild(jaw_joint);
+
+    auto* moving_jaw = Object::New<Link3D>();
+    moving_jaw->SetName("moving_jaw");
+    moving_jaw->SetStableId("left_moving_jaw");
+    moving_jaw->SetMass(static_cast<RealType>(0.18));
+    moving_jaw->SetInertiaDiagonal(Vector3(0.001, 0.001, 0.001));
+    AddBoxVisualAndCollision(moving_jaw, "moving_jaw", Vector3(0.06, 0.02, 0.04), Vector3(0.03, 0.0, 0.0));
+    jaw_joint->AddChild(moving_jaw);
+
+    auto* follower_joint = Object::New<Joint3D>();
+    follower_joint->SetName("follower_jaw_joint");
+    follower_joint->SetStableId("left_follower_jaw");
+    follower_joint->SetJointType(JointType::Prismatic);
+    follower_joint->SetAxis(Vector3(0.0, -1.0, 0.0));
+    follower_joint->SetPosition(Vector3(0.08, -0.03, 0.0));
+    follower_joint->SetLowerLimit(static_cast<RealType>(-0.02));
+    follower_joint->SetUpperLimit(static_cast<RealType>(0.04));
+    follower_joint->SetMimicJoint("jaw_joint");
+    follower_joint->SetMimicMultiplier(static_cast<RealType>(1.0));
+    follower_joint->SetChildLink("follower_jaw");
+    palm->AddChild(follower_joint);
+
+    auto* follower_jaw = Object::New<Link3D>();
+    follower_jaw->SetName("follower_jaw");
+    follower_jaw->SetMass(static_cast<RealType>(0.18));
+    follower_jaw->SetInertiaDiagonal(Vector3(0.001, 0.001, 0.001));
+    AddBoxVisualAndCollision(follower_jaw, "follower_jaw", Vector3(0.06, 0.02, 0.04), Vector3(0.03, 0.0, 0.0));
+    follower_joint->AddChild(follower_jaw);
+
+    auto* pad = Object::New<AttachmentPad3D>();
+    pad->SetName("vacuum_pad");
+    pad->SetStableId("left_vacuum_pad");
+    pad->SetPosition(Vector3(0.08, 0.0, -0.02));
+    pad->SetMaxNormalTensionN(static_cast<RealType>(80.0));
+    pad->SetMaxPeelMomentNm(static_cast<RealType>(4.0));
+    pad->SetOverloadBreakTimeS(static_cast<RealType>(0.05));
+    palm->AddChild(pad);
+
+    auto* wrist_cam = Object::New<Camera3D>();
+    wrist_cam->SetName("wrist_camera");
+    wrist_cam->SetStableId("left_wrist_cam");
+    wrist_cam->SetPosition(Vector3(0.05, 0.0, 0.05));
+    palm->AddChild(wrist_cam);
+
+    left_mount->SetChildLink("palm");
+    left_mount->AddChild(gripper);
+    parent->AddChild(bot);
+
+    if (out_left_mount != nullptr) *out_left_mount = left_mount;
+    if (out_right_mount != nullptr) *out_right_mount = right_mount;
+    if (out_local_gripper != nullptr) *out_local_gripper = gripper;
+    return bot;
+}
+
+std::unordered_map<std::string, ResolvedStableIdentity> SnapshotSubtreeIdentities(
+        const Node* subtree_root,
+        const Node* scene_root) {
+    std::unordered_map<std::string, ResolvedStableIdentity> out;
+    auto visit = [&](const Node* node, auto&& self_ref) -> void {
+        if (node == nullptr) return;
+        const std::string rel = (node == subtree_root)
+                ? std::string(".")
+                : static_cast<std::string>(subtree_root->GetPathTo(node));
+        out.emplace(rel, ResolveNodeStableIdentity(node, scene_root));
+        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+            self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+        }
+    };
+    visit(subtree_root, visit);
+    return out;
+}
+
+} // namespace
+
+TEST(TestEditorModularAssetAuthoring, S44c_1_SaveBranchAsSceneIdentityContinuityPhysicsParityAndUndoRedo) {
+    ModularAuthoringFixture f("gobot_s44c_1_save_branch");
+    ASSERT_NE(f.Root(), nullptr);
+    ASSERT_NE(f.Context(), nullptr);
+
+    Joint3D* left_mount = nullptr;
+    Joint3D* right_mount = nullptr;
+    Robot3D* local_gripper = nullptr;
+    BuildLocalDualArmBotWithLocalGripper(f.Root(), &left_mount, &right_mount, &local_gripper);
+    ASSERT_NE(left_mount, nullptr);
+    ASSERT_NE(right_mount, nullptr);
+    ASSERT_NE(local_gripper, nullptr);
+
+    // Save initial workstation scene and open it so current_scene_path_ / owner_scene_path are set.
+    const std::string workstation_path = "res://workstation.jscn";
+    ASSERT_TRUE(f.editor->SaveEditedScene(workstation_path));
+    ASSERT_TRUE(f.editor->OpenSceneFromPath(workstation_path));
+    left_mount = Object::PointerCastTo<Joint3D>(
+            f.Root()->GetNodeOrNull(NodePath("DualArmBot/torso/left_shoulder/left_arm/left_tool_mount")));
+    right_mount = Object::PointerCastTo<Joint3D>(
+            f.Root()->GetNodeOrNull(NodePath("DualArmBot/torso/right_shoulder/right_arm/right_tool_mount")));
+    local_gripper = Object::PointerCastTo<Robot3D>(left_mount->GetNodeOrNull(NodePath("LeftEndEffector")));
+    ASSERT_NE(left_mount, nullptr);
+    ASSERT_NE(right_mount, nullptr);
+    ASSERT_NE(local_gripper, nullptr);
+    EXPECT_FALSE(local_gripper->GetSceneInstance().IsValid());
+
+    // Snapshot pre-extraction physics compilation & resolved identities.
+    CompiledPhysicsScene physics_before;
+    std::string compile_err_before;
+    ASSERT_TRUE(PhysicsSceneCompiler::Compile(f.Root(), &physics_before, &compile_err_before))
+            << compile_err_before;
+    ASSERT_EQ(physics_before.snapshot.robots.size(), 1u);
+    const auto ids_before = SnapshotSubtreeIdentities(local_gripper, f.Root());
+    const Vector3 gripper_world_pos_before = local_gripper->GetGlobalPosition();
+    const Affine3 gripper_world_tf_before = local_gripper->GetGlobalTransform();
+
+    // 1. Refuse overwriting currently open scene even when allow_overwrite=true.
+    {
+        SaveBranchAsSceneOptions overwrite_self;
+        overwrite_self.allow_overwrite = true;
+        std::string err;
+        EXPECT_FALSE(f.editor->SaveBranchAsScene(local_gripper, workstation_path, overwrite_self, nullptr, &err));
+        EXPECT_NE(err.find("currently open"), std::string::npos) << err;
+    }
+
+    // 2. Extract mounted local gripper branch into res://assets/extracted_gripper.jscn.
+    const std::string extracted_path = "res://assets/extracted_gripper.jscn";
+    SaveBranchAsSceneOptions opts;
+    opts.normalize_root_transform = true;
+    opts.replace_with_instance = true;
+    opts.preserve_existing_identities = true;
+
+    SaveBranchAsSceneReport report;
+    std::string save_err;
+    ASSERT_TRUE(f.editor->SaveBranchAsScene(local_gripper, extracted_path, opts, &report, &save_err))
+            << save_err;
+    EXPECT_EQ(report.saved_scene_path, extracted_path);
+    EXPECT_TRUE(report.replaced_with_instance);
+    EXPECT_GT(report.preserved_identity_override_count, 0u);
+
+    auto* replaced_gripper = Object::PointerCastTo<Robot3D>(left_mount->GetNodeOrNull(NodePath("LeftEndEffector")));
+    ASSERT_NE(replaced_gripper, nullptr);
+    EXPECT_EQ(replaced_gripper->GetInstanceId(), report.new_node_id);
+    ASSERT_TRUE(replaced_gripper->GetSceneInstance().IsValid());
+    EXPECT_EQ(replaced_gripper->GetSceneInstance()->GetPath(), extracted_path);
+    EXPECT_EQ(f.editor->GetSelected(), replaced_gripper);
+
+    // 3. Verify saved .jscn has normalized identity root transform while in-scene pose is unchanged.
+    EXPECT_NEAR((replaced_gripper->GetGlobalPosition() - gripper_world_pos_before).norm(), 0.0, 1e-6);
+    EXPECT_NEAR((replaced_gripper->GetGlobalTransform().matrix() - gripper_world_tf_before.matrix()).norm(),
+                0.0,
+                1e-6);
+    {
+        const SceneAssetSummary summary = SceneAuthoring::InspectSceneAsset(extracted_path);
+        ASSERT_TRUE(summary.valid) << summary.error_message;
+        EXPECT_TRUE(summary.root_is_robot3d);
+        EXPECT_EQ(summary.single_root_link_name, "palm");
+        EXPECT_NEAR((summary.root_default_local_transform.matrix() - Affine3::Identity().matrix()).norm(),
+                    0.0,
+                    1e-6);
+    }
+
+    // 4. Verify strict identity continuity: every authored stable_id & stable_key is 100% preserved!
+    const auto ids_after = SnapshotSubtreeIdentities(replaced_gripper, f.Root());
+    for (const auto& [rel, before_id] : ids_before) {
+        ASSERT_TRUE(ids_after.contains(rel)) << "Missing relative node after extraction: " << rel;
+        const ResolvedStableIdentity& after_id = ids_after.at(rel);
+        if (before_id.source == StableIdentitySource::Authored) {
+            EXPECT_EQ(after_id.stable_key, before_id.stable_key) << "rel=" << rel;
+            EXPECT_EQ(after_id.stable_id, before_id.stable_id) << "rel=" << rel;
+            EXPECT_EQ(after_id.source, StableIdentitySource::Authored) << "rel=" << rel;
+        }
+    }
+
+    // 5. Verify physics snapshot equivalence (masses, inertias, links, joints, mimic, pads).
+    CompiledPhysicsScene physics_after;
+    std::string compile_err_after;
+    ASSERT_TRUE(PhysicsSceneCompiler::Compile(f.Root(), &physics_after, &compile_err_after))
+            << compile_err_after;
+    ASSERT_EQ(physics_after.snapshot.robots.size(), physics_before.snapshot.robots.size());
+    const auto& rb_before = physics_before.snapshot.robots[0];
+    const auto& rb_after = physics_after.snapshot.robots[0];
+    EXPECT_EQ(rb_after.links.size(), rb_before.links.size());
+    EXPECT_EQ(rb_after.joints.size(), rb_before.joints.size());
+    EXPECT_EQ(rb_after.attachment_pads.size(), rb_before.attachment_pads.size());
+    for (std::size_t i = 0; i < rb_before.links.size(); ++i) {
+        EXPECT_EQ(rb_after.links[i].name, rb_before.links[i].name);
+        EXPECT_NEAR(static_cast<double>(rb_after.links[i].mass),
+                    static_cast<double>(rb_before.links[i].mass),
+                    1e-9);
+        EXPECT_NEAR((rb_after.links[i].local_transform.matrix() -
+                     rb_before.links[i].local_transform.matrix())
+                            .norm(),
+                    0.0,
+                    1e-5);
+    }
+    for (std::size_t i = 0; i < rb_before.joints.size(); ++i) {
+        EXPECT_EQ(rb_after.joints[i].name, rb_before.joints[i].name);
+        EXPECT_EQ(rb_after.joints[i].mimic_joint, rb_before.joints[i].mimic_joint);
+    }
+    for (std::size_t i = 0; i < rb_before.attachment_pads.size(); ++i) {
+        EXPECT_EQ(rb_after.attachment_pads[i].name, rb_before.attachment_pads[i].name);
+        EXPECT_NEAR((rb_after.attachment_pads[i].local_transform.matrix() -
+                     rb_before.attachment_pads[i].local_transform.matrix())
+                            .norm(),
+                    0.0,
+                    1e-6);
+    }
+
+    // 6. Verify extracted .jscn can immediately be reused on right_tool_mount independently!
+    {
+        std::string add_err;
+        ASSERT_TRUE(f.editor->AddSceneToEditedScene(extracted_path, right_mount, &add_err)) << add_err;
+        ASSERT_EQ(right_mount->GetChildCount(), 1u);
+        auto* right_tool = Object::PointerCastTo<Robot3D>(right_mount->GetChild(0));
+        ASSERT_NE(right_tool, nullptr);
+        ASSERT_TRUE(right_tool->GetSceneInstance().IsValid());
+        EXPECT_EQ(right_tool->GetSceneInstance()->GetPath(), extracted_path);
+        // Undo mounting right_tool before testing Undo of SaveBranchAsScene itself.
+        ASSERT_TRUE(f.Context()->UndoSceneCommand());
+        EXPECT_EQ(right_mount->GetChildCount(), 0u);
+    }
+
+    // 7. Verify 1-step Undo restores the exact original local subtree, and Redo re-links the instance!
+    ASSERT_TRUE(f.Context()->UndoSceneCommand());
+    auto* undone_node = Object::PointerCastTo<Robot3D>(left_mount->GetNodeOrNull(NodePath("LeftEndEffector")));
+    ASSERT_NE(undone_node, nullptr);
+    EXPECT_EQ(undone_node->GetInstanceId(), report.old_node_id);
+    EXPECT_FALSE(undone_node->GetSceneInstance().IsValid());
+    EXPECT_NEAR((undone_node->GetGlobalTransform().matrix() - gripper_world_tf_before.matrix()).norm(),
+                0.0,
+                1e-6);
+
+    ASSERT_TRUE(f.Context()->RedoSceneCommand());
+    auto* redone_node = Object::PointerCastTo<Robot3D>(left_mount->GetNodeOrNull(NodePath("LeftEndEffector")));
+    ASSERT_NE(redone_node, nullptr);
+    EXPECT_EQ(redone_node->GetInstanceId(), report.new_node_id);
+    ASSERT_TRUE(redone_node->GetSceneInstance().IsValid());
+    EXPECT_EQ(redone_node->GetSceneInstance()->GetPath(), extracted_path);
+
+    // 8. Save workstation & reload from disk -> identities and linked instance survive round-trip.
+    ASSERT_TRUE(f.editor->SaveEditedScene(workstation_path));
+    ASSERT_TRUE(f.editor->LoadEditedScene(workstation_path));
+    auto* reloaded_gripper = Object::PointerCastTo<Robot3D>(f.Root()->GetNodeOrNull(
+            NodePath("DualArmBot/torso/left_shoulder/left_arm/left_tool_mount/LeftEndEffector")));
+    ASSERT_NE(reloaded_gripper, nullptr);
+    ASSERT_TRUE(reloaded_gripper->GetSceneInstance().IsValid());
+    EXPECT_EQ(reloaded_gripper->GetSceneInstance()->GetPath(), extracted_path);
+    const auto ids_reloaded = SnapshotSubtreeIdentities(reloaded_gripper, f.Root());
+    for (const auto& [rel, before_id] : ids_before) {
+        if (before_id.source == StableIdentitySource::Authored) {
+            ASSERT_TRUE(ids_reloaded.contains(rel));
+            EXPECT_EQ(ids_reloaded.at(rel).stable_key, before_id.stable_key);
+            EXPECT_EQ(ids_reloaded.at(rel).stable_id, before_id.stable_id);
+        }
+    }
+}
+
+TEST(TestEditorModularAssetAuthoring, S44c_1_SaveBranchPrechecksExternalRefsAndRecoversOnFailure) {
+    ModularAuthoringFixture f("gobot_s44c_1_precheck_recovery");
+    ASSERT_NE(f.Root(), nullptr);
+    ASSERT_NE(f.Context(), nullptr);
+
+    // 1. Outgoing NodePath reference must be blocked before writing anything to disk.
+    auto* external_anchor = Object::New<Node3D>();
+    external_anchor->SetName("ExternalAnchor");
+    f.Root()->AddChild(external_anchor);
+
+    auto* bad_branch = Object::New<Node3D>();
+    bad_branch->SetName("BadBranch");
+    auto* attachment = Object::New<DeformableAttachment3D>();
+    attachment->SetName("CrossLink");
+    bad_branch->AddChild(attachment);
+    f.Root()->AddChild(bad_branch);
+    attachment->SetRigidLinkPath(attachment->GetPathTo(external_anchor));
+
+    const std::string blocked_path = "res://assets/should_not_exist.jscn";
+    {
+        const SaveBranchAsScenePreview preview = SceneAuthoring::InspectSaveBranchAsScene(
+                bad_branch, blocked_path, f.Root(), "", false);
+        EXPECT_FALSE(preview.valid);
+        ASSERT_FALSE(preview.blocking_external_references.empty());
+        EXPECT_EQ(preview.blocking_external_references.front().property_name, "rigid_link_path");
+
+        std::string err;
+        EXPECT_FALSE(f.editor->SaveBranchAsScene(bad_branch, blocked_path, {}, nullptr, &err));
+        EXPECT_FALSE(std::filesystem::exists(f.temp_dir / "assets/should_not_exist.jscn"));
+        EXPECT_FALSE(bad_branch->GetSceneInstance().IsValid());
+    }
+
+    // 2. Outgoing Joint3D mimic_joint pointing to a joint outside the extracted branch must be blocked.
+    Joint3D* left_mount = nullptr;
+    Robot3D* local_gripper = nullptr;
+    BuildLocalDualArmBotWithLocalGripper(f.Root(), &left_mount, nullptr, &local_gripper);
+    auto* follower_joint = Object::PointerCastTo<Joint3D>(
+            local_gripper->GetNodeOrNull(NodePath("palm/follower_jaw_joint")));
+    ASSERT_NE(follower_joint, nullptr);
+    {
+        const SaveBranchAsScenePreview preview = SceneAuthoring::InspectSaveBranchAsScene(
+                follower_joint, "res://assets/broken_mimic.jscn", f.Root(), "", false);
+        EXPECT_FALSE(preview.valid);
+        ASSERT_FALSE(preview.blocking_external_references.empty());
+        EXPECT_EQ(preview.blocking_external_references.front().property_name, "mimic_joint");
+    }
+
+    // 3. Existing target overwrite is blocked by default when allow_overwrite=false.
+    const std::string existing_path = "res://assets/existing_prop.jscn";
+    const std::filesystem::path existing_fs = f.temp_dir / "assets/existing_prop.jscn";
+    {
+        std::ofstream out(existing_fs, std::ios::binary);
+        out << "{\"sentinel\":\"original_bytes\"}";
+    }
+    const std::string original_existing_bytes = ReadWholeFile(existing_fs);
+
+    auto* prop = Object::New<Node3D>();
+    prop->SetName("CleanProp");
+    prop->SetStableId("clean_prop");
+    prop->SetPosition(Vector3(1.0, 2.0, 0.5));
+    f.Root()->AddChild(prop);
+
+    {
+        SaveBranchAsSceneOptions no_overwrite;
+        no_overwrite.allow_overwrite = false;
+        std::string err;
+        EXPECT_FALSE(f.editor->SaveBranchAsScene(prop, existing_path, no_overwrite, nullptr, &err));
+        EXPECT_EQ(ReadWholeFile(existing_fs), original_existing_bytes);
+        EXPECT_FALSE(prop->GetSceneInstance().IsValid());
+    }
+
+    // 4. Multi-file save failure recovery: make parent scene file read-only so Stage 4 fails!
+    //    Verify BOTH:
+    //    (a) New target .jscn is removed on rollback AND live branch is restored to local node.
+    //    (b) Overwritten pre-existing target .jscn is restored byte-for-byte on rollback!
+    const std::string parent_scene_path = "res://locked_parent/parent_scene.jscn";
+    const std::filesystem::path locked_dir = f.temp_dir / "locked_parent";
+    const std::filesystem::path parent_fs = locked_dir / "parent_scene.jscn";
+    std::filesystem::create_directories(locked_dir);
+    ASSERT_TRUE(f.editor->SaveEditedScene(parent_scene_path));
+    ASSERT_TRUE(f.editor->OpenSceneFromPath(parent_scene_path));
+    prop = Object::PointerCastTo<Node3D>(f.Root()->GetNodeOrNull(NodePath("CleanProp")));
+    ASSERT_NE(prop, nullptr);
+    const std::string original_parent_bytes = ReadWholeFile(parent_fs);
+
+    // Lock parent_fs (read-only file) and locked_dir (read+exec only) so ResourceSaver::Save on parent fails!
+    std::error_code perm_ec;
+    std::filesystem::permissions(parent_fs,
+                                 std::filesystem::perms::owner_read,
+                                 std::filesystem::perm_options::replace,
+                                 perm_ec);
+    std::filesystem::permissions(locked_dir,
+                                 std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec,
+                                 std::filesystem::perm_options::replace,
+                                 perm_ec);
+    ASSERT_FALSE(perm_ec);
+
+    // (a) Brand-new target rolled back cleanly when parent save fails.
+    {
+        const std::string brand_new_path = "res://assets/rolled_back_new.jscn";
+        const std::filesystem::path brand_new_fs = f.temp_dir / "assets/rolled_back_new.jscn";
+        SaveBranchAsSceneOptions opts;
+        opts.replace_with_instance = true;
+        opts.save_parent_scene = true;
+        std::string err;
+        EXPECT_FALSE(f.editor->SaveBranchAsScene(prop, brand_new_path, opts, nullptr, &err));
+        EXPECT_NE(err.find("rolled back"), std::string::npos) << err;
+        EXPECT_FALSE(std::filesystem::exists(brand_new_fs));
+        EXPECT_FALSE(f.Context()->CanRedoSceneCommand());
+        auto* live_prop = f.Root()->GetNodeOrNull(NodePath("CleanProp"));
+        ASSERT_NE(live_prop, nullptr);
+        EXPECT_FALSE(live_prop->GetSceneInstance().IsValid());
+        EXPECT_EQ(ReadWholeFile(parent_fs), original_parent_bytes);
+    }
+
+    // (b) Pre-existing target (with allow_overwrite=true) restored byte-for-byte when parent save fails.
+    {
+        SaveBranchAsSceneOptions opts;
+        opts.replace_with_instance = true;
+        opts.allow_overwrite = true;
+        opts.save_parent_scene = true;
+        std::string err;
+        EXPECT_FALSE(f.editor->SaveBranchAsScene(prop, existing_path, opts, nullptr, &err));
+        EXPECT_NE(err.find("rolled back"), std::string::npos) << err;
+        EXPECT_EQ(ReadWholeFile(existing_fs), original_existing_bytes);
+        EXPECT_FALSE(f.Context()->CanRedoSceneCommand());
+        auto* live_prop = f.Root()->GetNodeOrNull(NodePath("CleanProp"));
+        ASSERT_NE(live_prop, nullptr);
+        EXPECT_FALSE(live_prop->GetSceneInstance().IsValid());
+        EXPECT_EQ(ReadWholeFile(parent_fs), original_parent_bytes);
+    }
+
+    // Restore permissions so teardown can clean temp_dir cleanly.
+    std::filesystem::permissions(locked_dir,
+                                 std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace,
+                                 perm_ec);
+    std::filesystem::permissions(parent_fs,
+                                 std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::replace,
+                                 perm_ec);
+}

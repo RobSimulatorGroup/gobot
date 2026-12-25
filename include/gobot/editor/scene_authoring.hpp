@@ -12,8 +12,10 @@
 
 #include "gobot/core/math/geometry.hpp"
 #include "gobot/core/object_id.hpp"
+#include "gobot/core/ref_counted.hpp"
 #include "gobot/rendering/renderer_debug_draw.hpp"
 #include "gobot/rendering/scene_render_items.hpp"
+#include "gobot/scene/scene_identity.hpp"
 #include "gobot_export.h"
 
 struct ImVec2;
@@ -24,6 +26,7 @@ class Camera3D;
 class EditorViewportRenderer;
 class Joint3D;
 class Node;
+class PackedScene;
 class Robot3D;
 
 struct GOBOT_EXPORT SceneAssetSummary {
@@ -118,6 +121,64 @@ struct GOBOT_EXPORT SceneAssemblyReport {
     std::vector<SceneAssemblyDiagnostic> diagnostics;
 };
 
+struct GOBOT_EXPORT SaveBranchAsSceneOptions {
+    bool normalize_root_transform{true};
+    bool replace_with_instance{true};
+    bool preserve_existing_identities{true};
+    bool allow_overwrite{false};
+    bool save_parent_scene{false};
+};
+
+struct GOBOT_EXPORT SaveBranchReferenceIssue {
+    std::string source_node_path;
+    std::string property_name;
+    std::string target_description;
+    std::string message;
+};
+
+struct GOBOT_EXPORT SaveBranchIdentityChange {
+    std::string relative_node_path;
+    std::string before_key;
+    std::string after_key;
+    std::uint64_t before_stable_id{0};
+    std::uint64_t after_stable_id{0};
+    StableIdentitySource before_source{StableIdentitySource::PathFallback};
+    StableIdentitySource after_source{StableIdentitySource::PathFallback};
+};
+
+struct GOBOT_EXPORT SaveBranchAsScenePreview {
+    bool valid{false};
+    bool target_file_exists{false};
+    bool requires_overwrite_confirmation{false};
+    std::string normalized_target_path;
+    std::string global_target_path;
+    std::string branch_root_name;
+    std::string branch_root_type;
+    std::size_t node_count{0};
+    bool is_mounted_robot_under_joint{false};
+    std::string mount_joint_name;
+    bool update_mount_child_link{false};
+    std::string resolved_mount_child_link;
+    std::size_t will_preserve_identity_override_count{0};
+    std::string reason;
+    std::vector<SaveBranchReferenceIssue> blocking_external_references;
+    std::vector<SaveBranchReferenceIssue> incoming_external_references;
+    std::vector<std::string> warnings;
+};
+
+struct GOBOT_EXPORT SaveBranchAsSceneReport {
+    std::string saved_scene_path;
+    bool replaced_with_instance{false};
+    bool saved_parent_scene{false};
+    ObjectID old_node_id{};
+    ObjectID new_node_id{};
+    std::size_t preserved_identity_override_count{0};
+    std::size_t unchanged_identity_count{0};
+    std::vector<SaveBranchIdentityChange> identity_changes;
+    bool updated_mount_child_link{false};
+    std::string resolved_mount_child_link;
+};
+
 class GOBOT_EXPORT SceneAuthoring {
 public:
     static constexpr float kViewportMountSnapRadiusPx = 28.0f;
@@ -172,6 +233,23 @@ public:
 
     // Discover all res:// .jscn files in the active project, sorted alphabetically.
     static std::vector<std::string> FindProjectSceneFiles();
+
+    // Validate extracting a branch subtree into an independent reusable .jscn scene asset.
+    static SaveBranchAsScenePreview InspectSaveBranchAsScene(
+            const Node* branch_root,
+            const std::string& target_scene_path,
+            const Node* edited_scene_root,
+            const std::string& owner_scene_path,
+            bool is_read_only,
+            const SaveBranchAsSceneOptions& options = {});
+
+    // Pack a branch subtree into an in-memory PackedScene without mutating the live tree,
+    // optionally normalizing the root Node3D local transform to identity.
+    static bool PackBranchForSave(
+            Node* branch_root,
+            bool normalize_root_transform,
+            Ref<PackedScene>* out_packed,
+            std::string* out_error = nullptr);
 };
 
 } // namespace gobot

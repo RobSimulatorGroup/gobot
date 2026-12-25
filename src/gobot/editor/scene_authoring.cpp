@@ -10,14 +10,17 @@
 #include "gobot/core/io/resource_loader.hpp"
 #include "gobot/editor/editor_viewport_renderer.hpp"
 #include "gobot/physics/physics_scene_compiler.hpp"
+#include "gobot/scene/attachment_pad_3d.hpp"
 #include "gobot/scene/camera_3d.hpp"
 #include "gobot/scene/joint_3d.hpp"
 #include "gobot/scene/link_3d.hpp"
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/node_path.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
 #include "gobot/scene/rigid_body_3d.hpp"
 #include "gobot/scene/robot_3d.hpp"
+#include "gobot/scene/sensor_3d.hpp"
 
 #include "imgui.h"
 
@@ -1022,6 +1025,527 @@ std::vector<std::string> SceneAuthoring::FindProjectSceneFiles() {
     }
     std::sort(scenes.begin(), scenes.end());
     return scenes;
+}
+
+namespace {
+
+void CollectSubtreeNodes(const Node* root, std::unordered_set<const Node*>* out_nodes) {
+    if (root == nullptr || out_nodes == nullptr) {
+        return;
+    }
+    out_nodes->insert(root);
+    for (std::size_t i = 0; i < root->GetChildCount(); ++i) {
+        CollectSubtreeNodes(root->GetChild(static_cast<int>(i)), out_nodes);
+    }
+}
+
+std::string CanonicalAbsolutePathForComparison(const std::string& raw_path) {
+    const std::string global = ResolveGlobalScenePath(raw_path);
+    if (global.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    const std::filesystem::path p(global);
+    const std::filesystem::path weak = std::filesystem::weakly_canonical(p, ec);
+    if (!ec && !weak.empty()) {
+        return weak.lexically_normal().generic_string();
+    }
+    const std::filesystem::path abs = std::filesystem::absolute(p, ec);
+    if (!ec && !abs.empty()) {
+        return abs.lexically_normal().generic_string();
+    }
+    return p.lexically_normal().generic_string();
+}
+
+bool HasLinkAncestorInsideSet(const Node* node, const std::unordered_set<const Node*>& allowed_nodes) {
+    for (const Node* cursor = node != nullptr ? node->GetParent() : nullptr;
+         cursor != nullptr;
+         cursor = cursor->GetParent()) {
+        if (!allowed_nodes.contains(cursor)) {
+            return false;
+        }
+        if (Object::PointerCastTo<Link3D>(cursor) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool HasLinkAncestorOutsideSet(const Node* node, const std::unordered_set<const Node*>& excluded_nodes) {
+    for (const Node* cursor = node != nullptr ? node->GetParent() : nullptr;
+         cursor != nullptr;
+         cursor = cursor->GetParent()) {
+        if (excluded_nodes.contains(cursor)) {
+            continue;
+        }
+        if (Object::PointerCastTo<Link3D>(cursor) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void InspectSubtreeNodePathsAndPhysicsRefs(
+        const Node* branch_root,
+        const Node* edited_scene_root,
+        const std::unordered_set<const Node*>& branch_nodes,
+        SaveBranchAsScenePreview* preview) {
+    if (branch_root == nullptr || edited_scene_root == nullptr || preview == nullptr) {
+        return;
+    }
+
+    // Collect link & joint names per owning Robot3D inside branch_root (and outside branch_root).
+    std::unordered_map<const Robot3D*, std::unordered_set<std::string>> inside_links_by_robot;
+    std::unordered_map<const Robot3D*, std::unordered_set<std::string>> inside_joints_by_robot;
+    std::unordered_map<const Robot3D*, std::unordered_set<std::string>> outside_links_by_robot;
+    std::unordered_map<const Robot3D*, std::unordered_set<std::string>> outside_joints_by_robot;
+
+    auto classify_scene = [&](const Node* node, auto&& self_ref) -> void {
+        if (node == nullptr) {
+            return;
+        }
+        const bool in_branch = branch_nodes.contains(node);
+        if (const auto* link = Object::PointerCastTo<Link3D>(node)) {
+            const Robot3D* owner = Robot3D::FindOwningRobot(link);
+            if (in_branch) {
+                inside_links_by_robot[owner].insert(link->GetName());
+            } else {
+                outside_links_by_robot[owner].insert(link->GetName());
+            }
+        }
+        if (const auto* joint = Object::PointerCastTo<Joint3D>(node)) {
+            const Robot3D* owner = Robot3D::FindOwningRobot(joint);
+            if (in_branch) {
+                inside_joints_by_robot[owner].insert(joint->GetName());
+            } else {
+                outside_joints_by_robot[owner].insert(joint->GetName());
+            }
+        }
+        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+            self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+        }
+    };
+    classify_scene(edited_scene_root, classify_scene);
+
+    // 1. Check all nodes inside branch_root for outgoing NodePath / Joint3D / Robot3D references.
+    auto check_inside = [&](const Node* node, auto&& self_ref) -> void {
+        if (node == nullptr) {
+            return;
+        }
+        const std::string node_scene_path = CanonicalScenePath(node, edited_scene_root);
+        const Type node_type = Object::GetDerivedTypeByInstance(Instance(const_cast<Node*>(node)));
+        if (node_type.is_valid()) {
+            for (const auto& prop : node_type.get_properties()) {
+                if (prop.is_readonly() || prop.get_type() != Type::get<NodePath>()) {
+                    continue;
+                }
+                const std::string prop_name = prop.get_name().data();
+                const Variant value = const_cast<Node*>(node)->Get(prop_name);
+                if (!value.is_valid() || !value.is_type<NodePath>()) {
+                    continue;
+                }
+                const NodePath np = value.get_value<NodePath>();
+                if (np.IsEmpty()) {
+                    continue;
+                }
+                const Node* resolved = node->GetNodeOrNull(np);
+                const std::string np_str = static_cast<std::string>(np);
+                if (resolved != nullptr && !branch_nodes.contains(resolved)) {
+                    preview->blocking_external_references.push_back({
+                            node_scene_path,
+                            prop_name,
+                            CanonicalScenePath(resolved, edited_scene_root),
+                            "NodePath '" + prop_name + "' on '" + node_scene_path +
+                                    "' references external node '" +
+                                    CanonicalScenePath(resolved, edited_scene_root) + "'."});
+                } else if (resolved == nullptr &&
+                           (np.IsAbsolute() || np_str == ".." || np_str.starts_with("../"))) {
+                    preview->blocking_external_references.push_back({
+                            node_scene_path,
+                            prop_name,
+                            np_str,
+                            "NodePath '" + prop_name + "' ('" + np_str + "') on '" +
+                                    node_scene_path + "' escapes the extracted branch."});
+                }
+            }
+        }
+
+        if (const auto* joint = Object::PointerCastTo<Joint3D>(node)) {
+            const Robot3D* owner = Robot3D::FindOwningRobot(joint);
+            const auto& in_links = inside_links_by_robot[owner];
+            const auto& out_links = outside_links_by_robot[owner];
+            const auto& in_joints = inside_joints_by_robot[owner];
+            const auto& out_joints = outside_joints_by_robot[owner];
+
+            auto check_link_ref = [&](const std::string& prop_name, const std::string& link_name) {
+                if (link_name.empty()) {
+                    return;
+                }
+                if (!in_links.contains(link_name) && out_links.contains(link_name)) {
+                    preview->blocking_external_references.push_back({
+                            node_scene_path,
+                            prop_name,
+                            link_name,
+                            "Joint3D '" + node_scene_path + "' property '" + prop_name +
+                                    "' references external Link3D '" + link_name + "'."});
+                }
+            };
+            check_link_ref("parent_link", joint->GetParentLink());
+            check_link_ref("child_link", joint->GetChildLink());
+
+            const std::string& mimic = joint->GetMimicJoint();
+            if (!mimic.empty() && !in_joints.contains(mimic) && out_joints.contains(mimic)) {
+                preview->blocking_external_references.push_back({
+                        node_scene_path,
+                        "mimic_joint",
+                        mimic,
+                        "Joint3D '" + node_scene_path + "' mimics external Joint3D '" + mimic + "'."});
+            }
+        }
+
+        if (const auto* robot = Object::PointerCastTo<Robot3D>(node)) {
+            const auto& in_links = inside_links_by_robot[robot];
+            const auto& out_links = outside_links_by_robot[robot];
+            for (const auto& pair : robot->GetCollisionExclusions()) {
+                for (const std::string& link_name : pair) {
+                    if (!link_name.empty() && !in_links.contains(link_name) && out_links.contains(link_name)) {
+                        preview->blocking_external_references.push_back({
+                                node_scene_path,
+                                "collision_exclusions",
+                                link_name,
+                                "Robot3D '" + node_scene_path +
+                                        "' collision_exclusions references external link '" + link_name + "'."});
+                    }
+                }
+            }
+        }
+
+        if (Object::PointerCastTo<AttachmentPad3D>(node) != nullptr ||
+            Object::PointerCastTo<Sensor3D>(node) != nullptr) {
+            if (!HasLinkAncestorInsideSet(node, branch_nodes) &&
+                HasLinkAncestorOutsideSet(node, branch_nodes)) {
+                preview->warnings.push_back(
+                        "Node '" + node_scene_path +
+                        "' depends on a parent Link3D outside the extracted branch; mount it under a Link3D when reusing.");
+            }
+        }
+
+        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+            self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+        }
+    };
+    check_inside(branch_root, check_inside);
+
+    // 2. Check nodes OUTSIDE branch_root for incoming NodePath references pointing INTO branch_root.
+    auto check_outside = [&](const Node* node, auto&& self_ref) -> void {
+        if (node == nullptr || branch_nodes.contains(node)) {
+            return;
+        }
+        const std::string node_scene_path = CanonicalScenePath(node, edited_scene_root);
+        const Type node_type = Object::GetDerivedTypeByInstance(Instance(const_cast<Node*>(node)));
+        if (node_type.is_valid()) {
+            for (const auto& prop : node_type.get_properties()) {
+                if (prop.is_readonly() || prop.get_type() != Type::get<NodePath>()) {
+                    continue;
+                }
+                const std::string prop_name = prop.get_name().data();
+                const Variant value = const_cast<Node*>(node)->Get(prop_name);
+                if (!value.is_valid() || !value.is_type<NodePath>()) {
+                    continue;
+                }
+                const NodePath np = value.get_value<NodePath>();
+                if (np.IsEmpty()) {
+                    continue;
+                }
+                const Node* resolved = node->GetNodeOrNull(np);
+                if (resolved != nullptr && branch_nodes.contains(resolved)) {
+                    preview->incoming_external_references.push_back({
+                            node_scene_path,
+                            prop_name,
+                            CanonicalScenePath(resolved, edited_scene_root),
+                            "External node '" + node_scene_path + "' (" + prop_name + ") references '" +
+                                    CanonicalScenePath(resolved, edited_scene_root) + "' inside branch."});
+                }
+            }
+        }
+        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+            self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+        }
+    };
+    check_outside(edited_scene_root, check_outside);
+
+    if (!preview->incoming_external_references.empty()) {
+        preview->warnings.push_back(
+                std::to_string(preview->incoming_external_references.size()) +
+                " external NodePath reference(s) point into this branch (preserved when replaced in-place with the same node names).");
+    }
+}
+
+std::size_t CountAuthoredDescendantIdentities(const Node* branch_root, const Node* edited_scene_root) {
+    if (branch_root == nullptr) {
+        return 0;
+    }
+    std::size_t count = 0;
+    auto visit = [&](const Node* node, auto&& self_ref) -> void {
+        if (node == nullptr) {
+            return;
+        }
+        if (node != branch_root) {
+            const ResolvedStableIdentity resolved = ResolveNodeStableIdentity(node, edited_scene_root);
+            if (resolved.source == StableIdentitySource::Authored) {
+                ++count;
+            }
+        }
+        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+            self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+        }
+    };
+    visit(branch_root, visit);
+    return count;
+}
+
+} // namespace
+
+SaveBranchAsScenePreview SceneAuthoring::InspectSaveBranchAsScene(
+        const Node* branch_root,
+        const std::string& target_scene_path,
+        const Node* edited_scene_root,
+        const std::string& owner_scene_path,
+        bool is_read_only,
+        const SaveBranchAsSceneOptions& options) {
+    SaveBranchAsScenePreview preview;
+    if (is_read_only) {
+        preview.reason = "Cannot save branch as scene while Play Mode is active.";
+        return preview;
+    }
+    if (branch_root == nullptr || edited_scene_root == nullptr) {
+        preview.reason = "No branch node selected.";
+        return preview;
+    }
+    if (branch_root == edited_scene_root || branch_root->GetParent() == nullptr) {
+        preview.reason = "Cannot save the scene root as a branch; use File -> Save Scene As instead.";
+        return preview;
+    }
+    if (!edited_scene_root->IsAncestorOf(branch_root)) {
+        preview.reason = "Selected node does not belong to the active edited scene.";
+        return preview;
+    }
+    if (Node::IsInheritedSceneInstanceNode(branch_root, edited_scene_root)) {
+        preview.reason = "Cannot extract an inherited read-only node inside a scene instance. Edit its source scene instead.";
+        return preview;
+    }
+    if (options.replace_with_instance) {
+        std::string edit_error;
+        if (!branch_root->GetParent()->CanEditChildren(branch_root, &edit_error)) {
+            preview.reason = edit_error.empty()
+                    ? ("Parent '" + branch_root->GetParent()->GetName() + "' is read-only.")
+                    : edit_error;
+            return preview;
+        }
+    }
+
+    preview.branch_root_name = branch_root->GetName();
+    preview.branch_root_type = branch_root->GetClassStringName();
+
+    std::unordered_set<const Node*> branch_nodes;
+    CollectSubtreeNodes(branch_root, &branch_nodes);
+    preview.node_count = branch_nodes.size();
+
+    std::string trimmed = target_scene_path;
+    while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.front()))) {
+        trimmed.erase(trimmed.begin());
+    }
+    while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.back()))) {
+        trimmed.pop_back();
+    }
+    if (trimmed.empty()) {
+        preview.reason = "Target .jscn scene path is empty.";
+        return preview;
+    }
+
+    std::string normalized = NormalizeScenePath(trimmed);
+    if (!HasJscnExtension(std::filesystem::path(normalized))) {
+        normalized += ".jscn";
+    }
+    preview.normalized_target_path = normalized;
+    preview.global_target_path = ResolveGlobalScenePath(normalized);
+    if (preview.global_target_path.empty()) {
+        preview.reason = "Unable to resolve target scene file path '" + normalized + "'.";
+        return preview;
+    }
+
+    std::error_code fs_ec;
+    const std::filesystem::path target_fs(preview.global_target_path);
+    if (std::filesystem::is_directory(target_fs, fs_ec)) {
+        preview.reason = "Target path '" + normalized + "' is a directory, not a .jscn file.";
+        return preview;
+    }
+    preview.target_file_exists = std::filesystem::exists(target_fs, fs_ec) && !fs_ec;
+    preview.requires_overwrite_confirmation = preview.target_file_exists && !options.allow_overwrite;
+
+    const std::string canonical_target = CanonicalAbsolutePathForComparison(preview.global_target_path);
+    const std::string canonical_owner = CanonicalAbsolutePathForComparison(owner_scene_path);
+    if (!canonical_owner.empty() && canonical_target == canonical_owner) {
+        preview.reason = "Refusing to overwrite the currently open authored scene '" + owner_scene_path + "'.";
+        return preview;
+    }
+
+    // Check whether saving to target_scene_path would create a cyclic scene dependency inside branch_root.
+    {
+        std::unordered_set<std::string> branch_refs;
+        std::string scan_err;
+        if (!PackedScene::CollectReferencedScenePaths(branch_root, &branch_refs, &scan_err)) {
+            preview.reason = "Cannot verify nested scene dependencies inside branch (" +
+                             (scan_err.empty() ? std::string("incomplete dependency scan") : scan_err) + ").";
+            return preview;
+        }
+        if (branch_refs.contains(canonical_target)) {
+            preview.reason = "Cyclic scene dependency: branch already references '" + normalized + "'.";
+            return preview;
+        }
+    }
+
+    // Check external NodePath & physics references.
+    InspectSubtreeNodePathsAndPhysicsRefs(branch_root, edited_scene_root, branch_nodes, &preview);
+    if (!preview.blocking_external_references.empty()) {
+        preview.reason = preview.blocking_external_references.front().message;
+        return preview;
+    }
+
+    // Check Robot3D mounted under parent Joint3D compatibility.
+    const auto* mount_joint = Object::PointerCastTo<Joint3D>(branch_root->GetParent());
+    const Robot3D* owning_robot = mount_joint != nullptr ? Robot3D::FindOwningRobot(mount_joint) : nullptr;
+    const auto* branch_robot = Object::PointerCastTo<Robot3D>(branch_root);
+    if (mount_joint != nullptr && owning_robot != nullptr && branch_robot != nullptr) {
+        preview.is_mounted_robot_under_joint = true;
+        preview.mount_joint_name = mount_joint->GetName();
+
+        SceneAssetSummary synthetic_asset;
+        synthetic_asset.valid = true;
+        synthetic_asset.file_name = ExtractFilename(normalized);
+        synthetic_asset.root_is_robot3d = true;
+        synthetic_asset.root_is_node3d = true;
+        AnalyzeRobotRootLinks(branch_robot, &synthetic_asset);
+
+        std::string mount_error;
+        if (!ValidateRobotMountCompatibility(synthetic_asset,
+                                             mount_joint,
+                                             branch_root,
+                                             &mount_error,
+                                             &preview.update_mount_child_link,
+                                             &preview.resolved_mount_child_link)) {
+            preview.reason = mount_error;
+            return preview;
+        }
+    }
+
+    if (options.replace_with_instance && options.preserve_existing_identities) {
+        preview.will_preserve_identity_override_count =
+                CountAuthoredDescendantIdentities(branch_root, edited_scene_root);
+    }
+    if (preview.target_file_exists) {
+        preview.warnings.push_back("Target file '" + normalized + "' already exists and will be overwritten.");
+    }
+    if (preview.requires_overwrite_confirmation) {
+        preview.reason = "Target file '" + normalized + "' already exists. Confirm overwrite to replace it.";
+        return preview;
+    }
+
+    preview.valid = true;
+    return preview;
+}
+
+bool SceneAuthoring::PackBranchForSave(
+        Node* branch_root,
+        bool normalize_root_transform,
+        Ref<PackedScene>* out_packed,
+        std::string* out_error) {
+    if (out_error != nullptr) {
+        out_error->clear();
+    }
+    if (branch_root == nullptr || out_packed == nullptr) {
+        if (out_error != nullptr) {
+            *out_error = "Invalid arguments for PackBranchForSave.";
+        }
+        return false;
+    }
+
+    Ref<PackedScene> packed = MakeRef<PackedScene>();
+    if (!packed->Pack(branch_root, PackedScene::PackMode::Authoring)) {
+        if (out_error != nullptr) {
+            *out_error = "PackedScene::Pack failed for branch '" + branch_root->GetName() + "'.";
+        }
+        return false;
+    }
+
+    if (normalize_root_transform && Object::PointerCastTo<Node3D>(branch_root) != nullptr) {
+        const Ref<SceneState> src_state = packed->GetState();
+        if (src_state.IsValid() && src_state->GetNodeCount() > 0) {
+            Ref<SceneState> norm_state = MakeRef<SceneState>();
+            for (std::size_t i = 0; i < src_state->GetNodeCount(); ++i) {
+                const SceneState::NodeData* data = src_state->GetNodeData(i);
+                if (data == nullptr) {
+                    continue;
+                }
+                SceneState::NodeData copy = *data;
+                if (i == 0) {
+                    if (!copy.instance.IsValid()) {
+                        auto set_prop = [&](const std::string& prop_name, const Variant& val) {
+                            for (auto& prop : copy.properties) {
+                                if (prop.name == prop_name) {
+                                    prop.value = val;
+                                    return;
+                                }
+                            }
+                            copy.properties.push_back({prop_name, val});
+                        };
+                        const Vector3 zero_vec = Vector3::Zero();
+                        const Vector3 ones_vec = Vector3::Ones();
+                        set_prop("position", Variant(zero_vec));
+                        set_prop("rotation_degrees", Variant(zero_vec));
+                        set_prop("scale", Variant(ones_vec));
+                    } else {
+                        // Drop local "." transform overrides when normalizing an instanced branch root,
+                        // and explicitly override to identity only if the source scene had non-identity defaults.
+                        copy.overrides.erase(
+                                std::remove_if(copy.overrides.begin(),
+                                               copy.overrides.end(),
+                                               [](const PropertyOverride& ov) {
+                                                   const std::string t = static_cast<std::string>(ov.target);
+                                                   return t == "." &&
+                                                          (ov.property == "position" ||
+                                                           ov.property == "rotation_degrees" ||
+                                                           ov.property == "scale");
+                                               }),
+                                copy.overrides.end());
+                        auto ensure_identity_override = [&](const std::string& prop_name, const Vector3& identity_val) {
+                            Variant inherited;
+                            if (copy.instance->TryGetInheritedProperty(NodePath("."), prop_name, &inherited) &&
+                                inherited.is_valid() && inherited.is_type<Vector3>()) {
+                                const Vector3 v = inherited.get_value<Vector3>();
+                                if ((v - identity_val).norm() > static_cast<RealType>(1e-6)) {
+                                    PropertyOverride ov;
+                                    ov.target = NodePath(".");
+                                    ov.property = prop_name;
+                                    ov.value = Variant(identity_val);
+                                    ov.status = PropertyOverrideStatus::Applied;
+                                    copy.overrides.push_back(std::move(ov));
+                                }
+                            }
+                        };
+                        ensure_identity_override("position", Vector3::Zero());
+                        ensure_identity_override("rotation_degrees", Vector3::Zero());
+                        ensure_identity_override("scale", Vector3::Ones());
+                    }
+                }
+                norm_state->AddNode(copy);
+            }
+            packed->SetState(norm_state);
+        }
+    }
+
+    *out_packed = std::move(packed);
+    return true;
 }
 
 } // namespace gobot

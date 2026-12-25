@@ -13,7 +13,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -21,6 +23,7 @@
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/io/python_script.hpp"
 #include "gobot/core/io/resource_loader.hpp"
+#include "gobot/core/io/resource_saver.hpp"
 #include "gobot/core/os/input.hpp"
 #include "gobot/core/string_utils.hpp"
 #include "gobot/editor/edited_scene.hpp"
@@ -1035,6 +1038,358 @@ bool Editor::ReplaceSceneInstance(Node* instance_root,
         }
         notice += ")";
     }
+    SetAuthoringStatusNotice(false, std::move(notice));
+    return true;
+}
+
+bool Editor::SaveBranchAsScene(Node* branch_root,
+                               const std::string& target_scene_path,
+                               const SaveBranchAsSceneOptions& options,
+                               SaveBranchAsSceneReport* out_report,
+                               std::string* out_error) {
+    auto fail = [&](const std::string& msg) {
+        if (out_error != nullptr) {
+            *out_error = msg;
+        }
+        SetAuthoringStatusNotice(true, msg);
+        LOG_ERROR("SaveBranchAsScene('{}') failed: {}", target_scene_path, msg);
+        return false;
+    };
+
+    if (IsPlayActiveOrResetPending()) {
+        return fail("Cannot save branch as scene while Scene Play is active.");
+    }
+    Node3D* root = GetEditedSceneRoot();
+    if (root == nullptr || engine_context_ == nullptr || branch_root == nullptr) {
+        return fail("No active branch selected.");
+    }
+
+    const std::string owner_scene_path =
+            !engine_context_->GetSceneSourcePath().empty()
+                    ? engine_context_->GetSceneSourcePath()
+                    : current_scene_path_;
+
+    // Stage 1: Full preflight inspection & in-memory packing + instantiation probe (zero disk/tree mutation).
+    const SaveBranchAsScenePreview preview = SceneAuthoring::InspectSaveBranchAsScene(
+            branch_root, target_scene_path, root, owner_scene_path, IsSceneTreeReadOnly(), options);
+    if (!preview.valid) {
+        return fail(preview.reason.empty() ? "Branch extraction preflight failed." : preview.reason);
+    }
+
+    if (options.save_parent_scene && current_scene_path_.empty()) {
+        return fail("Cannot save parent scene during branch extraction: current scene has no path.");
+    }
+
+    Ref<PackedScene> branch_packed;
+    std::string pack_error;
+    if (!SceneAuthoring::PackBranchForSave(
+                branch_root, options.normalize_root_transform, &branch_packed, &pack_error)) {
+        return fail(pack_error.empty() ? "Failed to pack selected branch." : pack_error);
+    }
+
+    // Verify in-memory instantiation & parent attachability before writing anything to disk.
+    Node* parent = branch_root->GetParent();
+    {
+        Node* probe = branch_packed->InstantiateDeferred(nullptr);
+        if (probe == nullptr) {
+            return fail("Packed branch failed in-memory instantiation precheck.");
+        }
+        if (options.replace_with_instance && parent != nullptr) {
+            std::string attach_error;
+            if (!parent->CanEditChildren(probe, &attach_error)) {
+                Object::Delete(probe);
+                return fail(attach_error.empty()
+                                    ? ("Parent '" + parent->GetName() + "' cannot attach extracted scene instance.")
+                                    : attach_error);
+            }
+        }
+        Object::Delete(probe);
+    }
+
+    // Snapshot pre-extraction resolved identities keyed by relative NodePath from branch_root.
+    std::vector<std::pair<NodePath, ResolvedStableIdentity>> before_identities;
+    {
+        auto collect_ids = [&](const Node* node, auto&& self_ref) -> void {
+            if (node == nullptr) {
+                return;
+            }
+            const NodePath rel = (node == branch_root) ? NodePath(".") : branch_root->GetPathTo(node);
+            before_identities.emplace_back(rel, ResolveNodeStableIdentity(node, root));
+            for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+                self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+            }
+        };
+        collect_ids(branch_root, collect_ids);
+    }
+
+    // Helper: read/write raw file bytes atomically via temp file + rename for deterministic failure recovery.
+    auto read_file_bytes = [](const std::filesystem::path& file_path,
+                              std::string* out_bytes) -> bool {
+        std::ifstream in(file_path, std::ios::binary);
+        if (!in.is_open()) {
+            return false;
+        }
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        if (in.bad()) {
+            return false;
+        }
+        *out_bytes = ss.str();
+        return true;
+    };
+    auto restore_file_bytes = [](const std::filesystem::path& file_path,
+                                 bool had_original,
+                                 const std::string& original_bytes) {
+        std::error_code ec;
+        if (!had_original) {
+            std::filesystem::remove(file_path, ec);
+            return;
+        }
+        const std::filesystem::path temp_path =
+                file_path.parent_path() / (".gobot-rollback-" + file_path.filename().string());
+        {
+            std::ofstream out(temp_path, std::ios::binary | std::ios::trunc);
+            if (!out.is_open()) {
+                return;
+            }
+            out.write(original_bytes.data(), static_cast<std::streamsize>(original_bytes.size()));
+            out.flush();
+            if (!out.good()) {
+                std::filesystem::remove(temp_path, ec);
+                return;
+            }
+        }
+        std::filesystem::rename(temp_path, file_path, ec);
+        if (ec) {
+            std::filesystem::remove(temp_path, ec);
+        }
+    };
+
+    // Stage 2: Backup existing target (and parent if saving parent), save target .jscn, verify round-trip reload.
+    const std::filesystem::path target_fs(preview.global_target_path);
+    std::error_code fs_ec;
+    const bool target_existed_before = std::filesystem::exists(target_fs, fs_ec) && !fs_ec;
+    std::string target_backup_bytes;
+    if (target_existed_before && !read_file_bytes(target_fs, &target_backup_bytes)) {
+        return fail("Failed to back up existing target scene '" + preview.normalized_target_path + "' before overwrite.");
+    }
+
+    std::filesystem::path parent_fs;
+    bool parent_existed_before = false;
+    std::string parent_backup_bytes;
+    if (options.save_parent_scene) {
+        parent_fs = std::filesystem::path(ResolveAbsoluteResourcePath(current_scene_path_));
+        parent_existed_before = !parent_fs.empty() && std::filesystem::exists(parent_fs, fs_ec) && !fs_ec;
+        if (parent_existed_before && !read_file_bytes(parent_fs, &parent_backup_bytes)) {
+            return fail("Failed to back up parent scene '" + current_scene_path_ + "' before multi-file save.");
+        }
+    }
+
+    auto rollback_target_disk = [&]() {
+        restore_file_bytes(target_fs, target_existed_before, target_backup_bytes);
+        if (target_existed_before) {
+            // Re-sync cache with restored original file if it was cached.
+            ResourceLoader::Load(
+                    preview.normalized_target_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace);
+        }
+        SceneAuthoring::InvalidateAssetCache();
+    };
+
+    USING_ENUM_BITWISE_OPERATORS;
+    if (!ResourceSaver::Save(branch_packed,
+                             preview.normalized_target_path,
+                             ResourceSaverFlags::ReplaceSubResourcePaths | ResourceSaverFlags::ChangePath)) {
+        rollback_target_disk();
+        return fail("Failed to save extracted scene to '" + preview.normalized_target_path + "'.");
+    }
+
+    // Verify saved .jscn round-trips cleanly from disk before mutating live scene or cache.
+    {
+        Ref<Resource> verify_res = ResourceLoader::Load(
+                preview.normalized_target_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore);
+        Ref<PackedScene> verify_packed = dynamic_pointer_cast<PackedScene>(verify_res);
+        if (!verify_packed.IsValid()) {
+            rollback_target_disk();
+            return fail("Round-trip verification failed: saved scene '" +
+                        preview.normalized_target_path + "' could not be reloaded.");
+        }
+        Node* verify_inst = verify_packed->InstantiateDeferred(nullptr);
+        if (verify_inst == nullptr) {
+            rollback_target_disk();
+            return fail("Round-trip verification failed: saved scene '" +
+                        preview.normalized_target_path + "' could not be instantiated.");
+        }
+        Object::Delete(verify_inst);
+    }
+
+    SaveBranchAsSceneReport local_report;
+    local_report.saved_scene_path = preview.normalized_target_path;
+    local_report.old_node_id = branch_root->GetInstanceId();
+    local_report.new_node_id = branch_root->GetInstanceId();
+
+    // Stage 3: Optionally replace live branch with a linked instance via atomic SceneCommand.
+    if (options.replace_with_instance) {
+        Ref<Resource> loaded_res = ResourceLoader::Load(
+                preview.normalized_target_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace);
+        Ref<PackedScene> loaded_packed = dynamic_pointer_cast<PackedScene>(loaded_res);
+        if (!loaded_packed.IsValid()) {
+            rollback_target_disk();
+            return fail("Failed to load cached extracted PackedScene '" + preview.normalized_target_path + "'.");
+        }
+        if (loaded_packed->GetPath().empty()) {
+            loaded_packed->SetPath(preview.normalized_target_path, false);
+        }
+
+        // Build explicit stable_id continuity overrides for authored descendants so their
+        // resolved stable_key / stable_id remains bit-for-bit invariant after extraction.
+        std::vector<ReplaceBranchWithSceneInstanceCommand::InitialOverride> initial_overrides;
+        if (options.preserve_existing_identities) {
+            for (const auto& [rel_path, before_id] : before_identities) {
+                if (static_cast<std::string>(rel_path) == ".") {
+                    continue;
+                }
+                if (before_id.source == StableIdentitySource::Authored &&
+                    !before_id.stable_key.empty() &&
+                    Node::IsValidStableId(before_id.stable_key)) {
+                    initial_overrides.push_back({rel_path, "stable_id", Variant(before_id.stable_key)});
+                }
+            }
+        }
+
+        const bool needs_transaction =
+                (preview.update_mount_child_link && parent != nullptr) || options.save_parent_scene;
+        if (needs_transaction && !engine_context_->BeginSceneTransaction("Save Branch as Scene")) {
+            rollback_target_disk();
+            return fail("Failed to begin branch extraction transaction.");
+        }
+
+        auto cmd_report = std::make_shared<ReplaceSceneInstanceReport>();
+        auto cmd = std::make_unique<ReplaceBranchWithSceneInstanceCommand>(
+                branch_root->GetInstanceId(),
+                loaded_packed,
+                /*preserve_root_transform=*/options.normalize_root_transform,
+                initial_overrides,
+                cmd_report);
+        if (!engine_context_->ExecuteSceneCommand(std::move(cmd))) {
+            if (needs_transaction) {
+                engine_context_->CancelSceneTransaction();
+            }
+            rollback_target_disk();
+            return fail("Failed to replace branch with linked scene instance.");
+        }
+
+        if (preview.update_mount_child_link && parent != nullptr && !preview.resolved_mount_child_link.empty()) {
+            if (!engine_context_->ExecuteSceneCommand(std::make_unique<SetNodePropertyCommand>(
+                        parent->GetInstanceId(),
+                        "child_link",
+                        Variant(preview.resolved_mount_child_link),
+                        /*allow_merge=*/false,
+                        "Update Mount Joint Child Link"))) {
+                engine_context_->CancelSceneTransaction();
+                rollback_target_disk();
+                return fail("Failed to update mount Joint3D child_link during branch extraction.");
+            }
+            local_report.updated_mount_child_link = true;
+            local_report.resolved_mount_child_link = preview.resolved_mount_child_link;
+        }
+
+        // If multi-file atomic save is requested, execute Stage 4 BEFORE committing the transaction
+        // so any failure rolls back live scene without leaving a dangling Redo entry!
+        if (options.save_parent_scene) {
+            if (!SaveEditedScene(current_scene_path_)) {
+                engine_context_->CancelSceneTransaction();
+                rollback_target_disk();
+                if (!parent_fs.empty()) {
+                    restore_file_bytes(parent_fs, parent_existed_before, parent_backup_bytes);
+                }
+                if (auto* restored = Object::PointerCastTo<Node>(ObjectDB::GetInstance(local_report.old_node_id))) {
+                    SetSelected(restored);
+                }
+                if (resource_panel_ != nullptr) {
+                    resource_panel_->Refresh();
+                }
+                return fail("Failed to save parent scene '" + current_scene_path_ +
+                            "'; rolled back extracted scene and live edits.");
+            }
+            local_report.saved_parent_scene = true;
+        }
+
+        if (needs_transaction && !engine_context_->CommitSceneTransaction()) {
+            engine_context_->CancelSceneTransaction();
+            rollback_target_disk();
+            if (options.save_parent_scene && !parent_fs.empty()) {
+                restore_file_bytes(parent_fs, parent_existed_before, parent_backup_bytes);
+            }
+            return fail("Failed to commit branch extraction transaction.");
+        }
+        if (local_report.saved_parent_scene) {
+            ClearSceneDirty();
+        }
+
+        local_report.replaced_with_instance = true;
+        local_report.new_node_id = cmd_report->new_node_id;
+        local_report.preserved_identity_override_count = initial_overrides.size();
+
+        auto* replacement = Object::PointerCastTo<Node>(ObjectDB::GetInstance(cmd_report->new_node_id));
+        if (replacement != nullptr) {
+            for (const auto& [rel_path, before_id] : before_identities) {
+                const Node* after_node = (static_cast<std::string>(rel_path) == ".")
+                        ? replacement
+                        : replacement->GetNodeOrNull(rel_path);
+                if (after_node == nullptr) {
+                    continue;
+                }
+                const ResolvedStableIdentity after_id = ResolveNodeStableIdentity(after_node, root);
+                if (after_id.stable_id == before_id.stable_id &&
+                    after_id.stable_key == before_id.stable_key &&
+                    after_id.source == before_id.source) {
+                    ++local_report.unchanged_identity_count;
+                } else {
+                    local_report.identity_changes.push_back({
+                            static_cast<std::string>(rel_path),
+                            before_id.stable_key,
+                            after_id.stable_key,
+                            before_id.stable_id,
+                            after_id.stable_id,
+                            before_id.source,
+                            after_id.source});
+                }
+            }
+            SetSelected(replacement);
+        }
+    } else {
+        local_report.unchanged_identity_count = before_identities.size();
+    }
+
+    // Stage 4 (when replace_with_instance is false): save parent scene with disk rollback on failure.
+    if (options.save_parent_scene && !local_report.saved_parent_scene) {
+        if (!SaveEditedScene(current_scene_path_)) {
+            rollback_target_disk();
+            if (!parent_fs.empty()) {
+                restore_file_bytes(parent_fs, parent_existed_before, parent_backup_bytes);
+            }
+            if (resource_panel_ != nullptr) {
+                resource_panel_->Refresh();
+            }
+            return fail("Failed to save parent scene '" + current_scene_path_ +
+                        "'; rolled back extracted scene and live edits.");
+        }
+        ClearSceneDirty();
+        local_report.saved_parent_scene = true;
+    }
+
+    SceneAuthoring::InvalidateAssetCache();
+    if (resource_panel_ != nullptr) {
+        resource_panel_->Refresh();
+    }
+
+    if (out_report != nullptr) {
+        *out_report = std::move(local_report);
+    }
+
+    std::string notice = options.replace_with_instance
+            ? ("Saved branch to '" + preview.normalized_target_path + "' and replaced with linked instance")
+            : ("Saved branch copy to '" + preview.normalized_target_path + "'");
     SetAuthoringStatusNotice(false, std::move(notice));
     return true;
 }

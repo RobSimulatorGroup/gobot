@@ -173,6 +173,15 @@ public:
                               ReplaceSceneInstanceReport* out_report = nullptr,
                               std::string* out_error = nullptr);
 
+    // Extract a non-root editable branch into an independent reusable .jscn scene asset with
+    // preflight reference/cycle checks, staged atomic disk publish, failure rollback,
+    // identity continuity preservation, and optional in-place linked-instance replacement (Undo/Redo).
+    bool SaveBranchAsScene(Node* branch_root,
+                           const std::string& target_scene_path,
+                           const SaveBranchAsSceneOptions& options = {},
+                           SaveBranchAsSceneReport* out_report = nullptr,
+                           std::string* out_error = nullptr);
+
     // Unified UI entry point for replacing a scene instance (from Inspector drag-drop, Inspector modal,
     // or SceneTree context modal): executes immediately when lossless, or queues an explicit confirmation
     // modal when incompatible overrides or local children would be dropped/detached.
