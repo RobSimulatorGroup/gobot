@@ -782,3 +782,220 @@ TEST(TestEditorModularAssetAuthoring, S44c_2_ResolvedIdentityScopeValidationDupl
     EXPECT_EQ(left_tool->GetStableId(), "left_tool");
     EXPECT_EQ(right_tool->GetStableId(), "right_tool");
 }
+
+TEST(TestEditorModularAssetAuthoring, S44c_3_GroupsAndSemanticLabelsInheritanceSiblingIsolationAndReload) {
+    ModularAuthoringFixture f("gobot_s44c_3_groups_semantic");
+    ASSERT_NE(f.Root(), nullptr);
+    ASSERT_NE(f.Context(), nullptr);
+
+    // 1. Create a reusable shared tool asset with source persistent groups & semantic labels.
+    const std::string tool_path = "res://assets/shared_vacuum_tool.jscn";
+    const std::filesystem::path tool_fs = f.temp_dir / "assets/shared_vacuum_tool.jscn";
+    {
+        auto* tool = Object::New<Robot3D>();
+        tool->SetName("SharedTool");
+        tool->SetMode(RobotMode::Assembly);
+        tool->SetSemanticLabel("end_effector");
+        ASSERT_TRUE(tool->AddToGroup("manipulator_tools", true));
+
+        auto* palm = Object::New<Link3D>();
+        palm->SetName("palm");
+        palm->SetStableId("palm");
+        palm->SetSemanticLabel("palm_link");
+        ASSERT_TRUE(palm->AddToGroup("tool_palms", true));
+        palm->SetMass(static_cast<RealType>(0.5));
+        palm->SetInertiaDiagonal(Vector3(0.002, 0.002, 0.002));
+        tool->AddChild(palm);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(tool));
+        ASSERT_TRUE(ResourceSaver::Save(packed, tool_path));
+        Object::Delete(tool);
+    }
+    const std::string original_tool_bytes = ReadWholeFile(tool_fs);
+
+    // 2. Mount two sibling instances (LeftTool & RightTool) of the SAME shared tool in workstation.jscn.
+    ASSERT_TRUE(f.editor->AddSceneToEditedScene(tool_path, f.Root()));
+    ASSERT_TRUE(f.editor->AddSceneToEditedScene(tool_path, f.Root()));
+    auto* left_tool = Object::PointerCastTo<Robot3D>(f.Root()->GetChild(0));
+    auto* right_tool = Object::PointerCastTo<Robot3D>(f.Root()->GetChild(1));
+    ASSERT_NE(left_tool, nullptr);
+    ASSERT_NE(right_tool, nullptr);
+    left_tool->SetName("LeftTool");
+    right_tool->SetName("RightTool");
+    left_tool->SetStableId("left_tool");
+    right_tool->SetStableId("right_tool");
+
+    auto* left_palm = Object::PointerCastTo<Link3D>(left_tool->GetNodeOrNull(NodePath("palm")));
+    auto* right_palm = Object::PointerCastTo<Link3D>(right_tool->GetNodeOrNull(NodePath("palm")));
+    ASSERT_NE(left_palm, nullptr);
+    ASSERT_NE(right_palm, nullptr);
+
+    // 3. Edit LeftTool & LeftTool/palm via Inspector APIs; verify explicit Instance Override scope
+    //    AND strict isolation from RightTool & source asset file!
+    {
+        Variant var_lt(left_tool);
+        auto* insp_lt = Object::New<EditorInspector>(var_lt);
+        const InspectorGroupsSummary g0 = insp_lt->InspectGroups(f.Root());
+        EXPECT_EQ(g0.edit_scope.kind, InspectorEditScopeKind::InstanceRootOverride);
+        EXPECT_EQ(g0.edit_scope.owning_instance_name, "LeftTool");
+        EXPECT_EQ(g0.provenance, PropertyProvenance::InheritedValue);
+
+        const InspectorSemanticLabelSummary s0 = insp_lt->InspectSemanticLabel(f.Root());
+        EXPECT_EQ(s0.edit_scope.kind, InspectorEditScopeKind::InstanceRootOverride);
+        EXPECT_EQ(s0.value, "end_effector");
+        EXPECT_EQ(s0.provenance, PropertyProvenance::InheritedValue);
+        EXPECT_FALSE(s0.can_revert_to_source);
+
+        // Reject invalid control characters in semantic_label without mutating.
+        EXPECT_FALSE(insp_lt->SetSemanticLabelOnTargets("bad\nlabel"));
+        EXPECT_FALSE(insp_lt->GetSemanticLabelErrorNotice().empty());
+        EXPECT_EQ(left_tool->GetSemanticLabel(), "end_effector");
+
+        ASSERT_TRUE(insp_lt->AddPersistentGroupToTargets("left_arm_only"));
+        ASSERT_TRUE(insp_lt->RemovePersistentGroupFromTargets("manipulator_tools"));
+        ASSERT_TRUE(insp_lt->SetSemanticLabelOnTargets("left_ee_custom"));
+
+        const InspectorSemanticLabelSummary s1 = insp_lt->InspectSemanticLabel(f.Root());
+        EXPECT_EQ(s1.value, "left_ee_custom");
+        EXPECT_EQ(s1.provenance, PropertyProvenance::AuthoredOverride);
+        EXPECT_TRUE(s1.can_revert_to_source);
+        Object::Delete(insp_lt);
+    }
+
+    {
+        Variant var_lp(left_palm);
+        auto* insp_lp = Object::New<EditorInspector>(var_lp);
+        const InspectorGroupsSummary gp0 = insp_lp->InspectGroups(f.Root());
+        EXPECT_EQ(gp0.edit_scope.kind, InspectorEditScopeKind::InheritedNodeOverride);
+        EXPECT_EQ(gp0.edit_scope.owning_instance_name, "LeftTool");
+        EXPECT_EQ(gp0.edit_scope.source_scene_path, tool_path);
+
+        // Explicit empty override on LeftTool/palm groups + custom semantic_label override.
+        ASSERT_TRUE(insp_lp->ClearPersistentGroupsOnTargets());
+        ASSERT_TRUE(insp_lp->SetSemanticLabelOnTargets("left_palm_custom"));
+        EXPECT_TRUE(left_palm->GetPersistentGroups().empty());
+        EXPECT_TRUE(insp_lp->InspectGroups(f.Root()).has_explicit_empty_override);
+        Object::Delete(insp_lp);
+    }
+
+    // Sibling RightTool & RightTool/palm + on-disk shared_vacuum_tool.jscn MUST be 100% untouched!
+    EXPECT_EQ(right_tool->GetPersistentGroups(), (std::vector<std::string>{"manipulator_tools"}));
+    EXPECT_EQ(right_tool->GetSemanticLabel(), "end_effector");
+    EXPECT_EQ(right_palm->GetPersistentGroups(), (std::vector<std::string>{"tool_palms"}));
+    EXPECT_EQ(right_palm->GetSemanticLabel(), "palm_link");
+    EXPECT_EQ(ReadWholeFile(tool_fs), original_tool_bytes);
+
+    // 4. Save workstation.jscn and reload -> all overrides (including explicit empty groups) persist!
+    const std::string ws_path = "res://workstation_s44c3.jscn";
+    ASSERT_TRUE(f.editor->SaveEditedScene(ws_path));
+    ASSERT_TRUE(f.editor->OpenSceneFromPath(ws_path));
+
+    left_tool = Object::PointerCastTo<Robot3D>(f.Root()->GetNodeOrNull(NodePath("LeftTool")));
+    right_tool = Object::PointerCastTo<Robot3D>(f.Root()->GetNodeOrNull(NodePath("RightTool")));
+    left_palm = Object::PointerCastTo<Link3D>(left_tool->GetNodeOrNull(NodePath("palm")));
+    right_palm = Object::PointerCastTo<Link3D>(right_tool->GetNodeOrNull(NodePath("palm")));
+    ASSERT_NE(left_tool, nullptr);
+    ASSERT_NE(right_tool, nullptr);
+    ASSERT_NE(left_palm, nullptr);
+    ASSERT_NE(right_palm, nullptr);
+
+    EXPECT_EQ(left_tool->GetPersistentGroups(), (std::vector<std::string>{"left_arm_only"}));
+    EXPECT_EQ(left_tool->GetSemanticLabel(), "left_ee_custom");
+    EXPECT_TRUE(left_palm->GetPersistentGroups().empty());
+    EXPECT_EQ(left_palm->GetSemanticLabel(), "left_palm_custom");
+    EXPECT_EQ(right_tool->GetPersistentGroups(), (std::vector<std::string>{"manipulator_tools"}));
+    EXPECT_EQ(right_tool->GetSemanticLabel(), "end_effector");
+
+    // 5. Update source asset shared_vacuum_tool.jscn on disk and reload workstation:
+    //    - RightTool (un-overridden) automatically inherits updated source groups & semantic_label!
+    //    - LeftTool (overridden) preserves its local instance overrides!
+    {
+        Ref<Resource> res = ResourceLoader::Load(tool_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore);
+        Ref<PackedScene> src_packed = dynamic_pointer_cast<PackedScene>(res);
+        ASSERT_TRUE(src_packed.IsValid());
+        Node* src_root = src_packed->Instantiate();
+        ASSERT_NE(src_root, nullptr);
+        src_root->SetSemanticLabel("end_effector_v2");
+        ASSERT_TRUE(src_root->AddToGroup("tool_v2", true));
+        Node* src_palm = src_root->GetNodeOrNull(NodePath("palm"));
+        ASSERT_NE(src_palm, nullptr);
+        ASSERT_TRUE(src_palm->AddToGroup("palm_v2", true));
+        auto updated_packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(updated_packed->Pack(src_root));
+        ASSERT_TRUE(ResourceSaver::Save(updated_packed, tool_path));
+        Object::Delete(src_root);
+        ResourceLoader::Load(tool_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace);
+    }
+
+    ASSERT_TRUE(f.editor->OpenSceneFromPath(ws_path));
+    left_tool = Object::PointerCastTo<Robot3D>(f.Root()->GetNodeOrNull(NodePath("LeftTool")));
+    right_tool = Object::PointerCastTo<Robot3D>(f.Root()->GetNodeOrNull(NodePath("RightTool")));
+    left_palm = Object::PointerCastTo<Link3D>(left_tool->GetNodeOrNull(NodePath("palm")));
+    right_palm = Object::PointerCastTo<Link3D>(right_tool->GetNodeOrNull(NodePath("palm")));
+
+    // RightTool inherits updated source values automatically.
+    EXPECT_EQ(right_tool->GetSemanticLabel(), "end_effector_v2");
+    EXPECT_TRUE(right_tool->IsInPersistentGroup("manipulator_tools"));
+    EXPECT_TRUE(right_tool->IsInPersistentGroup("tool_v2"));
+    EXPECT_TRUE(right_palm->IsInPersistentGroup("palm_v2"));
+
+    // LeftTool keeps its isolated overrides.
+    EXPECT_EQ(left_tool->GetSemanticLabel(), "left_ee_custom");
+    EXPECT_EQ(left_tool->GetPersistentGroups(), (std::vector<std::string>{"left_arm_only"}));
+    EXPECT_TRUE(left_palm->GetPersistentGroups().empty());
+
+    // 6. Revert LeftTool semantic_label & groups -> inherits v2 source values; Undo restores overrides!
+    {
+        Variant var_lt(left_tool);
+        auto* insp_lt = Object::New<EditorInspector>(var_lt);
+        ASSERT_TRUE(insp_lt->RevertSemanticLabelToSource());
+        EXPECT_EQ(left_tool->GetSemanticLabel(), "end_effector_v2");
+        ASSERT_TRUE(insp_lt->RevertGroupsToSource());
+        EXPECT_TRUE(left_tool->IsInPersistentGroup("tool_v2"));
+        ASSERT_TRUE(f.Context()->UndoSceneCommand());
+        EXPECT_EQ(left_tool->GetPersistentGroups(), (std::vector<std::string>{"left_arm_only"}));
+        ASSERT_TRUE(f.Context()->UndoSceneCommand());
+        EXPECT_EQ(left_tool->GetSemanticLabel(), "left_ee_custom");
+        Object::Delete(insp_lt);
+    }
+
+    // 7. Multi-selection semantic_label inspection & headless ImGui render (zero ID conflicts).
+    {
+        std::vector<Variant> both{Variant(left_tool), Variant(right_tool)};
+        auto* insp_both = Object::New<EditorInspector>(std::move(both));
+        const InspectorSemanticLabelSummary multi = insp_both->InspectSemanticLabel(f.Root());
+        EXPECT_TRUE(multi.is_multi_target);
+        EXPECT_TRUE(multi.is_mixed_value);
+        EXPECT_EQ(multi.edit_scope.kind, InspectorEditScopeKind::MixedMultiSelection);
+
+        ImGuiIO& io = ImGui::GetIO();
+        const bool prev_conflict = io.ConfigDebugHighlightIdConflicts;
+        io.ConfigDebugHighlightIdConflicts = true;
+        io.DisplaySize = ImVec2(1280.0f, 720.0f);
+        io.DeltaTime = 1.0f / 60.0f;
+        if (!io.Fonts->IsBuilt()) {
+            unsigned char* pixels = nullptr;
+            int w = 0, h = 0;
+            io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
+        }
+
+        f.editor->SetSelectedNodes({left_tool, right_tool}, left_tool);
+        auto* inspector_panel = Object::New<InspectorPanel>();
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos({10.0f, 10.0f}, ImGuiCond_Always);
+        ImGui::SetNextWindowSize({380.0f, 640.0f}, ImGuiCond_Always);
+        if (ImGui::Begin("InspectorS44c3")) {
+            inspector_panel->OnImGuiContent();
+            if (auto* ei = inspector_panel->GetEditorInspector()) {
+                ei->OnImGuiContent();
+            }
+        }
+        ImGui::End();
+        ImGui::Render();
+
+        io.ConfigDebugHighlightIdConflicts = prev_conflict;
+        Object::Delete(inspector_panel);
+        Object::Delete(insp_both);
+    }
+}

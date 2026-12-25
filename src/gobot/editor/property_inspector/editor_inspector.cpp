@@ -652,6 +652,7 @@ void EditorInspector::OnImGuiContent() {
     DrawInstanceOverridesSection();
     DrawGroupsSection();
     DrawIdentitySection();
+    DrawSemanticLabelSection();
 }
 
 std::vector<ActiveOverrideEntry> EditorInspector::CollectActiveOverrides(
@@ -2246,6 +2247,7 @@ InspectorGroupsSummary EditorInspector::InspectGroups(const Node* scope_root) co
             scope_root != nullptr
                     ? scope_root
                     : (editor != nullptr ? editor->GetEditedSceneRoot() : nullptr);
+    summary.edit_scope = DescribeEditScope(nodes, edited_scene_root, summary.read_only);
 
     struct GroupCounts {
         std::size_t total_count{0};
@@ -2580,6 +2582,21 @@ void EditorInspector::DrawGroupsSection() {
     if (!ImGui::CollapsingHeader("Groups", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::PopID();
         return;
+    }
+
+    if (summary.edit_scope.kind == InspectorEditScopeKind::InstanceRootOverride ||
+        summary.edit_scope.kind == InspectorEditScopeKind::InheritedNodeOverride) {
+        ImGui::TextColored(ImVec4(0.38f, 0.74f, 1.0f, 1.0f),
+                           "%s %s",
+                           ICON_MDI_LINK_VARIANT,
+                           summary.edit_scope.badge_text.c_str());
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay)) {
+            ImGui::BeginTooltip();
+            ImGui::PushTextWrapPos(ImGui::GetFontSize() * 28.0f);
+            ImGui::TextUnformatted(summary.edit_scope.detail_text.c_str());
+            ImGui::PopTextWrapPos();
+            ImGui::EndTooltip();
+        }
     }
 
     if (summary.read_only) {
@@ -3300,6 +3317,390 @@ void EditorInspector::DrawIdentitySection() {
                         "(never overwrites existing IDs; Ctrl+Z to undo).");
             }
         }
+    }
+
+    ImGui::Separator();
+    ImGui::PopID();
+}
+
+InspectorSemanticLabelSummary EditorInspector::InspectSemanticLabel(const Node* scope_root) const {
+    InspectorSemanticLabelSummary summary;
+    const std::vector<Node*> nodes = CollectGroupTargetNodes();
+    if (nodes.empty()) {
+        return summary;
+    }
+
+    Editor* editor = Editor::GetInstanceOrNull();
+    EngineContext* context = editor != nullptr ? editor->GetEngineContext() : nullptr;
+    const Node* edited_scene_root =
+            scope_root != nullptr
+                    ? scope_root
+                    : (editor != nullptr ? editor->GetEditedSceneRoot() : nullptr);
+
+    bool read_only = false;
+    if ((editor != nullptr && editor->IsPlayActiveOrResetPending()) ||
+        (context != nullptr && context->IsScenePlayActive())) {
+        read_only = true;
+    }
+    for (const Node* node : nodes) {
+        if (node == nullptr || node->IsDeletedInUndo() ||
+            (editor != nullptr && editor->IsRuntimeNode(node)) ||
+            !node->CanEditProperty("semantic_label")) {
+            read_only = true;
+            break;
+        }
+    }
+
+    summary.visible = true;
+    summary.read_only = read_only;
+    summary.is_multi_target = nodes.size() > 1;
+    summary.target_count = nodes.size();
+    summary.edit_scope = DescribeEditScope(nodes, edited_scene_root, read_only);
+    summary.value = nodes.front()->GetSemanticLabel();
+
+    bool any_rejected = false;
+    bool any_authored = false;
+    bool any_inherited = false;
+    bool any_modified = false;
+
+    for (Node* node : nodes) {
+        const std::string& label = node->GetSemanticLabel();
+        if (label != summary.value) {
+            summary.is_mixed_value = true;
+        }
+        const bool is_runtime = editor != nullptr && editor->IsRuntimeNode(node);
+        SceneInstanceOverrideTarget override_target;
+        if (!is_runtime) {
+            override_target = Node::ResolvePropertyOverrideTarget(node, edited_scene_root);
+        }
+        if (override_target.IsValid()) {
+            summary.is_scene_instance_property = true;
+            PropertyOverride record;
+            if (override_target.instance_root->TryGetPropertyOverrideRecord(
+                        override_target.target_path, "semantic_label", &record)) {
+                if (record.status == PropertyOverrideStatus::Applied) {
+                    any_authored = true;
+                    if (!read_only) {
+                        summary.can_revert_to_source = true;
+                    }
+                    if (label.empty()) {
+                        summary.has_explicit_empty_override = true;
+                    }
+                } else if (record.status == PropertyOverrideStatus::Rejected) {
+                    any_rejected = true;
+                    if (!read_only) {
+                        summary.can_revert_to_source = true;
+                    }
+                }
+            } else if (!label.empty()) {
+                any_inherited = true;
+            }
+        } else if (!label.empty()) {
+            any_modified = true;
+        }
+    }
+
+    if (any_rejected) {
+        summary.provenance = PropertyProvenance::RejectedOverride;
+    } else if (any_authored) {
+        summary.provenance = PropertyProvenance::AuthoredOverride;
+    } else if (any_inherited) {
+        summary.provenance = PropertyProvenance::InheritedValue;
+    } else if (any_modified) {
+        summary.provenance = PropertyProvenance::ModifiedFromDefault;
+    } else {
+        summary.provenance = PropertyProvenance::ClassDefault;
+    }
+
+    if (edited_scene_root != nullptr) {
+        std::set<std::string> existing_labels;
+        auto collect_labels = [&](const Node* cursor, auto&& self_ref) -> void {
+            if (cursor == nullptr) {
+                return;
+            }
+            if (!cursor->GetSemanticLabel().empty()) {
+                existing_labels.insert(cursor->GetSemanticLabel());
+            }
+            for (std::size_t i = 0; i < cursor->GetChildCount(); ++i) {
+                self_ref(cursor->GetChild(static_cast<int>(i)), self_ref);
+            }
+        };
+        collect_labels(edited_scene_root, collect_labels);
+        for (const std::string& candidate : existing_labels) {
+            if (!summary.is_mixed_value && candidate == summary.value) {
+                continue;
+            }
+            summary.autocomplete_suggestions.push_back(candidate);
+        }
+    }
+
+    return summary;
+}
+
+bool EditorInspector::SetSemanticLabelOnTargets(std::string_view label, EngineContext* context) {
+    semantic_label_error_notice_.clear();
+    const std::vector<Node*> nodes = CollectGroupTargetNodes();
+    if (nodes.empty()) {
+        semantic_label_error_notice_ = "No target node selected.";
+        return false;
+    }
+    Editor* editor = Editor::GetInstanceOrNull();
+    EngineContext* effective_context =
+            context != nullptr ? context : (editor != nullptr ? editor->GetEngineContext() : nullptr);
+    if ((editor != nullptr && editor->IsPlayActiveOrResetPending()) ||
+        (effective_context != nullptr && effective_context->IsScenePlayActive())) {
+        semantic_label_error_notice_ = "Semantic label is read-only while Play Mode is active.";
+        return false;
+    }
+    for (unsigned char ch : label) {
+        if (ch < 0x20u || ch == 0x7fu) {
+            semantic_label_error_notice_ = "Invalid semantic_label (control characters are not allowed).";
+            return false;
+        }
+    }
+
+    const std::string value_str(label);
+    std::vector<std::unique_ptr<SceneCommand>> commands;
+    commands.reserve(nodes.size());
+    for (Node* node : nodes) {
+        if (node == nullptr || node->IsDeletedInUndo() ||
+            (editor != nullptr && editor->IsRuntimeNode(node))) {
+            semantic_label_error_notice_ = "Target node is read-only.";
+            return false;
+        }
+        std::string edit_err;
+        if (!node->CanEditProperty("semantic_label", &edit_err)) {
+            semantic_label_error_notice_ = edit_err.empty() ? "Semantic label is read-only." : edit_err;
+            return false;
+        }
+        if (node->GetSemanticLabel() == value_str) {
+            continue;
+        }
+        commands.push_back(std::make_unique<SetNodePropertyCommand>(
+                node->GetInstanceId(),
+                "semantic_label",
+                Variant(value_str),
+                /*allow_merge=*/false,
+                value_str.empty() ? "Clear Semantic Label"
+                                  : fmt::format("Set Semantic Label '{}'", value_str)));
+    }
+    if (commands.empty()) {
+        return true;
+    }
+
+    std::unique_ptr<SceneCommand> command =
+            commands.size() == 1
+                    ? std::move(commands.front())
+                    : std::make_unique<CompoundSceneCommand>(
+                              fmt::format("Set Semantic Label ({} nodes)", commands.size()),
+                              std::move(commands),
+                              /*allow_merge=*/false,
+                              /*merge_group_id=*/0);
+    const bool ok = effective_context != nullptr
+                            ? effective_context->ExecuteSceneCommand(std::move(command))
+                            : command->Do();
+    if (!ok) {
+        semantic_label_error_notice_ = "Failed to set semantic_label.";
+    }
+    return ok;
+}
+
+bool EditorInspector::RevertSemanticLabelToSource(EngineContext* context) {
+    semantic_label_error_notice_.clear();
+    const std::vector<Node*> nodes = CollectGroupTargetNodes();
+    if (nodes.empty()) {
+        return false;
+    }
+    Editor* editor = Editor::GetInstanceOrNull();
+    EngineContext* effective_context =
+            context != nullptr ? context : (editor != nullptr ? editor->GetEngineContext() : nullptr);
+    if ((editor != nullptr && editor->IsPlayActiveOrResetPending()) ||
+        (effective_context != nullptr && effective_context->IsScenePlayActive())) {
+        semantic_label_error_notice_ = "Semantic label is read-only while Play Mode is active.";
+        return false;
+    }
+    const Node* edited_scene_root = editor != nullptr ? editor->GetEditedSceneRoot() : nullptr;
+
+    std::vector<std::unique_ptr<SceneCommand>> commands;
+    for (Node* node : nodes) {
+        const SceneInstanceOverrideTarget resolved =
+                Node::ResolvePropertyOverrideTarget(node, edited_scene_root);
+        if (!resolved.IsValid()) {
+            continue;
+        }
+        PropertyOverride record;
+        if (!resolved.instance_root->TryGetPropertyOverrideRecord(
+                    resolved.target_path, "semantic_label", &record)) {
+            continue;
+        }
+        if (record.status != PropertyOverrideStatus::Applied &&
+            record.status != PropertyOverrideStatus::Rejected) {
+            continue;
+        }
+        commands.push_back(std::make_unique<ClearPropertyOverrideCommand>(
+                resolved.instance_root->GetInstanceId(),
+                resolved.target_path,
+                "semantic_label"));
+    }
+    if (commands.empty()) {
+        return false;
+    }
+
+    std::unique_ptr<SceneCommand> command =
+            commands.size() == 1
+                    ? std::move(commands.front())
+                    : std::make_unique<CompoundSceneCommand>(
+                              fmt::format("Revert Semantic Label ({} nodes)", commands.size()),
+                              std::move(commands),
+                              /*allow_merge=*/false,
+                              /*merge_group_id=*/0);
+    const bool ok = effective_context != nullptr
+                            ? effective_context->ExecuteSceneCommand(std::move(command))
+                            : command->Do();
+    if (!ok) {
+        semantic_label_error_notice_ = "Failed to revert semantic_label override.";
+    }
+    return ok;
+}
+
+void EditorInspector::DrawSemanticLabelSection() {
+    const InspectorSemanticLabelSummary summary = InspectSemanticLabel();
+    if (!summary.visible) {
+        return;
+    }
+
+    if (!property_filter_.empty()) {
+        const bool matches =
+                ContainsPropertyFilterCaseInsensitive("semantic", property_filter_) ||
+                ContainsPropertyFilterCaseInsensitive("semantic_label", property_filter_) ||
+                ContainsPropertyFilterCaseInsensitive(summary.value, property_filter_);
+        if (!matches) {
+            return;
+        }
+    }
+
+    ImGui::PushID("InspectorSemanticLabelSection");
+    if (!ImGui::CollapsingHeader("Semantic Label", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::PopID();
+        return;
+    }
+
+    if (summary.read_only) {
+        ImGui::TextDisabled("Read-only in Play Mode");
+    } else if (summary.provenance == PropertyProvenance::AuthoredOverride) {
+        ImGui::TextColored(ImVec4(0.35f, 0.72f, 1.0f, 1.0f),
+                           "%s",
+                           summary.has_explicit_empty_override ? "Override (Cleared)" : "Override");
+    } else if (summary.provenance == PropertyProvenance::RejectedOverride) {
+        ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.25f, 1.0f), "Rejected Override");
+    } else if (summary.provenance == PropertyProvenance::InheritedValue) {
+        ImGui::TextDisabled("Inherited");
+    }
+
+    if (summary.can_revert_to_source) {
+        ImGui::SameLine();
+        if (SmallLiteralTextButton("SemanticLabelRevert", "Revert")) {
+            if (RevertSemanticLabelToSource()) {
+                semantic_input_node_id_ = ObjectID{};
+            }
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay)) {
+            ImGui::SetTooltip("Revert semantic_label override to source scene value");
+        }
+    }
+    if (!summary.read_only && (!summary.value.empty() || summary.is_mixed_value)) {
+        if (summary.read_only ||
+            summary.provenance == PropertyProvenance::AuthoredOverride ||
+            summary.provenance == PropertyProvenance::RejectedOverride ||
+            summary.provenance == PropertyProvenance::InheritedValue ||
+            summary.can_revert_to_source) {
+            ImGui::SameLine();
+        }
+        if (SmallLiteralTextButton("SemanticLabelClear", "Clear")) {
+            if (SetSemanticLabelOnTargets("")) {
+                semantic_input_buffer_.clear();
+                semantic_synced_value_.clear();
+            }
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay)) {
+            ImGui::SetTooltip("Clear semantic_label (writes explicit empty override on scene instances)");
+        }
+    }
+
+    auto* node = (!summary.is_multi_target && cache_.object != nullptr)
+            ? Object::PointerCastTo<Node>(cache_.object)
+            : nullptr;
+    const ObjectID node_id = node != nullptr ? node->GetInstanceId() : ObjectID{};
+    const std::string sync_target = summary.is_mixed_value ? std::string() : summary.value;
+    if (node_id != semantic_input_node_id_ || sync_target != semantic_synced_value_) {
+        semantic_input_node_id_ = node_id;
+        semantic_input_buffer_ = sync_target;
+        semantic_synced_value_ = sync_target;
+        semantic_label_error_notice_.clear();
+    }
+
+    if (summary.read_only) {
+        ImGui::BeginDisabled();
+    }
+    ImGui::SetNextItemWidth(-1.0f);
+    const char* hint = summary.is_mixed_value ? "— (mixed)" : "Set semantic label...";
+    const bool submitted = ImGui::InputTextWithHint(
+            "##SemanticLabelInput",
+            hint,
+            &semantic_input_buffer_,
+            ImGuiInputTextFlags_EnterReturnsTrue);
+    const bool deactivated = ImGui::IsItemDeactivatedAfterEdit();
+    if (summary.read_only) {
+        ImGui::EndDisabled();
+    }
+    if (!summary.read_only && (submitted || deactivated)) {
+        if (!summary.is_mixed_value || !semantic_input_buffer_.empty()) {
+            if (SetSemanticLabelOnTargets(semantic_input_buffer_)) {
+                semantic_synced_value_ = semantic_input_buffer_;
+            }
+        }
+    }
+
+    if (!summary.read_only && !summary.autocomplete_suggestions.empty()) {
+        std::vector<std::string> filtered;
+        for (const std::string& s : summary.autocomplete_suggestions) {
+            if (semantic_input_buffer_.empty() ||
+                ContainsPropertyFilterCaseInsensitive(s, semantic_input_buffer_)) {
+                filtered.push_back(s);
+                if (filtered.size() >= 6) {
+                    break;
+                }
+            }
+        }
+        if (!filtered.empty()) {
+            std::string pending_pick;
+            const float wrap_x = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+            const ImGuiStyle& style = ImGui::GetStyle();
+            ImGui::TextDisabled("Existing:");
+            ImGui::PushID("SemanticSuggestions");
+            for (const std::string& suggestion : filtered) {
+                const float w =
+                        ImGui::CalcTextSize(suggestion.data(), suggestion.data() + suggestion.size(), false).x +
+                        style.FramePadding.x * 2.0f;
+                if (ImGui::GetItemRectMax().x + style.ItemSpacing.x + w < wrap_x) {
+                    ImGui::SameLine(0.0f, style.ItemSpacing.x);
+                }
+                PushRawStringID(suggestion);
+                if (SmallLiteralTextButton("SemanticSuggestion", suggestion)) {
+                    pending_pick = suggestion;
+                }
+                ImGui::PopID();
+            }
+            ImGui::PopID();
+            if (!pending_pick.empty() && SetSemanticLabelOnTargets(pending_pick)) {
+                semantic_input_buffer_ = pending_pick;
+                semantic_synced_value_ = pending_pick;
+            }
+        }
+    }
+
+    if (!semantic_label_error_notice_.empty()) {
+        ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "%s", semantic_label_error_notice_.c_str());
     }
 
     ImGui::Separator();
