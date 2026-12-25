@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -18,6 +19,15 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/io/resource_loader.hpp"
@@ -226,7 +236,44 @@ std::string MakeUniqueSiblingTag(std::string_view prefix) {
     return oss.str();
 }
 
-bool ValidateExistingGobotBundleDirectory(const std::filesystem::path& dir, std::string* out_reason) {
+thread_local ReadOnlySceneExtractor::WriteBundleStageHook g_write_bundle_pre_publish_hook;
+
+bool RemoveEmptyDirectoryOnly(const std::filesystem::path& dir, std::error_code& ec) {
+    ec.clear();
+#ifdef _WIN32
+    if (::RemoveDirectoryW(dir.c_str()) != 0) {
+        return true;
+    }
+    ec = std::error_code(static_cast<int>(::GetLastError()), std::system_category());
+    return false;
+#else
+    if (::rmdir(dir.c_str()) == 0) {
+        return true;
+    }
+    ec = std::error_code(errno, std::generic_category());
+    return false;
+#endif
+}
+
+struct ExistingBundleSnapshot {
+    std::string manifest_sha256_file_hash;
+    std::map<std::string, std::string> file_sha256;
+    std::set<std::string> allowed_dirs;
+
+    bool operator==(const ExistingBundleSnapshot& other) const {
+        return manifest_sha256_file_hash == other.manifest_sha256_file_hash &&
+               file_sha256 == other.file_sha256 &&
+               allowed_dirs == other.allowed_dirs;
+    }
+
+    bool operator!=(const ExistingBundleSnapshot& other) const {
+        return !(*this == other);
+    }
+};
+
+bool ValidateExistingGobotBundleDirectory(const std::filesystem::path& dir,
+                                          ExistingBundleSnapshot* out_snapshot,
+                                          std::string* out_reason) {
     auto fail = [&](std::string msg) -> bool {
         if (out_reason) *out_reason = std::move(msg);
         return false;
@@ -291,16 +338,29 @@ bool ValidateExistingGobotBundleDirectory(const std::filesystem::path& dir, std:
         allowed_files.insert(rel);
         expected_sha_by_rel[rel] = sha;
     }
+    if (!expected_sha_by_rel.contains("scene_descriptor.v1.json")) {
+        return fail("existing manifest.json does not list scene_descriptor.v1.json");
+    }
 
     // Cross-check manifest.sha256 against manifest.json so crafted manifests cannot authorize deleting user files.
-    std::map<std::string, std::string> sha_file_entries;
+    std::string sha_file_bytes;
     {
         std::ifstream ifs(sha_path, std::ios::binary);
         if (!ifs.is_open()) {
             return fail("failed to read existing manifest.sha256");
         }
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        if (ifs.bad()) {
+            return fail("I/O error reading existing manifest.sha256");
+        }
+        sha_file_bytes = oss.str();
+    }
+    std::map<std::string, std::string> sha_file_entries;
+    {
+        std::istringstream iss(sha_file_bytes);
         std::string line;
-        while (std::getline(ifs, line)) {
+        while (std::getline(iss, line)) {
             if (!line.empty() && line.back() == '\r') {
                 line.pop_back();
             }
@@ -320,9 +380,6 @@ bool ValidateExistingGobotBundleDirectory(const std::filesystem::path& dir, std:
                 return fail("existing manifest.sha256 contains duplicate entry '" + rel + "'");
             }
         }
-        if (ifs.bad()) {
-            return fail("I/O error reading existing manifest.sha256");
-        }
     }
     if (sha_file_entries != expected_sha_by_rel) {
         return fail("existing manifest.sha256 does not match existing manifest.json inventory");
@@ -338,6 +395,7 @@ bool ValidateExistingGobotBundleDirectory(const std::filesystem::path& dir, std:
     }
 
     // Refuse if ANY symlink, untracked file, or untracked subdirectory exists under dir.
+    std::set<std::string> seen_regular_files;
     std::error_code ec;
     std::filesystem::recursive_directory_iterator it(
             dir, std::filesystem::directory_options::none, ec);
@@ -365,12 +423,82 @@ bool ValidateExistingGobotBundleDirectory(const std::filesystem::path& dir, std:
             if (allowed_files.find(rel) == allowed_files.end()) {
                 return fail("existing directory contains untracked file '" + rel + "'");
             }
+            seen_regular_files.insert(rel);
         } else {
             return fail("existing directory contains non-regular entry '" + rel + "'");
         }
     }
 
+    // Verify every tracked file exists on disk and matches its manifest SHA-256 digest so locally edited
+    // or truncated files inside a bundle directory are never silently deleted.
+    for (const auto& [rel, expected_sha] : expected_sha_by_rel) {
+        if (seen_regular_files.find(rel) == seen_regular_files.end()) {
+            return fail("existing bundle is missing tracked file '" + rel + "'");
+        }
+        std::string actual_sha;
+        std::string hash_err;
+        if (!Sha256FileHex(dir / rel, &actual_sha, &hash_err)) {
+            return fail("failed hashing existing tracked file '" + rel + "': " + hash_err);
+        }
+        if (actual_sha != expected_sha) {
+            return fail("existing tracked file '" + rel + "' has been modified (SHA-256 mismatch)");
+        }
+    }
+    if (seen_regular_files.find("manifest.sha256") == seen_regular_files.end()) {
+        return fail("existing bundle is missing manifest.sha256");
+    }
+
+    if (out_snapshot != nullptr) {
+        out_snapshot->manifest_sha256_file_hash = Sha256Hex(sha_file_bytes);
+        out_snapshot->file_sha256 = std::move(expected_sha_by_rel);
+        out_snapshot->allowed_dirs = std::move(allowed_dirs);
+    }
     return true;
+}
+
+// Deletes ONLY the verified bundle files and empty tracked directories from backup_dir without ever
+// invoking recursive remove_all, so any unexpected concurrently created file cannot be lost.
+bool RemoveVerifiedBundleBackupOnly(const std::filesystem::path& backup_dir,
+                                    const ExistingBundleSnapshot& snapshot) {
+    bool all_clean = true;
+    auto remove_tracked_file = [&](const std::string& rel) {
+        const std::filesystem::path p = backup_dir / rel;
+        std::error_code ec;
+        const auto st = std::filesystem::symlink_status(p, ec);
+        if (ec || st.type() != std::filesystem::file_type::regular) {
+            all_clean = false;
+            return;
+        }
+        if (!std::filesystem::remove(p, ec) || ec) {
+            all_clean = false;
+        }
+    };
+
+    for (const auto& [rel, _sha] : snapshot.file_sha256) {
+        remove_tracked_file(rel);
+    }
+    remove_tracked_file("manifest.sha256");
+
+    std::vector<std::string> dirs(snapshot.allowed_dirs.begin(), snapshot.allowed_dirs.end());
+    std::sort(dirs.begin(), dirs.end(), [](const std::string& a, const std::string& b) {
+        const auto depth_a = std::count(a.begin(), a.end(), '/');
+        const auto depth_b = std::count(b.begin(), b.end(), '/');
+        if (depth_a != depth_b) {
+            return depth_a > depth_b;
+        }
+        return a > b;
+    });
+    for (const std::string& rel_dir : dirs) {
+        std::error_code ec;
+        if (!RemoveEmptyDirectoryOnly(backup_dir / rel_dir, ec)) {
+            all_clean = false;
+        }
+    }
+    std::error_code root_ec;
+    if (!RemoveEmptyDirectoryOnly(backup_dir, root_ec)) {
+        all_clean = false;
+    }
+    return all_clean;
 }
 
 std::string JointTypeToString(int raw_joint_type) {
@@ -2410,6 +2538,14 @@ bool ReadOnlySceneExtractor::WriteBundle(const ReadOnlySceneExportResult& extrac
     }
     ec.clear();
 
+    enum class PreStageTargetKind {
+        NotFound,
+        ExistingEmptyDir,
+        ExistingVerifiedBundle,
+    };
+    PreStageTargetKind pre_stage_kind = PreStageTargetKind::NotFound;
+    ExistingBundleSnapshot pre_stage_bundle_snapshot;
+
     if (target_exists) {
         if (target_status.type() == std::filesystem::file_type::symlink) {
             if (out_error) {
@@ -2431,7 +2567,9 @@ bool ReadOnlySceneExtractor::WriteBundle(const ReadOnlySceneExportResult& extrac
             return false;
         }
         const bool target_is_empty = (dir_it == std::filesystem::directory_iterator());
-        if (!target_is_empty) {
+        if (target_is_empty) {
+            pre_stage_kind = PreStageTargetKind::ExistingEmptyDir;
+        } else {
             if (!write_options.overwrite_existing) {
                 if (out_error) {
                     *out_error = "Bundle output directory '" + output_dir +
@@ -2441,13 +2579,14 @@ bool ReadOnlySceneExtractor::WriteBundle(const ReadOnlySceneExportResult& extrac
                 return false;
             }
             std::string existing_reason;
-            if (!ValidateExistingGobotBundleDirectory(abs_out, &existing_reason)) {
+            if (!ValidateExistingGobotBundleDirectory(abs_out, &pre_stage_bundle_snapshot, &existing_reason)) {
                 if (out_error) {
                     *out_error = "Refusing to overwrite non-bundle or modified directory '" + output_dir +
                                  "': " + existing_reason + ".";
                 }
                 return false;
             }
+            pre_stage_kind = PreStageTargetKind::ExistingVerifiedBundle;
         }
     }
 
@@ -2609,8 +2748,50 @@ bool ReadOnlySceneExtractor::WriteBundle(const ReadOnlySceneExportResult& extrac
         }
     }
 
-    // Safely publish verified staging directory into abs_out with rollback if replacing an existing dir.
-    if (!target_exists) {
+    if (g_write_bundle_pre_publish_hook) {
+        g_write_bundle_pre_publish_hook(stage_dir.string(), abs_out.string());
+    }
+
+    auto allocate_backup_dir = [&]() -> std::filesystem::path {
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            const std::filesystem::path candidate = parent_dir / MakeUniqueSiblingTag("gobot_bundle_backup");
+            std::error_code probe_ec;
+            if (std::filesystem::symlink_status(candidate, probe_ec).type() ==
+                std::filesystem::file_type::not_found) {
+                return candidate;
+            }
+        }
+        return {};
+    };
+
+    auto rollback_backup = [&](const std::filesystem::path& backup_dir,
+                               const std::string& conflict_message) -> bool {
+        std::error_code rollback_ec;
+        std::filesystem::rename(backup_dir, abs_out, rollback_ec);
+        if (out_error) {
+            if (rollback_ec) {
+                *out_error = conflict_message + " (rollback to '" + abs_out.string() +
+                             "' failed: " + rollback_ec.message() + "; preserved original data at '" +
+                             backup_dir.string() + "')";
+            } else {
+                *out_error = conflict_message;
+            }
+        }
+        return false;
+    };
+
+    // Safely publish verified staging directory into abs_out without any TOCTOU window that could
+    // recursively delete concurrently added or modified user files.
+    if (pre_stage_kind == PreStageTargetKind::NotFound) {
+        std::error_code probe_ec;
+        const auto current_st = std::filesystem::symlink_status(abs_out, probe_ec);
+        if (current_st.type() != std::filesystem::file_type::not_found) {
+            if (out_error) {
+                *out_error = "Bundle output path '" + output_dir +
+                             "' was created concurrently during export; refusing to overwrite existing contents.";
+            }
+            return false;
+        }
         std::filesystem::rename(stage_dir, abs_out, ec);
         if (ec) {
             if (out_error) {
@@ -2619,17 +2800,77 @@ bool ReadOnlySceneExtractor::WriteBundle(const ReadOnlySceneExportResult& extrac
             return false;
         }
         stage_guard.active = false;
-    } else {
-        std::filesystem::path backup_dir;
-        for (int attempt = 0; attempt < 32; ++attempt) {
-            const std::filesystem::path candidate = parent_dir / MakeUniqueSiblingTag("gobot_bundle_backup");
-            std::error_code probe_ec;
-            if (std::filesystem::symlink_status(candidate, probe_ec).type() ==
-                std::filesystem::file_type::not_found) {
-                backup_dir = candidate;
-                break;
+    } else if (pre_stage_kind == PreStageTargetKind::ExistingEmptyDir) {
+        const std::filesystem::path backup_dir = allocate_backup_dir();
+        if (backup_dir.empty()) {
+            if (out_error) {
+                *out_error = "Failed to allocate backup path for safe bundle replacement.";
             }
+            return false;
         }
+
+        std::filesystem::rename(abs_out, backup_dir, ec);
+        if (ec) {
+            if (out_error) {
+                *out_error = "Failed to move existing empty output directory aside for replacement: " +
+                             ec.message();
+            }
+            return false;
+        }
+
+        // Verify the moved directory is still a directory and strictly empty, then remove it using
+        // ONLY non-recursive empty-directory removal (rmdir / RemoveDirectoryW). NEVER remove_all.
+        std::error_code st_ec;
+        const auto backup_st = std::filesystem::symlink_status(backup_dir, st_ec);
+        if (st_ec || backup_st.type() != std::filesystem::file_type::directory) {
+            return rollback_backup(
+                    backup_dir,
+                    "Bundle output path '" + output_dir +
+                            "' changed concurrently during export and is no longer a directory; preserved existing entry.");
+        }
+        std::error_code it_ec;
+        const auto backup_it = std::filesystem::directory_iterator(backup_dir, it_ec);
+        if (it_ec || backup_it != std::filesystem::directory_iterator()) {
+            return rollback_backup(
+                    backup_dir,
+                    "Bundle output directory '" + output_dir +
+                            "' was modified concurrently during export (no longer empty); preserved existing contents.");
+        }
+        std::error_code rm_ec;
+        if (!RemoveEmptyDirectoryOnly(backup_dir, rm_ec)) {
+            return rollback_backup(
+                    backup_dir,
+                    "Bundle output directory '" + output_dir +
+                            "' could not be removed as an empty directory during export (" + rm_ec.message() +
+                            "); preserved existing contents.");
+        }
+
+        // backup_dir is proven empty and removed; verify nothing concurrently appeared at abs_out.
+        std::error_code probe_ec;
+        const auto current_st = std::filesystem::symlink_status(abs_out, probe_ec);
+        if (current_st.type() != std::filesystem::file_type::not_found) {
+            if (out_error) {
+                *out_error = "Bundle output path '" + output_dir +
+                             "' was recreated concurrently during export; preserved existing contents.";
+            }
+            return false;
+        }
+
+        std::filesystem::rename(stage_dir, abs_out, ec);
+        if (ec) {
+            std::error_code restore_ec;
+            std::filesystem::create_directory(abs_out, restore_ec);
+            if (out_error) {
+                *out_error = "Failed to publish staged bundle to '" + output_dir + "': " + ec.message();
+            }
+            return false;
+        }
+        stage_guard.active = false;
+    } else {
+        // PreStageTargetKind::ExistingVerifiedBundle (overwrite_existing == true):
+        // Move aside first, then re-verify backup_dir against the exact pre-staging bundle snapshot
+        // before publishing or deleting any tracked files.
+        const std::filesystem::path backup_dir = allocate_backup_dir();
         if (backup_dir.empty()) {
             if (out_error) {
                 *out_error = "Failed to allocate backup path for safe bundle replacement.";
@@ -2645,26 +2886,60 @@ bool ReadOnlySceneExtractor::WriteBundle(const ReadOnlySceneExportResult& extrac
             return false;
         }
 
+        std::error_code st_ec;
+        const auto backup_st = std::filesystem::symlink_status(backup_dir, st_ec);
+        if (st_ec || backup_st.type() != std::filesystem::file_type::directory) {
+            return rollback_backup(
+                    backup_dir,
+                    "Bundle output path '" + output_dir +
+                            "' changed concurrently during export and is no longer a directory; preserved existing entry.");
+        }
+
+        ExistingBundleSnapshot post_move_snapshot;
+        std::string post_reason;
+        if (!ValidateExistingGobotBundleDirectory(backup_dir, &post_move_snapshot, &post_reason)) {
+            return rollback_backup(
+                    backup_dir,
+                    "Bundle output directory '" + output_dir +
+                            "' was modified concurrently during export (" + post_reason +
+                            "); preserved existing contents.");
+        }
+        if (post_move_snapshot != pre_stage_bundle_snapshot) {
+            return rollback_backup(
+                    backup_dir,
+                    "Bundle output directory '" + output_dir +
+                            "' changed concurrently during export (manifest/content mismatch); preserved existing contents.");
+        }
+
+        std::error_code probe_ec;
+        const auto current_st = std::filesystem::symlink_status(abs_out, probe_ec);
+        if (current_st.type() != std::filesystem::file_type::not_found) {
+            return rollback_backup(
+                    backup_dir,
+                    "Bundle output path '" + output_dir +
+                            "' was recreated concurrently during export; preserved existing contents.");
+        }
+
         std::filesystem::rename(stage_dir, abs_out, ec);
         if (ec) {
-            std::error_code rollback_ec;
-            std::filesystem::rename(backup_dir, abs_out, rollback_ec);
-            if (out_error) {
-                *out_error = "Failed to publish staged bundle to '" + output_dir + "': " + ec.message() +
-                             (rollback_ec ? (" (rollback error: " + rollback_ec.message() + ")") : "");
-            }
-            return false;
+            return rollback_backup(
+                    backup_dir,
+                    "Failed to publish staged bundle to '" + output_dir + "': " + ec.message());
         }
 
         stage_guard.active = false;
-        std::error_code cleanup_ec;
-        std::filesystem::remove_all(backup_dir, cleanup_ec);
+        // Remove ONLY the verified tracked files and empty tracked directories (never remove_all).
+        RemoveVerifiedBundleBackupOnly(backup_dir, pre_stage_bundle_snapshot);
     }
 
     if (out_error != nullptr) {
         out_error->clear();
     }
     return true;
+}
+
+void ReadOnlySceneExtractor::SetWriteBundlePrePublishHookForTesting(WriteBundleStageHook hook) {
+    g_write_bundle_pre_publish_hook = std::move(hook);
 }
 
 } // namespace gobot

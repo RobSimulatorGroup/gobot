@@ -2734,6 +2734,9 @@ PropertySerializationAction Node::ResolveSerializedProperty(
     if (property_name == "groups" && GetPersistentGroups().empty()) {
         return PropertySerializationAction::Skip;
     }
+    if (property_name == "stable_id" && stable_id_.empty()) {
+        return PropertySerializationAction::Skip;
+    }
     if (parent_ != nullptr) {
         return parent_->ResolveChildSerializedProperty(this, property_name, out_value);
     }

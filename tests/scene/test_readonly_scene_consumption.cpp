@@ -1139,6 +1139,224 @@ TEST(TestReadOnlySceneConsumption, write_bundle_protects_non_empty_dirs_and_repl
     }
     EXPECT_FALSE(ReadOnlySceneExtractor::WriteBundle(without_mesh, file_target.string(), &write_err, overwrite_opts));
     EXPECT_EQ(ReadWholeFile(file_target), "regular-file");
+
+    // 7. Modifying a tracked file inside an existing bundle blocks overwrite_existing=true BEFORE staging.
+    const std::filesystem::path edited_bundle = project.dir / "edited_bundle";
+    ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(with_mesh, edited_bundle.string(), &write_err)) << write_err;
+    {
+        std::ofstream(edited_bundle / "scene_descriptor.v1.json", std::ios::binary | std::ios::app)
+                << "\n/* user-note */\n";
+    }
+    const std::string edited_desc = ReadWholeFile(edited_bundle / "scene_descriptor.v1.json");
+    EXPECT_FALSE(ReadOnlySceneExtractor::WriteBundle(without_mesh, edited_bundle.string(), &write_err, overwrite_opts));
+    EXPECT_NE(write_err.find("SHA-256 mismatch"), std::string::npos) << write_err;
+    EXPECT_EQ(ReadWholeFile(edited_bundle / "scene_descriptor.v1.json"), edited_desc);
+    EXPECT_EQ(count_temp_siblings(project.dir), 0);
+}
+
+TEST(TestReadOnlySceneConsumption, write_bundle_preserves_concurrent_writes_during_staging) {
+    TempProject project("bundle_toctou");
+    ProjectSettings::Scope scope(&project.settings);
+    const std::string ws_path = BuildModularWorkstationProject(project);
+
+    ReadOnlySceneExportOptions opts;
+    opts.require_double_precision = false;
+    opts.include_compiled_mujoco_artifact = false;
+    const ReadOnlySceneExportResult bundle_v1 =
+            ReadOnlySceneExtractor::LoadAndExtractFromPath(ws_path, opts);
+    ASSERT_TRUE(bundle_v1.ok) << bundle_v1.error;
+
+    ReadOnlySceneExportResult bundle_v2;
+    {
+        auto* root = Object::New<Node3D>();
+        root->SetName("CleanWorldV2");
+        auto* body = Object::New<RigidBody3D>();
+        body->SetName("BlockV2");
+        body->SetStableId("block_v2");
+        body->SetHasInertial(true);
+        body->SetMass(static_cast<RealType>(1.0));
+        body->SetInertiaDiagonal(Vector3{0.01, 0.01, 0.01});
+        auto* col = Object::New<CollisionShape3D>();
+        col->SetName("BlockV2Col");
+        col->SetStableId("block_v2_col");
+        auto box = MakeRef<BoxShape3D>();
+        box->SetSize(Vector3{0.2, 0.2, 0.2});
+        col->SetShape(box);
+        body->AddChild(col);
+        root->AddChild(body);
+        bundle_v2 = ReadOnlySceneExtractor::Extract(root, "res://clean_v2.jscn", opts);
+        Object::Delete(root);
+    }
+    ASSERT_TRUE(bundle_v2.ok) << bundle_v2.error;
+
+    struct ScopedPrePublishHook {
+        explicit ScopedPrePublishHook(ReadOnlySceneExtractor::WriteBundleStageHook fn) {
+            ReadOnlySceneExtractor::SetWriteBundlePrePublishHookForTesting(std::move(fn));
+        }
+        ~ScopedPrePublishHook() {
+            ReadOnlySceneExtractor::SetWriteBundlePrePublishHookForTesting({});
+        }
+    };
+
+    auto count_temp_siblings = [](const std::filesystem::path& parent) -> int {
+        int count = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(parent)) {
+            const std::string name = entry.path().filename().string();
+            if (name.rfind(".gobot_bundle_", 0) == 0) {
+                ++count;
+            }
+        }
+        return count;
+    };
+
+    ReadOnlySceneBundleWriteOptions overwrite_opts;
+    overwrite_opts.overwrite_existing = true;
+    std::string write_err;
+
+    // Case 1 (exact reviewer repro): Existing EMPTY output dir + default mode (overwrite=false);
+    // concurrent writer creates keep.txt during staging -> MUST fail and preserve keep.txt!
+    {
+        const std::filesystem::path out_dir = project.dir / "race_empty_default";
+        std::filesystem::create_directories(out_dir);
+        bool hook_fired = false;
+        ScopedPrePublishHook guard([&](const std::string& stage_dir, const std::string& target_dir) {
+            hook_fired = true;
+            EXPECT_TRUE(std::filesystem::is_directory(stage_dir));
+            std::ofstream(std::filesystem::path(target_dir) / "keep.txt") << "precious-user-file";
+        });
+        EXPECT_FALSE(ReadOnlySceneExtractor::WriteBundle(bundle_v1, out_dir.string(), &write_err));
+        EXPECT_TRUE(hook_fired);
+        EXPECT_NE(write_err.find("concurrently"), std::string::npos) << write_err;
+        EXPECT_EQ(ReadWholeFile(out_dir / "keep.txt"), "precious-user-file");
+        EXPECT_FALSE(std::filesystem::exists(out_dir / "manifest.json"));
+        EXPECT_EQ(count_temp_siblings(project.dir), 0);
+    }
+
+    // Case 2: Existing EMPTY output dir + overwrite=true; concurrent writer creates keep.txt during staging ->
+    // MUST still fail and preserve keep.txt!
+    {
+        const std::filesystem::path out_dir = project.dir / "race_empty_overwrite";
+        std::filesystem::create_directories(out_dir);
+        ScopedPrePublishHook guard([&](const std::string&, const std::string& target_dir) {
+            std::ofstream(std::filesystem::path(target_dir) / "keep.txt") << "keep-under-overwrite";
+        });
+        EXPECT_FALSE(ReadOnlySceneExtractor::WriteBundle(bundle_v1, out_dir.string(), &write_err, overwrite_opts));
+        EXPECT_EQ(ReadWholeFile(out_dir / "keep.txt"), "keep-under-overwrite");
+        EXPECT_FALSE(std::filesystem::exists(out_dir / "manifest.json"));
+        EXPECT_EQ(count_temp_siblings(project.dir), 0);
+    }
+
+    // Case 3: Existing VERIFIED bundle + overwrite=true; concurrent writer adds untracked keep.txt during staging ->
+    // MUST fail, roll back, and preserve BOTH keep.txt and original bundle!
+    {
+        const std::filesystem::path out_dir = project.dir / "race_bundle_add_file";
+        ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(bundle_v1, out_dir.string(), &write_err)) << write_err;
+        const std::string orig_manifest = ReadWholeFile(out_dir / "manifest.json");
+        ScopedPrePublishHook guard([&](const std::string&, const std::string& target_dir) {
+            std::ofstream(std::filesystem::path(target_dir) / "keep.txt") << "added-mid-export";
+        });
+        EXPECT_FALSE(ReadOnlySceneExtractor::WriteBundle(bundle_v2, out_dir.string(), &write_err, overwrite_opts));
+        EXPECT_EQ(ReadWholeFile(out_dir / "keep.txt"), "added-mid-export");
+        EXPECT_EQ(ReadWholeFile(out_dir / "manifest.json"), orig_manifest);
+        EXPECT_EQ(count_temp_siblings(project.dir), 0);
+    }
+
+    // Case 4: Existing VERIFIED bundle + overwrite=true; concurrent writer edits scene_descriptor.v1.json in place ->
+    // MUST detect SHA-256 mismatch after move, roll back, and preserve user's edited file!
+    {
+        const std::filesystem::path out_dir = project.dir / "race_bundle_modify_tracked";
+        ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(bundle_v1, out_dir.string(), &write_err)) << write_err;
+        std::string modified_content;
+        ScopedPrePublishHook guard([&](const std::string&, const std::string& target_dir) {
+            std::ofstream(std::filesystem::path(target_dir) / "scene_descriptor.v1.json",
+                          std::ios::binary | std::ios::app)
+                    << "\n// concurrent edit\n";
+            modified_content = ReadWholeFile(std::filesystem::path(target_dir) / "scene_descriptor.v1.json");
+        });
+        EXPECT_FALSE(ReadOnlySceneExtractor::WriteBundle(bundle_v2, out_dir.string(), &write_err, overwrite_opts));
+        EXPECT_FALSE(modified_content.empty());
+        EXPECT_EQ(ReadWholeFile(out_dir / "scene_descriptor.v1.json"), modified_content);
+        EXPECT_EQ(count_temp_siblings(project.dir), 0);
+    }
+
+    // Case 5: Existing VERIFIED bundle + overwrite=true; concurrent exporter replaces out_dir with ANOTHER valid bundle ->
+    // MUST detect post_move_snapshot != pre_stage_snapshot, roll back, and preserve concurrent bundle!
+    {
+        const std::filesystem::path out_dir = project.dir / "race_bundle_replaced_by_other";
+        const std::filesystem::path other_dir = project.dir / "other_valid_bundle";
+        ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(bundle_v1, out_dir.string(), &write_err)) << write_err;
+        ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(bundle_v2, other_dir.string(), &write_err)) << write_err;
+        const std::string other_manifest = ReadWholeFile(other_dir / "manifest.json");
+        ScopedPrePublishHook guard([&](const std::string&, const std::string& target_dir) {
+            const std::filesystem::path target_p(target_dir);
+            const std::filesystem::path tmp_old = project.dir / "tmp_swapped_old";
+            std::filesystem::rename(target_p, tmp_old);
+            std::filesystem::rename(other_dir, target_p);
+            std::filesystem::remove_all(tmp_old);
+        });
+        EXPECT_FALSE(ReadOnlySceneExtractor::WriteBundle(bundle_v1, out_dir.string(), &write_err, overwrite_opts));
+        EXPECT_NE(write_err.find("mismatch"), std::string::npos) << write_err;
+        EXPECT_EQ(ReadWholeFile(out_dir / "manifest.json"), other_manifest);
+        EXPECT_EQ(count_temp_siblings(project.dir), 0);
+    }
+
+    // Case 6: Non-existent output_dir initially; concurrent writer creates out_dir/keep.txt during staging ->
+    // MUST fail and preserve out_dir/keep.txt!
+    {
+        const std::filesystem::path out_dir = project.dir / "race_not_found_created";
+        ScopedPrePublishHook guard([&](const std::string&, const std::string& target_dir) {
+            std::filesystem::create_directories(target_dir);
+            std::ofstream(std::filesystem::path(target_dir) / "keep.txt") << "created-concurrently";
+        });
+        EXPECT_FALSE(ReadOnlySceneExtractor::WriteBundle(bundle_v1, out_dir.string(), &write_err));
+        EXPECT_EQ(ReadWholeFile(out_dir / "keep.txt"), "created-concurrently");
+        EXPECT_FALSE(std::filesystem::exists(out_dir / "manifest.json"));
+        EXPECT_EQ(count_temp_siblings(project.dir), 0);
+    }
+}
+
+TEST(TestReadOnlySceneConsumption, empty_stable_id_is_omitted_from_packed_scene_serialization) {
+    TempProject project("stable_id_omit_default");
+    ProjectSettings::Scope scope(&project.settings);
+
+    auto* root = Object::New<Node3D>();
+    root->SetName("Root");
+    auto* plain_child = Object::New<Node3D>();
+    plain_child->SetName("PlainChild");
+    auto* tagged_child = Object::New<Node3D>();
+    tagged_child->SetName("TaggedChild");
+    tagged_child->SetStableId("explicit_uid_01");
+    root->AddChild(plain_child);
+    root->AddChild(tagged_child);
+
+    Ref<PackedScene> packed = MakeRef<PackedScene>();
+    ASSERT_TRUE(packed->Pack(root));
+    ASSERT_TRUE(ResourceSaver::Save(packed, "res://omit_check.jscn", ResourceSaverFlags::None));
+    Object::Delete(root);
+
+    const Json saved = Json::parse(ReadWholeFile(project.dir / "omit_check.jscn"));
+    ASSERT_TRUE(saved.contains("__NODES__") && saved["__NODES__"].is_array());
+    bool checked_root = false;
+    bool checked_plain = false;
+    bool checked_tagged = false;
+    for (const auto& node_entry : saved["__NODES__"]) {
+        const std::string name = node_entry.value("name", "");
+        const Json& props = node_entry.at("properties");
+        if (name == "Root") {
+            checked_root = true;
+            EXPECT_FALSE(props.contains("stable_id"));
+        } else if (name == "PlainChild") {
+            checked_plain = true;
+            EXPECT_FALSE(props.contains("stable_id"));
+        } else if (name == "TaggedChild") {
+            checked_tagged = true;
+            ASSERT_TRUE(props.contains("stable_id"));
+            EXPECT_EQ(props.at("stable_id").get<std::string>(), "explicit_uid_01");
+        }
+    }
+    EXPECT_TRUE(checked_root);
+    EXPECT_TRUE(checked_plain);
+    EXPECT_TRUE(checked_tagged);
 }
 
 #ifdef GOBOT_SCENE_EXPORT_BIN

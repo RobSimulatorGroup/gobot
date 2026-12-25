@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -511,6 +512,12 @@ public:
             const std::string& output_dir,
             std::string* out_error = nullptr,
             const ReadOnlySceneBundleWriteOptions& write_options = {});
+
+    // Internal test-only thread-local hook invoked after staging verification succeeds and
+    // immediately before publishing/swapping into output_dir (for deterministic TOCTOU tests).
+    using WriteBundleStageHook =
+            std::function<void(const std::string& stage_dir, const std::string& target_dir)>;
+    static void SetWriteBundlePrePublishHookForTesting(WriteBundleStageHook hook);
 };
 
 } // namespace gobot
