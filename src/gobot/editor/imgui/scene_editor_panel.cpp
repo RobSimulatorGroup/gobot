@@ -2273,6 +2273,15 @@ bool SceneEditorPanel::DrawNode(Node* node)
             if (!can_open_scene_instance) {
                 ImGui::EndDisabled();
             }
+            if (!can_open_scene_instance) {
+                ImGui::BeginDisabled();
+            }
+            if (ImGui::MenuItem(ICON_MDI_FILE_FIND " Find Scene References...")) {
+                editor->RequestShowSceneReferences(scene_instance->GetPath());
+            }
+            if (!can_open_scene_instance) {
+                ImGui::EndDisabled();
+            }
             const bool can_replace_scene_instance =
                     !read_only &&
                     display_info.is_outermost_instance_root &&

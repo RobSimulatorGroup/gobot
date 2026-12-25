@@ -193,6 +193,43 @@ struct GOBOT_EXPORT AssignStableIdsPlan {
     std::size_t skipped_inherited_descendants{0};
 };
 
+struct GOBOT_EXPORT SceneReferenceOccurrence {
+    std::string referrer_scene_path;
+    std::string target_scene_path;
+    std::string node_path;
+    std::string node_name;
+    std::string node_stable_id;
+    bool is_direct{true};
+    bool target_missing{false};
+    std::vector<std::string> dependency_chain;
+};
+
+enum class SceneReferenceIssueKind {
+    MissingReferencedScene = 0,
+    UnreadableSceneFile = 1,
+    InvalidSceneJson = 2,
+    CyclicSceneReference = 3,
+};
+
+struct GOBOT_EXPORT SceneReferenceIssue {
+    SceneReferenceIssueKind kind{SceneReferenceIssueKind::MissingReferencedScene};
+    std::string scene_path;
+    std::string referenced_path;
+    std::string node_path;
+    std::string message;
+};
+
+struct GOBOT_EXPORT SceneReferencesReport {
+    std::string target_scene_path;
+    bool target_exists{false};
+    std::size_t scanned_scene_count{0};
+    std::vector<SceneReferenceOccurrence> forward_direct;
+    std::vector<SceneReferenceOccurrence> forward_transitive;
+    std::vector<SceneReferenceOccurrence> reverse_direct;
+    std::vector<SceneReferenceOccurrence> reverse_transitive;
+    std::vector<SceneReferenceIssue> issues;
+};
+
 class GOBOT_EXPORT SceneAuthoring {
 public:
     static constexpr float kViewportMountSnapRadiusPx = 28.0f;
@@ -271,6 +308,13 @@ public:
             const Node* scope_root,
             const Node* edited_scene_root,
             bool include_inherited_descendants = false);
+
+    // Pure read-only forward & reverse dependency scan for a .jscn scene across the active project,
+    // including transitive chains, missing references, and cycle diagnostics.
+    static SceneReferencesReport FindSceneReferences(const std::string& target_scene_path);
+
+    // Scan all .jscn files in the active project for missing references, invalid JSON, or cycles.
+    static std::vector<SceneReferenceIssue> ScanProjectSceneReferenceIssues();
 };
 
 } // namespace gobot

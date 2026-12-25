@@ -8,6 +8,7 @@
 
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/io/resource_loader.hpp"
+#include "gobot/core/io/scene_document_migration.hpp"
 #include "gobot/editor/editor_viewport_renderer.hpp"
 #include "gobot/physics/physics_scene_compiler.hpp"
 #include "gobot/scene/attachment_pad_3d.hpp"
@@ -29,8 +30,10 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <mutex>
+#include <queue>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -1704,6 +1707,487 @@ AssignStableIdsPlan SceneAuthoring::PlanAssignMissingStableIds(
     };
     visit_scope(scope_root, visit_scope);
     return plan;
+}
+
+namespace {
+
+struct DirectSceneEdge {
+    std::string referrer;
+    std::string target;
+    std::string node_path;
+    std::string node_name;
+    std::string node_stable_id;
+    bool target_missing{false};
+};
+
+struct ProjectSceneRefGraph {
+    std::size_t scanned_count{0};
+    std::unordered_map<std::string, std::vector<DirectSceneEdge>> forward_edges;
+    std::unordered_map<std::string, std::vector<DirectSceneEdge>> reverse_edges;
+    std::vector<SceneReferenceIssue> issues;
+};
+
+bool SceneFileExistsOnDisk(const std::string& scene_path) {
+    const std::string global = ResolveGlobalScenePath(scene_path);
+    if (global.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    return std::filesystem::is_regular_file(std::filesystem::path(global), ec) && !ec;
+}
+
+std::string NormalizeSceneRefPath(const std::string& raw_path) {
+    if (raw_path.empty()) {
+        return {};
+    }
+    std::string norm = NormalizeScenePath(raw_path);
+    std::replace(norm.begin(), norm.end(), '\\', '/');
+    return norm;
+}
+
+std::string ExtractNodeStableIdFromJson(const Json& node_json) {
+    if (node_json.contains("overrides") && node_json["overrides"].is_object()) {
+        const Json& ov = node_json["overrides"];
+        if (ov.contains(".") && ov["."].is_object() &&
+            ov["."].contains("stable_id") && ov["."]["stable_id"].is_string()) {
+            return ov["."]["stable_id"].get<std::string>();
+        }
+    }
+    if (node_json.contains("properties") && node_json["properties"].is_object()) {
+        const Json& props = node_json["properties"];
+        if (props.contains("stable_id") && props["stable_id"].is_string()) {
+            return props["stable_id"].get<std::string>();
+        }
+    }
+    return {};
+}
+
+void ScanSingleSceneDocumentEdges(const std::string& scene_path, ProjectSceneRefGraph* graph) {
+    if (graph == nullptr || scene_path.empty()) {
+        return;
+    }
+    const std::string global_path = ResolveGlobalScenePath(scene_path);
+    std::error_code ec;
+    if (global_path.empty() || !std::filesystem::is_regular_file(std::filesystem::path(global_path), ec) || ec) {
+        return;
+    }
+    ++graph->scanned_count;
+
+    std::ifstream in(global_path, std::ios::binary);
+    if (!in.is_open()) {
+        graph->issues.push_back({
+                SceneReferenceIssueKind::UnreadableSceneFile,
+                scene_path,
+                {},
+                {},
+                "Cannot open scene file '" + scene_path + "' for reference scanning."});
+        return;
+    }
+
+    Json doc;
+    try {
+        in >> doc;
+    } catch (const std::exception& e) {
+        graph->issues.push_back({
+                SceneReferenceIssueKind::InvalidSceneJson,
+                scene_path,
+                {},
+                {},
+                "Invalid JSON in '" + scene_path + "': " + e.what()});
+        return;
+    }
+    if (!doc.is_object()) {
+        graph->issues.push_back({
+                SceneReferenceIssueKind::InvalidSceneJson,
+                scene_path,
+                {},
+                {},
+                "Scene file '" + scene_path + "' root JSON value is not an object."});
+        return;
+    }
+
+    std::vector<SceneDocumentExternalResourceEntry> ext_entries;
+    std::string ext_err;
+    if (!ParseSceneDocumentExternalResources(doc, scene_path, &ext_entries, &ext_err)) {
+        graph->issues.push_back({
+                SceneReferenceIssueKind::InvalidSceneJson,
+                scene_path,
+                {},
+                {},
+                "Malformed __EXT_RESOURCES__ in '" + scene_path + "': " + ext_err});
+        return;
+    }
+
+    std::unordered_map<std::string, std::string> ext_scene_by_id;
+    std::unordered_set<std::string> emitted_ext_ids;
+    for (const SceneDocumentExternalResourceEntry& entry : ext_entries) {
+        if (entry.type != "PackedScene") {
+            continue;
+        }
+        const std::string resolved = NormalizeSceneRefPath(
+                entry.resolved_path.empty() ? entry.raw_path : entry.resolved_path);
+        if (!entry.id.empty() && !resolved.empty()) {
+            ext_scene_by_id.emplace(entry.id, resolved);
+        }
+    }
+
+    auto record_edge = [&](const std::string& target_path,
+                           const std::string& node_path,
+                           const std::string& node_name,
+                           const std::string& node_stable_id) {
+        const bool missing = !SceneFileExistsOnDisk(target_path);
+        DirectSceneEdge edge{scene_path, target_path, node_path, node_name, node_stable_id, missing};
+        graph->forward_edges[scene_path].push_back(edge);
+        graph->reverse_edges[target_path].push_back(edge);
+        if (missing) {
+            graph->issues.push_back({
+                    SceneReferenceIssueKind::MissingReferencedScene,
+                    scene_path,
+                    target_path,
+                    node_path,
+                    "Scene '" + scene_path + "' references missing scene '" + target_path +
+                            (node_path.empty() ? "'." : ("' at node '" + node_path + "'."))});
+        }
+    };
+
+    if (doc.contains("__NODES__") && doc["__NODES__"].is_array()) {
+        const Json& nodes = doc["__NODES__"];
+        const std::size_t node_count = nodes.size();
+        std::vector<std::string> node_names(node_count);
+        std::vector<int> parent_indices(node_count, -1);
+        std::vector<std::string> parent_subpaths(node_count);
+
+        for (std::size_t i = 0; i < node_count; ++i) {
+            const Json& n = nodes[i];
+            if (!n.is_object()) {
+                continue;
+            }
+            if (n.contains("name") && n["name"].is_string()) {
+                node_names[i] = n["name"].get<std::string>();
+            }
+            if (n.contains("parent")) {
+                int p = -1;
+                if (ReadSceneDocumentParentIndex(n["parent"], node_count, p)) {
+                    parent_indices[i] = p;
+                }
+            }
+            if (n.contains("parent_subpath") && n["parent_subpath"].is_string()) {
+                parent_subpaths[i] = n["parent_subpath"].get<std::string>();
+            }
+        }
+
+        auto build_node_path = [&](std::size_t idx) -> std::string {
+            std::vector<std::string> segments;
+            std::unordered_set<std::size_t> visited;
+            std::size_t cur = idx;
+            while (cur < node_count && visited.insert(cur).second) {
+                if (!node_names[cur].empty()) {
+                    segments.push_back(node_names[cur]);
+                }
+                if (!parent_subpaths[cur].empty() && parent_subpaths[cur] != ".") {
+                    segments.push_back(parent_subpaths[cur]);
+                }
+                const int p = parent_indices[cur];
+                if (p < 0 || static_cast<std::size_t>(p) >= node_count) {
+                    break;
+                }
+                cur = static_cast<std::size_t>(p);
+            }
+            std::string full;
+            for (auto it = segments.rbegin(); it != segments.rend(); ++it) {
+                full.push_back('/');
+                full += *it;
+            }
+            return full.empty() ? std::string("/") : full;
+        };
+
+        for (std::size_t i = 0; i < node_count; ++i) {
+            const Json& n = nodes[i];
+            if (!n.is_object() || !n.contains("instance")) {
+                continue;
+            }
+            bool is_external = false;
+            std::string ref_id;
+            if (!ParseSceneDocumentResourceReference(n["instance"], &is_external, &ref_id) ||
+                !is_external) {
+                continue;
+            }
+            const auto it = ext_scene_by_id.find(ref_id);
+            if (it == ext_scene_by_id.end()) {
+                continue;
+            }
+            emitted_ext_ids.insert(ref_id);
+            record_edge(it->second, build_node_path(i), node_names[i], ExtractNodeStableIdFromJson(n));
+        }
+    }
+
+    // Also include any external PackedScene declarations not bound to a node's "instance" field.
+    for (const auto& [ext_id, target_path] : ext_scene_by_id) {
+        if (emitted_ext_ids.contains(ext_id)) {
+            continue;
+        }
+        record_edge(target_path, "(external_resource)", {}, {});
+    }
+}
+
+void DetectCyclesInGraph(const ProjectSceneRefGraph& graph,
+                         const std::vector<std::string>& start_scenes,
+                         std::vector<SceneReferenceIssue>* out_issues) {
+    if (out_issues == nullptr) {
+        return;
+    }
+    std::unordered_map<std::string, int> color; // 0=unvisited, 1=visiting, 2=done
+    std::vector<std::string> stack;
+    std::unordered_set<std::string> reported_cycles;
+
+    auto dfs = [&](const std::string& u, auto&& self_ref) -> void {
+        color[u] = 1;
+        stack.push_back(u);
+        if (const auto it = graph.forward_edges.find(u); it != graph.forward_edges.end()) {
+            std::unordered_set<std::string> seen_targets;
+            for (const DirectSceneEdge& edge : it->second) {
+                const std::string& v = edge.target;
+                if (!seen_targets.insert(v).second) {
+                    continue;
+                }
+                const int v_color = color[v];
+                if (v_color == 1) {
+                    auto cycle_start = std::find(stack.begin(), stack.end(), v);
+                    std::string chain_str;
+                    if (cycle_start != stack.end()) {
+                        for (auto cit = cycle_start; cit != stack.end(); ++cit) {
+                            if (!chain_str.empty()) {
+                                chain_str += " -> ";
+                            }
+                            chain_str += *cit;
+                        }
+                        chain_str += " -> " + v;
+                    } else {
+                        chain_str = u + " -> " + v;
+                    }
+                    if (reported_cycles.insert(chain_str).second) {
+                        out_issues->push_back({
+                                SceneReferenceIssueKind::CyclicSceneReference,
+                                u,
+                                v,
+                                edge.node_path,
+                                "Cyclic scene dependency detected: " + chain_str});
+                    }
+                } else if (v_color == 0) {
+                    self_ref(v, self_ref);
+                }
+            }
+        }
+        stack.pop_back();
+        color[u] = 2;
+    };
+
+    for (const std::string& scene : start_scenes) {
+        if (color[scene] == 0) {
+            dfs(scene, dfs);
+        }
+    }
+}
+
+ProjectSceneRefGraph BuildProjectSceneRefGraph(const std::string& extra_scene_path = {}) {
+    ProjectSceneRefGraph graph;
+    std::vector<std::string> all_scenes = SceneAuthoring::FindProjectSceneFiles();
+    std::unordered_set<std::string> seen(all_scenes.begin(), all_scenes.end());
+    if (!extra_scene_path.empty()) {
+        const std::string norm = NormalizeSceneRefPath(extra_scene_path);
+        if (!norm.empty() && seen.insert(norm).second) {
+            all_scenes.push_back(norm);
+        }
+    }
+    std::sort(all_scenes.begin(), all_scenes.end());
+    for (const std::string& scene : all_scenes) {
+        ScanSingleSceneDocumentEdges(scene, &graph);
+    }
+    return graph;
+}
+
+void SortOccurrences(std::vector<SceneReferenceOccurrence>* items) {
+    std::sort(items->begin(), items->end(), [](const SceneReferenceOccurrence& a, const SceneReferenceOccurrence& b) {
+        if (a.referrer_scene_path != b.referrer_scene_path) {
+            return a.referrer_scene_path < b.referrer_scene_path;
+        }
+        if (a.target_scene_path != b.target_scene_path) {
+            return a.target_scene_path < b.target_scene_path;
+        }
+        if (a.node_path != b.node_path) {
+            return a.node_path < b.node_path;
+        }
+        return a.dependency_chain < b.dependency_chain;
+    });
+}
+
+void SortIssues(std::vector<SceneReferenceIssue>* items) {
+    std::sort(items->begin(), items->end(), [](const SceneReferenceIssue& a, const SceneReferenceIssue& b) {
+        if (a.kind != b.kind) {
+            return static_cast<int>(a.kind) < static_cast<int>(b.kind);
+        }
+        if (a.scene_path != b.scene_path) {
+            return a.scene_path < b.scene_path;
+        }
+        if (a.referenced_path != b.referenced_path) {
+            return a.referenced_path < b.referenced_path;
+        }
+        return a.message < b.message;
+    });
+}
+
+} // namespace
+
+SceneReferencesReport SceneAuthoring::FindSceneReferences(const std::string& target_scene_path) {
+    SceneReferencesReport report;
+    const std::string norm_target = NormalizeSceneRefPath(target_scene_path);
+    report.target_scene_path = norm_target;
+    if (norm_target.empty()) {
+        return report;
+    }
+
+    report.target_exists = SceneFileExistsOnDisk(norm_target);
+    const ProjectSceneRefGraph graph = BuildProjectSceneRefGraph(norm_target);
+    report.scanned_scene_count = graph.scanned_count;
+
+    // 1. Direct & transitive forward dependencies (scenes that norm_target depends on).
+    std::unordered_set<std::string> forward_closure;
+    forward_closure.insert(norm_target);
+    if (const auto it = graph.forward_edges.find(norm_target); it != graph.forward_edges.end()) {
+        std::queue<std::pair<std::string, std::vector<std::string>>> q;
+        std::unordered_set<std::string> enqueued_forward;
+        enqueued_forward.insert(norm_target);
+        for (const DirectSceneEdge& edge : it->second) {
+            report.forward_direct.push_back({
+                    edge.referrer,
+                    edge.target,
+                    edge.node_path,
+                    edge.node_name,
+                    edge.node_stable_id,
+                    /*is_direct=*/true,
+                    edge.target_missing,
+                    {norm_target, edge.target}});
+            forward_closure.insert(edge.target);
+            if (enqueued_forward.insert(edge.target).second) {
+                q.push({edge.target, {norm_target, edge.target}});
+            }
+        }
+        std::unordered_set<std::string> recorded_transitive_targets;
+        while (!q.empty()) {
+            auto [cur, chain] = std::move(q.front());
+            q.pop();
+            const auto cur_it = graph.forward_edges.find(cur);
+            if (cur_it == graph.forward_edges.end()) {
+                continue;
+            }
+            for (const DirectSceneEdge& edge : cur_it->second) {
+                if (edge.target == norm_target) {
+                    continue; // Cycle back to target handled by cycle diagnostics.
+                }
+                std::vector<std::string> next_chain = chain;
+                next_chain.push_back(edge.target);
+                forward_closure.insert(edge.target);
+                const std::string dedup_key = edge.referrer + "->" + edge.target + "@" + edge.node_path;
+                if (recorded_transitive_targets.insert(dedup_key).second) {
+                    report.forward_transitive.push_back({
+                            edge.referrer,
+                            edge.target,
+                            edge.node_path,
+                            edge.node_name,
+                            edge.node_stable_id,
+                            /*is_direct=*/false,
+                            edge.target_missing,
+                            next_chain});
+                }
+                if (enqueued_forward.insert(edge.target).second) {
+                    q.push({edge.target, std::move(next_chain)});
+                }
+            }
+        }
+    }
+
+    // 2. Direct & transitive reverse references (scenes that depend on norm_target).
+    std::unordered_set<std::string> reverse_closure;
+    reverse_closure.insert(norm_target);
+    if (const auto it = graph.reverse_edges.find(norm_target); it != graph.reverse_edges.end()) {
+        std::queue<std::pair<std::string, std::vector<std::string>>> q;
+        std::unordered_set<std::string> enqueued_reverse;
+        enqueued_reverse.insert(norm_target);
+        for (const DirectSceneEdge& edge : it->second) {
+            report.reverse_direct.push_back({
+                    edge.referrer,
+                    edge.target,
+                    edge.node_path,
+                    edge.node_name,
+                    edge.node_stable_id,
+                    /*is_direct=*/true,
+                    edge.target_missing,
+                    {edge.referrer, norm_target}});
+            reverse_closure.insert(edge.referrer);
+            if (enqueued_reverse.insert(edge.referrer).second) {
+                q.push({edge.referrer, {edge.referrer, norm_target}});
+            }
+        }
+        std::unordered_set<std::string> recorded_transitive_referrers;
+        while (!q.empty()) {
+            auto [cur, chain] = std::move(q.front());
+            q.pop();
+            const auto cur_it = graph.reverse_edges.find(cur);
+            if (cur_it == graph.reverse_edges.end()) {
+                continue;
+            }
+            for (const DirectSceneEdge& edge : cur_it->second) {
+                if (edge.referrer == norm_target) {
+                    continue; // Cycle back to target handled by cycle diagnostics.
+                }
+                std::vector<std::string> next_chain;
+                next_chain.reserve(chain.size() + 1);
+                next_chain.push_back(edge.referrer);
+                next_chain.insert(next_chain.end(), chain.begin(), chain.end());
+                reverse_closure.insert(edge.referrer);
+                const std::string dedup_key = edge.referrer + "->" + edge.target + "@" + edge.node_path;
+                if (recorded_transitive_referrers.insert(dedup_key).second) {
+                    report.reverse_transitive.push_back({
+                            edge.referrer,
+                            norm_target,
+                            edge.node_path,
+                            edge.node_name,
+                            edge.node_stable_id,
+                            /*is_direct=*/false,
+                            !report.target_exists,
+                            next_chain});
+                }
+                if (enqueued_reverse.insert(edge.referrer).second) {
+                    q.push({edge.referrer, std::move(next_chain)});
+                }
+            }
+        }
+    }
+
+    // 3. Collect relevant missing/parse/cycle diagnostics for target and its dependency closures.
+    for (const SceneReferenceIssue& issue : graph.issues) {
+        if (forward_closure.contains(issue.scene_path) ||
+            issue.referenced_path == norm_target) {
+            report.issues.push_back(issue);
+        }
+    }
+    DetectCyclesInGraph(graph, {norm_target}, &report.issues);
+
+    SortOccurrences(&report.forward_direct);
+    SortOccurrences(&report.forward_transitive);
+    SortOccurrences(&report.reverse_direct);
+    SortOccurrences(&report.reverse_transitive);
+    SortIssues(&report.issues);
+    return report;
+}
+
+std::vector<SceneReferenceIssue> SceneAuthoring::ScanProjectSceneReferenceIssues() {
+    const ProjectSceneRefGraph graph = BuildProjectSceneRefGraph();
+    std::vector<SceneReferenceIssue> issues = graph.issues;
+    const std::vector<std::string> all_scenes = FindProjectSceneFiles();
+    DetectCyclesInGraph(graph, all_scenes, &issues);
+    SortIssues(&issues);
+    return issues;
 }
 
 } // namespace gobot

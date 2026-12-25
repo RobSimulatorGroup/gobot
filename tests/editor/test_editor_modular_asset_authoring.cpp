@@ -999,3 +999,258 @@ TEST(TestEditorModularAssetAuthoring, S44c_3_GroupsAndSemanticLabelsInheritanceS
         Object::Delete(insp_both);
     }
 }
+
+TEST(TestEditorModularAssetAuthoring, S44c_4_FindSceneReferencesForwardReverseTransitiveMissingAndCycles) {
+    ModularAuthoringFixture f("gobot_s44c_4_find_references");
+    ASSERT_NE(f.Root(), nullptr);
+    std::error_code ec;
+    std::filesystem::create_directories(f.temp_dir / "parts", ec);
+    std::filesystem::create_directories(f.temp_dir / "tools", ec);
+    std::filesystem::create_directories(f.temp_dir / "worlds", ec);
+    std::filesystem::create_directories(f.temp_dir / "cycles", ec);
+
+    // 1. Leaf part: res://parts/pad_module.jscn
+    const std::string pad_path = "res://parts/pad_module.jscn";
+    {
+        auto* pad = Object::New<AttachmentPad3D>();
+        pad->SetName("PadModule");
+        pad->SetStableId("pad_module");
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(pad));
+        ASSERT_TRUE(ResourceSaver::Save(packed, pad_path));
+        Object::Delete(pad);
+    }
+
+    // 2. Mid-level tool: res://tools/dual_pad_tool.jscn instantiating pad_module twice (PadA, PadB)
+    const std::string tool_path = "res://tools/dual_pad_tool.jscn";
+    {
+        Ref<PackedScene> pad_packed = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(pad_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(pad_packed.IsValid());
+
+        auto* tool = Object::New<Robot3D>();
+        tool->SetName("DualPadTool");
+        auto* palm = Object::New<Link3D>();
+        palm->SetName("palm");
+        palm->SetMass(static_cast<RealType>(0.5));
+        palm->SetInertiaDiagonal(Vector3(0.002, 0.002, 0.002));
+        tool->AddChild(palm);
+
+        auto* pad_a = pad_packed->Instantiate();
+        pad_a->SetName("PadA");
+        pad_a->SetSceneInstance(pad_packed);
+        pad_a->SetPropertyOverride(NodePath("."), "stable_id", Variant(std::string("pad_a")));
+        palm->AddChild(pad_a);
+
+        auto* pad_b = pad_packed->Instantiate();
+        pad_b->SetName("PadB");
+        pad_b->SetSceneInstance(pad_packed);
+        pad_b->SetPropertyOverride(NodePath("."), "stable_id", Variant(std::string("pad_b")));
+        palm->AddChild(pad_b);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(tool));
+        ASSERT_TRUE(ResourceSaver::Save(packed, tool_path));
+        Object::Delete(tool);
+    }
+
+    // 3. Top-level workstations: cell_alpha.jscn (2x tool) & cell_beta.jscn (1x tool)
+    const std::string cell_alpha = "res://worlds/cell_alpha.jscn";
+    const std::string cell_beta = "res://worlds/cell_beta.jscn";
+    {
+        Ref<PackedScene> tool_packed = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(tool_path, "PackedScene", ResourceFormatLoader::CacheMode::Reuse));
+        ASSERT_TRUE(tool_packed.IsValid());
+
+        auto save_cell = [&](const std::string& path, const std::vector<std::string>& tool_names) {
+            auto* root = Object::New<Node3D>();
+            root->SetName("Cell");
+            for (const std::string& name : tool_names) {
+                Node* inst = tool_packed->Instantiate();
+                inst->SetName(name);
+                inst->SetSceneInstance(tool_packed);
+                root->AddChild(inst);
+            }
+            auto packed = MakeRef<PackedScene>();
+            ASSERT_TRUE(packed->Pack(root));
+            ASSERT_TRUE(ResourceSaver::Save(packed, path));
+            Object::Delete(root);
+        };
+        save_cell(cell_alpha, {"LeftTool", "RightTool"});
+        save_cell(cell_beta, {"SingleTool"});
+    }
+
+    // 4. Broken scene referencing a missing .jscn file on disk.
+    const std::string missing_part = "res://parts/deleted_sensor.jscn";
+    const std::string broken_cell = "res://worlds/broken_cell.jscn";
+    {
+        std::ofstream out(f.temp_dir / "worlds/broken_cell.jscn", std::ios::binary);
+        out << R"JSON({
+  "__VERSION__": 1,
+  "__META_TYPE__": "SCENE",
+  "__TYPE__": "PackedScene",
+  "__EXT_RESOURCES__": [
+    {"__ID__": "ext_missing", "__TYPE__": "PackedScene", "__PATH__": "res://parts/deleted_sensor.jscn"}
+  ],
+  "__NODES__": [
+    {"type": "Node3D", "name": "BrokenCell", "parent": -1, "properties": {}},
+    {"type": "Node3D", "name": "MissingSensor", "parent": 0, "instance": "ExtResource(ext_missing)"}
+  ]
+})JSON";
+    }
+
+    // 5. Mutual cyclic scene pair (cycle_a.jscn <-> cycle_b.jscn) on disk.
+    const std::string cycle_a = "res://cycles/cycle_a.jscn";
+    const std::string cycle_b = "res://cycles/cycle_b.jscn";
+    {
+        std::ofstream out_a(f.temp_dir / "cycles/cycle_a.jscn", std::ios::binary);
+        out_a << R"JSON({
+  "__VERSION__": 1,
+  "__META_TYPE__": "SCENE",
+  "__TYPE__": "PackedScene",
+  "__EXT_RESOURCES__": [
+    {"__ID__": "ext_b", "__TYPE__": "PackedScene", "__PATH__": "res://cycles/cycle_b.jscn"}
+  ],
+  "__NODES__": [
+    {"type": "Node3D", "name": "CycleA", "parent": -1, "properties": {}},
+    {"type": "Node3D", "name": "RefB", "parent": 0, "instance": "ExtResource(ext_b)"}
+  ]
+})JSON";
+        std::ofstream out_b(f.temp_dir / "cycles/cycle_b.jscn", std::ios::binary);
+        out_b << R"JSON({
+  "__VERSION__": 1,
+  "__META_TYPE__": "SCENE",
+  "__TYPE__": "PackedScene",
+  "__EXT_RESOURCES__": [
+    {"__ID__": "ext_a", "__TYPE__": "PackedScene", "__PATH__": "res://cycles/cycle_a.jscn"}
+  ],
+  "__NODES__": [
+    {"type": "Node3D", "name": "CycleB", "parent": -1, "properties": {}},
+    {"type": "Node3D", "name": "RefA", "parent": 0, "instance": "ExtResource(ext_a)"}
+  ]
+})JSON";
+    }
+
+    // Verify leaf part reverse references: 2 direct (PadA, PadB in dual_pad_tool) + transitive (cell_alpha, cell_beta).
+    {
+        const SceneReferencesReport rep = SceneAuthoring::FindSceneReferences(pad_path);
+        EXPECT_TRUE(rep.target_exists);
+        EXPECT_GE(rep.scanned_scene_count, 7u);
+        EXPECT_TRUE(rep.forward_direct.empty());
+        EXPECT_TRUE(rep.forward_transitive.empty());
+        ASSERT_EQ(rep.reverse_direct.size(), 2u);
+        EXPECT_EQ(rep.reverse_direct[0].referrer_scene_path, tool_path);
+        EXPECT_EQ(rep.reverse_direct[0].node_path, "/DualPadTool/palm/PadA");
+        EXPECT_EQ(rep.reverse_direct[0].node_stable_id, "pad_a");
+        EXPECT_EQ(rep.reverse_direct[1].node_path, "/DualPadTool/palm/PadB");
+        EXPECT_EQ(rep.reverse_direct[1].node_stable_id, "pad_b");
+
+        EXPECT_EQ(rep.reverse_transitive.size(), 3u); // LeftTool, RightTool in cell_alpha + SingleTool in cell_beta
+        bool saw_alpha = false;
+        bool saw_beta = false;
+        for (const auto& t : rep.reverse_transitive) {
+            EXPECT_FALSE(t.is_direct);
+            ASSERT_EQ(t.dependency_chain.size(), 3u);
+            EXPECT_EQ(t.dependency_chain[1], tool_path);
+            EXPECT_EQ(t.dependency_chain[2], pad_path);
+            if (t.referrer_scene_path == cell_alpha) saw_alpha = true;
+            if (t.referrer_scene_path == cell_beta) saw_beta = true;
+        }
+        EXPECT_TRUE(saw_alpha);
+        EXPECT_TRUE(saw_beta);
+        EXPECT_TRUE(rep.issues.empty());
+    }
+
+    // Verify top-level cell_alpha forward dependencies: 2 direct (dual_pad_tool) + 2 transitive (pad_module).
+    {
+        const SceneReferencesReport rep = SceneAuthoring::FindSceneReferences(cell_alpha);
+        EXPECT_TRUE(rep.target_exists);
+        ASSERT_EQ(rep.forward_direct.size(), 2u);
+        EXPECT_EQ(rep.forward_direct[0].target_scene_path, tool_path);
+        EXPECT_EQ(rep.forward_direct[0].node_path, "/Cell/LeftTool");
+        EXPECT_EQ(rep.forward_direct[1].node_path, "/Cell/RightTool");
+        ASSERT_EQ(rep.forward_transitive.size(), 2u);
+        EXPECT_EQ(rep.forward_transitive[0].target_scene_path, pad_path);
+        EXPECT_EQ(rep.forward_transitive[0].dependency_chain,
+                  (std::vector<std::string>{cell_alpha, tool_path, pad_path}));
+        EXPECT_TRUE(rep.reverse_direct.empty());
+        EXPECT_TRUE(rep.issues.empty());
+    }
+
+    // Verify missing reference diagnostics from both broken_cell and the missing target itself!
+    {
+        const SceneReferencesReport broken_rep = SceneAuthoring::FindSceneReferences(broken_cell);
+        ASSERT_EQ(broken_rep.forward_direct.size(), 1u);
+        EXPECT_TRUE(broken_rep.forward_direct[0].target_missing);
+        EXPECT_EQ(broken_rep.forward_direct[0].target_scene_path, missing_part);
+        EXPECT_EQ(broken_rep.forward_direct[0].node_path, "/BrokenCell/MissingSensor");
+        ASSERT_EQ(broken_rep.issues.size(), 1u);
+        EXPECT_EQ(broken_rep.issues[0].kind, SceneReferenceIssueKind::MissingReferencedScene);
+        EXPECT_EQ(broken_rep.issues[0].node_path, "/BrokenCell/MissingSensor");
+
+        const SceneReferencesReport missing_rep = SceneAuthoring::FindSceneReferences(missing_part);
+        EXPECT_FALSE(missing_rep.target_exists);
+        ASSERT_EQ(missing_rep.reverse_direct.size(), 1u);
+        EXPECT_EQ(missing_rep.reverse_direct[0].referrer_scene_path, broken_cell);
+        EXPECT_EQ(missing_rep.reverse_direct[0].node_path, "/BrokenCell/MissingSensor");
+        ASSERT_EQ(missing_rep.issues.size(), 1u);
+        EXPECT_EQ(missing_rep.issues[0].kind, SceneReferenceIssueKind::MissingReferencedScene);
+    }
+
+    // Verify cycle detection terminates cleanly and reports CyclicSceneReference.
+    {
+        const SceneReferencesReport cyc_rep = SceneAuthoring::FindSceneReferences(cycle_a);
+        ASSERT_EQ(cyc_rep.forward_direct.size(), 1u);
+        EXPECT_EQ(cyc_rep.forward_direct[0].node_path, "/CycleA/RefB");
+        const bool has_cycle_issue = std::any_of(
+                cyc_rep.issues.begin(),
+                cyc_rep.issues.end(),
+                [](const SceneReferenceIssue& i) {
+                    return i.kind == SceneReferenceIssueKind::CyclicSceneReference &&
+                           i.node_path == "/CycleB/RefA";
+                });
+        EXPECT_TRUE(has_cycle_issue);
+    }
+
+    // Verify project-wide diagnostics scan catches both missing reference and cyclic pair.
+    {
+        const std::vector<SceneReferenceIssue> all_issues = SceneAuthoring::ScanProjectSceneReferenceIssues();
+        const bool has_missing = std::any_of(all_issues.begin(), all_issues.end(), [](const auto& i) {
+            return i.kind == SceneReferenceIssueKind::MissingReferencedScene;
+        });
+        const bool has_cycle = std::any_of(all_issues.begin(), all_issues.end(), [](const auto& i) {
+            return i.kind == SceneReferenceIssueKind::CyclicSceneReference;
+        });
+        EXPECT_TRUE(has_missing);
+        EXPECT_TRUE(has_cycle);
+    }
+
+    // Verify Editor::RequestShowSceneReferences + DrawSceneReferencesDialog headless ImGui render (zero ID conflicts).
+    {
+        ImGuiIO& io = ImGui::GetIO();
+        const bool prev_conflict = io.ConfigDebugHighlightIdConflicts;
+        io.ConfigDebugHighlightIdConflicts = true;
+        io.DisplaySize = ImVec2(1280.0f, 720.0f);
+        io.DeltaTime = 1.0f / 60.0f;
+        if (!io.Fonts->IsBuilt()) {
+            unsigned char* pixels = nullptr;
+            int w = 0, h = 0;
+            io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
+        }
+
+        f.editor->RequestShowSceneReferences(pad_path);
+        EXPECT_TRUE(f.editor->IsSceneReferencesDialogOpen());
+        EXPECT_EQ(f.editor->GetLastSceneReferencesReport().reverse_direct.size(), 2u);
+
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos({0.0f, 0.0f}, ImGuiCond_Always);
+        ImGui::SetNextWindowSize({1280.0f, 720.0f}, ImGuiCond_Always);
+        if (ImGui::Begin("EditorHostS44c4")) {
+            f.editor->OnImGuiContent();
+        }
+        ImGui::End();
+        ImGui::Render();
+
+        io.ConfigDebugHighlightIdConflicts = prev_conflict;
+    }
+}

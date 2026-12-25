@@ -1464,6 +1464,180 @@ bool Editor::AssignMissingStableIds(Node* scope_root,
     return true;
 }
 
+void Editor::RequestShowSceneReferences(const std::string& scene_path) {
+    if (scene_path.empty()) {
+        return;
+    }
+    scene_references_target_path_ = scene_path;
+    scene_references_report_ = SceneAuthoring::FindSceneReferences(scene_path);
+    open_scene_references_dialog_ = true;
+}
+
+void Editor::DrawSceneReferencesDialog() {
+    if (open_scene_references_dialog_) {
+        ImGui::OpenPopup("Scene References");
+        open_scene_references_dialog_ = false;
+    }
+
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, {0.5f, 0.5f});
+    ImGui::SetNextWindowSize({760.0f, 520.0f}, ImGuiCond_Appearing);
+
+    scene_references_dialog_open_ = false;
+    if (!ImGui::BeginPopupModal("Scene References", nullptr, ImGuiWindowFlags_NoCollapse)) {
+        return;
+    }
+    scene_references_dialog_open_ = true;
+
+    const SceneReferencesReport& report = scene_references_report_;
+    ImGui::Text("Target Scene: %s", report.target_scene_path.c_str());
+    ImGui::SameLine();
+    if (report.target_exists) {
+        ImGui::TextColored({0.35f, 0.90f, 0.56f, 1.0f}, "[Exists]");
+    } else {
+        ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f}, "[Missing on disk]");
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton(ICON_MDI_REFRESH " Refresh")) {
+        scene_references_report_ = SceneAuthoring::FindSceneReferences(scene_references_target_path_);
+    }
+    ImGui::TextDisabled("Scanned %zu scene(s)  |  Used By: %zu direct, %zu transitive  |  Depends On: %zu direct, %zu transitive  |  Issues: %zu",
+                        report.scanned_scene_count,
+                        report.reverse_direct.size(),
+                        report.reverse_transitive.size(),
+                        report.forward_direct.size(),
+                        report.forward_transitive.size(),
+                        report.issues.size());
+    ImGui::Separator();
+
+    std::string pending_open_scene;
+    auto format_chain = [](const std::vector<std::string>& chain) -> std::string {
+        std::string s;
+        for (std::size_t i = 0; i < chain.size(); ++i) {
+            if (i > 0) {
+                s += " -> ";
+            }
+            s += chain[i];
+        }
+        return s;
+    };
+
+    ImGui::BeginChild("SceneReferencesScroll", {0.0f, -36.0f}, true);
+
+    if (ImGui::CollapsingHeader(
+                fmt::format("Used By — Reverse References ({} direct, {} transitive)###RevRefsHeader",
+                            report.reverse_direct.size(),
+                            report.reverse_transitive.size())
+                        .c_str(),
+                ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (report.reverse_direct.empty() && report.reverse_transitive.empty()) {
+            ImGui::TextDisabled("No scenes in this project reference this scene.");
+        }
+        int row_idx = 0;
+        for (const SceneReferenceOccurrence& occ : report.reverse_direct) {
+            ImGui::PushID(row_idx++);
+            if (ImGui::SmallButton(ICON_MDI_OPEN_IN_NEW "##OpenRevDirect")) {
+                pending_open_scene = occ.referrer_scene_path;
+            }
+            ImGui::SameLine();
+            ImGui::TextColored({0.38f, 0.78f, 1.0f, 1.0f}, "[Direct]");
+            ImGui::SameLine();
+            ImGui::Text("%s  (%s)", occ.referrer_scene_path.c_str(), occ.node_path.c_str());
+            ImGui::PopID();
+        }
+        for (const SceneReferenceOccurrence& occ : report.reverse_transitive) {
+            ImGui::PushID(row_idx++);
+            if (ImGui::SmallButton(ICON_MDI_OPEN_IN_NEW "##OpenRevTrans")) {
+                pending_open_scene = occ.referrer_scene_path;
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("[Transitive]");
+            ImGui::SameLine();
+            ImGui::Text("%s  [%s]", occ.referrer_scene_path.c_str(), format_chain(occ.dependency_chain).c_str());
+            ImGui::PopID();
+        }
+    }
+
+    if (ImGui::CollapsingHeader(
+                fmt::format("Depends On — Forward Dependencies ({} direct, {} transitive)###FwdRefsHeader",
+                            report.forward_direct.size(),
+                            report.forward_transitive.size())
+                        .c_str(),
+                ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (report.forward_direct.empty() && report.forward_transitive.empty()) {
+            ImGui::TextDisabled("This scene has no subscene dependencies.");
+        }
+        int row_idx = 10000;
+        for (const SceneReferenceOccurrence& occ : report.forward_direct) {
+            ImGui::PushID(row_idx++);
+            if (occ.target_missing) {
+                ImGui::BeginDisabled();
+            }
+            if (ImGui::SmallButton(ICON_MDI_OPEN_IN_NEW "##OpenFwdDirect") && !occ.target_missing) {
+                pending_open_scene = occ.target_scene_path;
+            }
+            if (occ.target_missing) {
+                ImGui::EndDisabled();
+            }
+            ImGui::SameLine();
+            if (occ.target_missing) {
+                ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f}, "[Missing]");
+            } else {
+                ImGui::TextColored({0.35f, 0.90f, 0.56f, 1.0f}, "[Direct]");
+            }
+            ImGui::SameLine();
+            ImGui::Text("%s  (%s)", occ.target_scene_path.c_str(), occ.node_path.c_str());
+            ImGui::PopID();
+        }
+        for (const SceneReferenceOccurrence& occ : report.forward_transitive) {
+            ImGui::PushID(row_idx++);
+            if (occ.target_missing) {
+                ImGui::BeginDisabled();
+            }
+            if (ImGui::SmallButton(ICON_MDI_OPEN_IN_NEW "##OpenFwdTrans") && !occ.target_missing) {
+                pending_open_scene = occ.target_scene_path;
+            }
+            if (occ.target_missing) {
+                ImGui::EndDisabled();
+            }
+            ImGui::SameLine();
+            if (occ.target_missing) {
+                ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f}, "[Missing]");
+            } else {
+                ImGui::TextDisabled("[Transitive]");
+            }
+            ImGui::SameLine();
+            ImGui::Text("%s  [%s]", occ.target_scene_path.c_str(), format_chain(occ.dependency_chain).c_str());
+            ImGui::PopID();
+        }
+    }
+
+    if (!report.issues.empty()) {
+        if (ImGui::CollapsingHeader(
+                    fmt::format("Diagnostics ({})###RefIssuesHeader", report.issues.size()).c_str(),
+                    ImGuiTreeNodeFlags_DefaultOpen)) {
+            for (const SceneReferenceIssue& issue : report.issues) {
+                ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f},
+                                   "%s %s",
+                                   ICON_MDI_ALERT_CIRCLE,
+                                   issue.message.c_str());
+            }
+        }
+    }
+
+    ImGui::EndChild();
+
+    if (ImGui::Button("Close", {110.0f, 0.0f}) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        scene_references_dialog_open_ = false;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+
+    if (!pending_open_scene.empty()) {
+        RequestOpenSceneFromPath(pending_open_scene);
+    }
+}
+
 bool Editor::RequestReplaceSceneInstance(Node* instance_root,
                                          const std::string& new_scene_path,
                                          bool* out_awaiting_confirmation,
@@ -2892,6 +3066,7 @@ void Editor::OnImGuiContent() {
     DrawExportNoticeDialog();
     DrawProjectLoadDialog();
     DrawLossyReplaceConfirmDialog();
+    DrawSceneReferencesDialog();
 }
 
 void Editor::DrawMenuBar() {

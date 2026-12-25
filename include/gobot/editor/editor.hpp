@@ -188,6 +188,16 @@ public:
                                 std::size_t* out_assigned_count = nullptr,
                                 std::string* out_error = nullptr);
 
+    void RequestShowSceneReferences(const std::string& scene_path);
+
+    [[nodiscard]] bool IsSceneReferencesDialogOpen() const {
+        return scene_references_dialog_open_ || open_scene_references_dialog_;
+    }
+
+    [[nodiscard]] const SceneReferencesReport& GetLastSceneReferencesReport() const {
+        return scene_references_report_;
+    }
+
     // Unified UI entry point for replacing a scene instance (from Inspector drag-drop, Inspector modal,
     // or SceneTree context modal): executes immediately when lossless, or queues an explicit confirmation
     // modal when incompatible overrides or local children would be dropped/detached.
@@ -349,6 +359,8 @@ private:
 
     void DrawLossyReplaceConfirmDialog();
 
+    void DrawSceneReferencesDialog();
+
     bool OpenProjectFromPath(const std::string& path);
 
     void BeginCurrentProjectLoad();
@@ -473,6 +485,11 @@ private:
     ObjectID pending_lossy_replace_node_id_{};
     std::string pending_lossy_replace_path_;
     ReplaceSceneInstancePreview pending_lossy_replace_preview_;
+
+    bool open_scene_references_dialog_{false};
+    bool scene_references_dialog_open_{false};
+    std::string scene_references_target_path_;
+    SceneReferencesReport scene_references_report_;
 
 };
 
