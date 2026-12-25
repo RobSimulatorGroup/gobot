@@ -17,3 +17,7 @@ shared = []
 # instrumentation (`-DGOB_CONTROL_ALLOC_CHECK=ON`) and require `Features::ALLOC_CHECK`
 # in `HandshakeRequirements::control_profile()`.
 alloc-check = []
+# Enable pure-Rust read-only Gobot SceneDescriptor v1 bundle verification and queries
+# (uses Rust std only; zero external crates.io dependencies; leaves the native control
+# SDK profile MUJOCO=0 / f64 / zero-alloc completely unchanged).
+scene-manifest = []

@@ -1168,6 +1168,7 @@ def verify_rust_sdk_and_external_consumer(
         ("shared", ["--features", "shared"]),
         ("static-alloc-check", ["--features", "alloc-check"]),
         ("shared-alloc-check", ["--features", "shared,alloc-check"]),
+        ("static-scene-manifest", ["--features", "scene-manifest"]),
     ):
         env = base_env.copy()
         env["CARGO_TARGET_DIR"] = str(crate_target / label)
