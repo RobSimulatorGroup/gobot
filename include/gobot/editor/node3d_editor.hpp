@@ -75,6 +75,13 @@ public:
 
     void FocusNode(const Node3D* node);
 
+    // Apply an ImGuizmo float32 delta matrix onto an authoritative RealType (f32/f64)
+    // world transform matrix without quantizing untouched components or idle frames.
+    static Matrix4 ApplyGizmoDeltaToTransform(const Matrix4& original_matrix,
+                                              const float (&object_before_f32)[16],
+                                              const float (&object_after_f32)[16],
+                                              const float (&delta_matrix_f32)[16]);
+
     bool& SnapGuizmo();
 
 protected:

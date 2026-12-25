@@ -163,6 +163,9 @@ target_link_libraries(test_editor_dock_layout PRIVATE gtest_main imgui)
 gtest_discover_tests(test_editor_dock_layout)
 add_executable(test_node3d_editor_camera
         editor/test_node3d_editor_camera.cpp)
+target_include_directories(test_node3d_editor_camera PRIVATE
+        ${CMAKE_SOURCE_DIR}/3rdparty/imgui
+        ${CMAKE_SOURCE_DIR}/3rdparty/imgui_extension)
 target_compile_options(test_node3d_editor_camera PUBLIC "${GOBOT_COMPILE_OPTIONS}")
 target_link_libraries(test_node3d_editor_camera gtest gmock gobot_editor_runtime)
 if (MSVC)
