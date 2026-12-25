@@ -191,6 +191,11 @@ public:
         std::function<void(const std::string& parent_global_path)> after_parent_saved;
         std::function<std::string()> inject_post_parent_save_failure;
         std::function<std::string(const std::string& file_global_path)> inject_rollback_failure;
+        // Optional POSIX errno overrides for testing exclusive publish boundaries (0 = execute real syscall).
+        std::function<int(const std::string& stage_global_path, const std::string& target_global_path)>
+                inject_exclusive_rename_errno;
+        std::function<int(const std::string& stage_global_path, const std::string& target_global_path)>
+                inject_exclusive_link_errno;
     };
     static void SetSaveBranchTestHooksForTesting(SaveBranchTestHooksForTesting hooks);
 

@@ -15,9 +15,15 @@
 #include <gobot/scene/rigid_body_3d.hpp>
 #include <gobot/scene/scene_identity.hpp>
 
+#include <cerrno>
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#elif defined(__APPLE__)
+#include <stdio.h>
+#endif
 
 namespace {
 
@@ -1171,6 +1177,152 @@ TEST(TestEditorModularAssetAuthoring, S44c_1c_SaveBranchPrePublishAndPostPublish
         assert_no_stray_staging_files(f.temp_dir / "assets");
         assert_no_stray_staging_files(parent_dir);
     }
+
+#ifndef _WIN32
+    // Case 4f: Simulated filesystem without atomic no-replace rename AND without hard links
+    //          (e.g., renameat2=ENOSYS/ENOTSUP and link=EPERM/ENOTSUP).
+    //          Must NEVER degrade to lstat()+rename(); must reject cleanly with an explicit error,
+    //          clean up staging files, and leave live scene & disk untouched (including when an
+    //          external file concurrently appears right before publish).
+    {
+        for (const int simulated_link_err : {EPERM, ENOTSUP, EXDEV}) {
+            const std::string target_path =
+                    "res://assets/no_exclusive_publish_" + std::to_string(simulated_link_err) + ".jscn";
+            const std::filesystem::path target_fs =
+                    f.temp_dir / ("assets/no_exclusive_publish_" + std::to_string(simulated_link_err) + ".jscn");
+            bool rename_hook_called = false;
+            bool link_hook_called = false;
+
+            Editor::SaveBranchTestHooksForTesting hooks;
+            hooks.inject_exclusive_rename_errno = [&](const std::string&, const std::string&) {
+                rename_hook_called = true;
+                return ENOSYS;
+            };
+            hooks.inject_exclusive_link_errno = [&](const std::string&, const std::string&) {
+                link_hook_called = true;
+                return simulated_link_err;
+            };
+            Editor::SetSaveBranchTestHooksForTesting(hooks);
+
+            SaveBranchAsSceneOptions opts;
+            opts.replace_with_instance = true;
+            opts.allow_overwrite = false;
+            opts.save_parent_scene = false;
+            SaveBranchAsSceneReport report;
+            std::string err;
+            EXPECT_FALSE(f.editor->SaveBranchAsScene(prop, target_path, opts, &report, &err));
+            Editor::SetSaveBranchTestHooksForTesting({});
+
+            EXPECT_TRUE(rename_hook_called);
+            EXPECT_TRUE(link_hook_called);
+            EXPECT_FALSE(report.rollback_attempted);
+            EXPECT_FALSE(std::filesystem::exists(target_fs));
+            EXPECT_NE(err.find("cannot guarantee atomic exclusive file publish"), std::string::npos) << err;
+            EXPECT_FALSE(prop->GetSceneInstance().IsValid());
+            assert_no_stray_staging_files(f.temp_dir / "assets");
+        }
+    }
+
+    // Case 4g: Concurrent target creation AFTER pre-publish snapshot verification and IMMEDIATELY
+    //          before the real kernel publish syscall. Verify BOTH the primary atomic no-replace
+    //          rename path AND the POSIX link() fallback path fail atomically with EEXIST and never
+    //          clobber the concurrent file.
+    {
+        // 4g-1: Primary atomic no-replace rename path (real syscall).
+        {
+            const std::string target_path = "res://assets/kernel_race_rename_noreplace.jscn";
+            const std::filesystem::path target_fs =
+                    f.temp_dir / "assets/kernel_race_rename_noreplace.jscn";
+            const std::string external_bytes = "{\"concurrent\":\"created_before_renameat2\"}";
+
+            Editor::SaveBranchTestHooksForTesting hooks;
+            hooks.inject_exclusive_rename_errno = [&](const std::string&, const std::string& target_global) {
+                std::ofstream out(target_global, std::ios::binary | std::ios::trunc);
+                out << external_bytes;
+                return 0;  // Let the real renameat2(RENAME_NOREPLACE)/renamex_np(RENAME_EXCL) execute.
+            };
+            Editor::SetSaveBranchTestHooksForTesting(hooks);
+
+            SaveBranchAsSceneOptions opts;
+            opts.replace_with_instance = true;
+            opts.allow_overwrite = false;
+            opts.save_parent_scene = false;
+            SaveBranchAsSceneReport report;
+            std::string err;
+            EXPECT_FALSE(f.editor->SaveBranchAsScene(prop, target_path, opts, &report, &err));
+            Editor::SetSaveBranchTestHooksForTesting({});
+
+            EXPECT_FALSE(report.rollback_attempted);
+            EXPECT_EQ(ReadWholeFile(target_fs), external_bytes);
+            EXPECT_NE(err.find("created concurrently before publish"), std::string::npos) << err;
+            assert_no_stray_staging_files(f.temp_dir / "assets");
+        }
+
+        // 4g-2: POSIX hard-link fallback when atomic no-replace rename reports ENOSYS (real ::link()).
+        {
+            const std::string target_path = "res://assets/kernel_race_link_fallback.jscn";
+            const std::filesystem::path target_fs =
+                    f.temp_dir / "assets/kernel_race_link_fallback.jscn";
+            const std::string external_bytes = "{\"concurrent\":\"created_before_link\"}";
+
+            Editor::SaveBranchTestHooksForTesting hooks;
+            hooks.inject_exclusive_rename_errno = [](const std::string&, const std::string&) {
+                return ENOSYS;
+            };
+            hooks.inject_exclusive_link_errno = [&](const std::string&, const std::string& target_global) {
+                std::ofstream out(target_global, std::ios::binary | std::ios::trunc);
+                out << external_bytes;
+                return 0;  // Let the real ::link() execute and fail atomically with EEXIST.
+            };
+            Editor::SetSaveBranchTestHooksForTesting(hooks);
+
+            SaveBranchAsSceneOptions opts;
+            opts.replace_with_instance = true;
+            opts.allow_overwrite = false;
+            opts.save_parent_scene = false;
+            SaveBranchAsSceneReport report;
+            std::string err;
+            EXPECT_FALSE(f.editor->SaveBranchAsScene(prop, target_path, opts, &report, &err));
+            Editor::SetSaveBranchTestHooksForTesting({});
+
+            EXPECT_FALSE(report.rollback_attempted);
+            EXPECT_EQ(ReadWholeFile(target_fs), external_bytes);
+            EXPECT_NE(err.find("created concurrently before publish"), std::string::npos) << err;
+            assert_no_stray_staging_files(f.temp_dir / "assets");
+        }
+
+        // 4g-3: Hard links unavailable (EPERM), while atomic no-replace rename IS available ->
+        //       succeeds atomically via primary renameat2(RENAME_NOREPLACE)/renamex_np without calling link().
+#if (defined(__linux__) && defined(SYS_renameat2)) || (defined(__APPLE__) && defined(RENAME_EXCL))
+        {
+            const std::string target_path = "res://assets/rename_noreplace_without_hardlinks.jscn";
+            const std::filesystem::path target_fs =
+                    f.temp_dir / "assets/rename_noreplace_without_hardlinks.jscn";
+            bool link_hook_called = false;
+
+            Editor::SaveBranchTestHooksForTesting hooks;
+            hooks.inject_exclusive_link_errno = [&](const std::string&, const std::string&) {
+                link_hook_called = true;
+                return EPERM;
+            };
+            Editor::SetSaveBranchTestHooksForTesting(hooks);
+
+            SaveBranchAsSceneOptions opts;
+            opts.replace_with_instance = false;
+            opts.allow_overwrite = false;
+            opts.save_parent_scene = false;
+            SaveBranchAsSceneReport report;
+            std::string err;
+            EXPECT_TRUE(f.editor->SaveBranchAsScene(prop, target_path, opts, &report, &err)) << err;
+            Editor::SetSaveBranchTestHooksForTesting({});
+
+            EXPECT_FALSE(link_hook_called);
+            EXPECT_TRUE(std::filesystem::exists(target_fs));
+            assert_no_stray_staging_files(f.temp_dir / "assets");
+        }
+#endif
+    }
+#endif
 }
 
 TEST(TestEditorModularAssetAuthoring, S44c_2_ResolvedIdentityScopeValidationDuplicateDetectionAndBatchAssign) {

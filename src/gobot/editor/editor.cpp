@@ -32,6 +32,14 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1U << 0)
+#endif
+#elif defined(__APPLE__)
+#include <stdio.h>
+#endif
 #endif
 
 #include "gobot/core/config/project_setting.hpp"
@@ -437,51 +445,119 @@ bool PublishNewFileExclusive(const std::filesystem::path& stage_path,
     if (out_already_exists != nullptr) {
         *out_already_exists = false;
     }
+    auto fail_exists = [&]() {
+        if (out_already_exists != nullptr) {
+            *out_already_exists = true;
+        }
+        if (out_error != nullptr) {
+            *out_error = "target path was created concurrently before publish";
+        }
+        return false;
+    };
 #ifdef _WIN32
     if (::MoveFileExW(stage_path.c_str(), target_path.c_str(), MOVEFILE_WRITE_THROUGH) != 0) {
         return true;
     }
     const DWORD err = ::GetLastError();
     if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) {
-        if (out_already_exists != nullptr) {
-            *out_already_exists = true;
-        }
-        if (out_error != nullptr) {
-            *out_error = "target path was created concurrently before publish";
-        }
-        return false;
+        return fail_exists();
     }
     if (out_error != nullptr) {
         *out_error = "MoveFileExW failed with error code " + std::to_string(err);
     }
     return false;
 #else
-    if (::link(stage_path.c_str(), target_path.c_str()) == 0) {
-        ::unlink(stage_path.c_str());
+    // 1. Prefer atomic kernel-enforced non-replacing rename when available:
+    //    - Linux: renameat2(AT_FDCWD, stage, AT_FDCWD, target, RENAME_NOREPLACE)
+    //    - macOS: renamex_np(stage, target, RENAME_EXCL)
+    int injected_rename_err = 0;
+    if (g_save_branch_test_hooks.inject_exclusive_rename_errno) {
+        injected_rename_err = g_save_branch_test_hooks.inject_exclusive_rename_errno(
+                stage_path.string(), target_path.string());
+    }
+    int atomic_rename_err = ENOSYS;
+    bool attempted_atomic_rename = false;
+#if defined(__linux__) && defined(SYS_renameat2)
+    attempted_atomic_rename = true;
+    if (injected_rename_err != 0) {
+        atomic_rename_err = injected_rename_err;
+    } else if (::syscall(SYS_renameat2,
+                         AT_FDCWD,
+                         stage_path.c_str(),
+                         AT_FDCWD,
+                         target_path.c_str(),
+                         static_cast<unsigned int>(RENAME_NOREPLACE)) == 0) {
         return true;
+    } else {
+        atomic_rename_err = errno;
     }
-    const int link_err = errno;
-    if (link_err == EEXIST) {
-        if (out_already_exists != nullptr) {
-            *out_already_exists = true;
-        }
-        if (out_error != nullptr) {
-            *out_error = "target path was created concurrently before publish";
-        }
-        return false;
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    attempted_atomic_rename = true;
+    if (injected_rename_err != 0) {
+        atomic_rename_err = injected_rename_err;
+    } else if (::renamex_np(stage_path.c_str(), target_path.c_str(), RENAME_EXCL) == 0) {
+        return true;
+    } else {
+        atomic_rename_err = errno;
     }
-    if (link_err == EPERM || link_err == EXDEV || link_err == ENOTSUP || link_err == EOPNOTSUPP) {
-        struct stat st{};
-        if (::lstat(target_path.c_str(), &st) == 0 || errno != ENOENT) {
-            if (out_already_exists != nullptr) {
-                *out_already_exists = true;
-            }
+#else
+    if (injected_rename_err != 0) {
+        attempted_atomic_rename = true;
+        atomic_rename_err = injected_rename_err;
+    }
+#endif
+    if (attempted_atomic_rename) {
+        if (atomic_rename_err == EEXIST) {
+            return fail_exists();
+        }
+        const bool rename_unsupported =
+                atomic_rename_err == ENOSYS ||
+                atomic_rename_err == EINVAL ||
+                atomic_rename_err == ENOTSUP ||
+                atomic_rename_err == EOPNOTSUPP;
+        if (!rename_unsupported) {
             if (out_error != nullptr) {
-                *out_error = "target path was created concurrently before publish";
+                *out_error = std::generic_category().message(atomic_rename_err);
             }
             return false;
         }
-        return AtomicReplaceFile(stage_path, target_path, out_error);
+    }
+
+    // 2. Fallback to atomic POSIX hard-link publish (link() atomically fails with EEXIST if target exists).
+    int injected_link_err = 0;
+    if (g_save_branch_test_hooks.inject_exclusive_link_errno) {
+        injected_link_err = g_save_branch_test_hooks.inject_exclusive_link_errno(
+                stage_path.string(), target_path.string());
+    }
+    int link_err = 0;
+    if (injected_link_err != 0) {
+        link_err = injected_link_err;
+    } else if (::link(stage_path.c_str(), target_path.c_str()) == 0) {
+        ::unlink(stage_path.c_str());
+        return true;
+    } else {
+        link_err = errno;
+    }
+    if (link_err == EEXIST) {
+        return fail_exists();
+    }
+    const bool link_unsupported =
+            link_err == EPERM ||
+            link_err == EXDEV ||
+            link_err == ENOTSUP ||
+            link_err == EOPNOTSUPP ||
+            link_err == ENOSYS;
+    if (link_unsupported) {
+        // Never degrade to lstat() + rename(), which introduces a TOCTOU overwrite window.
+        if (out_error != nullptr) {
+            *out_error =
+                    "cannot guarantee atomic exclusive file publish on this filesystem "
+                    "(atomic no-replace rename failed with '" +
+                    std::generic_category().message(atomic_rename_err) +
+                    "' and hard link failed with '" +
+                    std::generic_category().message(link_err) + "')";
+        }
+        return false;
     }
     if (out_error != nullptr) {
         *out_error = std::generic_category().message(link_err);
