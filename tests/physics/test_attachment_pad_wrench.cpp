@@ -959,4 +959,601 @@ TEST(TestAttachmentPadWrench, S32c_MuJoCoConnectVsWeldObservabilityMultiEnvAndCh
                 0.0, 1e-12);
 }
 
+TEST(TestAttachmentPadWrench, S43b_DirectContactAndCombinedWrenchSemanticsAndTransport) {
+    // 1. Pure analytical & fail-closed checks for ApplyAttachmentPadDirectContactWrench.
+    {
+        static_assert(std::is_same_v<decltype(AttachmentPadWrench::direct_contact_force_world)::Scalar, double>);
+        static_assert(std::is_same_v<decltype(AttachmentPadWrench::combined_torque_pad)::Scalar, double>);
+
+        const Vector3d pad_origin(0.1, -0.2, 1.0);
+        const Vector3d custom_ref(0.25, 0.05, 0.90);
+        const Eigen::Matrix3d pad_rot =
+                Eigen::AngleAxisd(0.4, Vector3d::UnitZ()).toRotationMatrix();
+        const Vector3d n_local(0.0, 0.0, -1.0);
+        const Vector3d f_weld(1.5, -2.0, -8.0);
+        const Vector3d t_weld(0.3, -0.4, 0.2);
+        const Vector3d f_direct(-0.5, 1.2, 15.0);
+        const Vector3d t_direct_pad_origin(0.1, 0.25, -0.15);
+
+        AttachmentPadWrench w = DecomposeAttachmentPadWrench(
+                DynamicAttachmentType::Weld,
+                AttachmentWrenchValidity::Valid,
+                AttachmentWrenchInvalidReason::None,
+                0.5,
+                pad_origin,
+                pad_rot,
+                n_local,
+                pad_origin,
+                f_weld,
+                t_weld,
+                custom_ref);
+        ApplyAttachmentPadDirectContactWrench(
+                w, pad_rot, 2u, f_direct, t_direct_pad_origin, true);
+        EXPECT_EQ(w.wrench_validity, AttachmentWrenchValidity::Valid);
+        EXPECT_TRUE(w.direct_contact_observable);
+        EXPECT_EQ(w.direct_contact_count, 2u);
+        EXPECT_TRUE(w.combined_force_observable);
+        EXPECT_TRUE(w.combined_torque_observable);
+        const Vector3d expected_t_direct_ref =
+                t_direct_pad_origin + (pad_origin - custom_ref).cross(f_direct);
+        EXPECT_NEAR((w.direct_contact_torque_at_ref_world - expected_t_direct_ref).norm(), 0.0, 1e-12);
+        EXPECT_NEAR((w.direct_contact_force_pad - pad_rot.transpose() * f_direct).norm(), 0.0, 1e-12);
+        EXPECT_NEAR((w.direct_contact_torque_pad - pad_rot.transpose() * expected_t_direct_ref).norm(), 0.0, 1e-12);
+        EXPECT_NEAR((w.combined_force_world - (w.force_world + f_direct)).norm(), 0.0, 1e-12);
+        EXPECT_NEAR((w.combined_torque_at_ref_world -
+                     (w.total_torque_at_ref_world + expected_t_direct_ref))
+                            .norm(),
+                    0.0, 1e-12);
+
+        // Non-finite direct contact input must fail closed to Invalid (never NaN).
+        AttachmentPadWrench bad = DecomposeAttachmentPadWrench(
+                DynamicAttachmentType::Weld,
+                AttachmentWrenchValidity::Valid,
+                AttachmentWrenchInvalidReason::None,
+                0.5,
+                pad_origin,
+                pad_rot,
+                n_local,
+                pad_origin,
+                f_weld,
+                t_weld);
+        ApplyAttachmentPadDirectContactWrench(
+                bad,
+                pad_rot,
+                1u,
+                Vector3d(std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0),
+                Vector3d::Zero(),
+                true);
+        EXPECT_EQ(bad.wrench_validity, AttachmentWrenchValidity::Invalid);
+        EXPECT_EQ(bad.invalid_reason, AttachmentWrenchInvalidReason::NonFiniteForce);
+        EXPECT_FALSE(bad.direct_contact_observable);
+        EXPECT_FALSE(bad.combined_force_observable);
+        EXPECT_FALSE(bad.combined_torque_observable);
+        EXPECT_DOUBLE_EQ(bad.combined_force_world.norm(), 0.0);
+        EXPECT_DOUBLE_EQ(bad.direct_contact_force_world.norm(), 0.0);
+    }
+
+    if (!MuJoCoPhysicsWorld::IsBackendAvailable()) GTEST_SKIP();
+
+    // 2. Live MuJoCo press onto rigid table with 2-link host subtree (palm + child finger) + bystander:
+    //    - Press palm + child finger downward against attached payload resting on static table.
+    //    - Verify direct_contact_force_world (+Z upward on palm, PayloadOnPad) > 5 N,
+    //      combined == constraint + direct_contact to 1e-12, custom reference-point transport exact,
+    //      unattached bystander contact excluded, and unilateral press does NOT trigger overload break!
+    constexpr double g = 9.81;
+    constexpr double dt = 0.002;
+    PhysicsSceneSnapshot snap;
+    snap.scene_name = "s43b_direct_contact_press";
+
+    // Static rigid table top at z = 0.80 m.
+    snap.loose_collision_shapes.push_back(MakeBoxShape(
+            "table_col",
+            "/table_col",
+            Vector3(1.0, 1.0, 0.10),
+            Affine3(Eigen::Translation<RealType, 3>(0.0, 0.0, 0.75))));
+
+    // Prismatic vertical gantry robot: base -> z_joint -> palm_link -> fixed -> child_finger_link.
+    PhysicsRobotSnapshot bot;
+    bot.name = "press_bot";
+    bot.scene_path = "/press_bot";
+    bot.global_transform = Affine3(Eigen::Translation<RealType, 3>(0.0, 0.0, 1.50));
+
+    PhysicsLinkSnapshot base;
+    base.name = "base_link";
+    base.scene_path = "/press_bot/base_link";
+    base.role = PhysicsLinkRole::Physical;
+    base.has_inertial = true;
+    base.mass = 20.0;
+    base.inertia_diagonal = Vector3(0.2, 0.2, 0.2);
+    base.global_transform = bot.global_transform;
+    bot.links.push_back(base);
+
+    // Payload box: size 0.20x0.20x0.12 resting on table (center z = 0.86, top face z = 0.92).
+    // Palm starts at z = 0.940 (flush on payload top z = 0.920); child finger sits laterally at x = +0.06,
+    // also flush at z = 0.920 so lifting in free air opens a clean clearance (0 contacts) while pressing
+    // downward onto the rigid table creates strong unilateral contacts on both palm and child finger.
+    const Affine3 palm_tf(Eigen::Translation<RealType, 3>(0.0, 0.0, 0.940));
+    PhysicsLinkSnapshot palm;
+    palm.name = "palm_link";
+    palm.scene_path = "/press_bot/palm_link";
+    palm.role = PhysicsLinkRole::Physical;
+    palm.has_inertial = true;
+    palm.mass = 1.0;
+    palm.inertia_diagonal = Vector3(0.01, 0.01, 0.01);
+    palm.global_transform = palm_tf;
+    palm.collision_shapes.push_back(MakeBoxShape(
+            "palm_bumper",
+            "/press_bot/palm_link/bumper",
+            Vector3(0.06, 0.06, 0.04),
+            palm_tf)); // bottom face at z = 0.920
+    bot.links.push_back(std::move(palm));
+
+    const Affine3 finger_tf(Eigen::Translation<RealType, 3>(0.06, 0.0, 0.940));
+    PhysicsLinkSnapshot finger;
+    finger.name = "child_finger_link";
+    finger.scene_path = "/press_bot/child_finger_link";
+    finger.role = PhysicsLinkRole::Physical;
+    finger.has_inertial = true;
+    finger.mass = 0.2;
+    finger.inertia_diagonal = Vector3(0.002, 0.002, 0.002);
+    finger.global_transform = finger_tf;
+    finger.collision_shapes.push_back(MakeBoxShape(
+            "finger_bumper",
+            "/press_bot/child_finger_link/bumper",
+            Vector3(0.03, 0.06, 0.04),
+            finger_tf)); // bottom face at z = 0.920
+    bot.links.push_back(std::move(finger));
+
+    PhysicsJointSnapshot jz;
+    jz.name = "z_slide";
+    jz.scene_path = "/press_bot/z_slide";
+    jz.joint_type = static_cast<int>(JointType::Prismatic);
+    jz.parent_link = "base_link";
+    jz.child_link = "palm_link";
+    jz.axis = Vector3(0.0, 0.0, 1.0);
+    jz.lower_limit = -0.3;
+    jz.upper_limit = 0.3;
+    jz.armature = 0.2;
+    jz.damping = 10.0;
+    jz.drive_mode = static_cast<int>(JointDriveMode::Position);
+    jz.drive_stiffness = 5000.0;
+    jz.drive_damping = 200.0;
+    jz.global_transform = palm_tf;
+    bot.joints.push_back(jz);
+
+    PhysicsJointSnapshot j_finger;
+    j_finger.name = "finger_fixed";
+    j_finger.scene_path = "/press_bot/finger_fixed";
+    j_finger.joint_type = static_cast<int>(JointType::Fixed);
+    j_finger.parent_link = "palm_link";
+    j_finger.child_link = "child_finger_link";
+    j_finger.global_transform = finger_tf;
+    bot.joints.push_back(j_finger);
+
+    Affine3 pad_local = Affine3::Identity();
+    pad_local.translation() = Vector3(0.0, 0.0, -0.020); // pad origin at z = 0.925 (5 mm above payload top 0.920)
+    auto pad = MakePadSnapshot(
+            "press_bot", "palm_link", "main_pad",
+            pad_local, Vector3d(0.0, 0.0, -1.0), DynamicAttachmentType::Weld);
+    pad.compliance.solref = {0.015, 1.0};
+    pad.max_normal_tension_n = 25.0; // Tight tension limit — pushing down MUST NOT trigger tension overload!
+    pad.max_tangential_shear_n = 60.0;
+    pad.max_peel_moment_nm = 25.0;
+    pad.max_twist_moment_nm = 25.0;
+    pad.overload_break_time_s = 0.05;
+    pad.global_transform = palm_tf * pad_local;
+    bot.attachment_pads.push_back(pad);
+    snap.robots.push_back(std::move(bot));
+
+    snap.robots.push_back(MakeDynamicBox("payload", Vector3(0.0, 0.0, 0.86), Vector3(0.20, 0.20, 0.12), 1.0));
+    // Bystander box sitting off to the side on the table (unattached)
+    snap.robots.push_back(MakeDynamicBox("bystander", Vector3(0.35, 0.0, 0.86), Vector3(0.12, 0.12, 0.12), 1.0));
+
+    auto world = BuildWorld(snap, Vector3(0.0, 0.0, -g), dt);
+    ASSERT_TRUE(world.IsValid());
+    const AttachmentPadRef pad_ref{"press_bot", "main_pad"};
+    std::string err;
+    ASSERT_TRUE(world->AttachAttachmentPad(pad_ref, {}, 0, nullptr, &err).IsValid()) << err;
+
+    // (a) Free-air lift (+0.05 m): zero palm<->payload unilateral contact; combined == constraint!
+    ASSERT_TRUE(world->SetJointControl("press_bot", "z_slide", PhysicsJointControlMode::Position, static_cast<RealType>(0.05)));
+    for (int i = 0; i < 200; ++i) ASSERT_TRUE(world->Step(dt).completed);
+    const auto* st_air = world->GetAttachmentPadState(pad_ref);
+    ASSERT_NE(st_air, nullptr);
+    EXPECT_TRUE(st_air->attached);
+    EXPECT_EQ(st_air->wrench.wrench_validity, AttachmentWrenchValidity::Valid);
+    EXPECT_TRUE(st_air->wrench.direct_contact_observable);
+    EXPECT_EQ(st_air->wrench.direct_contact_count, 0u);
+    EXPECT_DOUBLE_EQ(st_air->wrench.direct_contact_force_world.norm(), 0.0);
+    EXPECT_TRUE(st_air->wrench.combined_force_observable);
+    EXPECT_TRUE(st_air->wrench.combined_torque_observable);
+    EXPECT_NEAR((st_air->wrench.combined_force_world - st_air->wrench.force_world).norm(), 0.0, 1e-12);
+    EXPECT_NEAR((st_air->wrench.combined_torque_at_ref_world - st_air->wrench.total_torque_at_ref_world).norm(),
+                0.0, 1e-12);
+
+    // (b) Press downward smoothly (-0.010 m) onto rigid table: child_finger_link & palm_link make unilateral
+    //     contact with payload! Verify PayloadOnPad sign (+Z upward force on pad), non-zero torque from
+    //     offset child_finger_link, exact combined == constraint + direct, exact custom-ref transport,
+    //     and NO false overload break despite pushing force >> 25 N tension limit!
+    for (int s = 1; s <= 10; ++s) {
+        const RealType z_cmd = static_cast<RealType>(0.05 + (-0.010 - 0.05) * static_cast<double>(s) / 10.0);
+        ASSERT_TRUE(world->SetJointControl("press_bot", "z_slide", PhysicsJointControlMode::Position, z_cmd));
+        for (int i = 0; i < 15; ++i) ASSERT_TRUE(world->Step(dt).completed);
+    }
+    for (int i = 0; i < 150; ++i) ASSERT_TRUE(world->Step(dt).completed);
+    const auto* st_press = world->GetAttachmentPadState(pad_ref);
+    ASSERT_NE(st_press, nullptr);
+    ASSERT_TRUE(st_press->attached) << "Unilateral pushing press must NOT cause vacuum tension overload!";
+    EXPECT_EQ(st_press->overload.overload_break_count, 0u);
+    EXPECT_EQ(st_press->wrench.wrench_validity, AttachmentWrenchValidity::Valid);
+    EXPECT_TRUE(st_press->wrench.direct_contact_observable);
+    EXPECT_GT(st_press->wrench.direct_contact_count, 0u);
+    // Payload pushes UPWARD (+Z) on downward-pressing palm/finger!
+    EXPECT_GT(st_press->wrench.direct_contact_force_world.z(), 5.0);
+    // In pad frame (pad_normal = -Z, identity rotation), +Z world is +Z pad (opposite to tension normal -Z).
+    EXPECT_NEAR(st_press->wrench.direct_contact_force_pad.z(),
+                st_press->wrench.direct_contact_force_world.z(), 1e-12);
+    // Offset child_finger_link at +X creates a measurable Y-axis contact torque about pad origin!
+    EXPECT_GT(st_press->wrench.direct_contact_torque_at_ref_world.norm(), 0.05);
+    EXPECT_NEAR((st_press->wrench.combined_force_world -
+                 (st_press->wrench.force_world + st_press->wrench.direct_contact_force_world))
+                        .norm(),
+                0.0, 1e-12);
+    EXPECT_NEAR((st_press->wrench.combined_torque_at_ref_world -
+                 (st_press->wrench.total_torque_at_ref_world +
+                  st_press->wrench.direct_contact_torque_at_ref_world))
+                        .norm(),
+                0.0, 1e-12);
+
+    // Custom reference-point transport + Checkpoint round-trip preserve exact direct & combined wrench!
+    const Vector3d custom_ref(0.08, -0.05, 0.98);
+    const AttachmentPadWrench q_shifted = world->QueryAttachmentPadWrench(pad_ref, custom_ref);
+    EXPECT_TRUE(q_shifted.direct_contact_observable);
+    EXPECT_EQ(q_shifted.direct_contact_count, st_press->wrench.direct_contact_count);
+    const Vector3d expected_direct_tau_ref =
+            st_press->wrench.direct_contact_torque_at_ref_world +
+            (st_press->wrench.pad_origin_world - custom_ref)
+                    .cross(st_press->wrench.direct_contact_force_world);
+    EXPECT_NEAR((q_shifted.direct_contact_torque_at_ref_world - expected_direct_tau_ref).norm(), 0.0, 1e-12);
+    EXPECT_NEAR((q_shifted.combined_torque_at_ref_world -
+                 (q_shifted.total_torque_at_ref_world + q_shifted.direct_contact_torque_at_ref_world))
+                        .norm(),
+                0.0, 1e-12);
+
+    const auto ckpt = world->CaptureCheckpoint();
+    ASSERT_TRUE(ckpt.IsValid());
+    ASSERT_TRUE(world->ReleaseAttachmentPad(pad_ref, 0));
+    ASSERT_TRUE(world->Step(dt).completed);
+    EXPECT_FALSE(world->GetAttachmentPadState(pad_ref)->wrench.direct_contact_observable);
+    ASSERT_TRUE(world->RestoreCheckpoint(ckpt));
+    const AttachmentPadWrench q_restored = world->QueryAttachmentPadWrench(pad_ref, custom_ref);
+    EXPECT_TRUE(q_restored.direct_contact_observable);
+    EXPECT_EQ(q_restored.direct_contact_count, q_shifted.direct_contact_count);
+    EXPECT_NEAR((q_restored.direct_contact_force_world - q_shifted.direct_contact_force_world).norm(), 0.0, 1e-12);
+    EXPECT_NEAR((q_restored.direct_contact_torque_at_ref_world -
+                 q_shifted.direct_contact_torque_at_ref_world)
+                        .norm(),
+                0.0, 1e-12);
+    EXPECT_NEAR((q_restored.combined_torque_at_ref_world - q_shifted.combined_torque_at_ref_world).norm(),
+                0.0, 1e-12);
+}
+
+TEST(TestAttachmentPadWrench, S43b_MultiPadNoDoubleCountingCoHostedAndNestedSubtrees) {
+    if (!MuJoCoPhysicsWorld::IsBackendAvailable()) GTEST_SKIP();
+
+    constexpr double g = 9.81;
+    constexpr double dt = 0.002;
+
+    // (a) Co-hosted dual-pad array on ONE shared palm_link pressed onto ONE payload box on a table:
+    //     Sum of direct_contact_force across both pads MUST equal exact total palm<->payload unilateral
+    //     contact force (ZERO double-counting!).
+    {
+        PhysicsSceneSnapshot snap;
+        snap.scene_name = "s43b_cohosted_dual_pads";
+        snap.loose_collision_shapes.push_back(MakeBoxShape(
+                "table_col", "/table_col", Vector3(1.0, 1.0, 0.10),
+                Affine3(Eigen::Translation<RealType, 3>(0.0, 0.0, 0.75))));
+
+        PhysicsRobotSnapshot bot;
+        bot.name = "array_bot";
+        bot.scene_path = "/array_bot";
+        bot.global_transform = Affine3(Eigen::Translation<RealType, 3>(0.0, 0.0, 1.50));
+
+        PhysicsLinkSnapshot base;
+        base.name = "base_link";
+        base.scene_path = "/array_bot/base_link";
+        base.role = PhysicsLinkRole::Physical;
+        base.has_inertial = true;
+        base.mass = 20.0;
+        base.inertia_diagonal = Vector3(0.2, 0.2, 0.2);
+        base.global_transform = bot.global_transform;
+        bot.links.push_back(base);
+
+        const Affine3 palm_tf(Eigen::Translation<RealType, 3>(0.0, 0.0, 0.940));
+        PhysicsLinkSnapshot palm;
+        palm.name = "palm_link";
+        palm.scene_path = "/array_bot/palm_link";
+        palm.role = PhysicsLinkRole::Physical;
+        palm.has_inertial = true;
+        palm.mass = 1.0;
+        palm.inertia_diagonal = Vector3(0.01, 0.01, 0.01);
+        palm.global_transform = palm_tf;
+        palm.collision_shapes.push_back(MakeBoxShape(
+                "palm_plate", "/array_bot/palm_link/plate", Vector3(0.16, 0.10, 0.04), palm_tf));
+        bot.links.push_back(std::move(palm));
+
+        PhysicsJointSnapshot jz;
+        jz.name = "z_slide";
+        jz.scene_path = "/array_bot/z_slide";
+        jz.joint_type = static_cast<int>(JointType::Prismatic);
+        jz.parent_link = "base_link";
+        jz.child_link = "palm_link";
+        jz.axis = Vector3(0.0, 0.0, 1.0);
+        jz.lower_limit = -0.2;
+        jz.upper_limit = 0.2;
+        jz.armature = 0.2;
+        jz.damping = 10.0;
+        jz.drive_mode = static_cast<int>(JointDriveMode::Position);
+        jz.drive_stiffness = 5000.0;
+        jz.drive_damping = 200.0;
+        jz.global_transform = palm_tf;
+        bot.joints.push_back(jz);
+
+        Affine3 pad_a_local = Affine3(Eigen::Translation<RealType, 3>(-0.05, 0.0, -0.020));
+        Affine3 pad_b_local = Affine3(Eigen::Translation<RealType, 3>(0.05, 0.0, -0.020));
+        auto pad_a = MakePadSnapshot("array_bot", "palm_link", "pad_left", pad_a_local, Vector3d(0.0, 0.0, -1.0));
+        auto pad_b = MakePadSnapshot("array_bot", "palm_link", "pad_right", pad_b_local, Vector3d(0.0, 0.0, -1.0));
+        pad_a.compliance.solref = {0.015, 1.0};
+        pad_b.compliance.solref = {0.015, 1.0};
+        pad_a.global_transform = palm_tf * pad_a_local;
+        pad_b.global_transform = palm_tf * pad_b_local;
+        bot.attachment_pads = {pad_a, pad_b};
+        snap.robots.push_back(std::move(bot));
+
+        snap.robots.push_back(MakeDynamicBox("payload", Vector3(0.0, 0.0, 0.86), Vector3(0.24, 0.20, 0.12), 1.0));
+
+        auto world = BuildWorld(snap, Vector3(0.0, 0.0, -g), dt);
+        ASSERT_TRUE(world.IsValid());
+        const AttachmentPadRef ref_a{"array_bot", "pad_left"};
+        const AttachmentPadRef ref_b{"array_bot", "pad_right"};
+        std::string err;
+        ASSERT_TRUE(world->AttachAttachmentPad(ref_a, {}, 0, nullptr, &err).IsValid()) << err;
+        ASSERT_TRUE(world->AttachAttachmentPad(ref_b, {}, 0, nullptr, &err).IsValid()) << err;
+
+        ASSERT_TRUE(world->SetJointControl("array_bot", "z_slide", PhysicsJointControlMode::Position, static_cast<RealType>(-0.012)));
+        for (int i = 0; i < 200; ++i) ASSERT_TRUE(world->Step(dt).completed);
+
+        const auto* st_a = world->GetAttachmentPadState(ref_a);
+        const auto* st_b = world->GetAttachmentPadState(ref_b);
+        ASSERT_NE(st_a, nullptr);
+        ASSERT_NE(st_b, nullptr);
+        EXPECT_TRUE(st_a->wrench.direct_contact_observable);
+        EXPECT_TRUE(st_b->wrench.direct_contact_observable);
+
+        // Compute ground-truth total unilateral contact count & force on palm_link <-> payload from scene contacts.
+        std::uint32_t expected_contacts = 0;
+        Vector3d expected_force_on_palm = Vector3d::Zero();
+        for (const auto& c : world->GetSceneState().contacts) {
+            if (c.robot_name == "array_bot" && c.link_name == "palm_link" &&
+                c.other_robot_name == "payload") {
+                ++expected_contacts;
+                expected_force_on_palm += c.force.cast<double>();
+            }
+        }
+        ASSERT_GT(expected_contacts, 0u);
+        ASSERT_GT(expected_force_on_palm.z(), 5.0);
+        EXPECT_EQ(st_a->wrench.direct_contact_count + st_b->wrench.direct_contact_count, expected_contacts);
+        const Vector3d sum_pad_direct =
+                st_a->wrench.direct_contact_force_world + st_b->wrench.direct_contact_force_world;
+        EXPECT_NEAR((sum_pad_direct - expected_force_on_palm).norm(), 0.0, 1e-4);
+    }
+
+    // (b) Nested parent/child pads (wrist_link -> palm_link): contacts on palm_link belong EXCLUSIVELY
+    //     to child_pad on palm_link; parent_pad on wrist_link MUST report 0 contacts (no double-counting!).
+    {
+        PhysicsSceneSnapshot snap;
+        snap.scene_name = "s43b_nested_parent_child_pads";
+        snap.loose_collision_shapes.push_back(MakeBoxShape(
+                "table_col", "/table_col", Vector3(1.0, 1.0, 0.10),
+                Affine3(Eigen::Translation<RealType, 3>(0.0, 0.0, 0.75))));
+
+        PhysicsRobotSnapshot bot;
+        bot.name = "nested_bot";
+        bot.scene_path = "/nested_bot";
+        bot.global_transform = Affine3(Eigen::Translation<RealType, 3>(0.0, 0.0, 1.50));
+
+        PhysicsLinkSnapshot base;
+        base.name = "base_link";
+        base.scene_path = "/nested_bot/base_link";
+        base.role = PhysicsLinkRole::Physical;
+        base.has_inertial = true;
+        base.mass = 20.0;
+        base.inertia_diagonal = Vector3(0.2, 0.2, 0.2);
+        base.global_transform = bot.global_transform;
+        bot.links.push_back(base);
+
+        const Affine3 wrist_tf(Eigen::Translation<RealType, 3>(0.0, 0.0, 0.985));
+        PhysicsLinkSnapshot wrist;
+        wrist.name = "wrist_link";
+        wrist.scene_path = "/nested_bot/wrist_link";
+        wrist.role = PhysicsLinkRole::Physical;
+        wrist.has_inertial = true;
+        wrist.mass = 0.5;
+        wrist.inertia_diagonal = Vector3(0.01, 0.01, 0.01);
+        wrist.global_transform = wrist_tf;
+        bot.links.push_back(wrist);
+
+        const Affine3 palm_tf(Eigen::Translation<RealType, 3>(0.0, 0.0, 0.940));
+        PhysicsLinkSnapshot palm;
+        palm.name = "palm_link";
+        palm.scene_path = "/nested_bot/palm_link";
+        palm.role = PhysicsLinkRole::Physical;
+        palm.has_inertial = true;
+        palm.mass = 0.5;
+        palm.inertia_diagonal = Vector3(0.01, 0.01, 0.01);
+        palm.global_transform = palm_tf;
+        palm.collision_shapes.push_back(MakeBoxShape(
+                "palm_plate", "/nested_bot/palm_link/plate", Vector3(0.08, 0.08, 0.04), palm_tf));
+        bot.links.push_back(std::move(palm));
+
+        PhysicsJointSnapshot jz;
+        jz.name = "z_slide";
+        jz.scene_path = "/nested_bot/z_slide";
+        jz.joint_type = static_cast<int>(JointType::Prismatic);
+        jz.parent_link = "base_link";
+        jz.child_link = "wrist_link";
+        jz.axis = Vector3(0.0, 0.0, 1.0);
+        jz.lower_limit = -0.2;
+        jz.upper_limit = 0.2;
+        jz.armature = 0.2;
+        jz.damping = 10.0;
+        jz.drive_mode = static_cast<int>(JointDriveMode::Position);
+        jz.drive_stiffness = 5000.0;
+        jz.drive_damping = 200.0;
+        jz.global_transform = wrist_tf;
+        bot.joints.push_back(jz);
+
+        PhysicsJointSnapshot j_wp;
+        j_wp.name = "wrist_to_palm";
+        j_wp.scene_path = "/nested_bot/wrist_to_palm";
+        j_wp.joint_type = static_cast<int>(JointType::Fixed);
+        j_wp.parent_link = "wrist_link";
+        j_wp.child_link = "palm_link";
+        j_wp.global_transform = palm_tf;
+        bot.joints.push_back(j_wp);
+
+        // Mount parent_pad on wrist_link with pad face also at z=0.925 (closer or equal!),
+        // and child_pad on palm_link (deeper host link in tree -> MUST own all palm_link contacts!).
+        Affine3 parent_local = Affine3(Eigen::Translation<RealType, 3>(0.0, 0.0, -0.065));
+        Affine3 child_local = Affine3(Eigen::Translation<RealType, 3>(0.0, 0.0, -0.020));
+        auto parent_pad = MakePadSnapshot(
+                "nested_bot", "wrist_link", "parent_pad", parent_local, Vector3d(0.0, 0.0, -1.0));
+        auto child_pad = MakePadSnapshot(
+                "nested_bot", "palm_link", "child_pad", child_local, Vector3d(0.0, 0.0, -1.0));
+        parent_pad.compliance.solref = {0.015, 1.0};
+        child_pad.compliance.solref = {0.015, 1.0};
+        parent_pad.global_transform = wrist_tf * parent_local;
+        child_pad.global_transform = palm_tf * child_local;
+        bot.attachment_pads = {parent_pad, child_pad};
+        snap.robots.push_back(std::move(bot));
+
+        snap.robots.push_back(MakeDynamicBox("payload", Vector3(0.0, 0.0, 0.86), Vector3(0.20, 0.20, 0.12), 1.0));
+
+        auto world = BuildWorld(snap, Vector3(0.0, 0.0, -g), dt);
+        ASSERT_TRUE(world.IsValid());
+        const AttachmentPadRef ref_parent{"nested_bot", "parent_pad"};
+        const AttachmentPadRef ref_child{"nested_bot", "child_pad"};
+        std::string err;
+        ASSERT_TRUE(world->AttachAttachmentPad(ref_parent, {}, 0, nullptr, &err).IsValid()) << err;
+        ASSERT_TRUE(world->AttachAttachmentPad(ref_child, {}, 0, nullptr, &err).IsValid()) << err;
+
+        ASSERT_TRUE(world->SetJointControl("nested_bot", "z_slide", PhysicsJointControlMode::Position, static_cast<RealType>(-0.012)));
+        for (int i = 0; i < 200; ++i) ASSERT_TRUE(world->Step(dt).completed);
+
+        const auto* st_parent = world->GetAttachmentPadState(ref_parent);
+        const auto* st_child = world->GetAttachmentPadState(ref_child);
+        ASSERT_NE(st_parent, nullptr);
+        ASSERT_NE(st_child, nullptr);
+        EXPECT_EQ(st_parent->wrench.direct_contact_count, 0u);
+        EXPECT_DOUBLE_EQ(st_parent->wrench.direct_contact_force_world.norm(), 0.0);
+        EXPECT_GT(st_child->wrench.direct_contact_count, 0u);
+        EXPECT_GT(st_child->wrench.direct_contact_force_world.z(), 5.0);
+    }
+}
+
+TEST(TestAttachmentPadWrench, S43b_ConnectDirectContactDoesNotFabricateCombinedTorque) {
+    if (!MuJoCoPhysicsWorld::IsBackendAvailable()) GTEST_SKIP();
+
+    constexpr double g = 9.81;
+    constexpr double dt = 0.002;
+    PhysicsSceneSnapshot snap;
+    snap.scene_name = "s43b_connect_direct_contact";
+    snap.loose_collision_shapes.push_back(MakeBoxShape(
+            "table_col", "/table_col", Vector3(1.0, 1.0, 0.10),
+            Affine3(Eigen::Translation<RealType, 3>(0.0, 0.0, 0.75))));
+
+    PhysicsRobotSnapshot bot;
+    bot.name = "conn_bot";
+    bot.scene_path = "/conn_bot";
+    bot.global_transform = Affine3(Eigen::Translation<RealType, 3>(0.0, 0.0, 1.50));
+
+    PhysicsLinkSnapshot base;
+    base.name = "base_link";
+    base.scene_path = "/conn_bot/base_link";
+    base.role = PhysicsLinkRole::Physical;
+    base.has_inertial = true;
+    base.mass = 20.0;
+    base.inertia_diagonal = Vector3(0.2, 0.2, 0.2);
+    base.global_transform = bot.global_transform;
+    bot.links.push_back(base);
+
+    const Affine3 palm_tf(Eigen::Translation<RealType, 3>(0.0, 0.0, 0.940));
+    PhysicsLinkSnapshot palm;
+    palm.name = "palm_link";
+    palm.scene_path = "/conn_bot/palm_link";
+    palm.role = PhysicsLinkRole::Physical;
+    palm.has_inertial = true;
+    palm.mass = 1.0;
+    palm.inertia_diagonal = Vector3(0.01, 0.01, 0.01);
+    palm.global_transform = palm_tf;
+    palm.collision_shapes.push_back(MakeBoxShape(
+            "palm_plate", "/conn_bot/palm_link/plate", Vector3(0.08, 0.08, 0.04), palm_tf));
+    bot.links.push_back(std::move(palm));
+
+    PhysicsJointSnapshot jz;
+    jz.name = "z_slide";
+    jz.scene_path = "/conn_bot/z_slide";
+    jz.joint_type = static_cast<int>(JointType::Prismatic);
+    jz.parent_link = "base_link";
+    jz.child_link = "palm_link";
+    jz.axis = Vector3(0.0, 0.0, 1.0);
+    jz.lower_limit = -0.2;
+    jz.upper_limit = 0.2;
+    jz.armature = 0.2;
+    jz.damping = 10.0;
+    jz.drive_mode = static_cast<int>(JointDriveMode::Position);
+    jz.drive_stiffness = 5000.0;
+    jz.drive_damping = 200.0;
+    jz.global_transform = palm_tf;
+    bot.joints.push_back(jz);
+
+    Affine3 pad_local = Affine3(Eigen::Translation<RealType, 3>(0.0, 0.0, -0.020));
+    auto pad = MakePadSnapshot(
+            "conn_bot", "palm_link", "conn_pad", pad_local, Vector3d(0.0, 0.0, -1.0),
+            DynamicAttachmentType::Connect);
+    pad.compliance.solref = {0.015, 1.0};
+    pad.global_transform = palm_tf * pad_local;
+    bot.attachment_pads = {pad};
+    snap.robots.push_back(std::move(bot));
+
+    snap.robots.push_back(MakeDynamicBox("payload", Vector3(0.0, 0.0, 0.86), Vector3(0.20, 0.20, 0.12), 1.0));
+
+    auto world = BuildWorld(snap, Vector3(0.0, 0.0, -g), dt);
+    ASSERT_TRUE(world.IsValid());
+    const AttachmentPadRef pad_ref{"conn_bot", "conn_pad"};
+    std::string err;
+    ASSERT_TRUE(world->AttachAttachmentPad(pad_ref, {}, 0, nullptr, &err).IsValid()) << err;
+
+    ASSERT_TRUE(world->SetJointControl("conn_bot", "z_slide", PhysicsJointControlMode::Position, static_cast<RealType>(-0.012)));
+    for (int i = 0; i < 200; ++i) ASSERT_TRUE(world->Step(dt).completed);
+
+    const auto* st = world->GetAttachmentPadState(pad_ref);
+    ASSERT_NE(st, nullptr);
+    EXPECT_EQ(st->wrench.wrench_validity, AttachmentWrenchValidity::Valid);
+    EXPECT_TRUE(st->wrench.linear_forces_observable);
+    EXPECT_FALSE(st->wrench.rotational_moments_observable);
+    EXPECT_TRUE(st->wrench.direct_contact_observable);
+    EXPECT_GT(st->wrench.direct_contact_count, 0u);
+    EXPECT_GT(st->wrench.direct_contact_force_world.z(), 5.0);
+    EXPECT_TRUE(st->wrench.combined_force_observable);
+    EXPECT_NEAR((st->wrench.combined_force_world -
+                 (st->wrench.force_world + st->wrench.direct_contact_force_world))
+                        .norm(),
+                0.0, 1e-12);
+    // Connect MUST NEVER fabricate combined rotational moments!
+    EXPECT_FALSE(st->wrench.combined_torque_observable);
+    EXPECT_DOUBLE_EQ(st->wrench.combined_torque_at_ref_world.norm(), 0.0);
+    EXPECT_DOUBLE_EQ(st->wrench.combined_torque_pad.norm(), 0.0);
+}
+
 } // namespace

@@ -452,13 +452,38 @@ struct AttachmentPadWrench {
     Vector3d total_torque_at_ref_world{Vector3d::Zero()};      // direct + lever_arm (Weld only)
     Vector3d torque_pad{Vector3d::Zero()};                     // R_world_pad^T * total_torque_at_ref_world (Weld only)
 
-    // 4-component pad-frame decomposition (explicit double precision).
+    // 4-component pad-frame decomposition of the pure constraint wrench (explicit double precision).
+    // Overload break evaluation ALWAYS uses these pure constraint components, never unilateral pushing.
     double normal_force_signed_n{0.0};
     double normal_tension_n{0.0};
     double tangential_shear_n{0.0};
     double twist_moment_signed_nm{0.0};
     double twist_moment_nm{0.0};
     double peel_moment_nm{0.0};
+
+    // Direct unilateral contact wrench between this pad's owned host subtree and the attached payload
+    // body (PayloadOnPad, resolved about reference_point_world, double precision).
+    // Contacts are uniquely partitioned across active pads (deepest host link, then nearest pad origin,
+    // deterministic tie-break) so no contact is ever double-counted by multiple pads.
+    // NOTE: This is strictly the pad-host <-> attached-payload unilateral contact wrench, NOT a full
+    // wrist 6-axis F/T sensor reading (excludes contacts with environment or non-attached bodies).
+    bool direct_contact_observable{false};
+    std::uint32_t direct_contact_count{0};
+    Vector3d direct_contact_force_world{Vector3d::Zero()};
+    Vector3d direct_contact_force_pad{Vector3d::Zero()};
+    Vector3d direct_contact_torque_at_ref_world{Vector3d::Zero()};
+    Vector3d direct_contact_torque_pad{Vector3d::Zero()};
+
+    // Combined pad-payload interaction wrench = pure constraint wrench + direct unilateral contact wrench
+    // (PayloadOnPad, resolved about reference_point_world, double precision).
+    // For Connect constraints (rotational_moments_observable == false), combined_force_observable is true
+    // while combined_torque_observable remains false and combined rotational moments stay strictly zero.
+    bool combined_force_observable{false};
+    bool combined_torque_observable{false};
+    Vector3d combined_force_world{Vector3d::Zero()};
+    Vector3d combined_force_pad{Vector3d::Zero()};
+    Vector3d combined_torque_at_ref_world{Vector3d::Zero()};
+    Vector3d combined_torque_pad{Vector3d::Zero()};
 };
 
 inline AttachmentPadWrench DecomposeAttachmentPadWrench(
@@ -612,6 +637,119 @@ inline AttachmentPadWrench DecomposeAttachmentPadWrench(
     out.wrench_validity = AttachmentWrenchValidity::Valid;
     out.invalid_reason = AttachmentWrenchInvalidReason::None;
     return out;
+}
+
+// Applies direct unilateral host-subtree <-> attached-payload contact wrench (accumulated about
+// wrench.pad_origin_world, PayloadOnPad sign, world frame) onto an already decomposed
+// AttachmentPadWrench, transporting moments to wrench.reference_point_world and forming the
+// combined pad-payload interaction wrench without fabricating unobservable Connect moments.
+inline void ApplyAttachmentPadDirectContactWrench(
+        AttachmentPadWrench& wrench,
+        const Eigen::Matrix3d& pad_rotation_world,
+        std::uint32_t direct_contact_count,
+        const Vector3d& direct_contact_force_world,
+        const Vector3d& direct_contact_torque_at_pad_origin_world,
+        bool direct_contact_data_valid) noexcept {
+    auto clear_direct_and_combined = [&]() noexcept {
+        wrench.direct_contact_observable = false;
+        wrench.direct_contact_count = 0;
+        wrench.direct_contact_force_world.setZero();
+        wrench.direct_contact_force_pad.setZero();
+        wrench.direct_contact_torque_at_ref_world.setZero();
+        wrench.direct_contact_torque_pad.setZero();
+        wrench.combined_force_observable = false;
+        wrench.combined_torque_observable = false;
+        wrench.combined_force_world.setZero();
+        wrench.combined_force_pad.setZero();
+        wrench.combined_torque_at_ref_world.setZero();
+        wrench.combined_torque_pad.setZero();
+    };
+
+    if (wrench.wrench_validity != AttachmentWrenchValidity::Valid) {
+        clear_direct_and_combined();
+        return;
+    }
+
+    auto fail_closed_non_finite = [&]() noexcept {
+        wrench.wrench_validity = AttachmentWrenchValidity::Invalid;
+        wrench.invalid_reason = AttachmentWrenchInvalidReason::NonFiniteForce;
+        wrench.linear_forces_observable = false;
+        wrench.rotational_moments_observable = false;
+        wrench.force_world.setZero();
+        wrench.force_pad.setZero();
+        wrench.lever_arm_torque_world.setZero();
+        wrench.direct_constraint_torque_world.setZero();
+        wrench.total_torque_at_ref_world.setZero();
+        wrench.torque_pad.setZero();
+        wrench.normal_force_signed_n = 0.0;
+        wrench.normal_tension_n = 0.0;
+        wrench.tangential_shear_n = 0.0;
+        wrench.twist_moment_signed_nm = 0.0;
+        wrench.twist_moment_nm = 0.0;
+        wrench.peel_moment_nm = 0.0;
+        clear_direct_and_combined();
+    };
+
+    if (!direct_contact_data_valid ||
+        !direct_contact_force_world.allFinite() ||
+        !direct_contact_torque_at_pad_origin_world.allFinite() ||
+        !pad_rotation_world.allFinite() ||
+        !wrench.pad_origin_world.allFinite() ||
+        !wrench.reference_point_world.allFinite()) {
+        fail_closed_non_finite();
+        return;
+    }
+
+    // Rigid-body moment transport from pad_origin_world to reference_point_world:
+    //   tau(ref) = tau(pad_origin) + (pad_origin - ref) x F_direct
+    const Vector3d transport_arm = wrench.pad_origin_world - wrench.reference_point_world;
+    const Vector3d direct_torque_ref_world =
+            direct_contact_torque_at_pad_origin_world + transport_arm.cross(direct_contact_force_world);
+    const Vector3d direct_force_pad = pad_rotation_world.transpose() * direct_contact_force_world;
+    const Vector3d direct_torque_pad = pad_rotation_world.transpose() * direct_torque_ref_world;
+
+    const Vector3d combined_force_world = wrench.force_world + direct_contact_force_world;
+    const Vector3d combined_force_pad = wrench.force_pad + direct_force_pad;
+
+    if (!direct_torque_ref_world.allFinite() || !direct_force_pad.allFinite() ||
+        !direct_torque_pad.allFinite() || !combined_force_world.allFinite() ||
+        !combined_force_pad.allFinite()) {
+        fail_closed_non_finite();
+        return;
+    }
+
+    wrench.direct_contact_observable = true;
+    wrench.direct_contact_count = direct_contact_count;
+    wrench.direct_contact_force_world = direct_contact_force_world;
+    wrench.direct_contact_force_pad = direct_force_pad;
+    wrench.direct_contact_torque_at_ref_world = direct_torque_ref_world;
+    wrench.direct_contact_torque_pad = direct_torque_pad;
+
+    wrench.combined_force_observable = wrench.linear_forces_observable;
+    if (wrench.combined_force_observable) {
+        wrench.combined_force_world = combined_force_world;
+        wrench.combined_force_pad = combined_force_pad;
+    } else {
+        wrench.combined_force_world.setZero();
+        wrench.combined_force_pad.setZero();
+    }
+
+    if (wrench.rotational_moments_observable) {
+        const Vector3d combined_torque_ref_world =
+                wrench.total_torque_at_ref_world + direct_torque_ref_world;
+        const Vector3d combined_torque_pad = wrench.torque_pad + direct_torque_pad;
+        if (!combined_torque_ref_world.allFinite() || !combined_torque_pad.allFinite()) {
+            fail_closed_non_finite();
+            return;
+        }
+        wrench.combined_torque_observable = true;
+        wrench.combined_torque_at_ref_world = combined_torque_ref_world;
+        wrench.combined_torque_pad = combined_torque_pad;
+    } else {
+        wrench.combined_torque_observable = false;
+        wrench.combined_torque_at_ref_world.setZero();
+        wrench.combined_torque_pad.setZero();
+    }
 }
 
 enum class AttachmentPadLoadStatus : std::uint8_t {
