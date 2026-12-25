@@ -40,6 +40,7 @@
 #include "gobot/scene/resources/plane_shape_3d.hpp"
 #include "gobot/scene/rigid_body_3d.hpp"
 #include "gobot/scene/robot_3d.hpp"
+#include "gobot/scene/scene_identity.hpp"
 #include "gobot/scene/sensor_3d.hpp"
 #include "gobot/scene/terrain_3d.hpp"
 
@@ -51,19 +52,6 @@ struct CaptureError : std::runtime_error {
     CaptureError(std::string path, std::string message)
         : std::runtime_error(std::move(message)), path(std::move(path)) {}
 };
-
-std::string CanonicalScenePath(const Node* node) {
-    std::vector<std::string> names;
-    for (const Node* current = node; current != nullptr; current = current->GetParent()) {
-        names.push_back(current->GetName());
-    }
-    std::string path;
-    for (auto iterator = names.rbegin(); iterator != names.rend(); ++iterator) {
-        path.push_back('/');
-        path += *iterator;
-    }
-    return path.empty() ? std::string{"/"} : path;
-}
 
 const Node* ResolveNodePath(const Node& source, const NodePath& path) {
     if (path.IsEmpty() || path.GetSubNameCount() != 0) {
@@ -1258,7 +1246,21 @@ void CollectSceneNodes(const Node* node,
     }
 }
 
-void AssignStableIds(PhysicsSceneSnapshot* snapshot) {
+void AssignStableIds(PhysicsSceneSnapshot* snapshot, const Node* scene_root) {
+    std::unordered_map<std::string, const Node*> path_to_node;
+    if (scene_root != nullptr) {
+        auto index_nodes = [&](const Node* node, auto&& self_ref) -> void {
+            if (node == nullptr) {
+                return;
+            }
+            path_to_node.emplace(CanonicalScenePath(node), node);
+            for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+                self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+            }
+        };
+        index_nodes(scene_root, index_nodes);
+    }
+
     struct Entry {
         std::string_view path;
         std::uint64_t* id;
@@ -1306,12 +1308,12 @@ void AssignStableIds(PhysicsSceneSnapshot* snapshot) {
         entries.push_back({attachment.scene_path, &attachment.stable_id});
     }
     for (const Entry& entry : entries) {
-        std::uint64_t stable_id = UINT64_C(14695981039346656037);
-        for (const unsigned char byte : entry.path) {
-            stable_id ^= byte;
-            stable_id *= UINT64_C(1099511628211);
+        const auto it = path_to_node.find(std::string(entry.path));
+        if (it != path_to_node.end()) {
+            *entry.id = ResolveNodeStableIdentity(it->second, scene_root).stable_id;
+        } else {
+            *entry.id = HashStableIdentityFnv1a64(entry.path);
         }
-        *entry.id = stable_id;
     }
     for (PhysicsRobotSnapshot& robot : snapshot->robots) {
         if (robot.standalone_rigid_body && robot.links.size() == 1) {
@@ -1461,12 +1463,18 @@ bool ValidateCompiledScene(CompiledPhysicsScene* compiled_scene) {
         for (const PhysicsSensorSnapshot& sensor : robot.sensors) {
             validate_identity(sensor.scene_path, sensor.stable_id, "Sensor3D");
         }
+        for (const PhysicsAttachmentPadSnapshot& pad : robot.attachment_pads) {
+            validate_identity(pad.scene_path, pad.stable_id, "AttachmentPad3D");
+        }
     }
     for (const PhysicsShapeSnapshot& shape : compiled_scene->snapshot.loose_collision_shapes) {
         validate_identity(shape.scene_path, shape.stable_id, "CollisionShape3D");
     }
     for (const PhysicsSensorSnapshot& sensor : compiled_scene->snapshot.loose_sensors) {
         validate_identity(sensor.scene_path, sensor.stable_id, "Sensor3D");
+    }
+    for (const PhysicsAttachmentPadSnapshot& pad : compiled_scene->snapshot.loose_attachment_pads) {
+        validate_identity(pad.scene_path, pad.stable_id, "AttachmentPad3D");
     }
     for (const PhysicsTerrainSnapshot& terrain : compiled_scene->snapshot.terrains) {
         validate_identity(terrain.scene_path, terrain.stable_id, "Terrain3D");
@@ -1970,7 +1978,7 @@ PhysicsSceneSnapshot PhysicsSceneCompiler::CaptureSensorPreview(const Node* scen
     visit(visit, scene_root, Affine3::Identity(), true);
     snapshot.total_sensor_count = snapshot.loose_sensors.size();
     snapshot.total_terrain_count = snapshot.terrains.size();
-    AssignStableIds(&snapshot);
+    AssignStableIds(&snapshot, scene_root);
     return snapshot;
 }
 
@@ -2033,7 +2041,7 @@ bool PhysicsSceneCompiler::Compile(const Node* scene_root,
             }
         }
     }
-    AssignStableIds(&compiled_scene->snapshot);
+    AssignStableIds(&compiled_scene->snapshot, scene_root);
     if (!ValidateCompiledScene(compiled_scene)) {
         if (error != nullptr) {
             const auto diagnostic = std::find_if(

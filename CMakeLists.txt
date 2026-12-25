@@ -1281,6 +1281,19 @@ install(FILES
 install(TARGETS gobot_editor
         RUNTIME DESTINATION "gobot" COMPONENT python)
 
+add_executable(gobot_scene_export
+        src/gobot/tools/gobot_scene_export_main.cpp
+)
+target_link_libraries(gobot_scene_export PRIVATE
+        gobot
+        cxxopts::cxxopts)
+set_target_properties(gobot_scene_export
+    PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+        BUILD_RPATH "${CMAKE_BINARY_DIR};${CMAKE_BINARY_DIR}/lib;${CMAKE_BINARY_DIR}/python/gobot"
+        INSTALL_RPATH "$ORIGIN/../lib;$ORIGIN"
+)
+
 if(GOB_BUILD_LUISA_RENDERER)
     add_subdirectory(modules/luisa_renderer)
 endif()

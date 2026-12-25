@@ -109,6 +109,18 @@ public:
 
     [[nodiscard]] const std::string& GetSemanticLabel() const;
 
+    static constexpr std::size_t kMaxStableIdLength = 256;
+
+    [[nodiscard]] static bool IsValidStableId(std::string_view stable_id);
+
+    void SetStableId(const std::string& stable_id);
+
+    [[nodiscard]] const std::string& GetStableId() const;
+
+    [[nodiscard]] std::uint32_t GetInheritedInstanceDepth() const noexcept {
+        return inherited_instance_depth_;
+    }
+
     static constexpr std::size_t kMaxGroupNameLength = 256;
 
     [[nodiscard]] static bool IsValidGroupName(std::string_view group);
@@ -516,6 +528,7 @@ private:
 
     std::string name_;
     std::string semantic_label_;
+    std::string stable_id_;
     SceneTree *tree_ = nullptr;
     SceneTree *root_owner_tree_ = nullptr;
     bool inside_tree_ = false;

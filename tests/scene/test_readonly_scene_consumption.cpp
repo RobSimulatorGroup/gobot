@@ -1,0 +1,990 @@
+/*
+ * The gobot is a robot simulation platform.
+ * Copyright(c) 2021-2026, RobSimulatorGroup, Qiqi Wu<1258552199@qq.com>.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#ifdef GOBOT_HAS_MUJOCO
+#include <mujoco/mujoco.h>
+#endif
+
+#include "gobot/core/config/project_setting.hpp"
+#include "gobot/core/io/resource_format_scene.hpp"
+#include "gobot/core/io/resource_loader.hpp"
+#include "gobot/core/io/resource_saver.hpp"
+#include "gobot/core/sha256.hpp"
+#include "gobot/scene/attachment_pad_3d.hpp"
+#include "gobot/scene/camera_3d.hpp"
+#include "gobot/scene/collision_shape_3d.hpp"
+#include "gobot/scene/joint_3d.hpp"
+#include "gobot/scene/link_3d.hpp"
+#include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/physics_settings.hpp"
+#include "gobot/scene/resources/array_mesh.hpp"
+#include "gobot/scene/resources/box_shape_3d.hpp"
+#include "gobot/scene/resources/convex_mesh_shape_3d.hpp"
+#include "gobot/scene/resources/packed_scene.hpp"
+#include "gobot/scene/rigid_body_3d.hpp"
+#include "gobot/scene/robot_3d.hpp"
+#include "gobot/scene/scene_descriptor.hpp"
+#include "gobot/scene/scene_identity.hpp"
+#include "gobot/scene/scene_initializer.hpp"
+#include "gobot/simulation/simulation_server.hpp"
+
+namespace {
+
+using namespace gobot;
+
+struct TempProject {
+    std::filesystem::path dir;
+    ProjectSettings settings;
+
+    explicit TempProject(const std::string& tag) {
+        dir = std::filesystem::temp_directory_path() / ("gobot_s42_" + tag);
+        std::filesystem::remove_all(dir);
+        std::filesystem::create_directories(dir);
+        EXPECT_TRUE(settings.SetProjectPath(dir.string()));
+        SceneInitializer::Init();
+    }
+
+    ~TempProject() {
+        SceneInitializer::Destroy();
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+std::string ReadWholeFile(const std::filesystem::path& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    EXPECT_TRUE(ifs.is_open()) << "Failed to open " << path;
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return oss.str();
+}
+
+BoxShape3D* MakeBox(const Vector3& size) {
+    auto* box = Object::New<BoxShape3D>();
+    box->SetSize(size);
+    return box;
+}
+
+Robot3D* CreateSharedToolScene(const std::string& pad_name = "suction_pad") {
+    auto* tool = Object::New<Robot3D>();
+    tool->SetName("EndEffector");
+
+    auto* palm = Object::New<Link3D>();
+    palm->SetName("palm");
+    palm->SetStableId("palm_link");
+    palm->SetHasInertial(true);
+    palm->SetMass(static_cast<RealType>(0.4));
+    palm->SetInertiaDiagonal(Vector3{0.002, 0.002, 0.002});
+    auto* palm_col = Object::New<CollisionShape3D>();
+    palm_col->SetName("palm_col");
+    palm_col->SetStableId("palm_col");
+    auto box = MakeRef<BoxShape3D>();
+    box->SetSize(Vector3{0.08, 0.08, 0.04});
+    palm_col->SetShape(box);
+    palm->AddChild(palm_col);
+
+    auto* pad = Object::New<AttachmentPad3D>();
+    pad->SetName(pad_name);
+    pad->SetStableId("main_pad");
+    pad->SetPosition(Vector3{0.0, 0.0, -0.05});
+    pad->SetMechanism(AttachmentPadMechanism::Vacuum);
+    pad->SetConstraintType(AttachmentPadConstraintType::Weld);
+    pad->SetPadNormal(Vector3{0.0, 0.0, -1.0});
+    pad->SetPadRadius(0.035);
+    pad->SetContactPointOffsets({
+            Vector3{-0.02, -0.02, 0.0},
+            Vector3{-0.02, 0.02, 0.0},
+            Vector3{0.02, -0.02, 0.0},
+            Vector3{0.02, 0.02, 0.0},
+    });
+    pad->SetEngagementDistance(0.015);
+    pad->SetMaxAlignmentAngleDeg(15.0);
+    pad->SetMinEngagedPoints(3);
+    pad->SetMaxNormalTensionN(75.0);
+    pad->SetMaxTangentialShearN(35.0);
+    pad->SetMaxPeelMomentNm(4.0);
+    pad->SetMaxTwistMomentNm(3.5);
+    pad->SetOverloadBreakTimeS(0.05);
+    palm->AddChild(pad);
+
+    auto* wrist_cam = Object::New<Camera3D>();
+    wrist_cam->SetName("wrist_camera");
+    wrist_cam->SetStableId("wrist_cam");
+    wrist_cam->SetFrameId("wrist_optical");
+    wrist_cam->SetPosition(Vector3{0.04, 0.0, -0.02});
+    wrist_cam->SetOpticalFrame(CameraOpticalFrame::OpenCV);
+    wrist_cam->SetPinholeIntrinsics(640, 480, 525.0, 525.0, 319.5, 239.5);
+    wrist_cam->SetNear(static_cast<RealType>(0.02));
+    wrist_cam->SetFar(static_cast<RealType>(20.0));
+    palm->AddChild(wrist_cam);
+
+    auto* jaw_joint = Object::New<Joint3D>();
+    jaw_joint->SetName("jaw_joint");
+    jaw_joint->SetStableId("jaw_joint");
+    jaw_joint->SetJointType(JointType::Prismatic);
+    jaw_joint->SetParentLink("palm");
+    jaw_joint->SetChildLink("jaw_link");
+    jaw_joint->SetAxis(Vector3::UnitX());
+    jaw_joint->SetLowerLimit(static_cast<RealType>(-0.05));
+    jaw_joint->SetUpperLimit(static_cast<RealType>(0.05));
+    jaw_joint->SetDriveMode(JointDriveMode::Position);
+    jaw_joint->SetDriveStiffness(static_cast<RealType>(80.0));
+    jaw_joint->SetDriveDamping(static_cast<RealType>(4.0));
+    jaw_joint->SetEffortLimit(static_cast<RealType>(30.0));
+    jaw_joint->SetJointReferencePosition(static_cast<RealType>(0.0));
+    jaw_joint->SetInitialPosition(static_cast<RealType>(0.015));
+
+    auto* jaw_link = Object::New<Link3D>();
+    jaw_link->SetName("jaw_link");
+    jaw_link->SetStableId("jaw_link");
+    jaw_link->SetHasInertial(true);
+    jaw_link->SetMass(static_cast<RealType>(0.1));
+    jaw_link->SetInertiaDiagonal(Vector3{0.0005, 0.0005, 0.0005});
+    jaw_joint->AddChild(jaw_link);
+    palm->AddChild(jaw_joint);
+
+    tool->AddChild(palm);
+    return tool;
+}
+
+Robot3D* CreateDualArmRobotScene() {
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("DualArmBot");
+    robot->SetStableId("dual_arm_bot");
+
+    auto* base = Object::New<Link3D>();
+    base->SetName("base_link");
+    base->SetStableId("base_link");
+    base->SetHasInertial(true);
+    base->SetMass(static_cast<RealType>(10.0));
+    base->SetInertiaDiagonal(Vector3{0.2, 0.2, 0.2});
+    robot->AddChild(base);
+
+    // Stereo head camera mounted on base_link
+    auto* head_cam = Object::New<Camera3D>();
+    head_cam->SetName("stereo_head");
+    head_cam->SetStableId("stereo_head");
+    head_cam->SetFrameId("head_stereo_link");
+    head_cam->SetPosition(Vector3{0.15, 0.0, 0.65});
+    head_cam->SetOpticalFrame(CameraOpticalFrame::OpenGL);
+    head_cam->SetResolution(1280, 720);
+    head_cam->SetFovy(static_cast<RealType>(68.0));
+    head_cam->SetStereoBaseline(static_cast<RealType>(0.065));
+    base->AddChild(head_cam);
+
+    // Left arm joint -> left_flange + left_aux_flange
+    auto* left_j = Object::New<Joint3D>();
+    left_j->SetName("left_arm_joint");
+    left_j->SetStableId("left_arm_joint");
+    left_j->SetJointType(JointType::Revolute);
+    left_j->SetParentLink("base_link");
+    left_j->SetChildLink("left_flange");
+    left_j->SetAxis(Vector3::UnitY());
+    left_j->SetPosition(Vector3{0.0, 0.25, 0.40});
+    left_j->SetLowerLimit(static_cast<RealType>(-2.0));
+    left_j->SetUpperLimit(static_cast<RealType>(2.0));
+    left_j->SetDriveMode(JointDriveMode::Position);
+    left_j->SetDriveStiffness(static_cast<RealType>(150.0));
+    left_j->SetDriveDamping(static_cast<RealType>(12.0));
+    left_j->SetEffortLimit(static_cast<RealType>(80.0));
+    left_j->SetJointReferencePosition(static_cast<RealType>(0.0));
+    left_j->SetInitialPosition(static_cast<RealType>(0.45));
+    left_j->SetInitialVelocity(static_cast<RealType>(0.25));
+
+    auto* left_flange = Object::New<Link3D>();
+    left_flange->SetName("left_flange");
+    left_flange->SetStableId("left_flange");
+    left_flange->SetPosition(Vector3{0.25, 0.0, 0.0});
+    left_flange->SetHasInertial(true);
+    left_flange->SetMass(static_cast<RealType>(1.5));
+    left_flange->SetInertiaDiagonal(Vector3{0.01, 0.01, 0.01});
+    left_j->AddChild(left_flange);
+    base->AddChild(left_j);
+
+    // Secondary flange on base for remount stability testing
+    auto* aux_j = Object::New<Joint3D>();
+    aux_j->SetName("left_aux_joint");
+    aux_j->SetJointType(JointType::Fixed);
+    aux_j->SetParentLink("base_link");
+    aux_j->SetChildLink("left_aux_flange");
+    aux_j->SetPosition(Vector3{0.05, 0.30, 0.45});
+    auto* aux_flange = Object::New<Link3D>();
+    aux_flange->SetName("left_aux_flange");
+    aux_flange->SetHasInertial(true);
+    aux_flange->SetMass(static_cast<RealType>(0.5));
+    aux_flange->SetInertiaDiagonal(Vector3{0.005, 0.005, 0.005});
+    aux_j->AddChild(aux_flange);
+    base->AddChild(aux_j);
+
+    // Right arm joint -> right_flange
+    auto* right_j = Object::New<Joint3D>();
+    right_j->SetName("right_arm_joint");
+    right_j->SetStableId("right_arm_joint");
+    right_j->SetJointType(JointType::Revolute);
+    right_j->SetParentLink("base_link");
+    right_j->SetChildLink("right_flange");
+    right_j->SetAxis(Vector3::UnitY());
+    right_j->SetPosition(Vector3{0.0, -0.25, 0.40});
+    right_j->SetLowerLimit(static_cast<RealType>(-2.0));
+    right_j->SetUpperLimit(static_cast<RealType>(2.0));
+    right_j->SetDriveMode(JointDriveMode::Position);
+    right_j->SetDriveStiffness(static_cast<RealType>(150.0));
+    right_j->SetDriveDamping(static_cast<RealType>(12.0));
+    right_j->SetEffortLimit(static_cast<RealType>(80.0));
+    right_j->SetJointReferencePosition(static_cast<RealType>(0.0));
+    right_j->SetInitialPosition(static_cast<RealType>(-0.30));
+
+    auto* right_flange = Object::New<Link3D>();
+    right_flange->SetName("right_flange");
+    right_flange->SetStableId("right_flange");
+    right_flange->SetPosition(Vector3{0.25, 0.0, 0.0});
+    right_flange->SetHasInertial(true);
+    right_flange->SetMass(static_cast<RealType>(1.5));
+    right_flange->SetInertiaDiagonal(Vector3{0.01, 0.01, 0.01});
+    right_j->AddChild(right_flange);
+    base->AddChild(right_j);
+
+    return robot;
+}
+
+Node* FindChildByNameRecursive(Node* root, const std::string& name) {
+    if (root == nullptr) return nullptr;
+    if (root->GetName() == name) return root;
+    for (std::size_t i = 0; i < root->GetChildCount(); ++i) {
+        if (Node* found = FindChildByNameRecursive(root->GetChild(static_cast<int>(i)), name)) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+std::string BuildModularWorkstationProject(TempProject& project,
+                                           const std::string& tool_rel = "res://tool.jscn",
+                                           const std::string& robot_rel = "res://robot.jscn",
+                                           const std::string& ws_rel = "res://workstation.jscn") {
+    // 1. Save shared tool scene.
+    {
+        Robot3D* tool = CreateSharedToolScene();
+        Ref<PackedScene> packed = MakeRef<PackedScene>();
+        EXPECT_TRUE(packed->Pack(tool));
+        EXPECT_TRUE(ResourceSaver::Save(packed, tool_rel, ResourceSaverFlags::None));
+        Object::Delete(tool);
+    }
+
+    // 2. Save robot scene.
+    {
+        Robot3D* robot = CreateDualArmRobotScene();
+        Ref<PackedScene> packed = MakeRef<PackedScene>();
+        EXPECT_TRUE(packed->Pack(robot));
+        EXPECT_TRUE(ResourceSaver::Save(packed, robot_rel, ResourceSaverFlags::None));
+        Object::Delete(robot);
+    }
+
+    // 3. Build modular workstation combining robot + 2 instances of the shared tool + payload + table + mesh.
+    Ref<PackedScene> tool_res = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(tool_rel, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    Ref<PackedScene> robot_res = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(robot_rel, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    EXPECT_TRUE(tool_res.IsValid());
+    EXPECT_TRUE(robot_res.IsValid());
+
+    auto* world = Object::New<Node3D>();
+    world->SetName("Workstation");
+
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetFixedTimeStep(static_cast<RealType>(0.002));
+    ps->SetGravity(Vector3{0.0, 0.0, -9.81});
+    ps->SetIntegrator(PhysicsIntegratorType::ImplicitFast);
+    ps->SetIterations(60);
+    ps->SetMemorySizeMb(16);
+    world->AddChild(ps);
+
+    Node* robot_inst = robot_res->Instantiate();
+    robot_inst->SetSceneInstance(robot_res);
+    world->AddChild(robot_inst);
+
+    Node* left_flange = FindChildByNameRecursive(robot_inst, "left_flange");
+    Node* right_flange = FindChildByNameRecursive(robot_inst, "right_flange");
+    EXPECT_NE(left_flange, nullptr);
+    EXPECT_NE(right_flange, nullptr);
+
+    auto* left_mount = Object::New<Joint3D>();
+    left_mount->SetName("left_mount");
+    left_mount->SetJointType(JointType::Fixed);
+    left_flange->AddChild(left_mount);
+
+    Node* left_tool_inst = tool_res->Instantiate();
+    left_tool_inst->SetName("LeftTool");
+    left_tool_inst->SetSceneInstance(tool_res);
+    EXPECT_TRUE(left_tool_inst->SetPropertyOverride(
+            NodePath("."), "stable_id", Variant(std::string("left_tool"))));
+    left_mount->AddChild(left_tool_inst);
+
+    auto* right_mount = Object::New<Joint3D>();
+    right_mount->SetName("right_mount");
+    right_mount->SetJointType(JointType::Fixed);
+    right_flange->AddChild(right_mount);
+
+    Node* right_tool_inst = tool_res->Instantiate();
+    right_tool_inst->SetName("RightTool");
+    right_tool_inst->SetSceneInstance(tool_res);
+    EXPECT_TRUE(right_tool_inst->SetPropertyOverride(
+            NodePath("."), "stable_id", Variant(std::string("right_tool"))));
+    right_mount->AddChild(right_tool_inst);
+
+    // Standalone RigidBody3D payload with explicit stable_id, rotated pose, and initial velocities
+    auto* payload = Object::New<RigidBody3D>();
+    payload->SetName("PayloadA");
+    payload->SetStableId("payload_01");
+    payload->SetSemanticLabel("movable_item");
+    payload->AddToGroup("dynamic_objects", true);
+    payload->SetPosition(Vector3{0.60, 0.0, 0.85});
+    payload->SetEulerDegree(Vector3{0.0, 0.0, static_cast<RealType>(90.0)});
+    payload->SetHasInertial(true);
+    payload->SetMass(static_cast<RealType>(1.25));
+    payload->SetInertiaDiagonal(Vector3{0.015, 0.02, 0.025});
+    payload->SetInitialLinearVelocity(Vector3{0.15, -0.05, 0.0});
+    payload->SetInitialAngularVelocity(Vector3{0.0, 0.25, 0.40});
+    auto* payload_col = Object::New<CollisionShape3D>();
+    payload_col->SetName("payload_col");
+    payload_col->SetStableId("payload_01_col");
+    auto pbox = MakeRef<BoxShape3D>();
+    pbox->SetSize(Vector3{0.30, 0.24, 0.18});
+    payload_col->SetShape(pbox);
+    payload->AddChild(payload_col);
+    world->AddChild(payload);
+
+    // Loose static box collision shape (worksurface)
+    auto* table = Object::New<CollisionShape3D>();
+    table->SetName("SupportTable");
+    table->SetStableId("support_table");
+    table->SetSemanticLabel("support_surface");
+    table->AddToGroup("static_surfaces", true);
+    table->SetPosition(Vector3{0.60, 0.0, 0.35});
+    auto tbox = MakeRef<BoxShape3D>();
+    tbox->SetSize(Vector3{0.80, 1.20, 0.70});
+    table->SetShape(tbox);
+    world->AddChild(table);
+
+    // Loose static mesh shape (verifies content-addressed mesh staging in assets/meshes/)
+    auto* mesh_col = Object::New<CollisionShape3D>();
+    mesh_col->SetName("StaticWedge");
+    mesh_col->SetStableId("static_wedge");
+    mesh_col->SetPosition(Vector3{-0.80, 0.0, 0.0});
+    auto wedge_mesh = MakeRef<ArrayMesh>();
+    MeshSurfaceData wedge_surface;
+    wedge_surface.vertices = {
+            Vector3{0.0, 0.0, 0.0},
+            Vector3{0.2, 0.0, 0.0},
+            Vector3{0.0, 0.2, 0.0},
+            Vector3{0.0, 0.0, 0.2},
+    };
+    wedge_surface.indices = {0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3};
+    wedge_mesh->SetSurfaces({wedge_surface});
+    auto mesh_shape = MakeRef<ConvexMeshShape3D>();
+    mesh_shape->SetMesh(wedge_mesh);
+    mesh_col->SetShape(mesh_shape);
+    world->AddChild(mesh_col);
+
+    Ref<PackedScene> ws_packed = MakeRef<PackedScene>();
+    EXPECT_TRUE(ws_packed->Pack(world));
+    EXPECT_TRUE(ResourceSaver::Save(ws_packed, ws_rel, ResourceSaverFlags::None));
+    Object::Delete(world);
+    return ws_rel;
+}
+
+TEST(TestReadOnlySceneConsumption, sha256_matches_nist_vectors) {
+    EXPECT_EQ(Sha256Hex(""),
+              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    EXPECT_EQ(Sha256Hex("abc"),
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    EXPECT_EQ(Sha256Hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+              "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+}
+
+TEST(TestReadOnlySceneConsumption, modular_scene_extraction_precision_gate_determinism_and_mujoco_parity) {
+    TempProject project("modular_extract");
+    ProjectSettings::Scope scope(&project.settings);
+    const std::string ws_path = BuildModularWorkstationProject(project);
+
+    // 1. Verify D2 precision gate behavior on both f32 and f64 builds.
+    ReadOnlySceneExportOptions strict_opts;
+    strict_opts.require_double_precision = true;
+    strict_opts.include_compiled_mujoco_artifact =
+#ifdef GOBOT_HAS_MUJOCO
+            true;
+#else
+            false;
+#endif
+    ReadOnlySceneExportResult strict_res =
+            ReadOnlySceneExtractor::LoadAndExtractFromPath(ws_path, strict_opts);
+
+    ReadOnlySceneExportResult extracted;
+    if (ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
+        ASSERT_TRUE(strict_res.ok) << strict_res.error;
+        EXPECT_EQ(strict_res.descriptor.provenance.build_real_precision, "f64");
+        EXPECT_FALSE(strict_res.descriptor.provenance.allow_f32_preview);
+        extracted = std::move(strict_res);
+    } else {
+        EXPECT_FALSE(strict_res.ok);
+        EXPECT_EQ(strict_res.error_code, ReadOnlySceneExportErrorCode::PrecisionMismatch);
+        ReadOnlySceneExportOptions preview_opts = strict_opts;
+        preview_opts.require_double_precision = false;
+        extracted = ReadOnlySceneExtractor::LoadAndExtractFromPath(ws_path, preview_opts);
+        ASSERT_TRUE(extracted.ok) << extracted.error;
+        EXPECT_EQ(extracted.descriptor.provenance.build_real_precision, "f32");
+        EXPECT_TRUE(extracted.descriptor.provenance.allow_f32_preview);
+    }
+
+    const ReadOnlySceneDescriptor& d = extracted.descriptor;
+    EXPECT_EQ(d.schema_version, 1u);
+    EXPECT_EQ(d.provenance.source_scene_path, "res://workstation.jscn");
+    EXPECT_EQ(d.provenance.referenced_scenes.size(), 3u); // robot.jscn, tool.jscn, workstation.jscn
+    EXPECT_EQ(d.provenance.staged_assets.size(), 1u);     // static_wedge mesh
+    EXPECT_EQ(d.conventions.units, "si_metric");
+    EXPECT_EQ(d.conventions.up_axis, "z");
+    EXPECT_EQ(d.conventions.quaternion_order, "wxyz");
+    EXPECT_EQ(d.conventions.first_step_control_contract, "sync_before_first_step");
+
+    // Physics settings + resolved dynamic attachment pool
+    const double real_tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 1e-12 : 1e-6;
+    EXPECT_TRUE(d.physics_settings.has_scene_authored_settings);
+    EXPECT_NEAR(d.physics_settings.fixed_time_step_s, 0.002, real_tol);
+    EXPECT_EQ(d.physics_settings.integrator, "implicitfast");
+    EXPECT_EQ(d.physics_settings.iterations, 60);
+    EXPECT_EQ(d.physics_settings.memory_size_mb, 16);
+    EXPECT_EQ(d.physics_settings.resolved_dynamic_weld_slots, 2u);
+    EXPECT_EQ(d.physics_settings.resolved_dynamic_connect_slots, 0u);
+
+    // Robots: DualArmBot + standalone PayloadA
+    ASSERT_EQ(d.robots.size(), 2u);
+    const RobotDescriptor* bot = nullptr;
+    const RobotDescriptor* payload = nullptr;
+    for (const auto& r : d.robots) {
+        if (r.identity.name == "DualArmBot") bot = &r;
+        if (r.identity.name == "PayloadA") payload = &r;
+    }
+    ASSERT_NE(bot, nullptr);
+    ASSERT_NE(payload, nullptr);
+    EXPECT_FALSE(bot->standalone_rigid_body);
+    EXPECT_TRUE(payload->standalone_rigid_body);
+    EXPECT_EQ(payload->identity.stable_key, "payload_01");
+    EXPECT_EQ(payload->identity.stable_id_source, StableIdentitySource::Authored);
+    EXPECT_EQ(payload->identity.semantic_label, "movable_item");
+    ASSERT_EQ(payload->identity.persistent_groups.size(), 1u);
+    EXPECT_EQ(payload->identity.persistent_groups[0], "dynamic_objects");
+
+    // Two distinct scoped AttachmentPad3D instances from shared tool.jscn
+    ASSERT_EQ(bot->attachment_pads.size(), 2u);
+    EXPECT_NE(bot->attachment_pads[0].identity.stable_id, bot->attachment_pads[1].identity.stable_id);
+    EXPECT_EQ(bot->attachment_pads[0].identity.stable_key, "left_tool::main_pad");
+    EXPECT_EQ(bot->attachment_pads[1].identity.stable_key, "right_tool::main_pad");
+    EXPECT_EQ(bot->attachment_pads[0].host_link_name, "left_mount/palm");
+    EXPECT_EQ(bot->attachment_pads[1].host_link_name, "right_mount/palm");
+    EXPECT_NEAR(bot->attachment_pads[0].overload_limits.max_peel_moment_nm, 4.0, real_tol);
+    EXPECT_NEAR(bot->attachment_pads[0].overload_limits.overload_break_time_s, 0.05, real_tol);
+
+    // Three cameras: stereo head + left wrist + right wrist (all with exact host link ownership)
+    ASSERT_EQ(d.cameras.size(), 3u);
+    bool found_head = false, found_left_cam = false, found_right_cam = false;
+    for (const CameraDescriptor& cam : d.cameras) {
+        if (cam.identity.name == "stereo_head") {
+            found_head = true;
+            EXPECT_EQ(cam.parent_robot_name, "DualArmBot");
+            EXPECT_EQ(cam.parent_link_name, "base_link");
+            EXPECT_TRUE(cam.local_pose_in_parent_link.has_value());
+            EXPECT_NEAR(cam.stereo_baseline_m, 0.065, 1e-6);
+            EXPECT_EQ(cam.intrinsics.width, 1280);
+            EXPECT_EQ(cam.intrinsics.height, 720);
+        } else if (cam.identity.stable_key == "left_tool::wrist_cam") {
+            found_left_cam = true;
+            EXPECT_EQ(cam.parent_robot_name, "DualArmBot");
+            EXPECT_EQ(cam.parent_link_name, "left_mount/palm");
+            EXPECT_TRUE(cam.local_pose_in_parent_link.has_value());
+            EXPECT_EQ(cam.intrinsics.intrinsics_mode, "pinhole");
+            EXPECT_EQ(cam.intrinsics.optical_frame, "opencv");
+            EXPECT_NEAR(cam.intrinsics.fx, 525.0, 1e-6);
+        } else if (cam.identity.stable_key == "right_tool::wrist_cam") {
+            found_right_cam = true;
+            EXPECT_EQ(cam.parent_robot_name, "DualArmBot");
+            EXPECT_EQ(cam.parent_link_name, "right_mount/palm");
+            EXPECT_TRUE(cam.local_pose_in_parent_link.has_value());
+        }
+    }
+    EXPECT_TRUE(found_head);
+    EXPECT_TRUE(found_left_cam);
+    EXPECT_TRUE(found_right_cam);
+
+    // Loose static shapes: SupportTable + StaticWedge (staged mesh)
+    ASSERT_EQ(d.loose_collision_shapes.size(), 2u);
+
+    // State separation & D4 initial_state contract
+    EXPECT_EQ(d.initial_state.floating_bases.size(), 1u);
+    EXPECT_EQ(d.initial_state.floating_bases[0].robot_name, "PayloadA");
+    EXPECT_NEAR(d.initial_state.floating_bases[0].linear_velocity_world_mps[0], 0.15, 1e-6);
+    EXPECT_NEAR(d.initial_state.floating_bases[0].angular_velocity_world_radps[2], 0.40, 1e-6);
+
+    bool found_left_arm_init = false;
+    for (const auto& ij : d.initial_state.joints) {
+        if (ij.joint_name == "left_arm_joint") {
+            found_left_arm_init = true;
+            EXPECT_NEAR(ij.reference_position, 0.0, 1e-12);
+            EXPECT_NEAR(ij.initial_position, 0.45, 1e-6);
+            EXPECT_NEAR(ij.initial_velocity, 0.25, 1e-6);
+            EXPECT_NEAR(ij.initial_target_position, 0.45, 1e-6);
+            EXPECT_NEAR(ij.initial_target_velocity, 0.0, 1e-12);
+        }
+    }
+    EXPECT_TRUE(found_left_arm_init);
+
+    // 2. Write two independent bundles and prove byte-for-byte determinism!
+    const std::filesystem::path bundle_a = project.dir / "bundle_a";
+    const std::filesystem::path bundle_b = project.dir / "bundle_b";
+    std::string write_err;
+    ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(extracted, bundle_a.string(), &write_err)) << write_err;
+    ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(extracted, bundle_b.string(), &write_err)) << write_err;
+
+    EXPECT_EQ(ReadWholeFile(bundle_a / "scene_descriptor.v1.json"),
+              ReadWholeFile(bundle_b / "scene_descriptor.v1.json"));
+    EXPECT_EQ(ReadWholeFile(bundle_a / "manifest.json"),
+              ReadWholeFile(bundle_b / "manifest.json"));
+    EXPECT_EQ(ReadWholeFile(bundle_a / "manifest.sha256"),
+              ReadWholeFile(bundle_b / "manifest.sha256"));
+
+#ifdef GOBOT_HAS_MUJOCO
+    ASSERT_TRUE(d.compiled_physics_artifact.has_value());
+    EXPECT_EQ(ReadWholeFile(bundle_a / "compiled_model.xml"),
+              ReadWholeFile(bundle_b / "compiled_model.xml"));
+
+    // 3. D4 Native MuJoCo 3.17 verification:
+    //    Load exported compiled_model.xml -> verify qpos0 NOT mutated -> apply descriptor.initial_state ->
+    //    mj_forward() -> step 25 ticks -> verify exact parity with Gobot SimulationServer!
+    char mj_err[1024] = {};
+    const std::string xml_path = (bundle_a / "compiled_model.xml").string();
+    std::unique_ptr<mjModel, decltype(&mj_deleteModel)> m(
+            mj_loadXML(xml_path.c_str(), nullptr, mj_err, sizeof(mj_err)), mj_deleteModel);
+    ASSERT_NE(m, nullptr) << mj_err;
+    std::unique_ptr<mjData, decltype(&mj_deleteData)> mj_d(mj_makeData(m.get()), mj_deleteData);
+    ASSERT_NE(mj_d, nullptr);
+
+    // Verify qpos0 stays at reference_position (0.0), NOT initial_position (0.45)!
+    for (const auto& ij : d.initial_state.joints) {
+        const int jid = mj_name2id(m.get(), mjOBJ_JOINT, ij.runtime_joint_name.c_str());
+        ASSERT_GE(jid, 0) << "Missing runtime joint " << ij.runtime_joint_name;
+        const int qadr = m->jnt_qposadr[jid];
+        const int dadr = m->jnt_dofadr[jid];
+        EXPECT_NEAR(m->qpos0[qadr], ij.reference_position, 1e-6);
+        mj_d->qpos[qadr] = ij.initial_position;
+        mj_d->qvel[dadr] = ij.initial_velocity;
+    }
+    for (const auto& fb : d.initial_state.floating_bases) {
+        const int jid = mj_name2id(m.get(), mjOBJ_JOINT, fb.runtime_joint_name.c_str());
+        ASSERT_GE(jid, 0) << "Missing runtime floating joint " << fb.runtime_joint_name;
+        const int qadr = m->jnt_qposadr[jid];
+        const int dadr = m->jnt_dofadr[jid];
+        mj_d->qpos[qadr + 0] = fb.position_m[0];
+        mj_d->qpos[qadr + 1] = fb.position_m[1];
+        mj_d->qpos[qadr + 2] = fb.position_m[2];
+        mj_d->qpos[qadr + 3] = fb.quaternion_wxyz[0];
+        mj_d->qpos[qadr + 4] = fb.quaternion_wxyz[1];
+        mj_d->qpos[qadr + 5] = fb.quaternion_wxyz[2];
+        mj_d->qpos[qadr + 6] = fb.quaternion_wxyz[3];
+        mj_d->qvel[dadr + 0] = fb.linear_velocity_world_mps[0];
+        mj_d->qvel[dadr + 1] = fb.linear_velocity_world_mps[1];
+        mj_d->qvel[dadr + 2] = fb.linear_velocity_world_mps[2];
+        Quaterniond q(fb.quaternion_wxyz[0], fb.quaternion_wxyz[1], fb.quaternion_wxyz[2], fb.quaternion_wxyz[3]);
+        q.normalize();
+        const Vector3d w_world(fb.angular_velocity_world_radps[0],
+                               fb.angular_velocity_world_radps[1],
+                               fb.angular_velocity_world_radps[2]);
+        const Vector3d w_body = q.conjugate() * w_world;
+        mj_d->qvel[dadr + 3] = w_body.x();
+        mj_d->qvel[dadr + 4] = w_body.y();
+        mj_d->qvel[dadr + 5] = w_body.z();
+    }
+    mj_forward(m.get(), mj_d.get());
+
+    // Compare initial FK AND 25-step trajectory against Gobot SimulationServer!
+    Ref<PackedScene> ws_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(ws_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(ws_scene.IsValid());
+    Node* ws_root = ws_scene->Instantiate();
+    ASSERT_NE(ws_root, nullptr);
+    SimulationServer sim(PhysicsBackendType::MuJoCoCpu, false);
+    sim.SetPaused(false);
+    ASSERT_TRUE(sim.BuildWorldFromScene(ws_root)) << sim.GetLastError();
+
+    // Verify FK parity after mj_forward before stepping.
+    auto check_body_pose = [&](const std::string& gobot_robot, const std::string& gobot_link,
+                               const std::string& mj_body_name, double tol) {
+        const int bid = mj_name2id(m.get(), mjOBJ_BODY, mj_body_name.c_str());
+        ASSERT_GE(bid, 0) << "Missing mj body " << mj_body_name;
+        const PhysicsSceneState& st = sim.GetWorld()->GetSceneState();
+        bool found = false;
+        for (const auto& r : st.robots) {
+            if (r.name != gobot_robot) continue;
+            for (const auto& l : r.links) {
+                if (l.link_name != gobot_link) continue;
+                found = true;
+                EXPECT_NEAR(l.global_transform.translation().x(), mj_d->xpos[3 * bid + 0], tol);
+                EXPECT_NEAR(l.global_transform.translation().y(), mj_d->xpos[3 * bid + 1], tol);
+                EXPECT_NEAR(l.global_transform.translation().z(), mj_d->xpos[3 * bid + 2], tol);
+            }
+        }
+        EXPECT_TRUE(found);
+    };
+
+    const std::string bot_prefix = d.compiled_physics_artifact->robots[0].name == "DualArmBot"
+                                           ? d.compiled_physics_artifact->robots[0].runtime_prefix
+                                           : d.compiled_physics_artifact->robots[1].runtime_prefix;
+    const std::string payload_prefix = d.compiled_physics_artifact->robots[0].name == "PayloadA"
+                                               ? d.compiled_physics_artifact->robots[0].runtime_prefix
+                                               : d.compiled_physics_artifact->robots[1].runtime_prefix;
+    check_body_pose("DualArmBot", "left_mount/palm", bot_prefix + "left_mount/palm", 1e-5);
+    check_body_pose("PayloadA", "PayloadA", payload_prefix + "PayloadA", 1e-5);
+
+    // Sync actuators per first_step_control_contract and step 25 ticks on both engines!
+    bool found_left_arm_act = false;
+    for (const auto& act : d.initial_state.actuators) {
+        ASSERT_GE(act.control_index, 0);
+        ASSERT_LT(act.control_index, m->nu);
+        if (act.robot_name == "DualArmBot" && act.joint_name == "left_arm_joint") {
+            found_left_arm_act = true;
+            EXPECT_NEAR(act.initial_ctrl, 0.45, 1e-6);
+        }
+        mj_d->ctrl[act.control_index] = act.initial_ctrl;
+    }
+    EXPECT_TRUE(found_left_arm_act);
+    for (int step = 0; step < 25; ++step) {
+        mj_step(m.get(), mj_d.get());
+        ASSERT_TRUE(sim.StepOnce()) << sim.GetLastError();
+    }
+    mj_forward(m.get(), mj_d.get());
+
+    const double step_tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 1e-10 : 1e-5;
+    check_body_pose("DualArmBot", "left_mount/palm", bot_prefix + "left_mount/palm", step_tol);
+    check_body_pose("PayloadA", "PayloadA", payload_prefix + "PayloadA", step_tol);
+
+    sim.ClearWorld();
+    Object::Delete(ws_root);
+#endif
+}
+
+TEST(TestReadOnlySceneConsumption, stable_identity_survives_rename_remount_and_shared_tool_instantiation) {
+    TempProject project("identity_stability");
+    ProjectSettings::Scope scope(&project.settings);
+    const std::string ws_path = BuildModularWorkstationProject(project);
+
+    ReadOnlySceneExportOptions opts;
+    opts.require_double_precision = false; // Focus on identity stability regardless of build precision
+
+    const ReadOnlySceneExportResult before = ReadOnlySceneExtractor::LoadAndExtractFromPath(ws_path, opts);
+    ASSERT_TRUE(before.ok) << before.error;
+
+    auto find_pad = [](const ReadOnlySceneDescriptor& desc, const std::string& key) -> const AttachmentPadDescriptor* {
+        for (const auto& r : desc.robots) {
+            for (const auto& p : r.attachment_pads) {
+                if (p.identity.stable_key == key) return &p;
+            }
+        }
+        return nullptr;
+    };
+    auto find_cam = [](const ReadOnlySceneDescriptor& desc, const std::string& key) -> const CameraDescriptor* {
+        for (const auto& c : desc.cameras) {
+            if (c.identity.stable_key == key) return &c;
+        }
+        return nullptr;
+    };
+    auto find_robot_by_key = [](const ReadOnlySceneDescriptor& desc, const std::string& key) -> const RobotDescriptor* {
+        for (const auto& r : desc.robots) {
+            if (r.identity.stable_key == key) return &r;
+        }
+        return nullptr;
+    };
+
+    const auto* before_left_pad = find_pad(before.descriptor, "left_tool::main_pad");
+    const auto* before_right_pad = find_pad(before.descriptor, "right_tool::main_pad");
+    const auto* before_left_cam = find_cam(before.descriptor, "left_tool::wrist_cam");
+    const auto* before_right_cam = find_cam(before.descriptor, "right_tool::wrist_cam");
+    const auto* before_payload = find_robot_by_key(before.descriptor, "payload_01");
+    ASSERT_NE(before_left_pad, nullptr);
+    ASSERT_NE(before_right_pad, nullptr);
+    ASSERT_NE(before_left_cam, nullptr);
+    ASSERT_NE(before_right_cam, nullptr);
+    ASSERT_NE(before_payload, nullptr);
+
+    const std::uint64_t left_pad_id = before_left_pad->identity.stable_id;
+    const std::uint64_t right_pad_id = before_right_pad->identity.stable_id;
+    const std::uint64_t left_cam_id = before_left_cam->identity.stable_id;
+    const std::uint64_t right_cam_id = before_right_cam->identity.stable_id;
+    const std::uint64_t payload_id = before_payload->identity.stable_id;
+    EXPECT_NE(left_pad_id, right_pad_id);
+    EXPECT_NE(left_cam_id, right_cam_id);
+
+    // Mutate 1: Rename suction_pad -> vacuum_cup INSIDE shared res://tool.jscn while keeping stable_id="main_pad"!
+    {
+        Robot3D* updated_tool = CreateSharedToolScene("vacuum_cup");
+        Ref<PackedScene> packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(updated_tool));
+        ASSERT_TRUE(ResourceSaver::Save(packed, "res://tool.jscn", ResourceSaverFlags::None));
+        Object::Delete(updated_tool);
+    }
+
+    // Mutate 2: Load workstation, rename & reparent PayloadA -> ZoneB/RenamedCargo,
+    //           rename left_mount -> arm_l_aux_mount AND remount LeftTool onto left_aux_flange!
+    Ref<PackedScene> ws_loaded = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(ws_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(ws_loaded.IsValid());
+    Node* ws_root = ws_loaded->Instantiate();
+    ASSERT_NE(ws_root, nullptr);
+
+    auto* zone_b = Object::New<Node3D>();
+    zone_b->SetName("ZoneB");
+    ws_root->AddChild(zone_b);
+    Node* payload_node = FindChildByNameRecursive(ws_root, "PayloadA");
+    ASSERT_NE(payload_node, nullptr);
+    payload_node->SetName("RenamedCargo");
+    payload_node->Reparent(zone_b);
+
+    Node* left_mount = FindChildByNameRecursive(ws_root, "left_mount");
+    Node* aux_flange = FindChildByNameRecursive(ws_root, "left_aux_flange");
+    ASSERT_NE(left_mount, nullptr);
+    ASSERT_NE(aux_flange, nullptr);
+    left_mount->SetName("arm_l_aux_mount");
+    left_mount->Reparent(aux_flange);
+
+    const ReadOnlySceneExportResult after =
+            ReadOnlySceneExtractor::Extract(ws_root, ws_path, opts);
+    ASSERT_TRUE(after.ok) << after.error;
+
+    const auto* after_left_pad = find_pad(after.descriptor, "left_tool::main_pad");
+    const auto* after_right_pad = find_pad(after.descriptor, "right_tool::main_pad");
+    const auto* after_left_cam = find_cam(after.descriptor, "left_tool::wrist_cam");
+    const auto* after_right_cam = find_cam(after.descriptor, "right_tool::wrist_cam");
+    const auto* after_payload = find_robot_by_key(after.descriptor, "payload_01");
+    ASSERT_NE(after_left_pad, nullptr);
+    ASSERT_NE(after_right_pad, nullptr);
+    ASSERT_NE(after_left_cam, nullptr);
+    ASSERT_NE(after_right_cam, nullptr);
+    ASSERT_NE(after_payload, nullptr);
+
+    // Primary stable_id MUST remain bit-for-bit identical across rename, reparent, remount, and source asset rename!
+    EXPECT_EQ(after_left_pad->identity.stable_id, left_pad_id);
+    EXPECT_EQ(after_right_pad->identity.stable_id, right_pad_id);
+    EXPECT_EQ(after_left_cam->identity.stable_id, left_cam_id);
+    EXPECT_EQ(after_right_cam->identity.stable_id, right_cam_id);
+    EXPECT_EQ(after_payload->identity.stable_id, payload_id);
+
+    // Meanwhile scene_path and scoped_name accurately reflect the new hierarchy for diagnostics/cross-checks!
+    EXPECT_EQ(after_payload->identity.name, "RenamedCargo");
+    EXPECT_EQ(after_payload->identity.scene_path, "/Workstation/ZoneB/RenamedCargo");
+    EXPECT_EQ(after_left_pad->identity.name, "arm_l_aux_mount/vacuum_cup");
+    EXPECT_EQ(after_left_pad->host_link_name, "arm_l_aux_mount/palm");
+    EXPECT_EQ(after_left_cam->parent_link_name, "arm_l_aux_mount/palm");
+    EXPECT_EQ(after_right_pad->identity.name, "right_mount/vacuum_cup");
+
+    // Negative control: assigning identical explicit stable_id to both tool instances MUST fail closed!
+    Node* right_tool_node = FindChildByNameRecursive(ws_root, "RightTool");
+    ASSERT_NE(right_tool_node, nullptr);
+    right_tool_node->SetStableId("left_tool");
+    const ReadOnlySceneExportResult dup_res = ReadOnlySceneExtractor::Extract(ws_root, ws_path, opts);
+    EXPECT_FALSE(dup_res.ok);
+    EXPECT_TRUE(dup_res.error_code == ReadOnlySceneExportErrorCode::DuplicateStableIdentity ||
+                dup_res.error_code == ReadOnlySceneExportErrorCode::PhysicsCompileFailed)
+            << dup_res.error;
+
+    Object::Delete(ws_root);
+}
+
+TEST(TestReadOnlySceneConsumption, fail_closed_negative_controls) {
+    TempProject project("neg_controls");
+    ProjectSettings::Scope scope(&project.settings);
+
+    ReadOnlySceneExportOptions opts;
+    opts.require_double_precision = false;
+
+    // 1. Missing scene file -> MissingDependency
+    {
+        const auto res = ReadOnlySceneExtractor::LoadAndExtractFromPath("res://does_not_exist.jscn", opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, ReadOnlySceneExportErrorCode::MissingDependency);
+    }
+
+    // 2. Missing external .jscn dependency -> MissingDependency
+    {
+        const std::filesystem::path bad_ref = project.dir / "bad_ref.jscn";
+        std::ofstream ofs(bad_ref);
+        ofs << R"({
+            "__META_TYPE__": "SCENE",
+            "__TYPE__": "PackedScene",
+            "__EXT_RESOURCES__": [{"__ID__": "1", "__TYPE__": "PackedScene", "__PATH__": "res://missing_child.jscn"}],
+            "__NODES__": []
+        })";
+        ofs.close();
+        const auto res = ReadOnlySceneExtractor::LoadAndExtractFromPath("res://bad_ref.jscn", opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, ReadOnlySceneExportErrorCode::MissingDependency);
+    }
+
+    // 3. Cyclic .jscn dependency (cycle_a -> cycle_b -> cycle_a) -> CyclicDependency
+    {
+        std::ofstream(project.dir / "cycle_a.jscn") << R"({
+            "__META_TYPE__": "SCENE",
+            "__TYPE__": "PackedScene",
+            "__EXT_RESOURCES__": [{"__ID__": "1", "__TYPE__": "PackedScene", "__PATH__": "res://cycle_b.jscn"}],
+            "__NODES__": []
+        })";
+        std::ofstream(project.dir / "cycle_b.jscn") << R"({
+            "__META_TYPE__": "SCENE",
+            "__TYPE__": "PackedScene",
+            "__EXT_RESOURCES__": [{"__ID__": "1", "__TYPE__": "PackedScene", "__PATH__": "res://cycle_a.jscn"}],
+            "__NODES__": []
+        })";
+        const auto res = ReadOnlySceneExtractor::LoadAndExtractFromPath("res://cycle_a.jscn", opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, ReadOnlySceneExportErrorCode::CyclicDependency);
+    }
+
+    // 4. Multiple enabled PhysicsSettings -> PhysicsCompileFailed
+    {
+        auto* root = Object::New<Node3D>();
+        root->SetName("DupSettings");
+        auto* ps1 = Object::New<PhysicsSettings>();
+        ps1->SetName("PS1");
+        auto* ps2 = Object::New<PhysicsSettings>();
+        ps2->SetName("PS2");
+        root->AddChild(ps1);
+        root->AddChild(ps2);
+        const auto res = ReadOnlySceneExtractor::Extract(root, "res://dup_ps.jscn", opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, ReadOnlySceneExportErrorCode::PhysicsCompileFailed);
+        Object::Delete(root);
+    }
+
+    // 5. Invalid camera calibration (Pinhole mode with unset fx=0, fy=0) -> NonFiniteOrInvalidGeometry
+    {
+        auto* root = Object::New<Node3D>();
+        root->SetName("BadCam");
+        auto* cam = Object::New<Camera3D>();
+        cam->SetName("Cam");
+        cam->SetIntrinsicsMode(CameraIntrinsicsMode::Pinhole);
+        root->AddChild(cam);
+        const auto res = ReadOnlySceneExtractor::Extract(root, "res://bad_cam.jscn", opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry);
+        Object::Delete(root);
+    }
+
+    // 6. Duplicate explicit stable_id across a static CollisionShape3D and a Camera3D -> DuplicateStableIdentity
+    {
+        auto* root = Object::New<Node3D>();
+        root->SetName("DupIds");
+        auto* col = Object::New<CollisionShape3D>();
+        col->SetName("Floor");
+        col->SetStableId("shared_uid");
+        auto box = MakeRef<BoxShape3D>();
+        box->SetSize(Vector3{1.0, 1.0, 0.1});
+        col->SetShape(box);
+        auto* cam = Object::New<Camera3D>();
+        cam->SetName("Cam");
+        cam->SetStableId("shared_uid");
+        root->AddChild(col);
+        root->AddChild(cam);
+        const auto res = ReadOnlySceneExtractor::Extract(root, "res://dup_uid.jscn", opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, ReadOnlySceneExportErrorCode::DuplicateStableIdentity);
+        Object::Delete(root);
+    }
+
+    // 7. Unresolved PropertyOverride -> UnresolvedSceneOverride
+    {
+        auto* child = Object::New<Node3D>();
+        child->SetName("Sub");
+        auto* leaf = Object::New<Node3D>();
+        leaf->SetName("Leaf");
+        child->AddChild(leaf);
+        Ref<PackedScene> sub_packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(sub_packed->Pack(child));
+        ASSERT_TRUE(ResourceSaver::Save(sub_packed, "res://sub_ov.jscn", ResourceSaverFlags::None));
+        Object::Delete(child);
+
+        // Save outer scene with override targeting "Leaf", then remove "Leaf" from sub_ov.jscn so override becomes unresolved!
+        Ref<PackedScene> loaded_sub = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load("res://sub_ov.jscn", "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+        ASSERT_TRUE(loaded_sub.IsValid());
+        auto* outer = Object::New<Node3D>();
+        outer->SetName("Outer");
+        Node* inst = loaded_sub->Instantiate();
+        inst->SetSceneInstance(loaded_sub);
+        outer->AddChild(inst);
+        ASSERT_TRUE(inst->SetPropertyOverride(NodePath("Leaf"), "semantic_label", Variant(std::string("tag"))));
+        Ref<PackedScene> outer_packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(outer_packed->Pack(outer));
+        ASSERT_TRUE(ResourceSaver::Save(outer_packed, "res://outer_ov.jscn", ResourceSaverFlags::None));
+        Object::Delete(outer);
+
+        auto* sub_without_leaf = Object::New<Node3D>();
+        sub_without_leaf->SetName("Sub");
+        Ref<PackedScene> sub_v2 = MakeRef<PackedScene>();
+        ASSERT_TRUE(sub_v2->Pack(sub_without_leaf));
+        ASSERT_TRUE(ResourceSaver::Save(sub_v2, "res://sub_ov.jscn", ResourceSaverFlags::None));
+        Object::Delete(sub_without_leaf);
+
+        const auto res = ReadOnlySceneExtractor::LoadAndExtractFromPath("res://outer_ov.jscn", opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, ReadOnlySceneExportErrorCode::UnresolvedSceneOverride);
+    }
+}
+
+#ifdef GOBOT_SCENE_EXPORT_BIN
+TEST(TestReadOnlySceneConsumption, cli_exporter_end_to_end) {
+    TempProject project("cli_e2e");
+    ProjectSettings::Scope scope(&project.settings);
+    const std::string ws_path = BuildModularWorkstationProject(project);
+    const std::filesystem::path out_dir = project.dir / "cli_bundle";
+
+    std::string cmd = std::string("\"") + GOBOT_SCENE_EXPORT_BIN + "\"" +
+                      " --project \"" + project.dir.string() + "\"" +
+                      " --scene \"" + ws_path + "\"" +
+                      " --out \"" + out_dir.string() + "\"";
+    if (!ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
+        // Without --allow-f32 on f32 build, CLI MUST fail closed (non-zero)!
+        const int fail_rc = std::system((cmd + " >/dev/null 2>&1").c_str());
+        EXPECT_NE(fail_rc, 0);
+        EXPECT_FALSE(std::filesystem::exists(out_dir / "manifest.json"));
+        cmd += " --allow-f32";
+    }
+#ifdef GOBOT_HAS_MUJOCO
+    cmd += " --with-mujoco-artifact";
+#endif
+    const std::filesystem::path stdout_path = project.dir / "cli_stdout.json";
+    const int rc = std::system((cmd + " >\"" + stdout_path.string() + "\" 2>/dev/null").c_str());
+    EXPECT_EQ(rc, 0);
+    const Json cli_summary = Json::parse(ReadWholeFile(stdout_path));
+    EXPECT_TRUE(cli_summary.at("ok").get<bool>());
+    EXPECT_EQ(cli_summary.at("schema_version").get<std::uint32_t>(), 1u);
+    EXPECT_TRUE(std::filesystem::is_regular_file(out_dir / "scene_descriptor.v1.json"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(out_dir / "manifest.json"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(out_dir / "manifest.sha256"));
+#ifdef GOBOT_HAS_MUJOCO
+    EXPECT_TRUE(std::filesystem::is_regular_file(out_dir / "compiled_model.xml"));
+#endif
+}
+#endif
+
+} // namespace
