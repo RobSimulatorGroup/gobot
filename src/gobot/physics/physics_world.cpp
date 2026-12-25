@@ -1453,9 +1453,12 @@ PhysicsSceneState PhysicsWorld::MakeSceneStateFromSnapshot() const {
                                                     : joint_snapshot.joint_position;
             joint_state.position = start_position;
             joint_state.velocity = joint_snapshot.initial_velocity;
-            joint_state.target_position = start_position;
-            joint_state.target_velocity = joint_snapshot.initial_velocity;
             joint_state.control_mode = JointDriveModeToControlMode(joint_snapshot.drive_mode);
+            joint_state.target_position = start_position;
+            joint_state.target_velocity =
+                    joint_state.control_mode == PhysicsJointControlMode::Velocity
+                            ? joint_snapshot.initial_velocity
+                            : RealType{0.0};
             robot_state.joints.emplace_back(std::move(joint_state));
             ++scene_state.total_joint_count;
         }

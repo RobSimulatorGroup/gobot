@@ -8,6 +8,7 @@
 #pragma once
 
 
+#include <cstdint>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -22,6 +23,7 @@
 #include <spdlog/sinks/rotating_file_sink.h>
 #include <nlohmann/json.hpp>
 #include "gobot/core/types.hpp"
+#include "gobot_export.h"
 
 template <>
 struct fmt::formatter<nlohmann::json> : fmt::formatter<std::string> {
@@ -33,9 +35,18 @@ struct fmt::formatter<nlohmann::json> : fmt::formatter<std::string> {
 
 namespace gobot {
 
-class Logger {
+enum class LoggerConsoleStream : std::uint8_t {
+    Stdout = 0,
+    Stderr = 1,
+};
+
+class GOBOT_EXPORT Logger {
 public:
     static Logger& GetInstance();
+
+    // Must be called before the first Logger::GetInstance() call to configure initial sink setup.
+    static void SetDefaultConsoleStream(LoggerConsoleStream stream);
+    static void SetFileLoggingEnabled(bool enabled);
 
     auto GetLogger() { return logger_; }
 public:

@@ -1,0 +1,2945 @@
+/*
+ * The gobot is a robot simulation platform.
+ * Copyright(c) 2021-2026, RobSimulatorGroup, Qiqi Wu<1258552199@qq.com>.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "gobot/scene/scene_descriptor.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <set>
+#include <sstream>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
+
+#include "gobot/core/config/project_setting.hpp"
+#include "gobot/core/io/resource_loader.hpp"
+#include "gobot/core/sha256.hpp"
+#include "gobot/physics/physics_scene_compiler.hpp"
+#include "gobot/physics/physics_server.hpp"
+#include "gobot/scene/camera_3d.hpp"
+#include "gobot/scene/joint_3d.hpp"
+#include "gobot/scene/link_3d.hpp"
+#include "gobot/scene/node.hpp"
+#include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/resources/packed_scene.hpp"
+#include "gobot/scene/rigid_body_3d.hpp"
+#include "gobot/scene/robot_3d.hpp"
+
+namespace gobot {
+namespace {
+
+constexpr double kRotationOrthoTolerance = 1e-3;
+constexpr double kQuaternionNormTolerance = 1e-4;
+
+bool Sha256FileHex(const std::filesystem::path& path,
+                   std::string* out_hex,
+                   std::string* out_error) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+        if (out_error) {
+            *out_error = "Failed to open file for SHA-256 hashing: " + path.string();
+        }
+        return false;
+    }
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    if (ifs.bad()) {
+        if (out_error) {
+            *out_error = "I/O error while reading file for SHA-256 hashing: " + path.string();
+        }
+        return false;
+    }
+    const std::string data = oss.str();
+    if (out_hex) {
+        *out_hex = Sha256Hex(data);
+    }
+    return true;
+}
+
+template <std::size_t N>
+bool AllFinite(const std::array<double, N>& values) {
+    for (double v : values) {
+        if (!std::isfinite(v)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ValidateMatrix3SO3(const Matrix3d& r, std::string* out_reason = nullptr) {
+    if (!r.allFinite()) {
+        if (out_reason) *out_reason = "rotation matrix contains non-finite entries";
+        return false;
+    }
+    const Matrix3d err = r.transpose() * r - Matrix3d::Identity();
+    const double max_err = err.cwiseAbs().maxCoeff();
+    if (!std::isfinite(max_err) || max_err > kRotationOrthoTolerance) {
+        if (out_reason) {
+            *out_reason = "transform linear part is not orthonormal (|R^T R - I| = " +
+                          std::to_string(max_err) + ")";
+        }
+        return false;
+    }
+    const double det = r.determinant();
+    if (!std::isfinite(det) || std::abs(det - 1.0) > kRotationOrthoTolerance) {
+        if (out_reason) {
+            *out_reason = "transform rotation determinant is not +1 (det = " +
+                          std::to_string(det) + ")";
+        }
+        return false;
+    }
+    return true;
+}
+
+bool AffineToPoseDescriptor(const Affine3& transform,
+                            PoseDescriptor* out_pose,
+                            std::string* out_reason = nullptr) {
+    const Matrix4d mat = transform.matrix().cast<double>();
+    if (!mat.allFinite()) {
+        if (out_reason) *out_reason = "transform contains non-finite entries";
+        return false;
+    }
+    const Matrix3d rot = mat.block<3, 3>(0, 0);
+    if (!ValidateMatrix3SO3(rot, out_reason)) {
+        return false;
+    }
+    Quaterniond q(rot);
+    const double n = q.norm();
+    if (!std::isfinite(n) || std::abs(n - 1.0) > kQuaternionNormTolerance) {
+        if (out_reason) *out_reason = "quaternion norm is not unit length";
+        return false;
+    }
+    q.normalize();
+    // Canonicalize quaternion hemisphere (w >= 0, or first non-zero component positive) for determinism.
+    if (q.w() < 0.0 ||
+        (q.w() == 0.0 && (q.x() < 0.0 || (q.x() == 0.0 && (q.y() < 0.0 || (q.y() == 0.0 && q.z() < 0.0)))))) {
+        q.coeffs() = -q.coeffs();
+    }
+    out_pose->position_m = {mat(0, 3), mat(1, 3), mat(2, 3)};
+    out_pose->quaternion_wxyz = {q.w(), q.x(), q.y(), q.z()};
+    return true;
+}
+
+std::array<double, 16> Matrix4dToRowMajor(const Matrix4d& m) {
+    std::array<double, 16> out{};
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            out[static_cast<std::size_t>(r * 4 + c)] = m(r, c);
+        }
+    }
+    return out;
+}
+
+bool ValidateMatrix4dRigid(const Matrix4d& m, std::string* out_reason = nullptr) {
+    if (!m.allFinite()) {
+        if (out_reason) *out_reason = "4x4 transform contains non-finite entries";
+        return false;
+    }
+    if (!ValidateMatrix3SO3(m.block<3, 3>(0, 0), out_reason)) {
+        return false;
+    }
+    if (std::abs(m(3, 0)) > 1e-9 || std::abs(m(3, 1)) > 1e-9 ||
+        std::abs(m(3, 2)) > 1e-9 || std::abs(m(3, 3) - 1.0) > 1e-9) {
+        if (out_reason) *out_reason = "4x4 homogeneous bottom row is not [0, 0, 0, 1]";
+        return false;
+    }
+    return true;
+}
+
+std::string ShapeTypeToString(PhysicsShapeType type) {
+    switch (type) {
+        case PhysicsShapeType::Box: return "box";
+        case PhysicsShapeType::Sphere: return "sphere";
+        case PhysicsShapeType::Cylinder: return "cylinder";
+        case PhysicsShapeType::Capsule: return "capsule";
+        case PhysicsShapeType::Mesh: return "mesh";
+        case PhysicsShapeType::Plane: return "plane";
+        case PhysicsShapeType::Unknown: break;
+    }
+    return "unknown";
+}
+
+bool IsSupportedV1JointType(JointType type) noexcept {
+    switch (type) {
+        case JointType::Fixed:
+        case JointType::Revolute:
+        case JointType::Continuous:
+        case JointType::Prismatic:
+        case JointType::Floating:
+            return true;
+        case JointType::Planar:
+        case JointType::Ball:
+            return false;
+    }
+    return false;
+}
+
+bool IsValidSha256HexString(std::string_view hex) noexcept {
+    if (hex.size() != 64) {
+        return false;
+    }
+    for (unsigned char c : hex) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsSafeBundleRelativePath(std::string_view relpath) {
+    if (relpath.empty() || relpath.find('\0') != std::string_view::npos ||
+        relpath.find('\\') != std::string_view::npos) {
+        return false;
+    }
+    const std::filesystem::path p{std::string(relpath)};
+    if (p.is_absolute() || p.has_root_name() || p.has_root_directory()) {
+        return false;
+    }
+    bool has_component = false;
+    for (const auto& comp : p) {
+        const std::string s = comp.string();
+        if (s.empty() || s == "." || s == "..") {
+            return false;
+        }
+        has_component = true;
+    }
+    return has_component;
+}
+
+std::string MakeUniqueSiblingTag(std::string_view prefix) {
+    static std::atomic<std::uint64_t> counter{0};
+    const auto ticks = static_cast<std::uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto tid = static_cast<std::uint64_t>(
+            std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    const std::uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed);
+    std::ostringstream oss;
+    oss << "." << prefix << "_" << std::hex << ticks << "_" << tid << "_" << seq;
+    return oss.str();
+}
+
+thread_local ReadOnlySceneExtractor::WriteBundleStageHook g_write_bundle_pre_publish_hook;
+
+bool RemoveEmptyDirectoryOnly(const std::filesystem::path& dir, std::error_code& ec) {
+    ec.clear();
+#ifdef _WIN32
+    if (::RemoveDirectoryW(dir.c_str()) != 0) {
+        return true;
+    }
+    ec = std::error_code(static_cast<int>(::GetLastError()), std::system_category());
+    return false;
+#else
+    if (::rmdir(dir.c_str()) == 0) {
+        return true;
+    }
+    ec = std::error_code(errno, std::generic_category());
+    return false;
+#endif
+}
+
+struct ExistingBundleSnapshot {
+    std::string manifest_sha256_file_hash;
+    std::map<std::string, std::string> file_sha256;
+    std::set<std::string> allowed_dirs;
+
+    bool operator==(const ExistingBundleSnapshot& other) const {
+        return manifest_sha256_file_hash == other.manifest_sha256_file_hash &&
+               file_sha256 == other.file_sha256 &&
+               allowed_dirs == other.allowed_dirs;
+    }
+
+    bool operator!=(const ExistingBundleSnapshot& other) const {
+        return !(*this == other);
+    }
+};
+
+bool ValidateExistingGobotBundleDirectory(const std::filesystem::path& dir,
+                                          ExistingBundleSnapshot* out_snapshot,
+                                          std::string* out_reason) {
+    auto fail = [&](std::string msg) -> bool {
+        if (out_reason) *out_reason = std::move(msg);
+        return false;
+    };
+
+    const std::filesystem::path manifest_path = dir / "manifest.json";
+    const std::filesystem::path sha_path = dir / "manifest.sha256";
+    const std::filesystem::path desc_path = dir / "scene_descriptor.v1.json";
+
+    for (const auto& required : {manifest_path, sha_path, desc_path}) {
+        std::error_code ec;
+        const auto st = std::filesystem::symlink_status(required, ec);
+        if (ec || st.type() != std::filesystem::file_type::regular) {
+            return fail("existing directory does not contain regular Gobot bundle file '" +
+                        required.filename().string() + "'");
+        }
+    }
+
+    // Parse manifest.json and verify schema identity + safe file inventory.
+    std::string manifest_bytes;
+    {
+        std::ifstream ifs(manifest_path, std::ios::binary);
+        if (!ifs.is_open()) {
+            return fail("failed to read existing manifest.json");
+        }
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        if (ifs.bad()) {
+            return fail("I/O error reading existing manifest.json");
+        }
+        manifest_bytes = oss.str();
+    }
+
+    Json manifest_doc;
+    try {
+        manifest_doc = Json::parse(manifest_bytes);
+    } catch (const std::exception& e) {
+        return fail(std::string("existing manifest.json is not valid JSON: ") + e.what());
+    }
+    if (!manifest_doc.is_object() ||
+        !manifest_doc.contains("schema_version") || !manifest_doc["schema_version"].is_number_unsigned() ||
+        !manifest_doc.contains("descriptor_relpath") || !manifest_doc["descriptor_relpath"].is_string() ||
+        manifest_doc["descriptor_relpath"].get<std::string>() != "scene_descriptor.v1.json" ||
+        !manifest_doc.contains("files") || !manifest_doc["files"].is_array()) {
+        return fail("existing manifest.json does not match Gobot read-only scene bundle format");
+    }
+
+    std::map<std::string, std::string> expected_sha_by_rel;
+    std::set<std::string> allowed_files{"manifest.json", "manifest.sha256", "scene_descriptor.v1.json"};
+    expected_sha_by_rel["manifest.json"] = Sha256Hex(manifest_bytes);
+    for (const auto& item : manifest_doc["files"]) {
+        if (!item.is_object() ||
+            !item.contains("relpath") || !item["relpath"].is_string() ||
+            !item.contains("sha256") || !item["sha256"].is_string()) {
+            return fail("existing manifest.json contains malformed files[] entry");
+        }
+        const std::string rel = item["relpath"].get<std::string>();
+        const std::string sha = item["sha256"].get<std::string>();
+        if (!IsSafeBundleRelativePath(rel) || !IsValidSha256HexString(sha)) {
+            return fail("existing manifest.json contains unsafe path or invalid sha256 entry '" + rel + "'");
+        }
+        allowed_files.insert(rel);
+        expected_sha_by_rel[rel] = sha;
+    }
+    if (!expected_sha_by_rel.contains("scene_descriptor.v1.json")) {
+        return fail("existing manifest.json does not list scene_descriptor.v1.json");
+    }
+
+    // Cross-check manifest.sha256 against manifest.json so crafted manifests cannot authorize deleting user files.
+    std::string sha_file_bytes;
+    {
+        std::ifstream ifs(sha_path, std::ios::binary);
+        if (!ifs.is_open()) {
+            return fail("failed to read existing manifest.sha256");
+        }
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        if (ifs.bad()) {
+            return fail("I/O error reading existing manifest.sha256");
+        }
+        sha_file_bytes = oss.str();
+    }
+    std::map<std::string, std::string> sha_file_entries;
+    {
+        std::istringstream iss(sha_file_bytes);
+        std::string line;
+        while (std::getline(iss, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (line.empty()) {
+                continue;
+            }
+            const std::size_t sep = line.find("  ");
+            if (sep != 64 || sep + 2 >= line.size()) {
+                return fail("existing manifest.sha256 contains malformed line");
+            }
+            const std::string sha = line.substr(0, 64);
+            const std::string rel = line.substr(66);
+            if (!IsValidSha256HexString(sha) || !IsSafeBundleRelativePath(rel)) {
+                return fail("existing manifest.sha256 contains invalid hash or unsafe path '" + rel + "'");
+            }
+            if (!sha_file_entries.emplace(rel, sha).second) {
+                return fail("existing manifest.sha256 contains duplicate entry '" + rel + "'");
+            }
+        }
+    }
+    if (sha_file_entries != expected_sha_by_rel) {
+        return fail("existing manifest.sha256 does not match existing manifest.json inventory");
+    }
+
+    std::set<std::string> allowed_dirs;
+    for (const std::string& rel : allowed_files) {
+        std::filesystem::path p = std::filesystem::path(rel).parent_path();
+        while (!p.empty() && p != ".") {
+            allowed_dirs.insert(p.generic_string());
+            p = p.parent_path();
+        }
+    }
+
+    // Refuse if ANY symlink, untracked file, or untracked subdirectory exists under dir.
+    std::set<std::string> seen_regular_files;
+    std::error_code ec;
+    std::filesystem::recursive_directory_iterator it(
+            dir, std::filesystem::directory_options::none, ec);
+    if (ec) {
+        return fail("failed to scan existing directory: " + ec.message());
+    }
+    const std::filesystem::recursive_directory_iterator end;
+    for (; it != end; it.increment(ec)) {
+        if (ec) {
+            return fail("failed scanning existing directory: " + ec.message());
+        }
+        const auto entry_st = std::filesystem::symlink_status(it->path(), ec);
+        if (ec) {
+            return fail("failed inspecting existing entry '" + it->path().string() + "': " + ec.message());
+        }
+        const std::string rel = it->path().lexically_relative(dir).generic_string();
+        if (entry_st.type() == std::filesystem::file_type::symlink) {
+            return fail("existing directory contains symlink '" + rel + "'");
+        }
+        if (entry_st.type() == std::filesystem::file_type::directory) {
+            if (allowed_dirs.find(rel) == allowed_dirs.end()) {
+                return fail("existing directory contains untracked subdirectory '" + rel + "'");
+            }
+        } else if (entry_st.type() == std::filesystem::file_type::regular) {
+            if (allowed_files.find(rel) == allowed_files.end()) {
+                return fail("existing directory contains untracked file '" + rel + "'");
+            }
+            seen_regular_files.insert(rel);
+        } else {
+            return fail("existing directory contains non-regular entry '" + rel + "'");
+        }
+    }
+
+    // Verify every tracked file exists on disk and matches its manifest SHA-256 digest so locally edited
+    // or truncated files inside a bundle directory are never silently deleted.
+    for (const auto& [rel, expected_sha] : expected_sha_by_rel) {
+        if (seen_regular_files.find(rel) == seen_regular_files.end()) {
+            return fail("existing bundle is missing tracked file '" + rel + "'");
+        }
+        std::string actual_sha;
+        std::string hash_err;
+        if (!Sha256FileHex(dir / rel, &actual_sha, &hash_err)) {
+            return fail("failed hashing existing tracked file '" + rel + "': " + hash_err);
+        }
+        if (actual_sha != expected_sha) {
+            return fail("existing tracked file '" + rel + "' has been modified (SHA-256 mismatch)");
+        }
+    }
+    if (seen_regular_files.find("manifest.sha256") == seen_regular_files.end()) {
+        return fail("existing bundle is missing manifest.sha256");
+    }
+
+    if (out_snapshot != nullptr) {
+        out_snapshot->manifest_sha256_file_hash = Sha256Hex(sha_file_bytes);
+        out_snapshot->file_sha256 = std::move(expected_sha_by_rel);
+        out_snapshot->allowed_dirs = std::move(allowed_dirs);
+    }
+    return true;
+}
+
+// Deletes ONLY the verified bundle files and empty tracked directories from backup_dir without ever
+// invoking recursive remove_all, so any unexpected concurrently created file cannot be lost.
+bool RemoveVerifiedBundleBackupOnly(const std::filesystem::path& backup_dir,
+                                    const ExistingBundleSnapshot& snapshot) {
+    bool all_clean = true;
+    auto remove_tracked_file = [&](const std::string& rel) {
+        const std::filesystem::path p = backup_dir / rel;
+        std::error_code ec;
+        const auto st = std::filesystem::symlink_status(p, ec);
+        if (ec || st.type() != std::filesystem::file_type::regular) {
+            all_clean = false;
+            return;
+        }
+        if (!std::filesystem::remove(p, ec) || ec) {
+            all_clean = false;
+        }
+    };
+
+    for (const auto& [rel, _sha] : snapshot.file_sha256) {
+        remove_tracked_file(rel);
+    }
+    remove_tracked_file("manifest.sha256");
+
+    std::vector<std::string> dirs(snapshot.allowed_dirs.begin(), snapshot.allowed_dirs.end());
+    std::sort(dirs.begin(), dirs.end(), [](const std::string& a, const std::string& b) {
+        const auto depth_a = std::count(a.begin(), a.end(), '/');
+        const auto depth_b = std::count(b.begin(), b.end(), '/');
+        if (depth_a != depth_b) {
+            return depth_a > depth_b;
+        }
+        return a > b;
+    });
+    for (const std::string& rel_dir : dirs) {
+        std::error_code ec;
+        if (!RemoveEmptyDirectoryOnly(backup_dir / rel_dir, ec)) {
+            all_clean = false;
+        }
+    }
+    std::error_code root_ec;
+    if (!RemoveEmptyDirectoryOnly(backup_dir, root_ec)) {
+        all_clean = false;
+    }
+    return all_clean;
+}
+
+std::string JointTypeToString(int raw_joint_type) {
+    switch (static_cast<JointType>(raw_joint_type)) {
+        case JointType::Fixed: return "fixed";
+        case JointType::Revolute: return "revolute";
+        case JointType::Continuous: return "continuous";
+        case JointType::Prismatic: return "prismatic";
+        case JointType::Floating: return "floating";
+        case JointType::Planar: return "planar";
+        case JointType::Ball: return "ball";
+    }
+    return "unknown";
+}
+
+std::string DriveModeToString(int raw_drive_mode) {
+    switch (static_cast<JointDriveMode>(raw_drive_mode)) {
+        case JointDriveMode::Passive: return "passive";
+        case JointDriveMode::Motor: return "effort";
+        case JointDriveMode::Position: return "position";
+        case JointDriveMode::Velocity: return "velocity";
+    }
+    return "passive";
+}
+
+std::string SensorTypeToString(PhysicsSensorType type) {
+    switch (type) {
+        case PhysicsSensorType::IMU: return "imu";
+        case PhysicsSensorType::AngularMomentum: return "angular_momentum";
+        case PhysicsSensorType::Contact: return "contact";
+        case PhysicsSensorType::RayCast: return "raycast";
+        case PhysicsSensorType::TerrainHeight: return "terrain_height";
+        case PhysicsSensorType::HeightScanner: return "height_scanner";
+        case PhysicsSensorType::Unknown: break;
+    }
+    return "unknown";
+}
+
+std::string SolverToString(PhysicsSolverType solver) {
+    switch (solver) {
+        case PhysicsSolverType::ProjectedGaussSeidel: return "pgs";
+        case PhysicsSolverType::ConjugateGradient: return "cg";
+        case PhysicsSolverType::Newton: return "newton";
+    }
+    return "newton";
+}
+
+std::string IntegratorToString(PhysicsIntegratorType integrator) {
+    switch (integrator) {
+        case PhysicsIntegratorType::Euler: return "euler";
+        case PhysicsIntegratorType::RungeKutta4: return "rk4";
+        case PhysicsIntegratorType::Implicit: return "implicit";
+        case PhysicsIntegratorType::ImplicitFast: return "implicitfast";
+    }
+    return "euler";
+}
+
+std::string ConeToString(PhysicsFrictionConeType cone) {
+    switch (cone) {
+        case PhysicsFrictionConeType::Pyramidal: return "pyramidal";
+        case PhysicsFrictionConeType::Elliptic: return "elliptic";
+    }
+    return "pyramidal";
+}
+
+std::string JacobianToString(PhysicsJacobianType jacobian) {
+    switch (jacobian) {
+        case PhysicsJacobianType::Dense: return "dense";
+        case PhysicsJacobianType::Sparse: return "sparse";
+        case PhysicsJacobianType::Auto: return "auto";
+    }
+    return "auto";
+}
+
+std::string PoolModeToString(DynamicAttachmentPoolMode mode) {
+    switch (mode) {
+        case DynamicAttachmentPoolMode::Auto: return "auto";
+        case DynamicAttachmentPoolMode::Disabled: return "disabled";
+        case DynamicAttachmentPoolMode::Explicit: return "explicit";
+    }
+    return "auto";
+}
+
+std::string MechanismToString(AttachmentPadMechanism mechanism) {
+    switch (mechanism) {
+        case AttachmentPadMechanism::Vacuum: return "vacuum";
+        case AttachmentPadMechanism::Magnetic: return "magnetic";
+    }
+    return "vacuum";
+}
+
+std::string ConstraintTypeToString(DynamicAttachmentType type) {
+    switch (type) {
+        case DynamicAttachmentType::Weld: return "weld";
+        case DynamicAttachmentType::Connect: return "connect";
+    }
+    return "weld";
+}
+
+std::string OpticalFrameToLowerString(CameraOpticalFrame frame) {
+    return frame == CameraOpticalFrame::OpenCV ? "opencv" : "opengl";
+}
+
+std::string IntrinsicsModeToLowerString(CameraIntrinsicsMode mode) {
+    return mode == CameraIntrinsicsMode::Pinhole ? "pinhole" : "field_of_view";
+}
+
+template <std::size_t N>
+std::array<double, N> VectorToFixedArray(const std::vector<RealType>& vec,
+                                         const std::array<double, N>& fallback) {
+    std::array<double, N> out = fallback;
+    for (std::size_t i = 0; i < std::min(N, vec.size()); ++i) {
+        out[i] = static_cast<double>(vec[i]);
+    }
+    return out;
+}
+
+PhysicsMaterialDescriptor ConvertMaterial(const PhysicsMaterialSnapshot& src) {
+    PhysicsMaterialDescriptor dst;
+    dst.sliding_friction = static_cast<double>(src.sliding_friction);
+    dst.torsional_friction = static_cast<double>(src.torsional_friction);
+    dst.rolling_friction = static_cast<double>(src.rolling_friction);
+    dst.restitution = static_cast<double>(src.restitution);
+    dst.contact_compliance = static_cast<double>(src.contact_compliance);
+    dst.contact_damping = static_cast<double>(src.contact_damping);
+    dst.contact_friction_mode = src.contact_friction_mode;
+    dst.contact_priority = src.contact_priority;
+    dst.contact_impedance = VectorToFixedArray<5>(src.contact_impedance, dst.contact_impedance);
+    return dst;
+}
+
+bool ValidateMaterial(const PhysicsMaterialDescriptor& m, std::string* out_reason) {
+    if (!std::isfinite(m.sliding_friction) || m.sliding_friction < 0.0 ||
+        !std::isfinite(m.torsional_friction) || m.torsional_friction < 0.0 ||
+        !std::isfinite(m.rolling_friction) || m.rolling_friction < 0.0 ||
+        !std::isfinite(m.restitution) || m.restitution < 0.0 ||
+        !std::isfinite(m.contact_compliance) || m.contact_compliance < 0.0 ||
+        !std::isfinite(m.contact_damping) || m.contact_damping < 0.0 ||
+        !AllFinite(m.contact_impedance)) {
+        if (out_reason) *out_reason = "material contains non-finite or negative physical parameter";
+        return false;
+    }
+    return true;
+}
+
+std::string NormalizeSourceSceneLabel(const std::string& raw_path) {
+    if (raw_path.empty()) {
+        return {};
+    }
+    if (raw_path.rfind("res://", 0) == 0) {
+        return raw_path;
+    }
+    if (ProjectSettings::HasInstance()) {
+        const std::string localized = ProjectSettings::GetInstance()->LocalizePath(raw_path);
+        if (localized.rfind("res://", 0) == 0) {
+            return localized;
+        }
+    }
+    // Never leak host absolute paths into deterministic bundle provenance.
+    return std::filesystem::path(raw_path).filename().string();
+}
+
+std::filesystem::path ResolveFilesystemPath(const std::string& path) {
+    if (path.rfind("res://", 0) == 0 && ProjectSettings::HasInstance()) {
+        return std::filesystem::path(ProjectSettings::GetInstance()->GlobalizePath(path));
+    }
+    return std::filesystem::path(path);
+}
+
+bool EndsWithCaseInsensitive(std::string_view text, std::string_view suffix) {
+    if (text.size() < suffix.size()) {
+        return false;
+    }
+    const std::size_t offset = text.size() - suffix.size();
+    for (std::size_t i = 0; i < suffix.size(); ++i) {
+        const unsigned char a = static_cast<unsigned char>(text[offset + i]);
+        const unsigned char b = static_cast<unsigned char>(suffix[i]);
+        const char la = (a >= 'A' && a <= 'Z') ? static_cast<char>(a - 'A' + 'a') : static_cast<char>(a);
+        const char lb = (b >= 'A' && b <= 'Z') ? static_cast<char>(b - 'A' + 'a') : static_cast<char>(b);
+        if (la != lb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool AuditJscnDependenciesRecursive(
+        const std::string& raw_scene_path,
+        std::vector<std::string>& active_stack,
+        std::map<std::string, std::string>& visited_sha256_by_label,
+        ReadOnlySceneExportErrorCode* out_error_code,
+        std::string* out_error) {
+    const std::filesystem::path fs_path = ResolveFilesystemPath(raw_scene_path);
+    std::error_code ec;
+    const std::filesystem::path canonical_key_path = std::filesystem::weakly_canonical(fs_path, ec);
+    const std::string key = ec ? fs_path.lexically_normal().string() : canonical_key_path.string();
+
+    if (std::find(active_stack.begin(), active_stack.end(), key) != active_stack.end()) {
+        if (out_error_code) *out_error_code = ReadOnlySceneExportErrorCode::CyclicDependency;
+        if (out_error) {
+            *out_error = "Cyclic scene dependency detected involving '" +
+                         NormalizeSourceSceneLabel(raw_scene_path) + "'.";
+        }
+        return false;
+    }
+
+    if (!std::filesystem::is_regular_file(fs_path, ec) || ec) {
+        if (out_error_code) *out_error_code = ReadOnlySceneExportErrorCode::MissingDependency;
+        if (out_error) {
+            *out_error = "Missing required scene file '" + NormalizeSourceSceneLabel(raw_scene_path) + "'.";
+        }
+        return false;
+    }
+
+    const std::string label = NormalizeSourceSceneLabel(raw_scene_path);
+    if (visited_sha256_by_label.contains(label)) {
+        return true;
+    }
+
+    std::string digest_hex;
+    std::string sha_err;
+    if (!Sha256FileHex(fs_path, &digest_hex, &sha_err)) {
+        if (out_error_code) *out_error_code = ReadOnlySceneExportErrorCode::IoError;
+        if (out_error) *out_error = sha_err;
+        return false;
+    }
+
+    std::ifstream ifs(fs_path);
+    if (!ifs.is_open()) {
+        if (out_error_code) *out_error_code = ReadOnlySceneExportErrorCode::IoError;
+        if (out_error) *out_error = "Failed to open scene file '" + label + "'.";
+        return false;
+    }
+    Json doc;
+    try {
+        ifs >> doc;
+    } catch (const std::exception& e) {
+        if (out_error_code) *out_error_code = ReadOnlySceneExportErrorCode::SceneLoadFailed;
+        if (out_error) *out_error = "Failed to parse scene JSON '" + label + "': " + e.what();
+        return false;
+    }
+
+    visited_sha256_by_label.emplace(label, digest_hex);
+    active_stack.push_back(key);
+
+    if (doc.is_object() && doc.contains("__EXT_RESOURCES__") && doc["__EXT_RESOURCES__"].is_array()) {
+        for (const auto& entry : doc["__EXT_RESOURCES__"]) {
+            if (!entry.is_object() || !entry.contains("__PATH__") || !entry["__PATH__"].is_string()) {
+                continue;
+            }
+            const std::string dep_path = entry["__PATH__"].get<std::string>();
+            if (dep_path.empty()) {
+                continue;
+            }
+            const std::string dep_type = entry.contains("__TYPE__") && entry["__TYPE__"].is_string()
+                                                 ? entry["__TYPE__"].get<std::string>()
+                                                 : std::string{};
+            const std::filesystem::path dep_fs = ResolveFilesystemPath(dep_path);
+            if (!std::filesystem::is_regular_file(dep_fs, ec) || ec) {
+                active_stack.pop_back();
+                if (out_error_code) *out_error_code = ReadOnlySceneExportErrorCode::MissingDependency;
+                if (out_error) {
+                    *out_error = "Scene '" + label + "' references missing external resource '" +
+                                 NormalizeSourceSceneLabel(dep_path) + "'.";
+                }
+                return false;
+            }
+            if (dep_type == "PackedScene" || EndsWithCaseInsensitive(dep_path, ".jscn")) {
+                if (!AuditJscnDependenciesRecursive(
+                            dep_path, active_stack, visited_sha256_by_label, out_error_code, out_error)) {
+                    active_stack.pop_back();
+                    return false;
+                }
+            }
+        }
+    }
+
+    active_stack.pop_back();
+    return true;
+}
+
+// Mirrors PhysicsSceneCompiler::ResolveNodeLocalTransformForCompile so Camera3D poses
+// are always extracted in assembly pose (immune to Motion-mode preview deltas).
+Affine3 ResolveAssemblyLocalTransform(const Node3D* node) {
+    if (node == nullptr) {
+        return Affine3::Identity();
+    }
+    if (const auto* parent_joint = Object::PointerCastTo<Joint3D>(node->GetParent());
+        parent_joint != nullptr && parent_joint->IsMotionModeEnabled()) {
+        Affine3 assembly_local = Affine3::Identity();
+        if (parent_joint->GetAssemblyChildTransform(node, &assembly_local)) {
+            return assembly_local;
+        }
+    }
+    return node->GetTransform();
+}
+
+std::string ScopeIdentifier(const std::string& scope_prefix, const std::string& identifier) {
+    if (scope_prefix.empty() || identifier.empty()) {
+        return identifier;
+    }
+    return scope_prefix + identifier;
+}
+
+EntityIdentityDescriptor BuildIdentity(const Node* node,
+                                       const Node* scene_root,
+                                       const std::string& scoped_name,
+                                       const std::string& canonical_path,
+                                       std::uint64_t fallback_stable_id) {
+    EntityIdentityDescriptor id;
+    id.name = scoped_name;
+    id.scene_path = canonical_path;
+    if (node != nullptr) {
+        const ResolvedStableIdentity resolved = ResolveNodeStableIdentity(node, scene_root);
+        id.stable_id = resolved.stable_id;
+        id.stable_key = resolved.stable_key;
+        id.stable_id_source = resolved.source;
+        id.semantic_label = node->GetSemanticLabel();
+        id.persistent_groups = node->GetPersistentGroups();
+        std::sort(id.persistent_groups.begin(), id.persistent_groups.end());
+    } else {
+        id.stable_id = fallback_stable_id != 0 ? fallback_stable_id : HashStableIdentityFnv1a64(canonical_path);
+        id.stable_key = canonical_path;
+        id.stable_id_source = StableIdentitySource::PathFallback;
+    }
+    return id;
+}
+
+struct CameraCollectionContext {
+    const Node* scene_root{nullptr};
+    std::vector<CameraDescriptor>* cameras{nullptr};
+    std::string* error{nullptr};
+    bool ok{true};
+};
+
+void CollectCamerasRecursive(const Node* node,
+                             const Affine3& parent_global_transform,
+                             const std::string& current_robot_name,
+                             const std::string& current_link_name,
+                             const std::optional<Affine3>& current_link_world_transform,
+                             const std::string& scope_prefix,
+                             const Joint3D* parent_joint_node,
+                             CameraCollectionContext* ctx) {
+    if (node == nullptr || !ctx->ok) {
+        return;
+    }
+
+    const Node3D* node_3d = Object::PointerCastTo<Node3D>(node);
+    const Affine3 local_transform = ResolveAssemblyLocalTransform(node_3d);
+    const Affine3 global_transform =
+            node_3d != nullptr ? parent_global_transform * local_transform : parent_global_transform;
+
+    std::string robot_name = current_robot_name;
+    std::string link_name = current_link_name;
+    std::optional<Affine3> link_world_tf = current_link_world_transform;
+    std::string next_scope = scope_prefix;
+    const Joint3D* next_parent_joint = nullptr;
+
+    if (const auto* rigid_body = Object::PointerCastTo<RigidBody3D>(node)) {
+        robot_name = rigid_body->GetName();
+        link_name = rigid_body->GetName();
+        link_world_tf = global_transform;
+        next_scope.clear();
+    } else if (const auto* robot = Object::PointerCastTo<Robot3D>(node)) {
+        if (!robot_name.empty() && robot->IsMountedSubRobot() && parent_joint_node != nullptr) {
+            // Mounted sub-robot shares parent robot ownership and prefixes link names with mount joint name.
+            const std::string mount_joint_scoped = ScopeIdentifier(scope_prefix, parent_joint_node->GetName());
+            next_scope = mount_joint_scoped + "/";
+        } else {
+            robot_name = robot->GetName();
+            link_name.clear();
+            link_world_tf.reset();
+            next_scope.clear();
+        }
+    } else if (const auto* link = Object::PointerCastTo<Link3D>(node)) {
+        if (!robot_name.empty()) {
+            link_name = ScopeIdentifier(scope_prefix, link->GetName());
+            link_world_tf = global_transform;
+        }
+    } else if (const auto* joint = Object::PointerCastTo<Joint3D>(node)) {
+        next_parent_joint = joint;
+    } else if (const auto* camera = Object::PointerCastTo<Camera3D>(node)) {
+        // Validate authored camera calibration fail-closed (do not rely on silent clamps).
+        const int w = camera->GetImageWidth();
+        const int h = camera->GetImageHeight();
+        const double z_near = static_cast<double>(camera->GetNear());
+        const double z_far = static_cast<double>(camera->GetFar());
+        const double stereo_baseline = static_cast<double>(camera->GetStereoBaseline());
+        if (w <= 0 || h <= 0) {
+            ctx->ok = false;
+            *ctx->error = "Camera3D '" + CanonicalScenePath(camera, ctx->scene_root) +
+                          "' has non-positive resolution (" + std::to_string(w) + "x" + std::to_string(h) + ").";
+            return;
+        }
+        if (!std::isfinite(z_near) || !std::isfinite(z_far) || z_near <= 0.0 || z_far <= z_near) {
+            ctx->ok = false;
+            *ctx->error = "Camera3D '" + CanonicalScenePath(camera, ctx->scene_root) +
+                          "' has invalid clip planes (near=" + std::to_string(z_near) +
+                          ", far=" + std::to_string(z_far) + ").";
+            return;
+        }
+        if (!std::isfinite(stereo_baseline) || stereo_baseline < 0.0) {
+            ctx->ok = false;
+            *ctx->error = "Camera3D '" + CanonicalScenePath(camera, ctx->scene_root) +
+                          "' has invalid stereo_baseline (" + std::to_string(stereo_baseline) + ").";
+            return;
+        }
+        if (camera->GetIntrinsicsMode() == CameraIntrinsicsMode::Pinhole) {
+            const double fx = static_cast<double>(camera->GetFx());
+            const double fy = static_cast<double>(camera->GetFy());
+            const double cx = static_cast<double>(camera->GetCx());
+            const double cy = static_cast<double>(camera->GetCy());
+            if (!std::isfinite(fx) || fx <= 0.0 || !std::isfinite(fy) || fy <= 0.0 ||
+                !std::isfinite(cx) || !std::isfinite(cy)) {
+                ctx->ok = false;
+                *ctx->error = "Camera3D '" + CanonicalScenePath(camera, ctx->scene_root) +
+                              "' has invalid pinhole intrinsics (fx, fy must be finite > 0; cx, cy finite).";
+                return;
+            }
+        } else {
+            const double fovy = static_cast<double>(camera->GetFovy());
+            if (!std::isfinite(fovy) || fovy <= 0.0 || fovy >= 180.0) {
+                ctx->ok = false;
+                *ctx->error = "Camera3D '" + CanonicalScenePath(camera, ctx->scene_root) +
+                              "' has invalid vertical field of view (" + std::to_string(fovy) + " deg).";
+                return;
+            }
+        }
+
+        CameraDescriptor desc;
+        const std::string cam_path = CanonicalScenePath(camera, ctx->scene_root);
+        const std::string cam_scoped_name = ScopeIdentifier(scope_prefix, camera->GetName());
+        desc.identity = BuildIdentity(camera, ctx->scene_root, cam_scoped_name, cam_path, 0);
+        desc.frame_id = camera->GetFrameId();
+        desc.parent_robot_name = robot_name;
+        desc.parent_link_name = link_name;
+
+        std::string pose_err;
+        if (!AffineToPoseDescriptor(global_transform, &desc.world_pose, &pose_err)) {
+            ctx->ok = false;
+            *ctx->error = "Camera3D '" + cam_path + "' has invalid world transform: " + pose_err;
+            return;
+        }
+        if (link_world_tf.has_value()) {
+            const Affine3 cam_in_link = link_world_tf->inverse() * global_transform;
+            PoseDescriptor local_pose;
+            if (!AffineToPoseDescriptor(cam_in_link, &local_pose, &pose_err)) {
+                ctx->ok = false;
+                *ctx->error = "Camera3D '" + cam_path + "' has invalid parent-link local transform: " + pose_err;
+                return;
+            }
+            desc.local_pose_in_parent_link = local_pose;
+        }
+
+        const CameraIntrinsics intr = camera->ComputeIntrinsics();
+        if (!intr.IsValid()) {
+            ctx->ok = false;
+            *ctx->error = "Camera3D '" + cam_path + "' produced invalid CameraIntrinsics.";
+            return;
+        }
+        desc.intrinsics.width = intr.width;
+        desc.intrinsics.height = intr.height;
+        desc.intrinsics.fx = intr.fx;
+        desc.intrinsics.fy = intr.fy;
+        desc.intrinsics.cx = intr.cx;
+        desc.intrinsics.cy = intr.cy;
+        desc.intrinsics.z_near = intr.z_near;
+        desc.intrinsics.z_far = intr.z_far;
+        desc.intrinsics.fov_y_deg = intr.fov_y_deg;
+        desc.intrinsics.optical_frame = OpticalFrameToLowerString(intr.optical_frame);
+        desc.intrinsics.intrinsics_mode = IntrinsicsModeToLowerString(camera->GetIntrinsicsMode());
+
+        const Matrix4d world_from_optical_raw = global_transform.matrix().cast<double>();
+        if (!ValidateMatrix4dRigid(world_from_optical_raw, &pose_err)) {
+            ctx->ok = false;
+            *ctx->error = "Camera3D '" + cam_path + "' optical transform failed SO(3) check: " + pose_err;
+            return;
+        }
+        const CameraExtrinsics extr = CameraExtrinsics::FromWorldOpticalTransform(
+                world_from_optical_raw, camera->GetOpticalFrame());
+        if (!extr.IsValid()) {
+            ctx->ok = false;
+            *ctx->error = "Camera3D '" + cam_path + "' produced invalid CameraExtrinsics.";
+            return;
+        }
+        desc.extrinsics.optical_frame = OpticalFrameToLowerString(extr.optical_frame);
+        desc.extrinsics.world_position_m = {
+                extr.world_position.x(), extr.world_position.y(), extr.world_position.z()};
+        desc.extrinsics.world_from_camera_gl = Matrix4dToRowMajor(extr.world_from_camera_gl);
+        desc.extrinsics.world_from_optical = Matrix4dToRowMajor(extr.world_from_optical);
+        desc.extrinsics.world_from_opencv = Matrix4dToRowMajor(extr.world_from_opencv);
+        desc.stereo_baseline_m = stereo_baseline;
+
+        ctx->cameras->push_back(std::move(desc));
+    }
+
+    for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+        CollectCamerasRecursive(node->GetChild(static_cast<int>(i)),
+                                global_transform,
+                                robot_name,
+                                link_name,
+                                link_world_tf,
+                                next_scope,
+                                next_parent_joint,
+                                ctx);
+        if (!ctx->ok) {
+            return;
+        }
+    }
+}
+
+bool StageMeshAsset(const PhysicsShapeSnapshot& shape,
+                    std::map<std::string, std::string>* staged_payloads,
+                    std::string* out_relpath,
+                    std::string* out_sha256,
+                    std::string* out_error) {
+    if (shape.vertices.empty() || shape.indices.empty() || (shape.indices.size() % 3u) != 0u) {
+        if (out_error) {
+            *out_error = "Mesh collision shape '" + shape.scene_path +
+                         "' must have non-empty vertices and triangle indices (multiple of 3).";
+        }
+        return false;
+    }
+    Json vertices_json = Json::array();
+    for (const Vector3& v : shape.vertices) {
+        const double x = static_cast<double>(v.x());
+        const double y = static_cast<double>(v.y());
+        const double z = static_cast<double>(v.z());
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
+            if (out_error) {
+                *out_error = "Mesh collision shape '" + shape.scene_path + "' contains non-finite vertex.";
+            }
+            return false;
+        }
+        vertices_json.push_back(Json::array({x, y, z}));
+    }
+    Json indices_json = Json::array();
+    for (std::uint32_t idx : shape.indices) {
+        if (idx >= shape.vertices.size()) {
+            if (out_error) {
+                *out_error = "Mesh collision shape '" + shape.scene_path + "' has out-of-range triangle index.";
+            }
+            return false;
+        }
+        indices_json.push_back(idx);
+    }
+
+    Json mesh_doc = {
+            {"schema_version", 1},
+            {"vertex_count", shape.vertices.size()},
+            {"index_count", shape.indices.size()},
+            {"vertices_m", std::move(vertices_json)},
+            {"indices", std::move(indices_json)},
+    };
+    const std::string payload = mesh_doc.dump(2) + "\n";
+    const std::string sha = Sha256Hex(payload);
+    const std::string relpath = "assets/meshes/" + sha + ".json";
+    if (staged_payloads != nullptr) {
+        (*staged_payloads)[relpath] = payload;
+    }
+    if (out_relpath) *out_relpath = relpath;
+    if (out_sha256) *out_sha256 = sha;
+    return true;
+}
+
+bool ConvertCollisionShape(const PhysicsShapeSnapshot& src,
+                           const std::optional<Affine3>& parent_link_world_tf,
+                           const std::unordered_map<std::string, const Node*>& path_to_node,
+                           const Node* scene_root,
+                           bool stage_mesh_assets,
+                           std::map<std::string, std::string>* staged_payloads,
+                           CollisionShapeDescriptor* out_shape,
+                           std::string* out_error) {
+    CollisionShapeDescriptor dst;
+    const auto it = path_to_node.find(src.scene_path);
+    const Node* node = it != path_to_node.end() ? it->second : nullptr;
+    dst.identity = BuildIdentity(node, scene_root, src.name, src.scene_path, src.stable_id);
+    dst.type = ShapeTypeToString(src.type);
+    if (dst.type == "unknown") {
+        if (out_error) *out_error = "CollisionShape3D '" + src.scene_path + "' has unknown shape type.";
+        return false;
+    }
+    dst.convex = src.convex;
+    dst.disabled = src.disabled;
+
+    std::string pose_err;
+    if (!AffineToPoseDescriptor(src.global_transform, &dst.world_pose, &pose_err)) {
+        if (out_error) *out_error = "CollisionShape3D '" + src.scene_path + "' invalid world_pose: " + pose_err;
+        return false;
+    }
+    if (parent_link_world_tf.has_value()) {
+        const Affine3 local_tf = parent_link_world_tf->inverse() * src.global_transform;
+        if (!AffineToPoseDescriptor(local_tf, &dst.local_pose, &pose_err)) {
+            if (out_error) *out_error = "CollisionShape3D '" + src.scene_path + "' invalid local_pose: " + pose_err;
+            return false;
+        }
+    } else {
+        dst.local_pose = dst.world_pose;
+    }
+
+    dst.box_size_m = {
+            static_cast<double>(src.box_size.x()),
+            static_cast<double>(src.box_size.y()),
+            static_cast<double>(src.box_size.z())};
+    dst.radius_m = static_cast<double>(src.radius);
+    dst.height_m = static_cast<double>(src.height);
+    dst.collision_layer = src.collision_layer;
+    dst.collision_mask = src.collision_mask;
+    dst.contact_offset_m = static_cast<double>(src.contact_offset);
+    dst.rest_offset_m = static_cast<double>(src.rest_offset);
+    dst.material = ConvertMaterial(src.material);
+
+    if (!AllFinite(dst.box_size_m) || !std::isfinite(dst.radius_m) || !std::isfinite(dst.height_m) ||
+        !std::isfinite(dst.contact_offset_m) || !std::isfinite(dst.rest_offset_m)) {
+        if (out_error) *out_error = "CollisionShape3D '" + src.scene_path + "' contains non-finite dimensions.";
+        return false;
+    }
+    if (src.type == PhysicsShapeType::Box &&
+        (dst.box_size_m[0] <= 0.0 || dst.box_size_m[1] <= 0.0 || dst.box_size_m[2] <= 0.0)) {
+        if (out_error) *out_error = "Box CollisionShape3D '" + src.scene_path + "' dimensions must be positive.";
+        return false;
+    }
+    if ((src.type == PhysicsShapeType::Sphere || src.type == PhysicsShapeType::Cylinder ||
+         src.type == PhysicsShapeType::Capsule) && dst.radius_m <= 0.0) {
+        if (out_error) *out_error = "CollisionShape3D '" + src.scene_path + "' radius must be positive.";
+        return false;
+    }
+    if ((src.type == PhysicsShapeType::Cylinder || src.type == PhysicsShapeType::Capsule) &&
+        dst.height_m <= 0.0) {
+        if (out_error) *out_error = "CollisionShape3D '" + src.scene_path + "' height must be positive.";
+        return false;
+    }
+    if (src.type == PhysicsShapeType::Mesh) {
+        dst.mesh_vertex_count = src.vertices.size();
+        dst.mesh_index_count = src.indices.size();
+        if (stage_mesh_assets) {
+            if (!StageMeshAsset(src, staged_payloads, &dst.mesh_asset_relpath, &dst.mesh_asset_sha256, out_error)) {
+                return false;
+            }
+        }
+    }
+    if (!ValidateMaterial(dst.material, &pose_err)) {
+        if (out_error) *out_error = "CollisionShape3D '" + src.scene_path + "' invalid material: " + pose_err;
+        return false;
+    }
+    *out_shape = std::move(dst);
+    return true;
+}
+
+Json PoseToJson(const PoseDescriptor& p) {
+    return Json{
+            {"position_m", p.position_m},
+            {"quaternion_wxyz", p.quaternion_wxyz},
+    };
+}
+
+Json IdentityToJson(const EntityIdentityDescriptor& id) {
+    return Json{
+            {"name", id.name},
+            {"persistent_groups", id.persistent_groups},
+            {"scene_path", id.scene_path},
+            {"semantic_label", id.semantic_label},
+            {"stable_id", id.stable_id},
+            {"stable_id_source", ToString(id.stable_id_source)},
+            {"stable_key", id.stable_key},
+    };
+}
+
+Json MaterialToJson(const PhysicsMaterialDescriptor& m) {
+    return Json{
+            {"contact_compliance", m.contact_compliance},
+            {"contact_damping", m.contact_damping},
+            {"contact_friction_mode", m.contact_friction_mode},
+            {"contact_impedance", m.contact_impedance},
+            {"contact_priority", m.contact_priority},
+            {"restitution", m.restitution},
+            {"rolling_friction", m.rolling_friction},
+            {"sliding_friction", m.sliding_friction},
+            {"torsional_friction", m.torsional_friction},
+    };
+}
+
+Json CollisionShapeToJson(const CollisionShapeDescriptor& s) {
+    Json j = IdentityToJson(s.identity);
+    j["box_size_m"] = s.box_size_m;
+    j["collision_layer"] = s.collision_layer;
+    j["collision_mask"] = s.collision_mask;
+    j["contact_offset_m"] = s.contact_offset_m;
+    j["convex"] = s.convex;
+    j["disabled"] = s.disabled;
+    j["height_m"] = s.height_m;
+    j["local_pose"] = PoseToJson(s.local_pose);
+    j["material"] = MaterialToJson(s.material);
+    j["mesh_asset_relpath"] = s.mesh_asset_relpath;
+    j["mesh_asset_sha256"] = s.mesh_asset_sha256;
+    j["mesh_index_count"] = s.mesh_index_count;
+    j["mesh_vertex_count"] = s.mesh_vertex_count;
+    j["radius_m"] = s.radius_m;
+    j["rest_offset_m"] = s.rest_offset_m;
+    j["type"] = s.type;
+    j["world_pose"] = PoseToJson(s.world_pose);
+    return j;
+}
+
+bool WriteTextFileStrict(const std::filesystem::path& path,
+                         std::string_view content,
+                         std::string* out_error) {
+    std::error_code ec;
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+        if (ec) {
+            if (out_error) {
+                *out_error = "Failed to create directory '" + path.parent_path().string() +
+                             "': " + ec.message();
+            }
+            return false;
+        }
+    }
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+        if (out_error) *out_error = "Failed to open output file '" + path.string() + "' for writing.";
+        return false;
+    }
+    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    ofs.flush();
+    if (!ofs.good()) {
+        if (out_error) *out_error = "Failed writing output file '" + path.string() + "'.";
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+const char* ToString(ReadOnlySceneExportErrorCode code) noexcept {
+    switch (code) {
+        case ReadOnlySceneExportErrorCode::Ok: return "ok";
+        case ReadOnlySceneExportErrorCode::InvalidArgument: return "invalid_argument";
+        case ReadOnlySceneExportErrorCode::PrecisionMismatch: return "precision_mismatch";
+        case ReadOnlySceneExportErrorCode::MissingDependency: return "missing_dependency";
+        case ReadOnlySceneExportErrorCode::CyclicDependency: return "cyclic_dependency";
+        case ReadOnlySceneExportErrorCode::SceneLoadFailed: return "scene_load_failed";
+        case ReadOnlySceneExportErrorCode::UnresolvedSceneOverride: return "unresolved_scene_override";
+        case ReadOnlySceneExportErrorCode::PhysicsCompileFailed: return "physics_compile_failed";
+        case ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry: return "non_finite_or_invalid_geometry";
+        case ReadOnlySceneExportErrorCode::DuplicateStableIdentity: return "duplicate_stable_identity";
+        case ReadOnlySceneExportErrorCode::ArtifactCompileFailed: return "artifact_compile_failed";
+        case ReadOnlySceneExportErrorCode::IoError: return "io_error";
+        case ReadOnlySceneExportErrorCode::UnsupportedJointType: return "unsupported_joint_type";
+    }
+    return "unknown";
+}
+
+bool ReadOnlySceneExtractor::IsDoublePrecisionBuild() noexcept {
+    return sizeof(RealType) >= sizeof(double);
+}
+
+const char* ReadOnlySceneExtractor::GetBuildRealPrecision() noexcept {
+    return IsDoublePrecisionBuild() ? "f64" : "f32";
+}
+
+ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
+        const Node* scene_root,
+        const std::string& source_scene_path,
+        const ReadOnlySceneExportOptions& options) {
+    ReadOnlySceneExportResult result;
+    auto fail = [&](ReadOnlySceneExportErrorCode code, std::string msg) -> ReadOnlySceneExportResult {
+        result.ok = false;
+        result.error_code = code;
+        result.error = std::move(msg);
+        return result;
+    };
+
+    if (scene_root == nullptr || scene_root->IsDeletedInUndo()) {
+        return fail(ReadOnlySceneExportErrorCode::InvalidArgument,
+                    "Cannot extract read-only scene descriptor from null or deleted scene root.");
+    }
+
+    if (options.require_double_precision && !IsDoublePrecisionBuild()) {
+        return fail(ReadOnlySceneExportErrorCode::PrecisionMismatch,
+                    "Read-only scene extraction requires a double-precision Gobot build "
+                    "(GOB_REAL_T_IS_DOUBLE=ON), but this binary was built with RealType=f32. "
+                    "Pass require_double_precision=false (--allow-f32) only for non-production preview.");
+    }
+
+    if (options.fail_on_unresolved_overrides) {
+        const FlattenedExportReport report = PackedScene::CollectFlattenedExportReport(scene_root);
+        if (report.HasWarnings()) {
+            return fail(ReadOnlySceneExportErrorCode::UnresolvedSceneOverride,
+                        "Scene contains non-active instance entries (" +
+                        std::to_string(report.excluded_unresolved_overrides) + " unresolved override(s), " +
+                        std::to_string(report.excluded_rejected_overrides) + " rejected override(s), " +
+                        std::to_string(report.excluded_unresolved_attachments) +
+                        " unresolved local attachment(s)); repair or remove them before export.");
+        }
+    }
+
+    CompiledPhysicsScene compiled;
+    std::string compile_error;
+    if (!PhysicsSceneCompiler::Compile(scene_root, &compiled, &compile_error)) {
+        result.diagnostics = std::move(compiled.diagnostics);
+        return fail(ReadOnlySceneExportErrorCode::PhysicsCompileFailed,
+                    compile_error.empty() ? "Physics scene compilation failed." : compile_error);
+    }
+    result.diagnostics = compiled.diagnostics;
+
+    if (options.fail_on_compile_warnings) {
+        for (const auto& diag : compiled.diagnostics) {
+            if (diag.severity == PhysicsSceneCompileSeverity::Warning) {
+                return fail(ReadOnlySceneExportErrorCode::PhysicsCompileFailed,
+                            "Physics compile warning promoted to error (" + diag.path + "): " + diag.message);
+            }
+        }
+    }
+
+    const PhysicsWorldSettings effective_settings =
+            compiled.snapshot.authored_world_settings.value_or(PhysicsWorldSettings{});
+    std::string settings_err;
+    if (!ValidatePhysicsWorldSettings(effective_settings, &settings_err)) {
+        return fail(ReadOnlySceneExportErrorCode::PhysicsCompileFailed, settings_err);
+    }
+    DynamicAttachmentPoolCapacity resolved_pool;
+    if (!ResolveDynamicAttachmentPoolCapacity(compiled.snapshot, effective_settings, &resolved_pool, &settings_err)) {
+        return fail(ReadOnlySceneExportErrorCode::PhysicsCompileFailed, settings_err);
+    }
+
+    // Index all nodes by canonical path relative to scene_root (and root-to-node absolute path).
+    std::unordered_map<std::string, const Node*> path_to_node;
+    auto index_nodes = [&](const Node* node, auto&& self_ref) -> void {
+        if (node == nullptr) {
+            return;
+        }
+        path_to_node.emplace(CanonicalScenePath(node), node);
+        const std::string rooted = CanonicalScenePath(node, scene_root);
+        if (!rooted.empty()) {
+            path_to_node.emplace(rooted, node);
+        }
+        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+            self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+        }
+    };
+    index_nodes(scene_root, index_nodes);
+
+    ReadOnlySceneDescriptor& desc = result.descriptor;
+    desc.schema_version = kReadOnlySceneDescriptorSchemaVersion;
+    desc.provenance.schema_version = kReadOnlySceneDescriptorSchemaVersion;
+    desc.provenance.gobot_version = GOBOT_VERSION;
+    desc.provenance.gobot_commit = GOBOT_VERSION_COMMIT;
+    desc.provenance.build_real_precision = GetBuildRealPrecision();
+    desc.provenance.allow_f32_preview = !IsDoublePrecisionBuild();
+    desc.provenance.source_scene_path = NormalizeSourceSceneLabel(source_scene_path);
+    desc.diagnostics = compiled.diagnostics;
+
+    // Effective physics settings (complete S4.1 settings).
+    {
+        PhysicsSettingsDescriptor& ps = desc.physics_settings;
+        ps.has_scene_authored_settings = compiled.snapshot.authored_world_settings.has_value();
+        ps.source_scene_path = compiled.snapshot.authored_world_settings_path;
+        ps.gravity_mps2 = {
+                static_cast<double>(effective_settings.gravity.x()),
+                static_cast<double>(effective_settings.gravity.y()),
+                static_cast<double>(effective_settings.gravity.z())};
+        ps.fixed_time_step_s = static_cast<double>(effective_settings.fixed_time_step);
+        ps.default_joint_stiffness = static_cast<double>(effective_settings.default_joint_gains.position_stiffness);
+        ps.default_joint_damping = static_cast<double>(effective_settings.default_joint_gains.velocity_damping);
+        ps.default_joint_effort_limit = static_cast<double>(effective_settings.default_joint_gains.integral_gain);
+        ps.default_joint_velocity_limit = static_cast<double>(effective_settings.default_joint_gains.integral_limit);
+
+        const MuJoCoSolverSettings& mj = effective_settings.mujoco_solver;
+        ps.solver = SolverToString(mj.solver);
+        ps.integrator = IntegratorToString(mj.integrator);
+        ps.cone = ConeToString(mj.cone);
+        ps.jacobian = JacobianToString(mj.jacobian);
+        ps.iterations = mj.iterations;
+        ps.line_search_iterations = mj.line_search_iterations;
+        ps.no_slip_iterations = mj.no_slip_iterations;
+        ps.convex_collision_iterations = mj.convex_collision_iterations;
+        ps.tolerance = static_cast<double>(mj.tolerance);
+        ps.line_search_tolerance = static_cast<double>(mj.line_search_tolerance);
+        ps.no_slip_tolerance = static_cast<double>(mj.no_slip_tolerance);
+        ps.convex_collision_tolerance = static_cast<double>(mj.convex_collision_tolerance);
+        ps.impedance_ratio = static_cast<double>(mj.impedance_ratio);
+        ps.enable_multiccd = mj.enable_multiccd;
+        ps.disable_nativeccd = mj.disable_nativeccd;
+        ps.disable_gravity = mj.disable_gravity;
+        ps.enable_sleep = mj.enable_sleep;
+        ps.enable_contact_override = mj.enable_contact_override;
+        ps.override_margin = static_cast<double>(mj.override_margin);
+        ps.override_solref = VectorToFixedArray<2>(mj.override_solref, ps.override_solref);
+        ps.override_solimp = VectorToFixedArray<5>(mj.override_solimp, ps.override_solimp);
+        ps.override_friction = VectorToFixedArray<5>(mj.override_friction, ps.override_friction);
+        ps.memory_size_mb = mj.memory_size_mb;
+        ps.dynamic_attachment_pool_mode = PoolModeToString(effective_settings.dynamic_attachment_pool.mode);
+        ps.dynamic_attachment_weld_slot_capacity = effective_settings.dynamic_attachment_pool.weld_slot_capacity;
+        ps.dynamic_attachment_connect_slot_capacity = effective_settings.dynamic_attachment_pool.connect_slot_capacity;
+        ps.resolved_dynamic_weld_slots = resolved_pool.weld_slots;
+        ps.resolved_dynamic_connect_slots = resolved_pool.connect_slots;
+    }
+
+    // Track global identity uniqueness across ALL exported entities (robots, links, joints, shapes, pads,
+    // sensors, cameras, terrains). Standalone RigidBody3D intentionally shares stable_id with its sole link.
+    std::unordered_map<std::uint64_t, std::string> seen_stable_ids;
+    std::unordered_map<std::string, std::string> seen_stable_keys;
+    auto register_identity = [&](const EntityIdentityDescriptor& id, std::string_view kind) -> bool {
+        if (id.stable_id == 0 || id.stable_key.empty()) {
+            result.error_code = ReadOnlySceneExportErrorCode::DuplicateStableIdentity;
+            result.error = std::string(kind) + " '" + id.scene_path + "' has empty or zero stable identity.";
+            return false;
+        }
+        if (const auto it = seen_stable_ids.find(id.stable_id); it != seen_stable_ids.end()) {
+            result.error_code = ReadOnlySceneExportErrorCode::DuplicateStableIdentity;
+            result.error = "Duplicate stable_id (" + std::to_string(id.stable_id) + ", key='" +
+                           id.stable_key + "') shared between '" + it->second + "' and '" +
+                           id.scene_path + "'.";
+            return false;
+        }
+        if (const auto it = seen_stable_keys.find(id.stable_key); it != seen_stable_keys.end()) {
+            result.error_code = ReadOnlySceneExportErrorCode::DuplicateStableIdentity;
+            result.error = "Duplicate stable_key '" + id.stable_key + "' shared between '" +
+                           it->second + "' and '" + id.scene_path + "'.";
+            return false;
+        }
+        seen_stable_ids.emplace(id.stable_id, id.scene_path);
+        seen_stable_keys.emplace(id.stable_key, id.scene_path);
+        return true;
+    };
+
+    // Robots (including standalone RigidBody3D).
+    desc.robots.reserve(compiled.snapshot.robots.size());
+    for (const PhysicsRobotSnapshot& src_robot : compiled.snapshot.robots) {
+        RobotDescriptor r;
+        const auto r_it = path_to_node.find(src_robot.scene_path);
+        const Node* robot_node = r_it != path_to_node.end() ? r_it->second : nullptr;
+        r.identity = BuildIdentity(robot_node, scene_root, src_robot.name, src_robot.scene_path, src_robot.stable_id);
+        r.standalone_rigid_body = src_robot.standalone_rigid_body;
+        if (robot_node != nullptr && robot_node->GetSceneInstance().IsValid()) {
+            r.source_scene_path = NormalizeSourceSceneLabel(robot_node->GetSceneInstance()->GetPath());
+        }
+        std::string pose_err;
+        if (!AffineToPoseDescriptor(src_robot.global_transform, &r.world_pose, &pose_err)) {
+            return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
+                        "Robot '" + src_robot.scene_path + "' has invalid world_pose: " + pose_err);
+        }
+        if (!r.standalone_rigid_body) {
+            if (!register_identity(r.identity, "Robot3D")) {
+                return result;
+            }
+        }
+
+        // Links
+        r.links.reserve(src_robot.links.size());
+        for (const PhysicsLinkSnapshot& src_link : src_robot.links) {
+            LinkDescriptor l;
+            const auto l_it = path_to_node.find(src_link.scene_path);
+            const Node* link_node = l_it != path_to_node.end() ? l_it->second : nullptr;
+            l.identity = BuildIdentity(link_node, scene_root, src_link.name, src_link.scene_path, src_link.stable_id);
+            if (!register_identity(l.identity, r.standalone_rigid_body ? "RigidBody3D" : "Link3D")) {
+                return result;
+            }
+            l.role = src_link.role == PhysicsLinkRole::VirtualRoot ? "virtual_root" : "physical";
+            if (!AffineToPoseDescriptor(src_link.local_transform, &l.local_pose, &pose_err)) {
+                return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
+                            "Link '" + src_link.scene_path + "' invalid local_pose: " + pose_err);
+            }
+            if (!AffineToPoseDescriptor(src_link.global_transform, &l.world_pose, &pose_err)) {
+                return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
+                            "Link '" + src_link.scene_path + "' invalid world_pose: " + pose_err);
+            }
+            l.inertial.has_inertial = src_link.has_inertial;
+            l.inertial.mass_kg = static_cast<double>(src_link.mass);
+            l.inertial.com_m = {
+                    static_cast<double>(src_link.center_of_mass.x()),
+                    static_cast<double>(src_link.center_of_mass.y()),
+                    static_cast<double>(src_link.center_of_mass.z())};
+            Quaterniond iq = src_link.inertia_orientation.cast<double>();
+            if (!iq.coeffs().allFinite() || iq.norm() < 1e-8) {
+                return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
+                            "Link '" + src_link.scene_path + "' has invalid inertia_orientation quaternion.");
+            }
+            iq.normalize();
+            if (iq.w() < 0.0) {
+                iq.coeffs() = -iq.coeffs();
+            }
+            l.inertial.inertia_quat_wxyz = {iq.w(), iq.x(), iq.y(), iq.z()};
+            l.inertial.diagonal = {
+                    static_cast<double>(src_link.inertia_diagonal.x()),
+                    static_cast<double>(src_link.inertia_diagonal.y()),
+                    static_cast<double>(src_link.inertia_diagonal.z())};
+            l.inertial.off_diagonal = {
+                    static_cast<double>(src_link.inertia_off_diagonal.x()),
+                    static_cast<double>(src_link.inertia_off_diagonal.y()),
+                    static_cast<double>(src_link.inertia_off_diagonal.z())};
+            l.inertial.gravity_compensation = static_cast<double>(src_link.gravity_compensation);
+            if (!std::isfinite(l.inertial.mass_kg) || l.inertial.mass_kg < 0.0 ||
+                !AllFinite(l.inertial.com_m) || !AllFinite(l.inertial.diagonal) ||
+                !AllFinite(l.inertial.off_diagonal) || !std::isfinite(l.inertial.gravity_compensation)) {
+                return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
+                            "Link '" + src_link.scene_path + "' contains non-finite or negative inertial fields.");
+            }
+
+            l.initial_linear_velocity_world_mps = {
+                    static_cast<double>(src_link.initial_linear_velocity.x()),
+                    static_cast<double>(src_link.initial_linear_velocity.y()),
+                    static_cast<double>(src_link.initial_linear_velocity.z())};
+            l.initial_angular_velocity_world_radps = {
+                    static_cast<double>(src_link.initial_angular_velocity.x()),
+                    static_cast<double>(src_link.initial_angular_velocity.y()),
+                    static_cast<double>(src_link.initial_angular_velocity.z())};
+            if (!AllFinite(l.initial_linear_velocity_world_mps) ||
+                !AllFinite(l.initial_angular_velocity_world_radps)) {
+                return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
+                            "Link '" + src_link.scene_path + "' contains non-finite initial velocities.");
+            }
+
+            l.collision_shapes.reserve(src_link.collision_shapes.size());
+            for (const PhysicsShapeSnapshot& src_shape : src_link.collision_shapes) {
+                CollisionShapeDescriptor shape_desc;
+                std::string shape_err;
+                if (!ConvertCollisionShape(src_shape,
+                                           src_link.global_transform,
+                                           path_to_node,
+                                           scene_root,
+                                           options.stage_external_mesh_assets,
+                                           &result.staged_asset_payloads,
+                                           &shape_desc,
+                                           &shape_err)) {
+                    return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry, shape_err);
+                }
+                if (!register_identity(shape_desc.identity, "CollisionShape3D")) {
+                    return result;
+                }
+                l.collision_shapes.push_back(std::move(shape_desc));
+            }
+            r.links.push_back(std::move(l));
+        }
+
+        // Joints
+        r.joints.reserve(src_robot.joints.size());
+        for (const PhysicsJointSnapshot& src_joint : src_robot.joints) {
+            JointDescriptor j;
+            const auto j_it = path_to_node.find(src_joint.scene_path);
+            const Node* joint_node = j_it != path_to_node.end() ? j_it->second : nullptr;
+            j.identity = BuildIdentity(joint_node, scene_root, src_joint.name, src_joint.scene_path, src_joint.stable_id);
+            if (!register_identity(j.identity, "Joint3D")) {
+                return result;
+            }
+            j.joint_type = JointTypeToString(src_joint.joint_type);
+            const auto joint_type_enum = static_cast<JointType>(src_joint.joint_type);
+            if (!IsSupportedV1JointType(joint_type_enum)) {
+                return fail(ReadOnlySceneExportErrorCode::UnsupportedJointType,
+                            "Read-only scene descriptor v1 does not support multi-DOF/unsupported joint type '" +
+                            j.joint_type + "' on '" + src_robot.name + "::" + src_joint.name +
+                            "' (supported v1 joint types: fixed, revolute, continuous, prismatic, floating).");
+            }
+            j.parent_link = src_joint.parent_link;
+            j.child_link = src_joint.child_link;
+            j.axis = {
+                    static_cast<double>(src_joint.axis.x()),
+                    static_cast<double>(src_joint.axis.y()),
+                    static_cast<double>(src_joint.axis.z())};
+            if (!AllFinite(j.axis)) {
+                return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
+                            "Joint '" + src_joint.scene_path + "' has non-finite axis.");
+            }
+            if (!AffineToPoseDescriptor(src_joint.local_transform, &j.local_pose, &pose_err)) {
+                return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
+                            "Joint '" + src_joint.scene_path + "' invalid local_pose: " + pose_err);
+            }
+            if (!AffineToPoseDescriptor(src_joint.global_transform, &j.world_pose, &pose_err)) {
+                return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
+                            "Joint '" + src_joint.scene_path + "' invalid world_pose: " + pose_err);
+            }
+            j.limits.lower = static_cast<double>(src_joint.lower_limit);
+            j.limits.upper = static_cast<double>(src_joint.upper_limit);
+            j.limits.effort = static_cast<double>(src_joint.effort_limit);
+            j.limits.velocity = static_cast<double>(src_joint.velocity_limit);
+            j.limits.stiffness = static_cast<double>(src_joint.limit_stiffness);
+            j.limits.damping = static_cast<double>(src_joint.limit_damping);
+            j.limits.compliance = static_cast<double>(src_joint.limit_compliance);
+            j.limits.damping_ratio = static_cast<double>(src_joint.limit_damping_ratio);
+            j.limits.impedance = VectorToFixedArray<5>(src_joint.limit_impedance, j.limits.impedance);
+
+            j.dynamics.damping = static_cast<double>(src_joint.damping);
+            j.dynamics.armature = static_cast<double>(src_joint.armature);
+            j.dynamics.friction_loss = static_cast<double>(src_joint.friction_loss);
+
+            const double resolved_init_pos = src_joint.has_authored_initial_position
+                                                     ? static_cast<double>(src_joint.initial_position)
+                                                     : static_cast<double>(src_joint.joint_position);
+            j.state_separation.reference_position = static_cast<double>(src_joint.joint_reference_position);
+            j.state_separation.initial_position = resolved_init_pos;
+            j.state_separation.authored_initial_position = static_cast<double>(src_joint.initial_position);
+            j.state_separation.has_authored_initial_position = src_joint.has_authored_initial_position;
+            j.state_separation.initial_velocity = static_cast<double>(src_joint.initial_velocity);
+
+            if (!std::isfinite(j.state_separation.reference_position) ||
+                !std::isfinite(j.state_separation.initial_position) ||
+                !std::isfinite(j.state_separation.initial_velocity)) {
+                return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
+                            "Joint '" + src_joint.scene_path + "' has non-finite initial/reference state.");
+            }
+
+            j.actuator.drive_mode = DriveModeToString(src_joint.drive_mode);
+            j.actuator.initial_target_position = resolved_init_pos;
+            j.actuator.initial_target_velocity =
+                    static_cast<JointDriveMode>(src_joint.drive_mode) == JointDriveMode::Velocity
+                            ? static_cast<double>(src_joint.initial_velocity)
+                            : 0.0;
+            j.actuator.initial_target_effort = 0.0;
+            j.actuator.stiffness = static_cast<double>(src_joint.drive_stiffness);
+            j.actuator.damping = static_cast<double>(src_joint.drive_damping);
+            j.actuator.control_lower_limit = static_cast<double>(src_joint.control_lower_limit);
+            j.actuator.control_upper_limit = static_cast<double>(src_joint.control_upper_limit);
+            j.actuator.force_lower_limit = static_cast<double>(src_joint.force_lower_limit);
+            j.actuator.force_upper_limit = static_cast<double>(src_joint.force_upper_limit);
+            j.actuator.gear = VectorToFixedArray<6>(src_joint.gear, j.actuator.gear);
+            j.actuator.affine_enabled = src_joint.affine_actuator_enabled;
+            j.actuator.affine_control_gain = static_cast<double>(src_joint.affine_actuator_control_gain);
+            j.actuator.affine_force_offset = static_cast<double>(src_joint.affine_actuator_force_offset);
+            j.actuator.affine_position_gain = static_cast<double>(src_joint.affine_actuator_position_gain);
+            j.actuator.affine_velocity_gain = static_cast<double>(src_joint.affine_actuator_velocity_gain);
+            j.actuator.affine_inherit_range = static_cast<double>(src_joint.affine_actuator_inherit_range);
+            j.actuator.command_delay_steps = src_joint.actuator_model.command_delay_steps;
+            j.actuator.command_deadband = static_cast<double>(src_joint.actuator_model.command_deadband);
+            j.actuator.command_slew_rate = static_cast<double>(src_joint.actuator_model.command_slew_rate);
+            j.actuator.strength_scale = static_cast<double>(src_joint.actuator_model.strength_scale);
+            j.actuator.motor_velocity_limit = static_cast<double>(src_joint.actuator_model.motor_velocity_limit);
+            j.actuator.motor_stall_effort = static_cast<double>(src_joint.actuator_model.motor_stall_effort);
+
+            if (!src_joint.mimic_joint.empty()) {
+                JointMimicDescriptor m;
+                m.mimic_joint = src_joint.mimic_joint;
+                m.multiplier = static_cast<double>(src_joint.mimic_multiplier);
+                m.offset = static_cast<double>(src_joint.mimic_offset);
+                m.stiffness = static_cast<double>(src_joint.mimic_stiffness);
+                m.damping = static_cast<double>(src_joint.mimic_damping);
+                m.compliance = static_cast<double>(src_joint.mimic_compliance);
+                m.damping_ratio = static_cast<double>(src_joint.mimic_damping_ratio);
+                m.impedance = VectorToFixedArray<5>(src_joint.mimic_impedance, m.impedance);
+                j.mimic = std::move(m);
+            }
+            r.joints.push_back(std::move(j));
+        }
+
+        // Attachment pads (already explicit f64 in PhysicsAttachmentPadSnapshot)
+        r.attachment_pads.reserve(src_robot.attachment_pads.size());
+        for (const PhysicsAttachmentPadSnapshot& src_pad : src_robot.attachment_pads) {
+            AttachmentPadDescriptor p;
+            const auto p_it = path_to_node.find(src_pad.scene_path);
+            const Node* pad_node = p_it != path_to_node.end() ? p_it->second : nullptr;
+            p.identity = BuildIdentity(pad_node, scene_root, src_pad.name, src_pad.scene_path, src_pad.stable_id);
+            if (!register_identity(p.identity, "AttachmentPad3D")) {
+                return result;
+            }
+            p.host_link_name = src_pad.link_name;
+            p.enabled = src_pad.enabled;
+            if (!AffineToPoseDescriptor(src_pad.local_transform, &p.local_pose, &pose_err)) {
+                return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
+                            "AttachmentPad3D '" + src_pad.scene_path + "' invalid local_pose: " + pose_err);
+            }
+            if (!AffineToPoseDescriptor(src_pad.global_transform, &p.world_pose, &pose_err)) {
+                return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
+                            "AttachmentPad3D '" + src_pad.scene_path + "' invalid world_pose: " + pose_err);
+            }
+            p.mechanism = MechanismToString(src_pad.mechanism);
+            p.constraint_type = ConstraintTypeToString(src_pad.constraint_type);
+            p.pad_normal_local = {src_pad.pad_normal.x(), src_pad.pad_normal.y(), src_pad.pad_normal.z()};
+            const double normal_norm = src_pad.pad_normal.norm();
+            if (!AllFinite(p.pad_normal_local) || !std::isfinite(normal_norm) || normal_norm < 1e-8) {
+                return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
+                            "AttachmentPad3D '" + src_pad.scene_path + "' has invalid pad_normal.");
+            }
+            p.pad_radius_m = src_pad.pad_radius;
+            p.contact_point_offsets_m.reserve(src_pad.contact_point_offsets.size());
+            for (const Vector3d& pt : src_pad.contact_point_offsets) {
+                const std::array<double, 3> arr{pt.x(), pt.y(), pt.z()};
+                if (!AllFinite(arr)) {
+                    return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
+                                "AttachmentPad3D '" + src_pad.scene_path + "' contains non-finite contact offset.");
+                }
+                p.contact_point_offsets_m.push_back(arr);
+            }
+            p.engagement_distance_m = src_pad.engagement_distance;
+            p.max_alignment_angle_deg = src_pad.max_alignment_angle_deg;
+            p.min_engaged_points = src_pad.min_engaged_points;
+            p.overload_limits.max_normal_tension_n = src_pad.max_normal_tension_n;
+            p.overload_limits.max_tangential_shear_n = src_pad.max_tangential_shear_n;
+            p.overload_limits.max_peel_moment_nm = src_pad.max_peel_moment_nm;
+            p.overload_limits.max_twist_moment_nm = src_pad.max_twist_moment_nm;
+            p.overload_limits.overload_break_time_s = src_pad.overload_break_time_s;
+            p.compliance.solref = src_pad.compliance.solref;
+            p.compliance.solimp = src_pad.compliance.solimp;
+            p.compliance.torquescale = src_pad.compliance.torquescale;
+
+            std::string comp_err;
+            if (!std::isfinite(p.pad_radius_m) || p.pad_radius_m <= 0.0 ||
+                !std::isfinite(p.engagement_distance_m) || p.engagement_distance_m <= 0.0 ||
+                !std::isfinite(p.max_alignment_angle_deg) || p.max_alignment_angle_deg < 0.0 ||
+                !std::isfinite(p.overload_limits.max_normal_tension_n) || p.overload_limits.max_normal_tension_n <= 0.0 ||
+                !std::isfinite(p.overload_limits.max_tangential_shear_n) || p.overload_limits.max_tangential_shear_n <= 0.0 ||
+                !std::isfinite(p.overload_limits.max_peel_moment_nm) || p.overload_limits.max_peel_moment_nm <= 0.0 ||
+                !std::isfinite(p.overload_limits.max_twist_moment_nm) || p.overload_limits.max_twist_moment_nm <= 0.0 ||
+                !std::isfinite(p.overload_limits.overload_break_time_s) || p.overload_limits.overload_break_time_s < 0.0 ||
+                !ValidateDynamicAttachmentCompliance(src_pad.compliance, src_pad.constraint_type, &comp_err)) {
+                return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
+                            "AttachmentPad3D '" + src_pad.scene_path + "' has invalid parameters" +
+                            (comp_err.empty() ? "." : ": " + comp_err));
+            }
+            r.attachment_pads.push_back(std::move(p));
+        }
+
+        // Sensors
+        r.sensors.reserve(src_robot.sensors.size());
+        for (const PhysicsSensorSnapshot& src_sensor : src_robot.sensors) {
+            SensorDescriptor s;
+            const auto s_it = path_to_node.find(src_sensor.scene_path);
+            const Node* sensor_node = s_it != path_to_node.end() ? s_it->second : nullptr;
+            s.identity = BuildIdentity(sensor_node, scene_root, src_sensor.name, src_sensor.scene_path, src_sensor.stable_id);
+            if (!register_identity(s.identity, "Sensor3D")) {
+                return result;
+            }
+            s.type = SensorTypeToString(src_sensor.type);
+            s.link_name = src_sensor.link_name;
+            if (!AffineToPoseDescriptor(src_sensor.local_transform, &s.local_pose, &pose_err) ||
+                !AffineToPoseDescriptor(src_sensor.global_transform, &s.world_pose, &pose_err)) {
+                return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
+                            "Sensor3D '" + src_sensor.scene_path + "' invalid pose: " + pose_err);
+            }
+            s.enabled = src_sensor.enabled;
+            s.sensor_period_s = static_cast<double>(src_sensor.sensor_period);
+            s.noise_stddev = static_cast<double>(src_sensor.noise_stddev);
+            s.has_noise_model = src_sensor.has_noise_model;
+            r.sensors.push_back(std::move(s));
+        }
+
+        r.collision_exclusions = src_robot.collision_exclusions;
+        desc.robots.push_back(std::move(r));
+    }
+
+    // Terrains
+    desc.terrains.reserve(compiled.snapshot.terrains.size());
+    for (const PhysicsTerrainSnapshot& src_terrain : compiled.snapshot.terrains) {
+        TerrainDescriptor t;
+        const auto t_it = path_to_node.find(src_terrain.scene_path);
+        const Node* terrain_node = t_it != path_to_node.end() ? t_it->second : nullptr;
+        t.identity = BuildIdentity(terrain_node, scene_root, src_terrain.name, src_terrain.scene_path, src_terrain.stable_id);
+        if (!register_identity(t.identity, "Terrain3D")) {
+            return result;
+        }
+        t.collision_layer = src_terrain.collision_layer;
+        t.collision_mask = src_terrain.collision_mask;
+        t.contact_offset_m = static_cast<double>(src_terrain.contact_offset);
+        t.rest_offset_m = static_cast<double>(src_terrain.rest_offset);
+        t.material = ConvertMaterial(src_terrain.material);
+        std::string err;
+        if (!ValidateMaterial(t.material, &err)) {
+            return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
+                        "Terrain3D '" + src_terrain.scene_path + "' invalid material: " + err);
+        }
+        for (const PhysicsTerrainBoxSnapshot& box : src_terrain.boxes) {
+            TerrainBoxDescriptor tb;
+            if (!AffineToPoseDescriptor(box.global_transform, &tb.world_pose, &err)) {
+                return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
+                            "Terrain3D '" + src_terrain.scene_path + "' box invalid pose: " + err);
+            }
+            tb.size_m = {
+                    static_cast<double>(box.size.x()),
+                    static_cast<double>(box.size.y()),
+                    static_cast<double>(box.size.z())};
+            if (!AllFinite(tb.size_m) || tb.size_m[0] <= 0.0 || tb.size_m[1] <= 0.0 || tb.size_m[2] <= 0.0) {
+                return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
+                            "Terrain3D '" + src_terrain.scene_path + "' box has invalid size.");
+            }
+            t.boxes.push_back(std::move(tb));
+        }
+        t.heightfield_count = src_terrain.heightfields.size();
+        t.mesh_patch_count = src_terrain.mesh_patches.size();
+        desc.terrains.push_back(std::move(t));
+    }
+
+    // Loose static collision shapes
+    desc.loose_collision_shapes.reserve(compiled.snapshot.loose_collision_shapes.size());
+    for (const PhysicsShapeSnapshot& src_shape : compiled.snapshot.loose_collision_shapes) {
+        CollisionShapeDescriptor shape_desc;
+        std::string shape_err;
+        if (!ConvertCollisionShape(src_shape,
+                                   std::nullopt,
+                                   path_to_node,
+                                   scene_root,
+                                   options.stage_external_mesh_assets,
+                                   &result.staged_asset_payloads,
+                                   &shape_desc,
+                                   &shape_err)) {
+            return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry, shape_err);
+        }
+        if (!register_identity(shape_desc.identity, "CollisionShape3D")) {
+            return result;
+        }
+        desc.loose_collision_shapes.push_back(std::move(shape_desc));
+    }
+
+    // Cameras (SceneCameraCollector using exact PhysicsSceneCompiler robot/mount ownership rules)
+    {
+        std::string cam_error;
+        CameraCollectionContext cam_ctx;
+        cam_ctx.scene_root = scene_root;
+        cam_ctx.cameras = &desc.cameras;
+        cam_ctx.error = &cam_error;
+        CollectCamerasRecursive(scene_root,
+                                Affine3::Identity(),
+                                {},
+                                {},
+                                std::nullopt,
+                                {},
+                                nullptr,
+                                &cam_ctx);
+        if (!cam_ctx.ok) {
+            return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry, cam_error);
+        }
+        for (const CameraDescriptor& cam : desc.cameras) {
+            if (!register_identity(cam.identity, "Camera3D")) {
+                return result;
+            }
+        }
+    }
+
+    // Optional Stage A compiled MuJoCo XML artifact (D4)
+    std::unordered_map<std::string, std::string> robot_runtime_prefixes;
+    if (options.include_compiled_mujoco_artifact) {
+        PhysicsSceneArtifact artifact;
+        std::string artifact_err;
+        if (!PhysicsServer::CompileSceneArtifact(
+                    PhysicsBackendType::MuJoCoCpu,
+                    compiled.snapshot,
+                    effective_settings,
+                    &artifact,
+                    &artifact_err)) {
+            return fail(ReadOnlySceneExportErrorCode::ArtifactCompileFailed,
+                        artifact_err.empty() ? "Failed to compile MuJoCo physics artifact." : artifact_err);
+        }
+
+        CompiledPhysicsArtifactDescriptor art_desc;
+        art_desc.backend = "mujoco_cpu";
+        art_desc.schema_version = artifact.schema_version;
+        art_desc.xml_relpath = "compiled_model.xml";
+        art_desc.xml_sha256 = Sha256Hex(artifact.content);
+        art_desc.content_digest = artifact.content_digest;
+        art_desc.nq = artifact.nq;
+        art_desc.nv = artifact.nv;
+        art_desc.nu = artifact.nu;
+        art_desc.nbody = artifact.nbody;
+        art_desc.njoint = artifact.njoint;
+        art_desc.ngeom = artifact.ngeom;
+        art_desc.nsensor = artifact.nsensor;
+        art_desc.nhfield = artifact.nhfield;
+        art_desc.dynamic_weld_slot_count = artifact.dynamic_weld_slot_count;
+        art_desc.dynamic_connect_slot_count = artifact.dynamic_connect_slot_count;
+        art_desc.robots = artifact.robots;
+        art_desc.controls = artifact.controls;
+
+        for (const PhysicsArtifactRobotTopology& rt : artifact.robots) {
+            robot_runtime_prefixes.emplace(rt.name, rt.runtime_prefix);
+        }
+
+        desc.compiled_physics_artifact = std::move(art_desc);
+        result.mujoco_artifact = std::move(artifact);
+    }
+
+    // Complete initial_state bridge contract (D4): qpos/qvel/floating bases/actuators without mutating qpos0!
+    {
+        desc.initial_state.first_step_control_contract = "sync_before_first_step";
+        std::unordered_map<std::string, const JointDescriptor*> joint_lookup;
+        std::unordered_map<std::string, const JointDescriptor*> runtime_joint_lookup;
+
+        for (const RobotDescriptor& robot : desc.robots) {
+            const auto prefix_it = robot_runtime_prefixes.find(robot.identity.name);
+            const std::string runtime_prefix =
+                    prefix_it != robot_runtime_prefixes.end() ? prefix_it->second : std::string{};
+
+            if (robot.standalone_rigid_body && robot.links.size() == 1) {
+                const LinkDescriptor& link = robot.links.front();
+                InitialFloatingBaseStateDescriptor fb;
+                fb.robot_name = robot.identity.name;
+                fb.link_name = link.identity.name;
+                fb.joint_name = "free_joint";
+                fb.runtime_joint_name = runtime_prefix + "free_joint";
+                fb.standalone_rigid_body = true;
+                fb.stable_id = link.identity.stable_id;
+                fb.position_m = link.world_pose.position_m;
+                fb.quaternion_wxyz = link.world_pose.quaternion_wxyz;
+                fb.linear_velocity_world_mps = link.initial_linear_velocity_world_mps;
+                fb.angular_velocity_world_radps = link.initial_angular_velocity_world_radps;
+                desc.initial_state.floating_bases.push_back(std::move(fb));
+                continue;
+            }
+
+            std::unordered_map<std::string, const LinkDescriptor*> links_by_name;
+            for (const LinkDescriptor& link : robot.links) {
+                links_by_name.emplace(link.identity.name, &link);
+            }
+
+            for (const JointDescriptor& joint : robot.joints) {
+                joint_lookup.emplace(robot.identity.name + "::" + joint.identity.name, &joint);
+                runtime_joint_lookup.emplace(runtime_prefix + joint.identity.name, &joint);
+                if (joint.joint_type == "floating") {
+                    const auto child_it = links_by_name.find(joint.child_link);
+                    const LinkDescriptor* child = child_it != links_by_name.end() ? child_it->second : nullptr;
+                    InitialFloatingBaseStateDescriptor fb;
+                    fb.robot_name = robot.identity.name;
+                    fb.link_name = joint.child_link;
+                    fb.joint_name = joint.identity.name;
+                    fb.runtime_joint_name = runtime_prefix + joint.identity.name;
+                    fb.standalone_rigid_body = false;
+                    fb.stable_id = joint.identity.stable_id;
+                    fb.position_m = child != nullptr ? child->world_pose.position_m : joint.world_pose.position_m;
+                    fb.quaternion_wxyz = child != nullptr ? child->world_pose.quaternion_wxyz
+                                                          : joint.world_pose.quaternion_wxyz;
+                    if (child != nullptr) {
+                        fb.linear_velocity_world_mps = child->initial_linear_velocity_world_mps;
+                        fb.angular_velocity_world_radps = child->initial_angular_velocity_world_radps;
+                    }
+                    desc.initial_state.floating_bases.push_back(std::move(fb));
+                } else if (joint.joint_type == "revolute" ||
+                           joint.joint_type == "continuous" ||
+                           joint.joint_type == "prismatic") {
+                    InitialJointStateDescriptor ij;
+                    ij.robot_name = robot.identity.name;
+                    ij.joint_name = joint.identity.name;
+                    ij.runtime_joint_name = runtime_prefix + joint.identity.name;
+                    ij.stable_id = joint.identity.stable_id;
+                    ij.joint_type = joint.joint_type;
+                    ij.reference_position = joint.state_separation.reference_position;
+                    ij.initial_position = joint.state_separation.initial_position;
+                    ij.initial_velocity = joint.state_separation.initial_velocity;
+                    ij.drive_mode = joint.actuator.drive_mode;
+                    ij.initial_target_position = joint.actuator.initial_target_position;
+                    ij.initial_target_velocity = joint.actuator.initial_target_velocity;
+                    ij.initial_target_effort = joint.actuator.initial_target_effort;
+                    desc.initial_state.joints.push_back(std::move(ij));
+                } else if (joint.joint_type != "fixed") {
+                    return fail(ReadOnlySceneExportErrorCode::UnsupportedJointType,
+                                "Read-only scene descriptor v1 initial_state does not support joint type '" +
+                                joint.joint_type + "' on '" + robot.identity.name + "::" + joint.identity.name + "'.");
+                }
+            }
+        }
+
+        if (desc.compiled_physics_artifact.has_value()) {
+            std::vector<PhysicsArtifactControlTopology> sorted_controls = desc.compiled_physics_artifact->controls;
+            std::sort(sorted_controls.begin(), sorted_controls.end(),
+                      [](const PhysicsArtifactControlTopology& a, const PhysicsArtifactControlTopology& b) {
+                          return a.index < b.index;
+                      });
+            for (const PhysicsArtifactControlTopology& ctrl : sorted_controls) {
+                InitialActuatorStateDescriptor act;
+                act.control_index = ctrl.index;
+                act.actuator_name = ctrl.name;
+                act.robot_name = ctrl.robot;
+                act.joint_name = ctrl.joint;
+                act.mode = ctrl.mode;
+                const JointDescriptor* j = nullptr;
+                if (const auto rt_it = runtime_joint_lookup.find(ctrl.joint);
+                    rt_it != runtime_joint_lookup.end()) {
+                    j = rt_it->second;
+                    act.joint_name = j->identity.name;
+                } else if (const auto jt = joint_lookup.find(ctrl.robot + "::" + ctrl.joint);
+                           jt != joint_lookup.end()) {
+                    j = jt->second;
+                    act.joint_name = j->identity.name;
+                }
+                if (j != nullptr) {
+                    if (ctrl.mode == "position" || ctrl.mode == "affine" || j->actuator.drive_mode == "position") {
+                        act.initial_ctrl = j->actuator.initial_target_position;
+                    } else if (ctrl.mode == "velocity" || j->actuator.drive_mode == "velocity") {
+                        act.initial_ctrl = j->actuator.initial_target_velocity;
+                    } else {
+                        act.initial_ctrl = j->actuator.initial_target_effort;
+                    }
+                }
+                desc.initial_state.actuators.push_back(std::move(act));
+            }
+        } else {
+            for (const InitialJointStateDescriptor& ij : desc.initial_state.joints) {
+                if (ij.drive_mode == "passive") {
+                    continue;
+                }
+                InitialActuatorStateDescriptor act;
+                act.control_index = -1;
+                act.actuator_name = ij.joint_name;
+                act.robot_name = ij.robot_name;
+                act.joint_name = ij.joint_name;
+                act.mode = ij.drive_mode;
+                if (ij.drive_mode == "position") {
+                    act.initial_ctrl = ij.initial_target_position;
+                } else if (ij.drive_mode == "velocity") {
+                    act.initial_ctrl = ij.initial_target_velocity;
+                } else {
+                    act.initial_ctrl = ij.initial_target_effort;
+                }
+                desc.initial_state.actuators.push_back(std::move(act));
+            }
+        }
+    }
+
+    // Record sorted staged asset provenance inside descriptor.
+    desc.provenance.staged_assets.clear();
+    for (const auto& [relpath, payload] : result.staged_asset_payloads) {
+        desc.provenance.staged_assets.push_back(
+                {relpath, Sha256Hex(payload), static_cast<std::uint64_t>(payload.size())});
+    }
+
+    result.ok = true;
+    result.error_code = ReadOnlySceneExportErrorCode::Ok;
+    result.error.clear();
+    return result;
+}
+
+ReadOnlySceneExportResult ReadOnlySceneExtractor::LoadAndExtractFromPath(
+        const std::string& scene_path,
+        const ReadOnlySceneExportOptions& options) {
+    ReadOnlySceneExportResult result;
+    if (scene_path.empty()) {
+        result.error_code = ReadOnlySceneExportErrorCode::InvalidArgument;
+        result.error = "Scene path must not be empty.";
+        return result;
+    }
+
+    if (options.require_double_precision && !IsDoublePrecisionBuild()) {
+        result.error_code = ReadOnlySceneExportErrorCode::PrecisionMismatch;
+        result.error = "Read-only scene export requires a double-precision Gobot build "
+                       "(GOB_REAL_T_IS_DOUBLE=ON), but this binary was built with RealType=f32. "
+                       "Pass require_double_precision=false (--allow-f32) only for non-production preview.";
+        return result;
+    }
+
+    // 1. Audit recursive .jscn dependency closure, missing external files, and cycles before loading.
+    std::vector<std::string> active_stack;
+    std::map<std::string, std::string> visited_sha256_by_label;
+    ReadOnlySceneExportErrorCode audit_code = ReadOnlySceneExportErrorCode::Ok;
+    std::string audit_error;
+    if (!AuditJscnDependenciesRecursive(
+                scene_path, active_stack, visited_sha256_by_label, &audit_code, &audit_error)) {
+        result.error_code = audit_code;
+        result.error = std::move(audit_error);
+        return result;
+    }
+
+    // 2. Load PackedScene cleanly with CacheMode::Ignore (strict read-only, fresh load).
+    Ref<PackedScene> packed = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    if (!packed.IsValid()) {
+        result.error_code = ReadOnlySceneExportErrorCode::SceneLoadFailed;
+        result.error = "Failed to load PackedScene from '" + NormalizeSourceSceneLabel(scene_path) + "'.";
+        return result;
+    }
+
+    Node* root = packed->Instantiate();
+    if (root == nullptr) {
+        result.error_code = ReadOnlySceneExportErrorCode::SceneLoadFailed;
+        result.error = "Failed to instantiate PackedScene from '" + NormalizeSourceSceneLabel(scene_path) + "'.";
+        return result;
+    }
+
+    struct NodeGuard {
+        Node* ptr;
+        ~NodeGuard() {
+            if (ptr != nullptr) {
+                Object::Delete(ptr);
+            }
+        }
+    } guard{root};
+
+    result = Extract(root, scene_path, options);
+    if (!result.ok) {
+        return result;
+    }
+
+    result.descriptor.provenance.referenced_scenes.clear();
+    for (const auto& [label, sha] : visited_sha256_by_label) {
+        result.descriptor.provenance.referenced_scenes.push_back({label, sha});
+    }
+    return result;
+}
+
+Json ReadOnlySceneExtractor::ToJson(const ReadOnlySceneDescriptor& d) {
+    Json ref_scenes = Json::array();
+    for (const auto& r : d.provenance.referenced_scenes) {
+        ref_scenes.push_back(Json{{"path", r.path}, {"sha256", r.sha256}});
+    }
+    Json staged_assets = Json::array();
+    for (const auto& a : d.provenance.staged_assets) {
+        staged_assets.push_back(Json{{"bytes", a.bytes}, {"relpath", a.relpath}, {"sha256", a.sha256}});
+    }
+
+    Json provenance = {
+            {"allow_f32_preview", d.provenance.allow_f32_preview},
+            {"build_real_precision", d.provenance.build_real_precision},
+            {"gobot_commit", d.provenance.gobot_commit},
+            {"gobot_version", d.provenance.gobot_version},
+            {"referenced_scenes", std::move(ref_scenes)},
+            {"schema_version", d.provenance.schema_version},
+            {"source_scene_path", d.provenance.source_scene_path},
+            {"staged_assets", std::move(staged_assets)},
+    };
+
+    Json conventions = {
+            {"first_step_control_contract", d.conventions.first_step_control_contract},
+            {"quaternion_order", d.conventions.quaternion_order},
+            {"units", d.conventions.units},
+            {"up_axis", d.conventions.up_axis},
+    };
+
+    const auto& ps = d.physics_settings;
+    Json physics_settings = {
+            {"default_joint_gains", {
+                    {"damping", ps.default_joint_damping},
+                    {"effort_limit", ps.default_joint_effort_limit},
+                    {"stiffness", ps.default_joint_stiffness},
+                    {"velocity_limit", ps.default_joint_velocity_limit},
+            }},
+            {"dynamic_attachment_pool", {
+                    {"connect_slot_capacity", ps.dynamic_attachment_connect_slot_capacity},
+                    {"mode", ps.dynamic_attachment_pool_mode},
+                    {"resolved_connect_slots", ps.resolved_dynamic_connect_slots},
+                    {"resolved_weld_slots", ps.resolved_dynamic_weld_slots},
+                    {"weld_slot_capacity", ps.dynamic_attachment_weld_slot_capacity},
+            }},
+            {"fixed_time_step_s", ps.fixed_time_step_s},
+            {"gravity_mps2", ps.gravity_mps2},
+            {"has_scene_authored_settings", ps.has_scene_authored_settings},
+            {"mujoco_solver", {
+                    {"cone", ps.cone},
+                    {"convex_collision_iterations", ps.convex_collision_iterations},
+                    {"convex_collision_tolerance", ps.convex_collision_tolerance},
+                    {"disable_gravity", ps.disable_gravity},
+                    {"disable_nativeccd", ps.disable_nativeccd},
+                    {"enable_contact_override", ps.enable_contact_override},
+                    {"enable_multiccd", ps.enable_multiccd},
+                    {"enable_sleep", ps.enable_sleep},
+                    {"impedance_ratio", ps.impedance_ratio},
+                    {"integrator", ps.integrator},
+                    {"iterations", ps.iterations},
+                    {"jacobian", ps.jacobian},
+                    {"line_search_iterations", ps.line_search_iterations},
+                    {"line_search_tolerance", ps.line_search_tolerance},
+                    {"memory_size_mb", ps.memory_size_mb},
+                    {"no_slip_iterations", ps.no_slip_iterations},
+                    {"no_slip_tolerance", ps.no_slip_tolerance},
+                    {"override_friction", ps.override_friction},
+                    {"override_margin", ps.override_margin},
+                    {"override_solimp", ps.override_solimp},
+                    {"override_solref", ps.override_solref},
+                    {"solver", ps.solver},
+                    {"tolerance", ps.tolerance},
+            }},
+            {"source_scene_path", ps.source_scene_path},
+    };
+
+    Json robots_json = Json::array();
+    for (const RobotDescriptor& r : d.robots) {
+        Json rj = IdentityToJson(r.identity);
+        rj["standalone_rigid_body"] = r.standalone_rigid_body;
+        rj["source_scene_path"] = r.source_scene_path;
+        rj["world_pose"] = PoseToJson(r.world_pose);
+
+        Json links_json = Json::array();
+        for (const LinkDescriptor& l : r.links) {
+            Json lj = IdentityToJson(l.identity);
+            lj["role"] = l.role;
+            lj["local_pose"] = PoseToJson(l.local_pose);
+            lj["world_pose"] = PoseToJson(l.world_pose);
+            lj["inertial"] = {
+                    {"com_m", l.inertial.com_m},
+                    {"diagonal", l.inertial.diagonal},
+                    {"gravity_compensation", l.inertial.gravity_compensation},
+                    {"has_inertial", l.inertial.has_inertial},
+                    {"inertia_quat_wxyz", l.inertial.inertia_quat_wxyz},
+                    {"mass_kg", l.inertial.mass_kg},
+                    {"off_diagonal", l.inertial.off_diagonal},
+            };
+            lj["initial_linear_velocity_world_mps"] = l.initial_linear_velocity_world_mps;
+            lj["initial_angular_velocity_world_radps"] = l.initial_angular_velocity_world_radps;
+            Json shapes_json = Json::array();
+            for (const CollisionShapeDescriptor& s : l.collision_shapes) {
+                shapes_json.push_back(CollisionShapeToJson(s));
+            }
+            lj["collision_shapes"] = std::move(shapes_json);
+            links_json.push_back(std::move(lj));
+        }
+        rj["links"] = std::move(links_json);
+
+        Json joints_json = Json::array();
+        for (const JointDescriptor& j : r.joints) {
+            Json jj = IdentityToJson(j.identity);
+            jj["joint_type"] = j.joint_type;
+            jj["parent_link"] = j.parent_link;
+            jj["child_link"] = j.child_link;
+            jj["axis"] = j.axis;
+            jj["local_pose"] = PoseToJson(j.local_pose);
+            jj["world_pose"] = PoseToJson(j.world_pose);
+            jj["limits"] = {
+                    {"compliance", j.limits.compliance},
+                    {"damping", j.limits.damping},
+                    {"damping_ratio", j.limits.damping_ratio},
+                    {"effort", j.limits.effort},
+                    {"impedance", j.limits.impedance},
+                    {"lower", j.limits.lower},
+                    {"stiffness", j.limits.stiffness},
+                    {"upper", j.limits.upper},
+                    {"velocity", j.limits.velocity},
+            };
+            jj["dynamics"] = {
+                    {"armature", j.dynamics.armature},
+                    {"damping", j.dynamics.damping},
+                    {"friction_loss", j.dynamics.friction_loss},
+            };
+            jj["state_separation"] = {
+                    {"authored_initial_position", j.state_separation.authored_initial_position},
+                    {"has_authored_initial_position", j.state_separation.has_authored_initial_position},
+                    {"initial_position", j.state_separation.initial_position},
+                    {"initial_velocity", j.state_separation.initial_velocity},
+                    {"reference_position", j.state_separation.reference_position},
+            };
+            jj["actuator"] = {
+                    {"affine_control_gain", j.actuator.affine_control_gain},
+                    {"affine_enabled", j.actuator.affine_enabled},
+                    {"affine_force_offset", j.actuator.affine_force_offset},
+                    {"affine_inherit_range", j.actuator.affine_inherit_range},
+                    {"affine_position_gain", j.actuator.affine_position_gain},
+                    {"affine_velocity_gain", j.actuator.affine_velocity_gain},
+                    {"command_deadband", j.actuator.command_deadband},
+                    {"command_delay_steps", j.actuator.command_delay_steps},
+                    {"command_slew_rate", j.actuator.command_slew_rate},
+                    {"control_lower_limit", j.actuator.control_lower_limit},
+                    {"control_upper_limit", j.actuator.control_upper_limit},
+                    {"damping", j.actuator.damping},
+                    {"drive_mode", j.actuator.drive_mode},
+                    {"force_lower_limit", j.actuator.force_lower_limit},
+                    {"force_upper_limit", j.actuator.force_upper_limit},
+                    {"gear", j.actuator.gear},
+                    {"initial_target_effort", j.actuator.initial_target_effort},
+                    {"initial_target_position", j.actuator.initial_target_position},
+                    {"initial_target_velocity", j.actuator.initial_target_velocity},
+                    {"motor_stall_effort", j.actuator.motor_stall_effort},
+                    {"motor_velocity_limit", j.actuator.motor_velocity_limit},
+                    {"stiffness", j.actuator.stiffness},
+                    {"strength_scale", j.actuator.strength_scale},
+            };
+            if (j.mimic.has_value()) {
+                jj["mimic"] = {
+                        {"compliance", j.mimic->compliance},
+                        {"damping", j.mimic->damping},
+                        {"damping_ratio", j.mimic->damping_ratio},
+                        {"impedance", j.mimic->impedance},
+                        {"mimic_joint", j.mimic->mimic_joint},
+                        {"multiplier", j.mimic->multiplier},
+                        {"offset", j.mimic->offset},
+                        {"stiffness", j.mimic->stiffness},
+                };
+            } else {
+                jj["mimic"] = nullptr;
+            }
+            joints_json.push_back(std::move(jj));
+        }
+        rj["joints"] = std::move(joints_json);
+
+        Json pads_json = Json::array();
+        for (const AttachmentPadDescriptor& p : r.attachment_pads) {
+            Json pj = IdentityToJson(p.identity);
+            pj["host_link_name"] = p.host_link_name;
+            pj["enabled"] = p.enabled;
+            pj["local_pose"] = PoseToJson(p.local_pose);
+            pj["world_pose"] = PoseToJson(p.world_pose);
+            pj["mechanism"] = p.mechanism;
+            pj["constraint_type"] = p.constraint_type;
+            pj["pad_normal_local"] = p.pad_normal_local;
+            pj["pad_radius_m"] = p.pad_radius_m;
+            pj["contact_point_offsets_m"] = p.contact_point_offsets_m;
+            pj["engagement_distance_m"] = p.engagement_distance_m;
+            pj["max_alignment_angle_deg"] = p.max_alignment_angle_deg;
+            pj["min_engaged_points"] = p.min_engaged_points;
+            pj["overload_limits"] = {
+                    {"max_normal_tension_n", p.overload_limits.max_normal_tension_n},
+                    {"max_peel_moment_nm", p.overload_limits.max_peel_moment_nm},
+                    {"max_tangential_shear_n", p.overload_limits.max_tangential_shear_n},
+                    {"max_twist_moment_nm", p.overload_limits.max_twist_moment_nm},
+                    {"overload_break_time_s", p.overload_limits.overload_break_time_s},
+            };
+            pj["compliance"] = {
+                    {"solimp", p.compliance.solimp},
+                    {"solref", p.compliance.solref},
+                    {"torquescale", p.compliance.torquescale},
+            };
+            pads_json.push_back(std::move(pj));
+        }
+        rj["attachment_pads"] = std::move(pads_json);
+
+        Json sensors_json = Json::array();
+        for (const SensorDescriptor& s : r.sensors) {
+            Json sj = IdentityToJson(s.identity);
+            sj["enabled"] = s.enabled;
+            sj["has_noise_model"] = s.has_noise_model;
+            sj["link_name"] = s.link_name;
+            sj["local_pose"] = PoseToJson(s.local_pose);
+            sj["noise_stddev"] = s.noise_stddev;
+            sj["sensor_period_s"] = s.sensor_period_s;
+            sj["type"] = s.type;
+            sj["world_pose"] = PoseToJson(s.world_pose);
+            sensors_json.push_back(std::move(sj));
+        }
+        rj["sensors"] = std::move(sensors_json);
+        rj["collision_exclusions"] = r.collision_exclusions;
+        robots_json.push_back(std::move(rj));
+    }
+
+    Json cameras_json = Json::array();
+    for (const CameraDescriptor& c : d.cameras) {
+        Json cj = IdentityToJson(c.identity);
+        cj["frame_id"] = c.frame_id;
+        cj["parent_robot_name"] = c.parent_robot_name;
+        cj["parent_link_name"] = c.parent_link_name;
+        if (c.local_pose_in_parent_link.has_value()) {
+            cj["local_pose_in_parent_link"] = PoseToJson(*c.local_pose_in_parent_link);
+        } else {
+            cj["local_pose_in_parent_link"] = nullptr;
+        }
+        cj["world_pose"] = PoseToJson(c.world_pose);
+        cj["intrinsics"] = {
+                {"cx", c.intrinsics.cx},
+                {"cy", c.intrinsics.cy},
+                {"fov_y_deg", c.intrinsics.fov_y_deg},
+                {"fx", c.intrinsics.fx},
+                {"fy", c.intrinsics.fy},
+                {"height", c.intrinsics.height},
+                {"intrinsics_mode", c.intrinsics.intrinsics_mode},
+                {"optical_frame", c.intrinsics.optical_frame},
+                {"width", c.intrinsics.width},
+                {"z_far", c.intrinsics.z_far},
+                {"z_near", c.intrinsics.z_near},
+        };
+        cj["extrinsics"] = {
+                {"optical_frame", c.extrinsics.optical_frame},
+                {"world_from_camera_gl", c.extrinsics.world_from_camera_gl},
+                {"world_from_opencv", c.extrinsics.world_from_opencv},
+                {"world_from_optical", c.extrinsics.world_from_optical},
+                {"world_position_m", c.extrinsics.world_position_m},
+        };
+        cj["stereo_baseline_m"] = c.stereo_baseline_m;
+        cameras_json.push_back(std::move(cj));
+    }
+
+    Json terrains_json = Json::array();
+    for (const TerrainDescriptor& t : d.terrains) {
+        Json tj = IdentityToJson(t.identity);
+        tj["collision_layer"] = t.collision_layer;
+        tj["collision_mask"] = t.collision_mask;
+        tj["contact_offset_m"] = t.contact_offset_m;
+        tj["heightfield_count"] = t.heightfield_count;
+        tj["material"] = MaterialToJson(t.material);
+        tj["mesh_patch_count"] = t.mesh_patch_count;
+        tj["rest_offset_m"] = t.rest_offset_m;
+        Json boxes = Json::array();
+        for (const TerrainBoxDescriptor& b : t.boxes) {
+            boxes.push_back(Json{{"size_m", b.size_m}, {"world_pose", PoseToJson(b.world_pose)}});
+        }
+        tj["boxes"] = std::move(boxes);
+        terrains_json.push_back(std::move(tj));
+    }
+
+    Json loose_shapes_json = Json::array();
+    for (const CollisionShapeDescriptor& s : d.loose_collision_shapes) {
+        loose_shapes_json.push_back(CollisionShapeToJson(s));
+    }
+
+    Json fb_json = Json::array();
+    for (const auto& fb : d.initial_state.floating_bases) {
+        fb_json.push_back(Json{
+                {"angular_velocity_world_radps", fb.angular_velocity_world_radps},
+                {"joint_name", fb.joint_name},
+                {"linear_velocity_world_mps", fb.linear_velocity_world_mps},
+                {"link_name", fb.link_name},
+                {"position_m", fb.position_m},
+                {"quaternion_wxyz", fb.quaternion_wxyz},
+                {"robot_name", fb.robot_name},
+                {"runtime_joint_name", fb.runtime_joint_name},
+                {"stable_id", fb.stable_id},
+                {"standalone_rigid_body", fb.standalone_rigid_body},
+        });
+    }
+    Json init_joints_json = Json::array();
+    for (const auto& ij : d.initial_state.joints) {
+        init_joints_json.push_back(Json{
+                {"drive_mode", ij.drive_mode},
+                {"initial_position", ij.initial_position},
+                {"initial_target_effort", ij.initial_target_effort},
+                {"initial_target_position", ij.initial_target_position},
+                {"initial_target_velocity", ij.initial_target_velocity},
+                {"initial_velocity", ij.initial_velocity},
+                {"joint_name", ij.joint_name},
+                {"joint_type", ij.joint_type},
+                {"reference_position", ij.reference_position},
+                {"robot_name", ij.robot_name},
+                {"runtime_joint_name", ij.runtime_joint_name},
+                {"stable_id", ij.stable_id},
+        });
+    }
+    Json init_actuators_json = Json::array();
+    for (const auto& act : d.initial_state.actuators) {
+        init_actuators_json.push_back(Json{
+                {"actuator_name", act.actuator_name},
+                {"control_index", act.control_index},
+                {"initial_ctrl", act.initial_ctrl},
+                {"joint_name", act.joint_name},
+                {"mode", act.mode},
+                {"robot_name", act.robot_name},
+        });
+    }
+    Json initial_state = {
+            {"actuators", std::move(init_actuators_json)},
+            {"first_step_control_contract", d.initial_state.first_step_control_contract},
+            {"floating_bases", std::move(fb_json)},
+            {"joints", std::move(init_joints_json)},
+    };
+
+    Json diagnostics_json = Json::array();
+    for (const auto& diag : d.diagnostics) {
+        diagnostics_json.push_back(Json{
+                {"message", diag.message},
+                {"path", diag.path},
+                {"severity", diag.severity == PhysicsSceneCompileSeverity::Error ? "error" : "warning"},
+        });
+    }
+
+    Json artifact_json = nullptr;
+    if (d.compiled_physics_artifact.has_value()) {
+        const auto& a = *d.compiled_physics_artifact;
+        Json art_robots = Json::array();
+        for (const auto& rt : a.robots) {
+            art_robots.push_back(Json{
+                    {"body_names", rt.body_names},
+                    {"control_indices", rt.control_indices},
+                    {"joint_names", rt.joint_names},
+                    {"name", rt.name},
+                    {"runtime_prefix", rt.runtime_prefix},
+            });
+        }
+        Json art_controls = Json::array();
+        for (const auto& ct : a.controls) {
+            art_controls.push_back(Json{
+                    {"index", ct.index},
+                    {"joint", ct.joint},
+                    {"mode", ct.mode},
+                    {"name", ct.name},
+                    {"robot", ct.robot},
+            });
+        }
+        artifact_json = Json{
+                {"backend", a.backend},
+                {"content_digest", a.content_digest},
+                {"controls", std::move(art_controls)},
+                {"dimensions", {
+                        {"nbody", a.nbody},
+                        {"ngeom", a.ngeom},
+                        {"nhfield", a.nhfield},
+                        {"njoint", a.njoint},
+                        {"nq", a.nq},
+                        {"nsensor", a.nsensor},
+                        {"nu", a.nu},
+                        {"nv", a.nv},
+                }},
+                {"dynamic_connect_slot_count", a.dynamic_connect_slot_count},
+                {"dynamic_weld_slot_count", a.dynamic_weld_slot_count},
+                {"robots", std::move(art_robots)},
+                {"schema_version", a.schema_version},
+                {"xml_relpath", a.xml_relpath},
+                {"xml_sha256", a.xml_sha256},
+        };
+    }
+
+    return Json{
+            {"cameras", std::move(cameras_json)},
+            {"compiled_physics_artifact", std::move(artifact_json)},
+            {"conventions", std::move(conventions)},
+            {"diagnostics", std::move(diagnostics_json)},
+            {"initial_state", std::move(initial_state)},
+            {"loose_collision_shapes", std::move(loose_shapes_json)},
+            {"physics_settings", std::move(physics_settings)},
+            {"provenance", std::move(provenance)},
+            {"robots", std::move(robots_json)},
+            {"schema_version", d.schema_version},
+            {"terrains", std::move(terrains_json)},
+    };
+}
+
+bool ReadOnlySceneExtractor::WriteBundle(const ReadOnlySceneExportResult& extracted,
+                                         const std::string& output_dir,
+                                         std::string* out_error,
+                                         const ReadOnlySceneBundleWriteOptions& write_options) {
+    if (!extracted.ok) {
+        if (out_error) {
+            *out_error = "Cannot write bundle from failed extraction result: " + extracted.error;
+        }
+        return false;
+    }
+    if (output_dir.empty()) {
+        if (out_error) *out_error = "Bundle output directory must not be empty.";
+        return false;
+    }
+
+    std::error_code ec;
+    std::filesystem::path abs_out = std::filesystem::absolute(std::filesystem::path(output_dir), ec);
+    if (ec) {
+        if (out_error) {
+            *out_error = "Failed to resolve bundle output directory '" + output_dir + "': " + ec.message();
+        }
+        return false;
+    }
+    abs_out = abs_out.lexically_normal();
+    while (abs_out.has_relative_path() && abs_out.filename().empty()) {
+        abs_out = abs_out.parent_path();
+    }
+    if (abs_out.empty() || abs_out == abs_out.root_path() || abs_out.filename().empty() ||
+        abs_out.filename() == "." || abs_out.filename() == "..") {
+        if (out_error) {
+            *out_error = "Bundle output directory '" + output_dir + "' is not a valid target directory.";
+        }
+        return false;
+    }
+
+    const auto target_status = std::filesystem::symlink_status(abs_out, ec);
+    const bool target_exists = (target_status.type() != std::filesystem::file_type::not_found);
+    if (ec && target_exists) {
+        if (out_error) {
+            *out_error = "Failed to inspect bundle output path '" + output_dir + "': " + ec.message();
+        }
+        return false;
+    }
+    ec.clear();
+
+    enum class PreStageTargetKind {
+        NotFound,
+        ExistingEmptyDir,
+        ExistingVerifiedBundle,
+    };
+    PreStageTargetKind pre_stage_kind = PreStageTargetKind::NotFound;
+    ExistingBundleSnapshot pre_stage_bundle_snapshot;
+
+    if (target_exists) {
+        if (target_status.type() == std::filesystem::file_type::symlink) {
+            if (out_error) {
+                *out_error = "Bundle output path '" + output_dir + "' must not be a symlink.";
+            }
+            return false;
+        }
+        if (target_status.type() != std::filesystem::file_type::directory) {
+            if (out_error) {
+                *out_error = "Bundle output path '" + output_dir + "' exists and is not a directory.";
+            }
+            return false;
+        }
+        auto dir_it = std::filesystem::directory_iterator(abs_out, ec);
+        if (ec) {
+            if (out_error) {
+                *out_error = "Failed to inspect bundle output directory '" + output_dir + "': " + ec.message();
+            }
+            return false;
+        }
+        const bool target_is_empty = (dir_it == std::filesystem::directory_iterator());
+        if (target_is_empty) {
+            pre_stage_kind = PreStageTargetKind::ExistingEmptyDir;
+        } else {
+            if (!write_options.overwrite_existing) {
+                if (out_error) {
+                    *out_error = "Bundle output directory '" + output_dir +
+                                 "' is not empty; refusing to overwrite existing contents without explicit "
+                                 "overwrite_existing=true (--overwrite).";
+                }
+                return false;
+            }
+            std::string existing_reason;
+            if (!ValidateExistingGobotBundleDirectory(abs_out, &pre_stage_bundle_snapshot, &existing_reason)) {
+                if (out_error) {
+                    *out_error = "Refusing to overwrite non-bundle or modified directory '" + output_dir +
+                                 "': " + existing_reason + ".";
+                }
+                return false;
+            }
+            pre_stage_kind = PreStageTargetKind::ExistingVerifiedBundle;
+        }
+    }
+
+    // Collect all payload files deterministically in sorted relpath order.
+    std::map<std::string, std::string> payload_files;
+
+    const std::string descriptor_text = ToJson(extracted.descriptor).dump(2) + "\n";
+    const std::string descriptor_sha = Sha256Hex(descriptor_text);
+    payload_files["scene_descriptor.v1.json"] = descriptor_text;
+
+    for (const auto& [relpath, bytes] : extracted.staged_asset_payloads) {
+        if (!IsSafeBundleRelativePath(relpath)) {
+            if (out_error) {
+                *out_error = "Refusing to write unsafe staged asset relative path '" + relpath + "'.";
+            }
+            return false;
+        }
+        payload_files[relpath] = bytes;
+    }
+
+    std::string xml_relpath;
+    std::string xml_sha;
+    if (extracted.mujoco_artifact.has_value() && extracted.descriptor.compiled_physics_artifact.has_value()) {
+        xml_relpath = extracted.descriptor.compiled_physics_artifact->xml_relpath;
+        if (!IsSafeBundleRelativePath(xml_relpath)) {
+            if (out_error) {
+                *out_error = "Refusing to write unsafe compiled artifact relative path '" + xml_relpath + "'.";
+            }
+            return false;
+        }
+        xml_sha = Sha256Hex(extracted.mujoco_artifact->content);
+        if (xml_sha != extracted.descriptor.compiled_physics_artifact->xml_sha256) {
+            if (out_error) {
+                *out_error = "Internal digest mismatch on compiled_model.xml before write.";
+            }
+            return false;
+        }
+        payload_files[xml_relpath] = extracted.mujoco_artifact->content;
+    }
+
+    // Build manifest.json listing every payload file (sorted by relpath).
+    Json files_json = Json::array();
+    std::map<std::string, std::string> sha256_inventory;
+    for (const auto& [relpath, bytes] : payload_files) {
+        const std::string sha = Sha256Hex(bytes);
+        sha256_inventory[relpath] = sha;
+        files_json.push_back(Json{
+                {"bytes", static_cast<std::uint64_t>(bytes.size())},
+                {"relpath", relpath},
+                {"sha256", sha},
+        });
+    }
+
+    Json manifest_doc = {
+            {"allow_f32_preview", extracted.descriptor.provenance.allow_f32_preview},
+            {"build_real_precision", extracted.descriptor.provenance.build_real_precision},
+            {"compiled_mujoco_xml_relpath", xml_relpath},
+            {"compiled_mujoco_xml_sha256", xml_sha},
+            {"descriptor_relpath", "scene_descriptor.v1.json"},
+            {"descriptor_sha256", descriptor_sha},
+            {"files", std::move(files_json)},
+            {"gobot_commit", extracted.descriptor.provenance.gobot_commit},
+            {"gobot_version", extracted.descriptor.provenance.gobot_version},
+            {"schema_version", kReadOnlySceneDescriptorSchemaVersion},
+            {"source_scene_path", extracted.descriptor.provenance.source_scene_path},
+    };
+    const std::string manifest_text = manifest_doc.dump(2) + "\n";
+    sha256_inventory["manifest.json"] = Sha256Hex(manifest_text);
+
+    // Build standard sha256sum-compatible manifest.sha256 covering all bundle files including manifest.json.
+    std::ostringstream sha_file;
+    for (const auto& [relpath, sha] : sha256_inventory) {
+        sha_file << sha << "  " << relpath << "\n";
+    }
+    const std::string manifest_sha_text = sha_file.str();
+
+    // Create parent directory and stage the complete bundle inside a unique sibling temporary directory.
+    const std::filesystem::path parent_dir = abs_out.parent_path();
+    std::filesystem::create_directories(parent_dir, ec);
+    if (ec) {
+        if (out_error) {
+            *out_error = "Failed to create bundle parent directory '" + parent_dir.string() + "': " + ec.message();
+        }
+        return false;
+    }
+
+    std::filesystem::path stage_dir;
+    bool stage_created = false;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const std::filesystem::path candidate = parent_dir / MakeUniqueSiblingTag("gobot_bundle_stage");
+        std::error_code mk_ec;
+        if (std::filesystem::create_directory(candidate, mk_ec)) {
+            stage_dir = candidate;
+            stage_created = true;
+            break;
+        }
+    }
+    if (!stage_created) {
+        if (out_error) {
+            *out_error = "Failed to create temporary bundle staging directory under '" + parent_dir.string() + "'.";
+        }
+        return false;
+    }
+
+    struct StagingDirGuard {
+        std::filesystem::path dir;
+        bool active{true};
+        ~StagingDirGuard() {
+            if (active && !dir.empty()) {
+                std::error_code cleanup_ec;
+                std::filesystem::remove_all(dir, cleanup_ec);
+            }
+        }
+    } stage_guard{stage_dir, true};
+
+    // Write every file cleanly into the isolated staging directory.
+    for (const auto& [relpath, bytes] : payload_files) {
+        if (!WriteTextFileStrict(stage_dir / relpath, bytes, out_error)) {
+            return false;
+        }
+    }
+    if (!WriteTextFileStrict(stage_dir / "manifest.json", manifest_text, out_error)) {
+        return false;
+    }
+    if (!WriteTextFileStrict(stage_dir / "manifest.sha256", manifest_sha_text, out_error)) {
+        return false;
+    }
+
+    // Verify all staged files back from disk (SHA-256 + manifest.sha256 exact match) before touching target.
+    {
+        std::string disk_manifest_sha;
+        {
+            std::ifstream ifs(stage_dir / "manifest.sha256", std::ios::binary);
+            if (!ifs.is_open()) {
+                if (out_error) *out_error = "Failed to re-open staged manifest.sha256 for verification.";
+                return false;
+            }
+            std::ostringstream oss;
+            oss << ifs.rdbuf();
+            disk_manifest_sha = oss.str();
+        }
+        if (disk_manifest_sha != manifest_sha_text) {
+            if (out_error) *out_error = "Staged manifest.sha256 verification mismatch.";
+            return false;
+        }
+        for (const auto& [relpath, expected_sha] : sha256_inventory) {
+            std::string actual_sha;
+            std::string hash_err;
+            if (!Sha256FileHex(stage_dir / relpath, &actual_sha, &hash_err)) {
+                if (out_error) *out_error = "Staged bundle verification failed: " + hash_err;
+                return false;
+            }
+            if (actual_sha != expected_sha) {
+                if (out_error) {
+                    *out_error = "Staged bundle SHA-256 verification mismatch for '" + relpath + "'.";
+                }
+                return false;
+            }
+        }
+    }
+
+    if (g_write_bundle_pre_publish_hook) {
+        g_write_bundle_pre_publish_hook(stage_dir.string(), abs_out.string());
+    }
+
+    auto allocate_backup_dir = [&]() -> std::filesystem::path {
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            const std::filesystem::path candidate = parent_dir / MakeUniqueSiblingTag("gobot_bundle_backup");
+            std::error_code probe_ec;
+            if (std::filesystem::symlink_status(candidate, probe_ec).type() ==
+                std::filesystem::file_type::not_found) {
+                return candidate;
+            }
+        }
+        return {};
+    };
+
+    auto rollback_backup = [&](const std::filesystem::path& backup_dir,
+                               const std::string& conflict_message) -> bool {
+        std::error_code rollback_ec;
+        std::filesystem::rename(backup_dir, abs_out, rollback_ec);
+        if (out_error) {
+            if (rollback_ec) {
+                *out_error = conflict_message + " (rollback to '" + abs_out.string() +
+                             "' failed: " + rollback_ec.message() + "; preserved original data at '" +
+                             backup_dir.string() + "')";
+            } else {
+                *out_error = conflict_message;
+            }
+        }
+        return false;
+    };
+
+    // Safely publish verified staging directory into abs_out without any TOCTOU window that could
+    // recursively delete concurrently added or modified user files.
+    if (pre_stage_kind == PreStageTargetKind::NotFound) {
+        std::error_code probe_ec;
+        const auto current_st = std::filesystem::symlink_status(abs_out, probe_ec);
+        if (current_st.type() != std::filesystem::file_type::not_found) {
+            if (out_error) {
+                *out_error = "Bundle output path '" + output_dir +
+                             "' was created concurrently during export; refusing to overwrite existing contents.";
+            }
+            return false;
+        }
+        std::filesystem::rename(stage_dir, abs_out, ec);
+        if (ec) {
+            if (out_error) {
+                *out_error = "Failed to publish staged bundle to '" + output_dir + "': " + ec.message();
+            }
+            return false;
+        }
+        stage_guard.active = false;
+    } else if (pre_stage_kind == PreStageTargetKind::ExistingEmptyDir) {
+        const std::filesystem::path backup_dir = allocate_backup_dir();
+        if (backup_dir.empty()) {
+            if (out_error) {
+                *out_error = "Failed to allocate backup path for safe bundle replacement.";
+            }
+            return false;
+        }
+
+        std::filesystem::rename(abs_out, backup_dir, ec);
+        if (ec) {
+            if (out_error) {
+                *out_error = "Failed to move existing empty output directory aside for replacement: " +
+                             ec.message();
+            }
+            return false;
+        }
+
+        // Verify the moved directory is still a directory and strictly empty, then remove it using
+        // ONLY non-recursive empty-directory removal (rmdir / RemoveDirectoryW). NEVER remove_all.
+        std::error_code st_ec;
+        const auto backup_st = std::filesystem::symlink_status(backup_dir, st_ec);
+        if (st_ec || backup_st.type() != std::filesystem::file_type::directory) {
+            return rollback_backup(
+                    backup_dir,
+                    "Bundle output path '" + output_dir +
+                            "' changed concurrently during export and is no longer a directory; preserved existing entry.");
+        }
+        std::error_code it_ec;
+        const auto backup_it = std::filesystem::directory_iterator(backup_dir, it_ec);
+        if (it_ec || backup_it != std::filesystem::directory_iterator()) {
+            return rollback_backup(
+                    backup_dir,
+                    "Bundle output directory '" + output_dir +
+                            "' was modified concurrently during export (no longer empty); preserved existing contents.");
+        }
+        std::error_code rm_ec;
+        if (!RemoveEmptyDirectoryOnly(backup_dir, rm_ec)) {
+            return rollback_backup(
+                    backup_dir,
+                    "Bundle output directory '" + output_dir +
+                            "' could not be removed as an empty directory during export (" + rm_ec.message() +
+                            "); preserved existing contents.");
+        }
+
+        // backup_dir is proven empty and removed; verify nothing concurrently appeared at abs_out.
+        std::error_code probe_ec;
+        const auto current_st = std::filesystem::symlink_status(abs_out, probe_ec);
+        if (current_st.type() != std::filesystem::file_type::not_found) {
+            if (out_error) {
+                *out_error = "Bundle output path '" + output_dir +
+                             "' was recreated concurrently during export; preserved existing contents.";
+            }
+            return false;
+        }
+
+        std::filesystem::rename(stage_dir, abs_out, ec);
+        if (ec) {
+            std::error_code restore_ec;
+            std::filesystem::create_directory(abs_out, restore_ec);
+            if (out_error) {
+                *out_error = "Failed to publish staged bundle to '" + output_dir + "': " + ec.message();
+            }
+            return false;
+        }
+        stage_guard.active = false;
+    } else {
+        // PreStageTargetKind::ExistingVerifiedBundle (overwrite_existing == true):
+        // Move aside first, then re-verify backup_dir against the exact pre-staging bundle snapshot
+        // before publishing or deleting any tracked files.
+        const std::filesystem::path backup_dir = allocate_backup_dir();
+        if (backup_dir.empty()) {
+            if (out_error) {
+                *out_error = "Failed to allocate backup path for safe bundle replacement.";
+            }
+            return false;
+        }
+
+        std::filesystem::rename(abs_out, backup_dir, ec);
+        if (ec) {
+            if (out_error) {
+                *out_error = "Failed to move existing bundle directory aside for replacement: " + ec.message();
+            }
+            return false;
+        }
+
+        std::error_code st_ec;
+        const auto backup_st = std::filesystem::symlink_status(backup_dir, st_ec);
+        if (st_ec || backup_st.type() != std::filesystem::file_type::directory) {
+            return rollback_backup(
+                    backup_dir,
+                    "Bundle output path '" + output_dir +
+                            "' changed concurrently during export and is no longer a directory; preserved existing entry.");
+        }
+
+        ExistingBundleSnapshot post_move_snapshot;
+        std::string post_reason;
+        if (!ValidateExistingGobotBundleDirectory(backup_dir, &post_move_snapshot, &post_reason)) {
+            return rollback_backup(
+                    backup_dir,
+                    "Bundle output directory '" + output_dir +
+                            "' was modified concurrently during export (" + post_reason +
+                            "); preserved existing contents.");
+        }
+        if (post_move_snapshot != pre_stage_bundle_snapshot) {
+            return rollback_backup(
+                    backup_dir,
+                    "Bundle output directory '" + output_dir +
+                            "' changed concurrently during export (manifest/content mismatch); preserved existing contents.");
+        }
+
+        std::error_code probe_ec;
+        const auto current_st = std::filesystem::symlink_status(abs_out, probe_ec);
+        if (current_st.type() != std::filesystem::file_type::not_found) {
+            return rollback_backup(
+                    backup_dir,
+                    "Bundle output path '" + output_dir +
+                            "' was recreated concurrently during export; preserved existing contents.");
+        }
+
+        std::filesystem::rename(stage_dir, abs_out, ec);
+        if (ec) {
+            return rollback_backup(
+                    backup_dir,
+                    "Failed to publish staged bundle to '" + output_dir + "': " + ec.message());
+        }
+
+        stage_guard.active = false;
+        // Remove ONLY the verified tracked files and empty tracked directories (never remove_all).
+        RemoveVerifiedBundleBackupOnly(backup_dir, pre_stage_bundle_snapshot);
+    }
+
+    if (out_error != nullptr) {
+        out_error->clear();
+    }
+    return true;
+}
+
+void ReadOnlySceneExtractor::SetWriteBundlePrePublishHookForTesting(WriteBundleStageHook hook) {
+    g_write_bundle_pre_publish_hook = std::move(hook);
+}
+
+} // namespace gobot

@@ -7,11 +7,16 @@
 
 #include "gobot/log.hpp"
 
+#include <atomic>
 #include <cstdlib>
+#include <iostream>
 #include <system_error>
 
 namespace gobot {
 namespace {
+
+std::atomic<int> g_default_console_stream{static_cast<int>(LoggerConsoleStream::Stdout)};
+std::atomic<bool> g_file_logging_enabled{true};
 
 std::filesystem::path GetLogFilePath() {
     const char* env_log_dir = std::getenv("GOBOT_LOG_DIR");
@@ -54,21 +59,37 @@ Logger& Logger::GetInstance() {
     return instance;
 }
 
+void Logger::SetDefaultConsoleStream(LoggerConsoleStream stream) {
+    g_default_console_stream.store(static_cast<int>(stream), std::memory_order_relaxed);
+}
+
+void Logger::SetFileLoggingEnabled(bool enabled) {
+    g_file_logging_enabled.store(enabled, std::memory_order_relaxed);
+}
+
 void Logger::Init() {
     // initialize spdlog
     std::vector<spdlog::sink_ptr> sink_list;
-    //add stdout sink
-    auto console_sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
+    spdlog::sink_ptr console_sink;
+    if (static_cast<LoggerConsoleStream>(g_default_console_stream.load(std::memory_order_relaxed)) ==
+        LoggerConsoleStream::Stderr) {
+        console_sink = std::make_shared<spdlog::sinks::stderr_color_sink_mt>();
+    } else {
+        console_sink = std::make_shared<spdlog::sinks::stdout_color_sink_mt>();
+    }
     console_sink->set_pattern("%^[%T] [%@]: %v%$");
     sink_list.push_back(console_sink);
 
-    try {
-        auto rotating_sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
-            GetLogFilePath().string(), 1024 * 1024, 5, false);
-        rotating_sink->set_pattern("[%T] [%@] [%l]: %v");
-        sink_list.push_back(rotating_sink);
-    } catch (const spdlog::spdlog_ex& error) {
-        spdlog::warn("Gobot file logging disabled: {}", error.what());
+    if (g_file_logging_enabled.load(std::memory_order_relaxed)) {
+        try {
+            auto rotating_sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+                GetLogFilePath().string(), 1024 * 1024, 5, false);
+            rotating_sink->set_pattern("[%T] [%@] [%l]: %v");
+            sink_list.push_back(rotating_sink);
+        } catch (const spdlog::spdlog_ex& error) {
+            // Emit initialization diagnostics strictly to stderr so machine-readable stdout stays clean.
+            std::cerr << "Gobot file logging disabled: " << error.what() << std::endl;
+        }
     }
     logger_ = std::make_shared<spdlog::logger>("GOBOT", begin(sink_list), end(sink_list));
 

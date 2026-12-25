@@ -17,6 +17,8 @@ mod error;
 mod ffi;
 mod handshake;
 mod qp;
+#[cfg(feature = "scene-manifest")]
+pub mod scene_manifest;
 mod workspace;
 
 pub use crate::alloc_check::{

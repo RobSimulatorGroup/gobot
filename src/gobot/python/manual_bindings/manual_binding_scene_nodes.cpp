@@ -13,6 +13,16 @@ void RegisterManualNodeBindings(PyNodeClass& node_class, PyNode3DClass& node3d_c
                           [](PyNodeHandle& handle, const std::string& label) {
                               ExecuteSetNodeProperty(handle.Resolve(), "semantic_label", Variant(label));
                           })
+            .def_property("stable_id",
+                          [](const PyNodeHandle& handle) {
+                              return handle.Resolve()->GetStableId();
+                          },
+                          [](PyNodeHandle& handle, const std::string& stable_id) {
+                              if (!Node::IsValidStableId(stable_id)) {
+                                  throw std::invalid_argument("invalid Node stable_id: '" + stable_id + "'");
+                              }
+                              ExecuteSetNodeProperty(handle.Resolve(), "stable_id", Variant(stable_id));
+                          })
             .def_property_readonly("type", &NodeTypeName)
             .def_property_readonly("type_name", &NodeTypeName)
             .def_property_readonly("path", &NodeGetPath)

@@ -1,0 +1,1587 @@
+//! Pure-Rust read-only Gobot SceneDescriptor v1 bundle loader, verifier, and query API.
+//!
+//! # Guarantees
+//! - Uses Rust `std` only (zero external crates.io dependencies) and leaves the native
+//!   standalone `control` SDK profile (`MUJOCO=0`, `f64`, zero hot-loop allocations) untouched.
+//! - Designed for initialization/loading paths only (never call on real-time control hot loops).
+//! - Fail-closed verification:
+//!   - Rejects unsupported `schema_version != 1`.
+//!   - Rejects `f32` preview bundles when `VerifyOptions::require_double_precision == true` (default).
+//!   - Rejects duplicate JSON keys, trailing tokens, path traversal (`..` / absolute paths),
+//!     SHA-256 tamper in `manifest.sha256` / `manifest.json` / `scene_descriptor.v1.json` /
+//!     `compiled_model.xml` / staged `assets/*`, non-unit quaternions, non-SO(3) camera
+//!     extrinsics, invalid pad limits, and duplicate `stable_id` / `stable_key`.
+
+mod json;
+mod sha256;
+mod types;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use crate::scene_manifest::json::{parse_json_strict, JsonValue};
+pub use crate::scene_manifest::sha256::{sha256_file_hex, sha256_hex};
+pub use crate::scene_manifest::types::*;
+
+const QUAT_NORM_TOL: f64 = 1e-4;
+const SO3_TOL: f64 = 1e-3;
+
+/// Verified immutable handle to a Gobot read-only scene bundle on disk.
+#[derive(Debug, Clone)]
+pub struct SceneBundle {
+    bundle_dir: PathBuf,
+    manifest: BundleManifest,
+    descriptor: SceneDescriptor,
+    manifest_file_sha: BTreeMap<String, (String, u64)>,
+}
+
+impl SceneBundle {
+    /// Loads and verifies a Gobot SceneDescriptor v1 bundle from `bundle_dir`.
+    pub fn load_verified(
+        bundle_dir: impl AsRef<Path>,
+        options: VerifyOptions,
+    ) -> Result<Self, SceneManifestError> {
+        let dir = bundle_dir.as_ref().to_path_buf();
+        let manifest_path = dir.join("manifest.json");
+        if !manifest_path.is_file() {
+            return Err(SceneManifestError::MissingFile(
+                "manifest.json not found in bundle directory".to_string(),
+            ));
+        }
+        let manifest_bytes = fs::read(&manifest_path)
+            .map_err(|e| SceneManifestError::Io(format!("read manifest.json: {}", e)))?;
+        let manifest_str = std::str::from_utf8(&manifest_bytes)
+            .map_err(|e| SceneManifestError::JsonParse(format!("manifest.json UTF-8: {}", e)))?;
+        let manifest_json = parse_json_strict(manifest_str)
+            .map_err(|e| SceneManifestError::JsonParse(format!("manifest.json: {}", e)))?;
+        let manifest = parse_manifest(&manifest_json)?;
+
+        if manifest.schema_version != SCHEMA_VERSION {
+            return Err(SceneManifestError::UnsupportedSchemaVersion {
+                found: manifest.schema_version as u64,
+                expected: SCHEMA_VERSION,
+            });
+        }
+
+        // Precision gate (D2): check manifest before trusting payload.
+        if options.require_double_precision
+            && (manifest.build_real_precision != "f64" || manifest.allow_f32_preview)
+        {
+            return Err(SceneManifestError::PrecisionMismatch(format!(
+                "bundle was exported with build_real_precision='{}' (allow_f32_preview={}); \
+                 f64 build is required",
+                manifest.build_real_precision, manifest.allow_f32_preview
+            )));
+        }
+
+        validate_safe_relpath(&manifest.descriptor_relpath)?;
+        if !manifest.compiled_mujoco_xml_relpath.is_empty() {
+            validate_safe_relpath(&manifest.compiled_mujoco_xml_relpath)?;
+        }
+
+        let mut manifest_file_sha = BTreeMap::new();
+        for entry in &manifest.files {
+            validate_safe_relpath(&entry.relpath)?;
+            validate_sha256_hex(&entry.sha256, &entry.relpath)?;
+            if manifest_file_sha
+                .insert(entry.relpath.clone(), (entry.sha256.clone(), entry.bytes))
+                .is_some()
+            {
+                return Err(SceneManifestError::ValidationError(format!(
+                    "duplicate file entry '{}' in manifest.json",
+                    entry.relpath
+                )));
+            }
+        }
+        if !manifest_file_sha.contains_key(&manifest.descriptor_relpath) {
+            return Err(SceneManifestError::ValidationError(format!(
+                "manifest.json files[] is missing descriptor '{}'",
+                manifest.descriptor_relpath
+            )));
+        }
+
+        if options.verify_sha256 {
+            verify_bundle_sha256(&dir, &manifest, &manifest_bytes, &manifest_file_sha)?;
+        }
+
+        // Parse and validate scene_descriptor.v1.json strictly.
+        let desc_path = dir.join(&manifest.descriptor_relpath);
+        if !desc_path.is_file() {
+            return Err(SceneManifestError::MissingFile(format!(
+                "{} not found in bundle directory",
+                manifest.descriptor_relpath
+            )));
+        }
+        let desc_bytes = fs::read(&desc_path).map_err(|e| {
+            SceneManifestError::Io(format!("read {}: {}", manifest.descriptor_relpath, e))
+        })?;
+        if options.verify_sha256 {
+            let actual = sha256_hex(&desc_bytes);
+            if actual != manifest.descriptor_sha256 {
+                return Err(SceneManifestError::IntegrityMismatch(format!(
+                    "{}: expected {}, got {}",
+                    manifest.descriptor_relpath, manifest.descriptor_sha256, actual
+                )));
+            }
+        }
+        let desc_str = std::str::from_utf8(&desc_bytes).map_err(|e| {
+            SceneManifestError::JsonParse(format!("{}: UTF-8: {}", manifest.descriptor_relpath, e))
+        })?;
+        let desc_json = parse_json_strict(desc_str).map_err(|e| {
+            SceneManifestError::JsonParse(format!("{}: {}", manifest.descriptor_relpath, e))
+        })?;
+        let descriptor = parse_descriptor(&desc_json)?;
+
+        if descriptor.schema_version != SCHEMA_VERSION {
+            return Err(SceneManifestError::UnsupportedSchemaVersion {
+                found: descriptor.schema_version as u64,
+                expected: SCHEMA_VERSION,
+            });
+        }
+        if descriptor.provenance.build_real_precision != manifest.build_real_precision
+            || descriptor.provenance.allow_f32_preview != manifest.allow_f32_preview
+        {
+            return Err(SceneManifestError::ValidationError(
+                "manifest.json and scene_descriptor.v1.json disagree on build_real_precision/allow_f32_preview"
+                    .to_string(),
+            ));
+        }
+        if options.require_double_precision
+            && (descriptor.provenance.build_real_precision != "f64"
+                || descriptor.provenance.allow_f32_preview)
+        {
+            return Err(SceneManifestError::PrecisionMismatch(format!(
+                "descriptor build_real_precision='{}' (allow_f32_preview={}); f64 required",
+                descriptor.provenance.build_real_precision,
+                descriptor.provenance.allow_f32_preview
+            )));
+        }
+
+        // Cross-check compiled artifact & staged assets against manifest inventory.
+        if let Some(ref art) = descriptor.compiled_physics_artifact {
+            validate_safe_relpath(&art.xml_relpath)?;
+            if art.xml_relpath != manifest.compiled_mujoco_xml_relpath
+                || art.xml_sha256 != manifest.compiled_mujoco_xml_sha256
+            {
+                return Err(SceneManifestError::IntegrityMismatch(
+                    "compiled_physics_artifact xml_relpath/xml_sha256 disagrees with manifest.json"
+                        .to_string(),
+                ));
+            }
+            if !manifest_file_sha.contains_key(&art.xml_relpath) {
+                return Err(SceneManifestError::ValidationError(format!(
+                    "compiled artifact '{}' missing from manifest.json files[]",
+                    art.xml_relpath
+                )));
+            }
+        } else if !manifest.compiled_mujoco_xml_relpath.is_empty() {
+            return Err(SceneManifestError::ValidationError(
+                "manifest.json declares compiled_mujoco_xml_relpath but descriptor has no compiled_physics_artifact"
+                    .to_string(),
+            ));
+        }
+
+        for asset in &descriptor.provenance.staged_assets {
+            validate_safe_relpath(&asset.relpath)?;
+            match manifest_file_sha.get(&asset.relpath) {
+                Some((sha, bytes)) if sha == &asset.sha256 && *bytes == asset.bytes => {}
+                Some(_) => {
+                    return Err(SceneManifestError::IntegrityMismatch(format!(
+                        "staged asset '{}' metadata disagrees with manifest.json",
+                        asset.relpath
+                    )));
+                }
+                None => {
+                    return Err(SceneManifestError::ValidationError(format!(
+                        "staged asset '{}' missing from manifest.json files[]",
+                        asset.relpath
+                    )));
+                }
+            }
+        }
+
+        validate_descriptor_semantics(&descriptor)?;
+
+        Ok(Self {
+            bundle_dir: dir,
+            manifest,
+            descriptor,
+            manifest_file_sha,
+        })
+    }
+
+    pub fn bundle_dir(&self) -> &Path {
+        &self.bundle_dir
+    }
+
+    pub fn manifest(&self) -> &BundleManifest {
+        &self.manifest
+    }
+
+    pub fn descriptor(&self) -> &SceneDescriptor {
+        &self.descriptor
+    }
+
+    pub fn find_robot(&self, name: &str) -> Option<&RobotDescriptor> {
+        self.descriptor
+            .robots
+            .iter()
+            .find(|r| r.identity.name == name)
+    }
+
+    pub fn find_robot_by_stable_id(&self, stable_id: u64) -> Option<&RobotDescriptor> {
+        self.descriptor
+            .robots
+            .iter()
+            .find(|r| r.identity.stable_id == stable_id)
+    }
+
+    pub fn find_robot_by_stable_key(&self, stable_key: &str) -> Option<&RobotDescriptor> {
+        self.descriptor
+            .robots
+            .iter()
+            .find(|r| r.identity.stable_key == stable_key)
+    }
+
+    pub fn find_attachment_pad(
+        &self,
+        robot_name: &str,
+        pad_name: &str,
+    ) -> Option<&AttachmentPadDescriptor> {
+        self.find_robot(robot_name)?
+            .attachment_pads
+            .iter()
+            .find(|p| p.identity.name == pad_name)
+    }
+
+    pub fn find_attachment_pad_by_stable_id(
+        &self,
+        stable_id: u64,
+    ) -> Option<(&RobotDescriptor, &AttachmentPadDescriptor)> {
+        for r in &self.descriptor.robots {
+            if let Some(p) = r
+                .attachment_pads
+                .iter()
+                .find(|p| p.identity.stable_id == stable_id)
+            {
+                return Some((r, p));
+            }
+        }
+        None
+    }
+
+    pub fn find_attachment_pad_by_stable_key(
+        &self,
+        stable_key: &str,
+    ) -> Option<(&RobotDescriptor, &AttachmentPadDescriptor)> {
+        for r in &self.descriptor.robots {
+            if let Some(p) = r
+                .attachment_pads
+                .iter()
+                .find(|p| p.identity.stable_key == stable_key)
+            {
+                return Some((r, p));
+            }
+        }
+        None
+    }
+
+    pub fn find_camera(&self, name_or_path: &str) -> Option<&CameraDescriptor> {
+        self.descriptor.cameras.iter().find(|c| {
+            c.identity.name == name_or_path
+                || c.identity.scene_path == name_or_path
+                || c.identity.stable_key == name_or_path
+        })
+    }
+
+    pub fn find_camera_by_stable_id(&self, stable_id: u64) -> Option<&CameraDescriptor> {
+        self.descriptor
+            .cameras
+            .iter()
+            .find(|c| c.identity.stable_id == stable_id)
+    }
+
+    pub fn find_camera_by_stable_key(&self, stable_key: &str) -> Option<&CameraDescriptor> {
+        self.descriptor
+            .cameras
+            .iter()
+            .find(|c| c.identity.stable_key == stable_key)
+    }
+
+    pub fn find_loose_collision_shape_by_stable_id(
+        &self,
+        stable_id: u64,
+    ) -> Option<&CollisionShape> {
+        self.descriptor
+            .loose_collision_shapes
+            .iter()
+            .find(|s| s.identity.stable_id == stable_id)
+    }
+
+    pub fn find_loose_collision_shape_by_stable_key(
+        &self,
+        stable_key: &str,
+    ) -> Option<&CollisionShape> {
+        self.descriptor
+            .loose_collision_shapes
+            .iter()
+            .find(|s| s.identity.stable_key == stable_key)
+    }
+
+    /// Re-verifies the compiled MuJoCo XML file's SHA-256 on disk and returns its path if present.
+    pub fn compiled_mujoco_xml_path(&self) -> Result<Option<PathBuf>, SceneManifestError> {
+        let Some(ref art) = self.descriptor.compiled_physics_artifact else {
+            return Ok(None);
+        };
+        let path = self.bundle_dir.join(&art.xml_relpath);
+        if !path.is_file() {
+            return Err(SceneManifestError::MissingFile(format!(
+                "compiled artifact '{}' missing on disk",
+                art.xml_relpath
+            )));
+        }
+        let (actual_sha, _) = sha256_file_hex(&path)
+            .map_err(|e| SceneManifestError::Io(format!("hash {}: {}", art.xml_relpath, e)))?;
+        if actual_sha != art.xml_sha256 {
+            return Err(SceneManifestError::IntegrityMismatch(format!(
+                "{}: expected {}, got {}",
+                art.xml_relpath, art.xml_sha256, actual_sha
+            )));
+        }
+        Ok(Some(path))
+    }
+
+    /// Verifies and loads a staged content-addressed triangle mesh asset from `assets/meshes/*.json`.
+    pub fn load_staged_mesh(&self, relpath: &str) -> Result<StagedMeshAsset, SceneManifestError> {
+        validate_safe_relpath(relpath)?;
+        let (expected_sha, expected_bytes) = self.manifest_file_sha.get(relpath).ok_or_else(|| {
+            SceneManifestError::ValidationError(format!(
+                "mesh asset '{}' is not registered in manifest.json",
+                relpath
+            ))
+        })?;
+        let path = self.bundle_dir.join(relpath);
+        let bytes = fs::read(&path)
+            .map_err(|e| SceneManifestError::Io(format!("read {}: {}", relpath, e)))?;
+        if bytes.len() as u64 != *expected_bytes {
+            return Err(SceneManifestError::IntegrityMismatch(format!(
+                "{}: expected {} bytes, got {}",
+                relpath,
+                expected_bytes,
+                bytes.len()
+            )));
+        }
+        let actual_sha = sha256_hex(&bytes);
+        if &actual_sha != expected_sha {
+            return Err(SceneManifestError::IntegrityMismatch(format!(
+                "{}: expected {}, got {}",
+                relpath, expected_sha, actual_sha
+            )));
+        }
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|e| SceneManifestError::JsonParse(format!("{}: {}", relpath, e)))?;
+        let val = parse_json_strict(text)
+            .map_err(|e| SceneManifestError::JsonParse(format!("{}: {}", relpath, e)))?;
+        let obj = req_obj(&val, relpath)?;
+        let sv = req_u64(obj, "schema_version", relpath)?;
+        if sv != 1 {
+            return Err(SceneManifestError::UnsupportedSchemaVersion {
+                found: sv,
+                expected: 1,
+            });
+        }
+        let verts_arr = req_arr(obj, "vertices_m", relpath)?;
+        let mut vertices_m = Vec::with_capacity(verts_arr.len());
+        for v in verts_arr {
+            vertices_m.push(parse_f64_arr3(v, "vertices_m[]")?);
+        }
+        let idx_arr = req_arr(obj, "indices", relpath)?;
+        let mut indices = Vec::with_capacity(idx_arr.len());
+        for iv in idx_arr {
+            let idx = iv.as_u64().ok_or_else(|| {
+                SceneManifestError::ValidationError(format!("{}: non-u32 index", relpath))
+            })?;
+            let idx32 = u32::try_from(idx).map_err(|_| {
+                SceneManifestError::ValidationError(format!("{}: index overflow", relpath))
+            })?;
+            if (idx32 as usize) >= vertices_m.len() {
+                return Err(SceneManifestError::ValidationError(format!(
+                    "{}: triangle index {} out of range ({})",
+                    relpath,
+                    idx32,
+                    vertices_m.len()
+                )));
+            }
+            indices.push(idx32);
+        }
+        if indices.len() % 3 != 0 {
+            return Err(SceneManifestError::ValidationError(format!(
+                "{}: index count {} is not a multiple of 3",
+                relpath,
+                indices.len()
+            )));
+        }
+        Ok(StagedMeshAsset {
+            schema_version: 1,
+            vertices_m,
+            indices,
+        })
+    }
+}
+
+fn validate_safe_relpath(relpath: &str) -> Result<(), SceneManifestError> {
+    if relpath.is_empty() || relpath.contains('\0') || relpath.contains('\\') {
+        return Err(SceneManifestError::InvalidPath(format!(
+            "forbidden characters or empty relative path '{}'",
+            relpath
+        )));
+    }
+    let path = Path::new(relpath);
+    if path.is_absolute() {
+        return Err(SceneManifestError::InvalidPath(format!(
+            "absolute path forbidden in bundle: '{}'",
+            relpath
+        )));
+    }
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => {}
+            _ => {
+                return Err(SceneManifestError::InvalidPath(format!(
+                    "path traversal or non-normal component forbidden: '{}'",
+                    relpath
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_sha256_hex(hex: &str, ctx: &str) -> Result<(), SceneManifestError> {
+    if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(SceneManifestError::ValidationError(format!(
+            "{}: invalid 64-char lowercase SHA-256 hex digest '{}'",
+            ctx, hex
+        )));
+    }
+    Ok(())
+}
+
+fn verify_bundle_sha256(
+    dir: &Path,
+    manifest: &BundleManifest,
+    manifest_bytes: &[u8],
+    manifest_file_sha: &BTreeMap<String, (String, u64)>,
+) -> Result<(), SceneManifestError> {
+    let sha_file_path = dir.join("manifest.sha256");
+    if !sha_file_path.is_file() {
+        return Err(SceneManifestError::MissingFile(
+            "manifest.sha256 not found in bundle directory".to_string(),
+        ));
+    }
+    let sha_text = fs::read_to_string(&sha_file_path)
+        .map_err(|e| SceneManifestError::Io(format!("read manifest.sha256: {}", e)))?;
+
+    let mut sha_lines: BTreeMap<String, String> = BTreeMap::new();
+    for (idx, line) in sha_text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some((digest, relpath)) = line.split_once("  ") else {
+            return Err(SceneManifestError::ValidationError(format!(
+                "manifest.sha256 line {} malformed (expected '<sha256>  <relpath>')",
+                idx + 1
+            )));
+        };
+        validate_sha256_hex(digest, "manifest.sha256")?;
+        validate_safe_relpath(relpath)?;
+        if sha_lines
+            .insert(relpath.to_string(), digest.to_string())
+            .is_some()
+        {
+            return Err(SceneManifestError::ValidationError(format!(
+                "duplicate entry '{}' in manifest.sha256",
+                relpath
+            )));
+        }
+    }
+
+    // Verify manifest.json itself matches manifest.sha256.
+    let actual_manifest_sha = sha256_hex(manifest_bytes);
+    match sha_lines.get("manifest.json") {
+        Some(expected) if expected == &actual_manifest_sha => {}
+        Some(expected) => {
+            return Err(SceneManifestError::IntegrityMismatch(format!(
+                "manifest.json: expected {}, got {}",
+                expected, actual_manifest_sha
+            )));
+        }
+        None => {
+            return Err(SceneManifestError::IntegrityMismatch(
+                "manifest.sha256 is missing manifest.json entry".to_string(),
+            ));
+        }
+    }
+
+    // Verify exact inventory agreement between manifest.json and manifest.sha256.
+    if sha_lines.len() != manifest_file_sha.len() + 1 {
+        return Err(SceneManifestError::IntegrityMismatch(format!(
+            "file inventory mismatch between manifest.json ({} files) and manifest.sha256 ({} entries)",
+            manifest_file_sha.len(),
+            sha_lines.len()
+        )));
+    }
+
+    for (relpath, (expected_sha, expected_bytes)) in manifest_file_sha {
+        match sha_lines.get(relpath) {
+            Some(line_sha) if line_sha == expected_sha => {}
+            Some(line_sha) => {
+                return Err(SceneManifestError::IntegrityMismatch(format!(
+                    "{}: manifest.json digest {} disagrees with manifest.sha256 digest {}",
+                    relpath, expected_sha, line_sha
+                )));
+            }
+            None => {
+                return Err(SceneManifestError::IntegrityMismatch(format!(
+                    "{}: missing from manifest.sha256",
+                    relpath
+                )));
+            }
+        }
+        let full_path = dir.join(relpath);
+        if !full_path.is_file() {
+            return Err(SceneManifestError::MissingFile(format!(
+                "{} listed in manifest but missing on disk",
+                relpath
+            )));
+        }
+        let (actual_sha, actual_bytes) = sha256_file_hex(&full_path)
+            .map_err(|e| SceneManifestError::Io(format!("hash {}: {}", relpath, e)))?;
+        if actual_bytes != *expected_bytes {
+            return Err(SceneManifestError::IntegrityMismatch(format!(
+                "{}: expected {} bytes, got {}",
+                relpath, expected_bytes, actual_bytes
+            )));
+        }
+        if &actual_sha != expected_sha {
+            return Err(SceneManifestError::IntegrityMismatch(format!(
+                "{}: expected {}, got {}",
+                relpath, expected_sha, actual_sha
+            )));
+        }
+    }
+
+    if let Some((desc_sha, _)) = manifest_file_sha.get(&manifest.descriptor_relpath) {
+        if desc_sha != &manifest.descriptor_sha256 {
+            return Err(SceneManifestError::IntegrityMismatch(
+                "manifest.json descriptor_sha256 disagrees with manifest.json files[] entry"
+                    .to_string(),
+            ));
+        }
+    }
+    if !manifest.compiled_mujoco_xml_relpath.is_empty() {
+        match manifest_file_sha.get(&manifest.compiled_mujoco_xml_relpath) {
+            Some((xml_sha, _)) if xml_sha == &manifest.compiled_mujoco_xml_sha256 => {}
+            _ => {
+                return Err(SceneManifestError::IntegrityMismatch(
+                    "manifest.json compiled_mujoco_xml_sha256 disagrees with files[] entry"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// --- JSON field extraction helpers ---
+
+fn req_obj<'a>(
+    v: &'a JsonValue,
+    ctx: &str,
+) -> Result<&'a BTreeMap<String, JsonValue>, SceneManifestError> {
+    v.as_object()
+        .ok_or_else(|| SceneManifestError::ValidationError(format!("{}: expected JSON object", ctx)))
+}
+
+fn req_field<'a>(
+    obj: &'a BTreeMap<String, JsonValue>,
+    key: &str,
+    ctx: &str,
+) -> Result<&'a JsonValue, SceneManifestError> {
+    obj.get(key)
+        .ok_or_else(|| SceneManifestError::ValidationError(format!("{}: missing field '{}'", ctx, key)))
+}
+
+fn req_str(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+    ctx: &str,
+) -> Result<String, SceneManifestError> {
+    req_field(obj, key, ctx)?
+        .as_str()
+        .map(|s| s.to_string())
+        .ok_or_else(|| {
+            SceneManifestError::ValidationError(format!("{}.{}: expected string", ctx, key))
+        })
+}
+
+fn req_bool(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+    ctx: &str,
+) -> Result<bool, SceneManifestError> {
+    req_field(obj, key, ctx)?.as_bool().ok_or_else(|| {
+        SceneManifestError::ValidationError(format!("{}.{}: expected bool", ctx, key))
+    })
+}
+
+fn req_u64(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+    ctx: &str,
+) -> Result<u64, SceneManifestError> {
+    req_field(obj, key, ctx)?.as_u64().ok_or_else(|| {
+        SceneManifestError::ValidationError(format!("{}.{}: expected u64", ctx, key))
+    })
+}
+
+fn req_i64(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+    ctx: &str,
+) -> Result<i64, SceneManifestError> {
+    req_field(obj, key, ctx)?.as_i64().ok_or_else(|| {
+        SceneManifestError::ValidationError(format!("{}.{}: expected i64", ctx, key))
+    })
+}
+
+fn req_f64(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+    ctx: &str,
+) -> Result<f64, SceneManifestError> {
+    req_field(obj, key, ctx)?.as_f64().ok_or_else(|| {
+        SceneManifestError::ValidationError(format!("{}.{}: expected finite f64", ctx, key))
+    })
+}
+
+fn req_arr<'a>(
+    obj: &'a BTreeMap<String, JsonValue>,
+    key: &str,
+    ctx: &str,
+) -> Result<&'a [JsonValue], SceneManifestError> {
+    req_field(obj, key, ctx)?.as_array().ok_or_else(|| {
+        SceneManifestError::ValidationError(format!("{}.{}: expected array", ctx, key))
+    })
+}
+
+fn req_str_vec(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+    ctx: &str,
+) -> Result<Vec<String>, SceneManifestError> {
+    let arr = req_arr(obj, key, ctx)?;
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        out.push(
+            v.as_str()
+                .ok_or_else(|| {
+                    SceneManifestError::ValidationError(format!(
+                        "{}.{}: expected string element",
+                        ctx, key
+                    ))
+                })?
+                .to_string(),
+        );
+    }
+    Ok(out)
+}
+
+fn parse_f64_arr<const N: usize>(v: &JsonValue, ctx: &str) -> Result<[f64; N], SceneManifestError> {
+    let arr = v.as_array().ok_or_else(|| {
+        SceneManifestError::ValidationError(format!("{}: expected array[{}]", ctx, N))
+    })?;
+    if arr.len() != N {
+        return Err(SceneManifestError::ValidationError(format!(
+            "{}: expected {} elements, got {}",
+            ctx,
+            N,
+            arr.len()
+        )));
+    }
+    let mut out = [0.0f64; N];
+    for (i, item) in arr.iter().enumerate() {
+        out[i] = item.as_f64().ok_or_else(|| {
+            SceneManifestError::ValidationError(format!("{}[{}]: expected finite f64", ctx, i))
+        })?;
+    }
+    Ok(out)
+}
+
+fn parse_f64_arr3(v: &JsonValue, ctx: &str) -> Result<[f64; 3], SceneManifestError> {
+    parse_f64_arr::<3>(v, ctx)
+}
+
+fn parse_pose(v: &JsonValue, ctx: &str) -> Result<Pose, SceneManifestError> {
+    let obj = req_obj(v, ctx)?;
+    let position_m = parse_f64_arr::<3>(req_field(obj, "position_m", ctx)?, ctx)?;
+    let quaternion_wxyz = parse_f64_arr::<4>(req_field(obj, "quaternion_wxyz", ctx)?, ctx)?;
+    validate_unit_quaternion(&quaternion_wxyz, ctx)?;
+    Ok(Pose {
+        position_m,
+        quaternion_wxyz,
+    })
+}
+
+fn validate_unit_quaternion(q: &[f64; 4], ctx: &str) -> Result<(), SceneManifestError> {
+    let norm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if !norm.is_finite() || (norm - 1.0).abs() > QUAT_NORM_TOL {
+        return Err(SceneManifestError::ValidationError(format!(
+            "{}: non-unit quaternion (norm = {})",
+            ctx, norm
+        )));
+    }
+    Ok(())
+}
+
+fn validate_so3_matrix4_row_major(m: &[f64; 16], ctx: &str) -> Result<(), SceneManifestError> {
+    // Check bottom row == [0, 0, 0, 1].
+    if m[12].abs() > 1e-6 || m[13].abs() > 1e-6 || m[14].abs() > 1e-6 || (m[15] - 1.0).abs() > 1e-6 {
+        return Err(SceneManifestError::ValidationError(format!(
+            "{}: invalid homogeneous bottom row",
+            ctx
+        )));
+    }
+    let r = [
+        [m[0], m[1], m[2]],
+        [m[4], m[5], m[6]],
+        [m[8], m[9], m[10]],
+    ];
+    for i in 0..3 {
+        for j in 0..3 {
+            let dot = r[0][i] * r[0][j] + r[1][i] * r[1][j] + r[2][i] * r[2][j];
+            let target = if i == j { 1.0 } else { 0.0 };
+            if !dot.is_finite() || (dot - target).abs() > SO3_TOL {
+                return Err(SceneManifestError::ValidationError(format!(
+                    "{}: rotation matrix not orthonormal (R^T R[{},{}] = {})",
+                    ctx, i, j, dot
+                )));
+            }
+        }
+    }
+    let det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
+        - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
+        + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
+    if !det.is_finite() || (det - 1.0).abs() > SO3_TOL {
+        return Err(SceneManifestError::ValidationError(format!(
+            "{}: rotation determinant not +1 (det = {})",
+            ctx, det
+        )));
+    }
+    Ok(())
+}
+
+fn parse_identity(
+    obj: &BTreeMap<String, JsonValue>,
+    ctx: &str,
+) -> Result<EntityIdentity, SceneManifestError> {
+    let source_str = req_str(obj, "stable_id_source", ctx)?;
+    let stable_id_source = match source_str.as_str() {
+        "path_fallback" => StableIdentitySource::PathFallback,
+        "authored" => StableIdentitySource::Authored,
+        "instance_scoped" => StableIdentitySource::InstanceScoped,
+        _ => {
+            return Err(SceneManifestError::ValidationError(format!(
+                "{}: unknown stable_id_source '{}'",
+                ctx, source_str
+            )))
+        }
+    };
+    let stable_id = req_u64(obj, "stable_id", ctx)?;
+    let stable_key = req_str(obj, "stable_key", ctx)?;
+    if stable_id == 0 || stable_key.is_empty() {
+        return Err(SceneManifestError::ValidationError(format!(
+            "{}: empty or zero stable_id/stable_key",
+            ctx
+        )));
+    }
+    Ok(EntityIdentity {
+        stable_id,
+        stable_key,
+        stable_id_source,
+        name: req_str(obj, "name", ctx)?,
+        scene_path: req_str(obj, "scene_path", ctx)?,
+        semantic_label: req_str(obj, "semantic_label", ctx)?,
+        persistent_groups: req_str_vec(obj, "persistent_groups", ctx)?,
+    })
+}
+
+fn parse_material(v: &JsonValue, ctx: &str) -> Result<PhysicsMaterial, SceneManifestError> {
+    let obj = req_obj(v, ctx)?;
+    Ok(PhysicsMaterial {
+        sliding_friction: req_f64(obj, "sliding_friction", ctx)?,
+        torsional_friction: req_f64(obj, "torsional_friction", ctx)?,
+        rolling_friction: req_f64(obj, "rolling_friction", ctx)?,
+        restitution: req_f64(obj, "restitution", ctx)?,
+        contact_compliance: req_f64(obj, "contact_compliance", ctx)?,
+        contact_damping: req_f64(obj, "contact_damping", ctx)?,
+        contact_friction_mode: req_str(obj, "contact_friction_mode", ctx)?,
+        contact_priority: req_i64(obj, "contact_priority", ctx)?,
+        contact_impedance: parse_f64_arr::<5>(req_field(obj, "contact_impedance", ctx)?, ctx)?,
+    })
+}
+
+fn parse_collision_shape(v: &JsonValue, ctx: &str) -> Result<CollisionShape, SceneManifestError> {
+    let obj = req_obj(v, ctx)?;
+    Ok(CollisionShape {
+        identity: parse_identity(obj, ctx)?,
+        shape_type: req_str(obj, "type", ctx)?,
+        convex: req_bool(obj, "convex", ctx)?,
+        disabled: req_bool(obj, "disabled", ctx)?,
+        local_pose: parse_pose(req_field(obj, "local_pose", ctx)?, ctx)?,
+        world_pose: parse_pose(req_field(obj, "world_pose", ctx)?, ctx)?,
+        box_size_m: parse_f64_arr::<3>(req_field(obj, "box_size_m", ctx)?, ctx)?,
+        radius_m: req_f64(obj, "radius_m", ctx)?,
+        height_m: req_f64(obj, "height_m", ctx)?,
+        mesh_asset_relpath: req_str(obj, "mesh_asset_relpath", ctx)?,
+        mesh_asset_sha256: req_str(obj, "mesh_asset_sha256", ctx)?,
+        mesh_vertex_count: req_u64(obj, "mesh_vertex_count", ctx)?,
+        mesh_index_count: req_u64(obj, "mesh_index_count", ctx)?,
+        collision_layer: req_u64(obj, "collision_layer", ctx)? as u32,
+        collision_mask: req_u64(obj, "collision_mask", ctx)? as u32,
+        contact_offset_m: req_f64(obj, "contact_offset_m", ctx)?,
+        rest_offset_m: req_f64(obj, "rest_offset_m", ctx)?,
+        material: parse_material(req_field(obj, "material", ctx)?, ctx)?,
+    })
+}
+
+fn parse_manifest(v: &JsonValue) -> Result<BundleManifest, SceneManifestError> {
+    let ctx = "manifest.json";
+    let obj = req_obj(v, ctx)?;
+    let sv = req_u64(obj, "schema_version", ctx)?;
+    if sv != SCHEMA_VERSION as u64 {
+        return Err(SceneManifestError::UnsupportedSchemaVersion {
+            found: sv,
+            expected: SCHEMA_VERSION,
+        });
+    }
+    let files_arr = req_arr(obj, "files", ctx)?;
+    let mut files = Vec::with_capacity(files_arr.len());
+    for entry in files_arr {
+        let eo = req_obj(entry, "manifest.files[]")?;
+        files.push(ManifestFileEntry {
+            relpath: req_str(eo, "relpath", "manifest.files[]")?,
+            sha256: req_str(eo, "sha256", "manifest.files[]")?,
+            bytes: req_u64(eo, "bytes", "manifest.files[]")?,
+        });
+    }
+    Ok(BundleManifest {
+        schema_version: sv as u32,
+        gobot_version: req_str(obj, "gobot_version", ctx)?,
+        gobot_commit: req_str(obj, "gobot_commit", ctx)?,
+        build_real_precision: req_str(obj, "build_real_precision", ctx)?,
+        allow_f32_preview: req_bool(obj, "allow_f32_preview", ctx)?,
+        source_scene_path: req_str(obj, "source_scene_path", ctx)?,
+        descriptor_relpath: req_str(obj, "descriptor_relpath", ctx)?,
+        descriptor_sha256: req_str(obj, "descriptor_sha256", ctx)?,
+        compiled_mujoco_xml_relpath: req_str(obj, "compiled_mujoco_xml_relpath", ctx)?,
+        compiled_mujoco_xml_sha256: req_str(obj, "compiled_mujoco_xml_sha256", ctx)?,
+        files,
+    })
+}
+
+fn parse_descriptor(v: &JsonValue) -> Result<SceneDescriptor, SceneManifestError> {
+    let ctx = "scene_descriptor";
+    let obj = req_obj(v, ctx)?;
+    let sv = req_u64(obj, "schema_version", ctx)?;
+    if sv != SCHEMA_VERSION as u64 {
+        return Err(SceneManifestError::UnsupportedSchemaVersion {
+            found: sv,
+            expected: SCHEMA_VERSION,
+        });
+    }
+
+    // Provenance
+    let prov_obj = req_obj(req_field(obj, "provenance", ctx)?, "provenance")?;
+    let mut referenced_scenes = Vec::new();
+    for rv in req_arr(prov_obj, "referenced_scenes", "provenance")? {
+        let ro = req_obj(rv, "provenance.referenced_scenes[]")?;
+        referenced_scenes.push(ReferencedSceneProvenance {
+            path: req_str(ro, "path", "referenced_scenes[]")?,
+            sha256: req_str(ro, "sha256", "referenced_scenes[]")?,
+        });
+    }
+    let mut staged_assets = Vec::new();
+    for av in req_arr(prov_obj, "staged_assets", "provenance")? {
+        let ao = req_obj(av, "provenance.staged_assets[]")?;
+        staged_assets.push(StagedAssetProvenance {
+            relpath: req_str(ao, "relpath", "staged_assets[]")?,
+            sha256: req_str(ao, "sha256", "staged_assets[]")?,
+            bytes: req_u64(ao, "bytes", "staged_assets[]")?,
+        });
+    }
+    let provenance = SceneProvenance {
+        schema_version: req_u64(prov_obj, "schema_version", "provenance")? as u32,
+        gobot_version: req_str(prov_obj, "gobot_version", "provenance")?,
+        gobot_commit: req_str(prov_obj, "gobot_commit", "provenance")?,
+        build_real_precision: req_str(prov_obj, "build_real_precision", "provenance")?,
+        allow_f32_preview: req_bool(prov_obj, "allow_f32_preview", "provenance")?,
+        source_scene_path: req_str(prov_obj, "source_scene_path", "provenance")?,
+        referenced_scenes,
+        staged_assets,
+    };
+
+    // Conventions
+    let conv_obj = req_obj(req_field(obj, "conventions", ctx)?, "conventions")?;
+    let conventions = SceneConventions {
+        units: req_str(conv_obj, "units", "conventions")?,
+        up_axis: req_str(conv_obj, "up_axis", "conventions")?,
+        quaternion_order: req_str(conv_obj, "quaternion_order", "conventions")?,
+        first_step_control_contract: req_str(conv_obj, "first_step_control_contract", "conventions")?,
+    };
+
+    // PhysicsSettings
+    let ps_obj = req_obj(req_field(obj, "physics_settings", ctx)?, "physics_settings")?;
+    let mj_obj = req_obj(req_field(ps_obj, "mujoco_solver", "physics_settings")?, "mujoco_solver")?;
+    let pool_obj = req_obj(
+        req_field(ps_obj, "dynamic_attachment_pool", "physics_settings")?,
+        "dynamic_attachment_pool",
+    )?;
+    let physics_settings = PhysicsSettingsDescriptor {
+        has_scene_authored_settings: req_bool(ps_obj, "has_scene_authored_settings", "physics_settings")?,
+        source_scene_path: req_str(ps_obj, "source_scene_path", "physics_settings")?,
+        gravity_mps2: parse_f64_arr::<3>(req_field(ps_obj, "gravity_mps2", "physics_settings")?, "gravity_mps2")?,
+        fixed_time_step_s: req_f64(ps_obj, "fixed_time_step_s", "physics_settings")?,
+        solver: req_str(mj_obj, "solver", "mujoco_solver")?,
+        integrator: req_str(mj_obj, "integrator", "mujoco_solver")?,
+        cone: req_str(mj_obj, "cone", "mujoco_solver")?,
+        jacobian: req_str(mj_obj, "jacobian", "mujoco_solver")?,
+        iterations: req_i64(mj_obj, "iterations", "mujoco_solver")?,
+        line_search_iterations: req_i64(mj_obj, "line_search_iterations", "mujoco_solver")?,
+        no_slip_iterations: req_i64(mj_obj, "no_slip_iterations", "mujoco_solver")?,
+        convex_collision_iterations: req_i64(mj_obj, "convex_collision_iterations", "mujoco_solver")?,
+        tolerance: req_f64(mj_obj, "tolerance", "mujoco_solver")?,
+        line_search_tolerance: req_f64(mj_obj, "line_search_tolerance", "mujoco_solver")?,
+        no_slip_tolerance: req_f64(mj_obj, "no_slip_tolerance", "mujoco_solver")?,
+        convex_collision_tolerance: req_f64(mj_obj, "convex_collision_tolerance", "mujoco_solver")?,
+        impedance_ratio: req_f64(mj_obj, "impedance_ratio", "mujoco_solver")?,
+        enable_multiccd: req_bool(mj_obj, "enable_multiccd", "mujoco_solver")?,
+        disable_nativeccd: req_bool(mj_obj, "disable_nativeccd", "mujoco_solver")?,
+        disable_gravity: req_bool(mj_obj, "disable_gravity", "mujoco_solver")?,
+        enable_sleep: req_bool(mj_obj, "enable_sleep", "mujoco_solver")?,
+        enable_contact_override: req_bool(mj_obj, "enable_contact_override", "mujoco_solver")?,
+        override_margin: req_f64(mj_obj, "override_margin", "mujoco_solver")?,
+        override_solref: parse_f64_arr::<2>(req_field(mj_obj, "override_solref", "mujoco_solver")?, "override_solref")?,
+        override_solimp: parse_f64_arr::<5>(req_field(mj_obj, "override_solimp", "mujoco_solver")?, "override_solimp")?,
+        override_friction: parse_f64_arr::<5>(req_field(mj_obj, "override_friction", "mujoco_solver")?, "override_friction")?,
+        memory_size_mb: req_i64(mj_obj, "memory_size_mb", "mujoco_solver")?,
+        dynamic_attachment_pool_mode: req_str(pool_obj, "mode", "dynamic_attachment_pool")?,
+        dynamic_attachment_weld_slot_capacity: req_u64(pool_obj, "weld_slot_capacity", "dynamic_attachment_pool")?,
+        dynamic_attachment_connect_slot_capacity: req_u64(pool_obj, "connect_slot_capacity", "dynamic_attachment_pool")?,
+        resolved_dynamic_weld_slots: req_u64(pool_obj, "resolved_weld_slots", "dynamic_attachment_pool")?,
+        resolved_dynamic_connect_slots: req_u64(pool_obj, "resolved_connect_slots", "dynamic_attachment_pool")?,
+    };
+
+    // Robots
+    let mut robots = Vec::new();
+    for rv in req_arr(obj, "robots", ctx)? {
+        robots.push(parse_robot(rv)?);
+    }
+
+    // Cameras
+    let mut cameras = Vec::new();
+    for cv in req_arr(obj, "cameras", ctx)? {
+        cameras.push(parse_camera(cv)?);
+    }
+
+    // Terrains
+    let mut terrains = Vec::new();
+    for tv in req_arr(obj, "terrains", ctx)? {
+        let to = req_obj(tv, "terrains[]")?;
+        let mut boxes = Vec::new();
+        for bv in req_arr(to, "boxes", "terrains[]")? {
+            let bo = req_obj(bv, "terrains[].boxes[]")?;
+            boxes.push(TerrainBox {
+                world_pose: parse_pose(req_field(bo, "world_pose", "terrain_box")?, "terrain_box")?,
+                size_m: parse_f64_arr::<3>(req_field(bo, "size_m", "terrain_box")?, "terrain_box")?,
+            });
+        }
+        terrains.push(TerrainDescriptor {
+            identity: parse_identity(to, "terrains[]")?,
+            collision_layer: req_u64(to, "collision_layer", "terrains[]")? as u32,
+            collision_mask: req_u64(to, "collision_mask", "terrains[]")? as u32,
+            contact_offset_m: req_f64(to, "contact_offset_m", "terrains[]")?,
+            rest_offset_m: req_f64(to, "rest_offset_m", "terrains[]")?,
+            material: parse_material(req_field(to, "material", "terrains[]")?, "terrains[].material")?,
+            boxes,
+            heightfield_count: req_u64(to, "heightfield_count", "terrains[]")?,
+            mesh_patch_count: req_u64(to, "mesh_patch_count", "terrains[]")?,
+        });
+    }
+
+    // Loose static collision shapes
+    let mut loose_collision_shapes = Vec::new();
+    for sv in req_arr(obj, "loose_collision_shapes", ctx)? {
+        loose_collision_shapes.push(parse_collision_shape(sv, "loose_collision_shapes[]")?);
+    }
+
+    // Initial state (D4)
+    let is_obj = req_obj(req_field(obj, "initial_state", ctx)?, "initial_state")?;
+    let mut floating_bases = Vec::new();
+    for fbv in req_arr(is_obj, "floating_bases", "initial_state")? {
+        let fbo = req_obj(fbv, "initial_state.floating_bases[]")?;
+        let quat = parse_f64_arr::<4>(req_field(fbo, "quaternion_wxyz", "floating_base")?, "floating_base")?;
+        validate_unit_quaternion(&quat, "initial_state.floating_base")?;
+        floating_bases.push(InitialFloatingBaseState {
+            robot_name: req_str(fbo, "robot_name", "floating_base")?,
+            link_name: req_str(fbo, "link_name", "floating_base")?,
+            joint_name: req_str(fbo, "joint_name", "floating_base")?,
+            runtime_joint_name: req_str(fbo, "runtime_joint_name", "floating_base")?,
+            standalone_rigid_body: req_bool(fbo, "standalone_rigid_body", "floating_base")?,
+            stable_id: req_u64(fbo, "stable_id", "floating_base")?,
+            position_m: parse_f64_arr::<3>(req_field(fbo, "position_m", "floating_base")?, "floating_base")?,
+            quaternion_wxyz: quat,
+            linear_velocity_world_mps: parse_f64_arr::<3>(
+                req_field(fbo, "linear_velocity_world_mps", "floating_base")?,
+                "floating_base",
+            )?,
+            angular_velocity_world_radps: parse_f64_arr::<3>(
+                req_field(fbo, "angular_velocity_world_radps", "floating_base")?,
+                "floating_base",
+            )?,
+        });
+    }
+    let mut init_joints = Vec::new();
+    for jv in req_arr(is_obj, "joints", "initial_state")? {
+        let jo = req_obj(jv, "initial_state.joints[]")?;
+        init_joints.push(InitialJointState {
+            robot_name: req_str(jo, "robot_name", "initial_state.joint")?,
+            joint_name: req_str(jo, "joint_name", "initial_state.joint")?,
+            runtime_joint_name: req_str(jo, "runtime_joint_name", "initial_state.joint")?,
+            stable_id: req_u64(jo, "stable_id", "initial_state.joint")?,
+            joint_type: req_str(jo, "joint_type", "initial_state.joint")?,
+            reference_position: req_f64(jo, "reference_position", "initial_state.joint")?,
+            initial_position: req_f64(jo, "initial_position", "initial_state.joint")?,
+            initial_velocity: req_f64(jo, "initial_velocity", "initial_state.joint")?,
+            drive_mode: req_str(jo, "drive_mode", "initial_state.joint")?,
+            initial_target_position: req_f64(jo, "initial_target_position", "initial_state.joint")?,
+            initial_target_velocity: req_f64(jo, "initial_target_velocity", "initial_state.joint")?,
+            initial_target_effort: req_f64(jo, "initial_target_effort", "initial_state.joint")?,
+        });
+    }
+    let mut init_actuators = Vec::new();
+    for av in req_arr(is_obj, "actuators", "initial_state")? {
+        let ao = req_obj(av, "initial_state.actuators[]")?;
+        init_actuators.push(InitialActuatorState {
+            control_index: req_i64(ao, "control_index", "initial_state.actuator")? as i32,
+            actuator_name: req_str(ao, "actuator_name", "initial_state.actuator")?,
+            robot_name: req_str(ao, "robot_name", "initial_state.actuator")?,
+            joint_name: req_str(ao, "joint_name", "initial_state.actuator")?,
+            mode: req_str(ao, "mode", "initial_state.actuator")?,
+            initial_ctrl: req_f64(ao, "initial_ctrl", "initial_state.actuator")?,
+        });
+    }
+    let initial_state = SceneInitialState {
+        first_step_control_contract: req_str(is_obj, "first_step_control_contract", "initial_state")?,
+        floating_bases,
+        joints: init_joints,
+        actuators: init_actuators,
+    };
+
+    // Diagnostics
+    let mut diagnostics = Vec::new();
+    for dv in req_arr(obj, "diagnostics", ctx)? {
+        let do_ = req_obj(dv, "diagnostics[]")?;
+        diagnostics.push(SceneDiagnostic {
+            severity: req_str(do_, "severity", "diagnostics[]")?,
+            path: req_str(do_, "path", "diagnostics[]")?,
+            message: req_str(do_, "message", "diagnostics[]")?,
+        });
+    }
+
+    // Optional compiled_physics_artifact
+    let compiled_physics_artifact = match req_field(obj, "compiled_physics_artifact", ctx)? {
+        JsonValue::Null => None,
+        other => Some(parse_compiled_artifact(other)?),
+    };
+
+    Ok(SceneDescriptor {
+        schema_version: sv as u32,
+        provenance,
+        conventions,
+        physics_settings,
+        robots,
+        cameras,
+        terrains,
+        loose_collision_shapes,
+        initial_state,
+        diagnostics,
+        compiled_physics_artifact,
+    })
+}
+
+fn parse_robot(v: &JsonValue) -> Result<RobotDescriptor, SceneManifestError> {
+    let ctx = "robots[]";
+    let obj = req_obj(v, ctx)?;
+    let identity = parse_identity(obj, ctx)?;
+
+    let mut links = Vec::new();
+    for lv in req_arr(obj, "links", ctx)? {
+        let lo = req_obj(lv, "links[]")?;
+        let ino = req_obj(req_field(lo, "inertial", "links[]")?, "links[].inertial")?;
+        let iquat = parse_f64_arr::<4>(req_field(ino, "inertia_quat_wxyz", "inertial")?, "inertial")?;
+        validate_unit_quaternion(&iquat, "link.inertial.inertia_quat_wxyz")?;
+        let mut collision_shapes = Vec::new();
+        for sv in req_arr(lo, "collision_shapes", "links[]")? {
+            collision_shapes.push(parse_collision_shape(sv, "links[].collision_shapes[]")?);
+        }
+        links.push(LinkDescriptor {
+            identity: parse_identity(lo, "links[]")?,
+            role: req_str(lo, "role", "links[]")?,
+            local_pose: parse_pose(req_field(lo, "local_pose", "links[]")?, "link.local_pose")?,
+            world_pose: parse_pose(req_field(lo, "world_pose", "links[]")?, "link.world_pose")?,
+            inertial: Inertial {
+                has_inertial: req_bool(ino, "has_inertial", "inertial")?,
+                mass_kg: req_f64(ino, "mass_kg", "inertial")?,
+                com_m: parse_f64_arr::<3>(req_field(ino, "com_m", "inertial")?, "inertial")?,
+                inertia_quat_wxyz: iquat,
+                diagonal: parse_f64_arr::<3>(req_field(ino, "diagonal", "inertial")?, "inertial")?,
+                off_diagonal: parse_f64_arr::<3>(req_field(ino, "off_diagonal", "inertial")?, "inertial")?,
+                gravity_compensation: req_f64(ino, "gravity_compensation", "inertial")?,
+            },
+            initial_linear_velocity_world_mps: parse_f64_arr::<3>(
+                req_field(lo, "initial_linear_velocity_world_mps", "links[]")?,
+                "link.initial_linear_velocity",
+            )?,
+            initial_angular_velocity_world_radps: parse_f64_arr::<3>(
+                req_field(lo, "initial_angular_velocity_world_radps", "links[]")?,
+                "link.initial_angular_velocity",
+            )?,
+            collision_shapes,
+        });
+    }
+
+    let mut joints = Vec::new();
+    for jv in req_arr(obj, "joints", ctx)? {
+        let jo = req_obj(jv, "joints[]")?;
+        let lim = req_obj(req_field(jo, "limits", "joints[]")?, "joints[].limits")?;
+        let dyn_ = req_obj(req_field(jo, "dynamics", "joints[]")?, "joints[].dynamics")?;
+        let sep = req_obj(req_field(jo, "state_separation", "joints[]")?, "joints[].state_separation")?;
+        let act = req_obj(req_field(jo, "actuator", "joints[]")?, "joints[].actuator")?;
+        let mimic = match req_field(jo, "mimic", "joints[]")? {
+            JsonValue::Null => None,
+            mv => {
+                let mo = req_obj(mv, "joints[].mimic")?;
+                Some(JointMimic {
+                    mimic_joint: req_str(mo, "mimic_joint", "mimic")?,
+                    multiplier: req_f64(mo, "multiplier", "mimic")?,
+                    offset: req_f64(mo, "offset", "mimic")?,
+                    stiffness: req_f64(mo, "stiffness", "mimic")?,
+                    damping: req_f64(mo, "damping", "mimic")?,
+                    compliance: req_f64(mo, "compliance", "mimic")?,
+                    damping_ratio: req_f64(mo, "damping_ratio", "mimic")?,
+                    impedance: parse_f64_arr::<5>(req_field(mo, "impedance", "mimic")?, "mimic")?,
+                })
+            }
+        };
+        joints.push(JointDescriptor {
+            identity: parse_identity(jo, "joints[]")?,
+            joint_type: req_str(jo, "joint_type", "joints[]")?,
+            parent_link: req_str(jo, "parent_link", "joints[]")?,
+            child_link: req_str(jo, "child_link", "joints[]")?,
+            axis: parse_f64_arr::<3>(req_field(jo, "axis", "joints[]")?, "joint.axis")?,
+            local_pose: parse_pose(req_field(jo, "local_pose", "joints[]")?, "joint.local_pose")?,
+            world_pose: parse_pose(req_field(jo, "world_pose", "joints[]")?, "joint.world_pose")?,
+            limits: JointLimits {
+                lower: req_f64(lim, "lower", "limits")?,
+                upper: req_f64(lim, "upper", "limits")?,
+                effort: req_f64(lim, "effort", "limits")?,
+                velocity: req_f64(lim, "velocity", "limits")?,
+                stiffness: req_f64(lim, "stiffness", "limits")?,
+                damping: req_f64(lim, "damping", "limits")?,
+                compliance: req_f64(lim, "compliance", "limits")?,
+                damping_ratio: req_f64(lim, "damping_ratio", "limits")?,
+                impedance: parse_f64_arr::<5>(req_field(lim, "impedance", "limits")?, "limits")?,
+            },
+            dynamics: JointDynamics {
+                damping: req_f64(dyn_, "damping", "dynamics")?,
+                armature: req_f64(dyn_, "armature", "dynamics")?,
+                friction_loss: req_f64(dyn_, "friction_loss", "dynamics")?,
+            },
+            state_separation: JointStateSeparation {
+                reference_position: req_f64(sep, "reference_position", "state_separation")?,
+                initial_position: req_f64(sep, "initial_position", "state_separation")?,
+                authored_initial_position: req_f64(sep, "authored_initial_position", "state_separation")?,
+                has_authored_initial_position: req_bool(sep, "has_authored_initial_position", "state_separation")?,
+                initial_velocity: req_f64(sep, "initial_velocity", "state_separation")?,
+            },
+            actuator: JointActuator {
+                drive_mode: req_str(act, "drive_mode", "actuator")?,
+                initial_target_position: req_f64(act, "initial_target_position", "actuator")?,
+                initial_target_velocity: req_f64(act, "initial_target_velocity", "actuator")?,
+                initial_target_effort: req_f64(act, "initial_target_effort", "actuator")?,
+                stiffness: req_f64(act, "stiffness", "actuator")?,
+                damping: req_f64(act, "damping", "actuator")?,
+                control_lower_limit: req_f64(act, "control_lower_limit", "actuator")?,
+                control_upper_limit: req_f64(act, "control_upper_limit", "actuator")?,
+                force_lower_limit: req_f64(act, "force_lower_limit", "actuator")?,
+                force_upper_limit: req_f64(act, "force_upper_limit", "actuator")?,
+                gear: parse_f64_arr::<6>(req_field(act, "gear", "actuator")?, "actuator.gear")?,
+                affine_enabled: req_bool(act, "affine_enabled", "actuator")?,
+                affine_control_gain: req_f64(act, "affine_control_gain", "actuator")?,
+                affine_force_offset: req_f64(act, "affine_force_offset", "actuator")?,
+                affine_position_gain: req_f64(act, "affine_position_gain", "actuator")?,
+                affine_velocity_gain: req_f64(act, "affine_velocity_gain", "actuator")?,
+                affine_inherit_range: req_f64(act, "affine_inherit_range", "actuator")?,
+                command_delay_steps: req_i64(act, "command_delay_steps", "actuator")?,
+                command_deadband: req_f64(act, "command_deadband", "actuator")?,
+                command_slew_rate: req_f64(act, "command_slew_rate", "actuator")?,
+                strength_scale: req_f64(act, "strength_scale", "actuator")?,
+                motor_velocity_limit: req_f64(act, "motor_velocity_limit", "actuator")?,
+                motor_stall_effort: req_f64(act, "motor_stall_effort", "actuator")?,
+            },
+            mimic,
+        });
+    }
+
+    let mut attachment_pads = Vec::new();
+    for pv in req_arr(obj, "attachment_pads", ctx)? {
+        let po = req_obj(pv, "attachment_pads[]")?;
+        let ov = req_obj(req_field(po, "overload_limits", "pad")?, "pad.overload_limits")?;
+        let cp = req_obj(req_field(po, "compliance", "pad")?, "pad.compliance")?;
+        let mut offsets = Vec::new();
+        for pt in req_arr(po, "contact_point_offsets_m", "pad")? {
+            offsets.push(parse_f64_arr3(pt, "pad.contact_point_offsets_m[]")?);
+        }
+        attachment_pads.push(AttachmentPadDescriptor {
+            identity: parse_identity(po, "attachment_pads[]")?,
+            host_link_name: req_str(po, "host_link_name", "pad")?,
+            enabled: req_bool(po, "enabled", "pad")?,
+            local_pose: parse_pose(req_field(po, "local_pose", "pad")?, "pad.local_pose")?,
+            world_pose: parse_pose(req_field(po, "world_pose", "pad")?, "pad.world_pose")?,
+            mechanism: req_str(po, "mechanism", "pad")?,
+            constraint_type: req_str(po, "constraint_type", "pad")?,
+            pad_normal_local: parse_f64_arr::<3>(req_field(po, "pad_normal_local", "pad")?, "pad.normal")?,
+            pad_radius_m: req_f64(po, "pad_radius_m", "pad")?,
+            contact_point_offsets_m: offsets,
+            engagement_distance_m: req_f64(po, "engagement_distance_m", "pad")?,
+            max_alignment_angle_deg: req_f64(po, "max_alignment_angle_deg", "pad")?,
+            min_engaged_points: req_u64(po, "min_engaged_points", "pad")? as u32,
+            overload_limits: AttachmentPadOverloadLimits {
+                max_normal_tension_n: req_f64(ov, "max_normal_tension_n", "pad.overload")?,
+                max_tangential_shear_n: req_f64(ov, "max_tangential_shear_n", "pad.overload")?,
+                max_peel_moment_nm: req_f64(ov, "max_peel_moment_nm", "pad.overload")?,
+                max_twist_moment_nm: req_f64(ov, "max_twist_moment_nm", "pad.overload")?,
+                overload_break_time_s: req_f64(ov, "overload_break_time_s", "pad.overload")?,
+            },
+            compliance: AttachmentPadCompliance {
+                solref: parse_f64_arr::<2>(req_field(cp, "solref", "pad.compliance")?, "solref")?,
+                solimp: parse_f64_arr::<5>(req_field(cp, "solimp", "pad.compliance")?, "solimp")?,
+                torquescale: req_f64(cp, "torquescale", "pad.compliance")?,
+            },
+        });
+    }
+
+    let mut sensors = Vec::new();
+    for sv in req_arr(obj, "sensors", ctx)? {
+        let so = req_obj(sv, "sensors[]")?;
+        sensors.push(SensorDescriptor {
+            identity: parse_identity(so, "sensors[]")?,
+            sensor_type: req_str(so, "type", "sensors[]")?,
+            link_name: req_str(so, "link_name", "sensors[]")?,
+            local_pose: parse_pose(req_field(so, "local_pose", "sensors[]")?, "sensor.local_pose")?,
+            world_pose: parse_pose(req_field(so, "world_pose", "sensors[]")?, "sensor.world_pose")?,
+            enabled: req_bool(so, "enabled", "sensors[]")?,
+            sensor_period_s: req_f64(so, "sensor_period_s", "sensors[]")?,
+            noise_stddev: req_f64(so, "noise_stddev", "sensors[]")?,
+            has_noise_model: req_bool(so, "has_noise_model", "sensors[]")?,
+        });
+    }
+
+    let mut collision_exclusions = Vec::new();
+    for pv in req_arr(obj, "collision_exclusions", ctx)? {
+        let pair = pv.as_array().ok_or_else(|| {
+            SceneManifestError::ValidationError("collision_exclusions[]: expected 2-string array".to_string())
+        })?;
+        if pair.len() != 2 {
+            return Err(SceneManifestError::ValidationError(
+                "collision_exclusions[]: expected exactly 2 elements".to_string(),
+            ));
+        }
+        let a = pair[0].as_str().ok_or_else(|| {
+            SceneManifestError::ValidationError("collision_exclusions[][0]: expected string".to_string())
+        })?;
+        let b = pair[1].as_str().ok_or_else(|| {
+            SceneManifestError::ValidationError("collision_exclusions[][1]: expected string".to_string())
+        })?;
+        collision_exclusions.push([a.to_string(), b.to_string()]);
+    }
+
+    Ok(RobotDescriptor {
+        identity,
+        standalone_rigid_body: req_bool(obj, "standalone_rigid_body", ctx)?,
+        source_scene_path: req_str(obj, "source_scene_path", ctx)?,
+        world_pose: parse_pose(req_field(obj, "world_pose", ctx)?, "robot.world_pose")?,
+        links,
+        joints,
+        attachment_pads,
+        sensors,
+        collision_exclusions,
+    })
+}
+
+fn parse_camera(v: &JsonValue) -> Result<CameraDescriptor, SceneManifestError> {
+    let ctx = "cameras[]";
+    let obj = req_obj(v, ctx)?;
+    let local_pose_in_parent_link = match req_field(obj, "local_pose_in_parent_link", ctx)? {
+        JsonValue::Null => None,
+        pv => Some(parse_pose(pv, "camera.local_pose_in_parent_link")?),
+    };
+    let io = req_obj(req_field(obj, "intrinsics", ctx)?, "camera.intrinsics")?;
+    let eo = req_obj(req_field(obj, "extrinsics", ctx)?, "camera.extrinsics")?;
+    let world_from_camera_gl =
+        parse_f64_arr::<16>(req_field(eo, "world_from_camera_gl", "camera.extrinsics")?, "world_from_camera_gl")?;
+    let world_from_optical =
+        parse_f64_arr::<16>(req_field(eo, "world_from_optical", "camera.extrinsics")?, "world_from_optical")?;
+    let world_from_opencv =
+        parse_f64_arr::<16>(req_field(eo, "world_from_opencv", "camera.extrinsics")?, "world_from_opencv")?;
+    validate_so3_matrix4_row_major(&world_from_camera_gl, "camera.world_from_camera_gl")?;
+    validate_so3_matrix4_row_major(&world_from_optical, "camera.world_from_optical")?;
+    validate_so3_matrix4_row_major(&world_from_opencv, "camera.world_from_opencv")?;
+
+    Ok(CameraDescriptor {
+        identity: parse_identity(obj, ctx)?,
+        frame_id: req_str(obj, "frame_id", ctx)?,
+        parent_robot_name: req_str(obj, "parent_robot_name", ctx)?,
+        parent_link_name: req_str(obj, "parent_link_name", ctx)?,
+        local_pose_in_parent_link,
+        world_pose: parse_pose(req_field(obj, "world_pose", ctx)?, "camera.world_pose")?,
+        intrinsics: CameraIntrinsics {
+            width: req_i64(io, "width", "camera.intrinsics")?,
+            height: req_i64(io, "height", "camera.intrinsics")?,
+            fx: req_f64(io, "fx", "camera.intrinsics")?,
+            fy: req_f64(io, "fy", "camera.intrinsics")?,
+            cx: req_f64(io, "cx", "camera.intrinsics")?,
+            cy: req_f64(io, "cy", "camera.intrinsics")?,
+            z_near: req_f64(io, "z_near", "camera.intrinsics")?,
+            z_far: req_f64(io, "z_far", "camera.intrinsics")?,
+            fov_y_deg: req_f64(io, "fov_y_deg", "camera.intrinsics")?,
+            optical_frame: req_str(io, "optical_frame", "camera.intrinsics")?,
+            intrinsics_mode: req_str(io, "intrinsics_mode", "camera.intrinsics")?,
+        },
+        extrinsics: CameraExtrinsics {
+            optical_frame: req_str(eo, "optical_frame", "camera.extrinsics")?,
+            world_position_m: parse_f64_arr::<3>(
+                req_field(eo, "world_position_m", "camera.extrinsics")?,
+                "camera.world_position_m",
+            )?,
+            world_from_camera_gl,
+            world_from_optical,
+            world_from_opencv,
+        },
+        stereo_baseline_m: req_f64(obj, "stereo_baseline_m", ctx)?,
+    })
+}
+
+fn parse_compiled_artifact(v: &JsonValue) -> Result<CompiledPhysicsArtifact, SceneManifestError> {
+    let ctx = "compiled_physics_artifact";
+    let obj = req_obj(v, ctx)?;
+    let dims = req_obj(req_field(obj, "dimensions", ctx)?, "dimensions")?;
+    let mut robots = Vec::new();
+    for rv in req_arr(obj, "robots", ctx)? {
+        let ro = req_obj(rv, "artifact.robots[]")?;
+        let mut control_indices = Vec::new();
+        for ci in req_arr(ro, "control_indices", "artifact.robots[]")? {
+            let val = ci.as_i64().ok_or_else(|| {
+                SceneManifestError::ValidationError("artifact.robots[].control_indices: expected i32".to_string())
+            })?;
+            control_indices.push(val as i32);
+        }
+        robots.push(ArtifactRobotTopology {
+            name: req_str(ro, "name", "artifact.robots[]")?,
+            runtime_prefix: req_str(ro, "runtime_prefix", "artifact.robots[]")?,
+            body_names: req_str_vec(ro, "body_names", "artifact.robots[]")?,
+            joint_names: req_str_vec(ro, "joint_names", "artifact.robots[]")?,
+            control_indices,
+        });
+    }
+    let mut controls = Vec::new();
+    for cv in req_arr(obj, "controls", ctx)? {
+        let co = req_obj(cv, "artifact.controls[]")?;
+        controls.push(ArtifactControlTopology {
+            index: req_i64(co, "index", "artifact.controls[]")? as i32,
+            name: req_str(co, "name", "artifact.controls[]")?,
+            robot: req_str(co, "robot", "artifact.controls[]")?,
+            joint: req_str(co, "joint", "artifact.controls[]")?,
+            mode: req_str(co, "mode", "artifact.controls[]")?,
+        });
+    }
+    Ok(CompiledPhysicsArtifact {
+        backend: req_str(obj, "backend", ctx)?,
+        schema_version: req_u64(obj, "schema_version", ctx)? as u32,
+        xml_relpath: req_str(obj, "xml_relpath", ctx)?,
+        xml_sha256: req_str(obj, "xml_sha256", ctx)?,
+        content_digest: req_str(obj, "content_digest", ctx)?,
+        nq: req_u64(dims, "nq", "dimensions")?,
+        nv: req_u64(dims, "nv", "dimensions")?,
+        nu: req_u64(dims, "nu", "dimensions")?,
+        nbody: req_u64(dims, "nbody", "dimensions")?,
+        njoint: req_u64(dims, "njoint", "dimensions")?,
+        ngeom: req_u64(dims, "ngeom", "dimensions")?,
+        nsensor: req_u64(dims, "nsensor", "dimensions")?,
+        nhfield: req_u64(dims, "nhfield", "dimensions")?,
+        dynamic_weld_slot_count: req_u64(obj, "dynamic_weld_slot_count", ctx)?,
+        dynamic_connect_slot_count: req_u64(obj, "dynamic_connect_slot_count", ctx)?,
+        robots,
+        controls,
+    })
+}
+
+fn is_supported_v1_joint_type(jt: &str) -> bool {
+    matches!(jt, "fixed" | "revolute" | "continuous" | "prismatic" | "floating")
+}
+
+fn is_supported_v1_scalar_joint_type(jt: &str) -> bool {
+    matches!(jt, "revolute" | "continuous" | "prismatic")
+}
+
+fn validate_descriptor_semantics(d: &SceneDescriptor) -> Result<(), SceneManifestError> {
+    if d.physics_settings.fixed_time_step_s <= 0.0 || !d.physics_settings.fixed_time_step_s.is_finite() {
+        return Err(SceneManifestError::ValidationError(
+            "physics_settings.fixed_time_step_s must be finite > 0".to_string(),
+        ));
+    }
+
+    let mut seen_ids: HashMap<u64, String> = HashMap::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut check_id = |id: &EntityIdentity, kind: &str| -> Result<(), SceneManifestError> {
+        if let Some(prev) = seen_ids.insert(id.stable_id, id.scene_path.clone()) {
+            return Err(SceneManifestError::ValidationError(format!(
+                "duplicate stable_id {} for {} ('{}' and '{}')",
+                id.stable_id, kind, prev, id.scene_path
+            )));
+        }
+        if !seen_keys.insert(id.stable_key.clone()) {
+            return Err(SceneManifestError::ValidationError(format!(
+                "duplicate stable_key '{}' for {}",
+                id.stable_key, kind
+            )));
+        }
+        Ok(())
+    };
+
+    for robot in &d.robots {
+        if !robot.standalone_rigid_body {
+            check_id(&robot.identity, "Robot3D")?;
+        }
+        for link in &robot.links {
+            check_id(&link.identity, "Link3D")?;
+            if link.inertial.mass_kg < 0.0 {
+                return Err(SceneManifestError::ValidationError(format!(
+                    "link '{}' has negative mass_kg",
+                    link.identity.name
+                )));
+            }
+            for shape in &link.collision_shapes {
+                check_id(&shape.identity, "CollisionShape3D")?;
+            }
+        }
+        for joint in &robot.joints {
+            check_id(&joint.identity, "Joint3D")?;
+            if !is_supported_v1_joint_type(&joint.joint_type) {
+                return Err(SceneManifestError::ValidationError(format!(
+                    "unsupported v1 joint_type '{}' on '{}::{}' \
+                     (supported: fixed, revolute, continuous, prismatic, floating)",
+                    joint.joint_type, robot.identity.name, joint.identity.name
+                )));
+            }
+        }
+        for pad in &robot.attachment_pads {
+            check_id(&pad.identity, "AttachmentPad3D")?;
+            let lim = &pad.overload_limits;
+            if pad.pad_radius_m <= 0.0
+                || pad.engagement_distance_m <= 0.0
+                || lim.max_normal_tension_n <= 0.0
+                || lim.max_tangential_shear_n <= 0.0
+                || lim.max_peel_moment_nm <= 0.0
+                || lim.max_twist_moment_nm <= 0.0
+                || lim.overload_break_time_s < 0.0
+            {
+                return Err(SceneManifestError::ValidationError(format!(
+                    "attachment pad '{}' has non-positive limit or invalid break time",
+                    pad.identity.name
+                )));
+            }
+        }
+        for sensor in &robot.sensors {
+            check_id(&sensor.identity, "Sensor3D")?;
+        }
+    }
+    for cam in &d.cameras {
+        check_id(&cam.identity, "Camera3D")?;
+        if cam.intrinsics.width <= 0
+            || cam.intrinsics.height <= 0
+            || cam.intrinsics.fx <= 0.0
+            || cam.intrinsics.fy <= 0.0
+            || cam.intrinsics.z_near <= 0.0
+            || cam.intrinsics.z_far <= cam.intrinsics.z_near
+            || cam.stereo_baseline_m < 0.0
+        {
+            return Err(SceneManifestError::ValidationError(format!(
+                "camera '{}' has invalid intrinsics or stereo baseline",
+                cam.identity.name
+            )));
+        }
+    }
+    for terrain in &d.terrains {
+        check_id(&terrain.identity, "Terrain3D")?;
+    }
+    for shape in &d.loose_collision_shapes {
+        check_id(&shape.identity, "CollisionShape3D")?;
+    }
+    for ij in &d.initial_state.joints {
+        if !is_supported_v1_scalar_joint_type(&ij.joint_type) {
+            return Err(SceneManifestError::ValidationError(format!(
+                "unsupported v1 scalar initial_state joint_type '{}' on '{}::{}' \
+                 (supported scalar 1-DOF types: revolute, continuous, prismatic)",
+                ij.joint_type, ij.robot_name, ij.joint_name
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn sha256_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn json_parser_rejects_duplicate_keys_and_preserves_full_u64() {
+        assert!(parse_json_strict(r#"{"a": 1, "a": 2}"#).is_err());
+        assert!(parse_json_strict(r#"{"a": 1} trailing"#).is_err());
+        let v = parse_json_strict(r#"{"stable_id": 18446744073709551613}"#).unwrap();
+        let obj = v.as_object().unwrap();
+        assert_eq!(
+            obj.get("stable_id").unwrap().as_u64(),
+            Some(18446744073709551613u64)
+        );
+    }
+}

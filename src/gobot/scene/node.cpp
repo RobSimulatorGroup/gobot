@@ -454,6 +454,40 @@ const std::string& Node::GetSemanticLabel() const {
     return semantic_label_;
 }
 
+bool Node::IsValidStableId(std::string_view stable_id) {
+    if (stable_id.empty()) {
+        return true;
+    }
+    if (stable_id.size() > kMaxStableIdLength) {
+        return false;
+    }
+    if (stable_id.front() == ' ' || stable_id.back() == ' ' ||
+        stable_id.front() == '\t' || stable_id.back() == '\t') {
+        return false;
+    }
+    if (stable_id.find("::") != std::string_view::npos) {
+        return false;
+    }
+    for (const unsigned char ch : stable_id) {
+        if (ch < 0x20u || ch == 0x7fu) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void Node::SetStableId(const std::string& stable_id) {
+    if (!IsValidStableId(stable_id)) {
+        LOG_WARN("Ignoring invalid Node stable_id '{}'.", stable_id);
+        return;
+    }
+    stable_id_ = stable_id;
+}
+
+const std::string& Node::GetStableId() const {
+    return stable_id_;
+}
+
 void Node::ValidateChildName(Node* child, bool force_human_readable) {
     /* Make sure the name is unique */
 
@@ -2700,6 +2734,9 @@ PropertySerializationAction Node::ResolveSerializedProperty(
     if (property_name == "groups" && GetPersistentGroups().empty()) {
         return PropertySerializationAction::Skip;
     }
+    if (property_name == "stable_id" && stable_id_.empty()) {
+        return PropertySerializationAction::Skip;
+    }
     if (parent_ != nullptr) {
         return parent_->ResolveChildSerializedProperty(this, property_name, out_value);
     }
@@ -2730,6 +2767,19 @@ bool Node::ValidatePropertyValue(
         }
         if (out_accepted_value != nullptr) {
             *out_accepted_value = Variant(std::move(canonical));
+        }
+        return true;
+    }
+    if (property_name == "stable_id") {
+        if (!value.is_valid() || !value.is_type<std::string>()) {
+            return false;
+        }
+        const std::string& id = value.get_value<std::string>();
+        if (!IsValidStableId(id)) {
+            return false;
+        }
+        if (out_accepted_value != nullptr) {
+            *out_accepted_value = Variant(id);
         }
         return true;
     }
@@ -2948,6 +2998,12 @@ GOBOT_REGISTRATION {
                             PropertyInfo()
                                 .SetUsageFlags(PropertyUsageFlags::Storage | PropertyUsageFlags::Editor)
                                 .SetToolTip("Semantic class inherited by rendered descendants.")))
+
+            .property("stable_id", &Node::GetStableId, &Node::SetStableId)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetUsageFlags(PropertyUsageFlags::Storage | PropertyUsageFlags::Editor)
+                                .SetToolTip("Persistent stable identity invariant to renames and remounts.")))
 
             .property("name", &Node::GetName, &Node::SetName)(
                     AddMetaPropertyInfo(

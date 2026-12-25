@@ -423,6 +423,13 @@ package_add_test(test_physics_settings_and_initial_state
 if(GOB_BUILD_MUJOCO AND GOBOT_MUJOCO_TARGET)
     target_link_libraries(test_physics_settings_and_initial_state ${GOBOT_MUJOCO_TARGET})
 endif()
+package_add_test(test_readonly_scene_consumption scene/test_readonly_scene_consumption.cpp)
+target_compile_definitions(test_readonly_scene_consumption PRIVATE
+        GOBOT_SCENE_EXPORT_BIN="$<TARGET_FILE:gobot_scene_export>")
+add_dependencies(test_readonly_scene_consumption gobot_scene_export)
+if(GOB_BUILD_MUJOCO AND GOBOT_MUJOCO_TARGET)
+    target_link_libraries(test_readonly_scene_consumption ${GOBOT_MUJOCO_TARGET})
+endif()
 package_add_test(test_simulation_scene_sync simulation/test_simulation_scene_sync.cpp)
 package_add_test(test_locomotion_command_runtime simulation/test_locomotion_command_runtime.cpp)
 package_add_test(test_locomotion_batch_runtime simulation/test_locomotion_batch_runtime.cpp)
@@ -1262,6 +1269,13 @@ if(GOB_BUILD_MUJOCO)
                 COMMAND ${Python3_EXECUTABLE} -S
                         ${CMAKE_CURRENT_SOURCE_DIR}/python/test_physics_settings_and_initial_state.py)
         set_tests_properties(test_python_physics_settings_and_initial_state PROPERTIES
+                ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES="
+                WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+
+        add_test(NAME test_python_readonly_scene_consumption
+                COMMAND ${Python3_EXECUTABLE} -S
+                        ${CMAKE_CURRENT_SOURCE_DIR}/python/test_readonly_scene_consumption.py)
+        set_tests_properties(test_python_readonly_scene_consumption PROPERTIES
                 ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES="
                 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     endif()

@@ -2,6 +2,9 @@
 
 #include <dlpack/dlpack.h>
 
+#include "gobot/core/sha256.hpp"
+#include "gobot/scene/scene_descriptor.hpp"
+
 namespace gobot {
 
 class PythonRenderBufferBridge {
@@ -1015,6 +1018,87 @@ void RegisterManualModuleFunctions(py::module_& module) {
         }
         return infos;
     });
+
+    module.def("get_build_real_precision", []() {
+        return std::string(ReadOnlySceneExtractor::GetBuildRealPrecision());
+    });
+
+    module.def("extract_scene_descriptor",
+               [](const std::string& scene_path,
+                  bool require_double_precision,
+                  bool include_compiled_mujoco_artifact,
+                  bool fail_on_unresolved_overrides,
+                  bool fail_on_compile_warnings) {
+                   EnsureRuntimeContext();
+                   ReadOnlySceneExportOptions options;
+                   options.require_double_precision = require_double_precision;
+                   options.include_compiled_mujoco_artifact = include_compiled_mujoco_artifact;
+                   options.fail_on_unresolved_overrides = fail_on_unresolved_overrides;
+                   options.fail_on_compile_warnings = fail_on_compile_warnings;
+                   const ReadOnlySceneExportResult result =
+                           ReadOnlySceneExtractor::LoadAndExtractFromPath(scene_path, options);
+                   if (!result.ok) {
+                       throw std::runtime_error(
+                               std::string("[") + ToString(result.error_code) + "] " + result.error);
+                   }
+                   const std::string json_text = ReadOnlySceneExtractor::ToJson(result.descriptor).dump();
+                   return py::module_::import("json").attr("loads")(json_text);
+               },
+               py::arg("scene_path"),
+               py::arg("require_double_precision") = true,
+               py::arg("include_compiled_mujoco_artifact") = false,
+               py::arg("fail_on_unresolved_overrides") = true,
+               py::arg("fail_on_compile_warnings") = false);
+
+    module.def("export_readonly_scene_bundle",
+               [](const std::string& scene_path,
+                  const std::string& output_dir,
+                  bool require_double_precision,
+                  bool include_compiled_mujoco_artifact,
+                  bool fail_on_unresolved_overrides,
+                  bool fail_on_compile_warnings,
+                  bool overwrite) {
+                   EnsureRuntimeContext();
+                   ReadOnlySceneExportOptions options;
+                   options.require_double_precision = require_double_precision;
+                   options.include_compiled_mujoco_artifact = include_compiled_mujoco_artifact;
+                   options.fail_on_unresolved_overrides = fail_on_unresolved_overrides;
+                   options.fail_on_compile_warnings = fail_on_compile_warnings;
+                   const ReadOnlySceneExportResult result =
+                           ReadOnlySceneExtractor::LoadAndExtractFromPath(scene_path, options);
+                   if (!result.ok) {
+                       throw std::runtime_error(
+                               std::string("[") + ToString(result.error_code) + "] " + result.error);
+                   }
+                   ReadOnlySceneBundleWriteOptions write_options;
+                   write_options.overwrite_existing = overwrite;
+                   std::string write_err;
+                   if (!ReadOnlySceneExtractor::WriteBundle(result, output_dir, &write_err, write_options)) {
+                       throw std::runtime_error("[io_error] " + write_err);
+                   }
+                   const std::string desc_text =
+                           ReadOnlySceneExtractor::ToJson(result.descriptor).dump(2) + "\n";
+                   py::dict summary;
+                   summary["ok"] = true;
+                   summary["schema_version"] = result.descriptor.schema_version;
+                   summary["build_real_precision"] = result.descriptor.provenance.build_real_precision;
+                   summary["allow_f32_preview"] = result.descriptor.provenance.allow_f32_preview;
+                   summary["source_scene_path"] = result.descriptor.provenance.source_scene_path;
+                   summary["descriptor_sha256"] = Sha256Hex(desc_text);
+                   summary["output_dir"] = output_dir;
+                   summary["has_compiled_mujoco_artifact"] =
+                           result.descriptor.compiled_physics_artifact.has_value();
+                   summary["robot_count"] = result.descriptor.robots.size();
+                   summary["camera_count"] = result.descriptor.cameras.size();
+                   return summary;
+               },
+               py::arg("scene_path"),
+               py::arg("output_dir"),
+               py::arg("require_double_precision") = true,
+               py::arg("include_compiled_mujoco_artifact") = false,
+               py::arg("fail_on_unresolved_overrides") = true,
+               py::arg("fail_on_compile_warnings") = false,
+               py::arg("overwrite") = false);
 
 }
 
