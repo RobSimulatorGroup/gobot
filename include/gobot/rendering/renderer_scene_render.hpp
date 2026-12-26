@@ -143,6 +143,29 @@ public:
         (void)options;
     }
 
+    // Incrementally uploads mesh geometry and material textures for a prepared RenderSceneSnapshot
+    // within budget_ms (always advancing at least one item per call). Returns true once all items
+    // in the snapshot have been uploaded and are GPU-resident.
+    virtual bool PrewarmSceneSnapshot(const RenderSceneSnapshot& scene,
+                                      std::size_t* item_cursor,
+                                      double budget_ms,
+                                      std::size_t max_items_per_call = 0) {
+        if (item_cursor != nullptr) {
+            *item_cursor = scene.visual_meshes.size();
+        }
+        (void)budget_ms;
+        (void)max_items_per_call;
+        return true;
+    }
+
+    // Immediately releases GPU mesh/texture cache entries keyed by this transient snapshot's IDs.
+    // Callers MUST ensure snapshot resource IDs are disjoint from live scene resources (e.g. loaded
+    // under ResourceCache::ScopedBypass). Returns count of released cache entries.
+    virtual std::size_t ReleaseSceneSnapshotResources(const RenderSceneSnapshot& scene) {
+        (void)scene;
+        return 0;
+    }
+
     virtual void SetSettings(const SceneRendererSettings& settings) { settings_ = settings; }
 
     [[nodiscard]] virtual SceneRendererSettings GetSettings() const { return settings_; }

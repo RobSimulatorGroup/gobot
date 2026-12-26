@@ -168,6 +168,26 @@ void RenderServer::RenderSnapshotsToViewport(const RID& viewport,
     RSG::scene->RenderScene(render_target, scene, view);
 }
 
+bool RenderServer::PrewarmSceneSnapshot(const RenderSceneSnapshot& scene,
+                                        std::size_t* item_cursor,
+                                        double budget_ms,
+                                        std::size_t max_items_per_call) {
+    if (RSG::scene == nullptr) {
+        if (item_cursor != nullptr) {
+            *item_cursor = scene.visual_meshes.size();
+        }
+        return true;
+    }
+    return RSG::scene->PrewarmSceneSnapshot(scene, item_cursor, budget_ms, max_items_per_call);
+}
+
+std::size_t RenderServer::ReleaseSceneSnapshotResources(const RenderSceneSnapshot& scene) {
+    if (RSG::scene == nullptr) {
+        return 0;
+    }
+    return RSG::scene->ReleaseSceneSnapshotResources(scene);
+}
+
 void RenderServer::RenderOverlayMeshesToViewport(const RID& viewport,
                                                  const Camera3D* camera,
                                                  const std::vector<VisualMeshRenderItem>& items,

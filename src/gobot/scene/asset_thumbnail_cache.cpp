@@ -1019,13 +1019,19 @@ AssetThumbnailCacheWorker::AssetThumbnailCacheWorker(ThumbnailDiskCacheOptions c
 }
 
 AssetThumbnailCacheWorker::~AssetThumbnailCacheWorker() {
+    Stop();
+}
+
+void AssetThumbnailCacheWorker::Stop() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stop_ = true;
         lookup_queue_.clear();
         store_queue_.clear();
+        disk_cache_miss_handler_ = nullptr;
     }
     cv_.notify_all();
+    idle_cv_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
     }
@@ -1037,18 +1043,30 @@ bool AssetThumbnailCacheWorker::IsAssetGenerationStaleLocked(
     return it != min_asset_generations_.end() && generation < it->second;
 }
 
+bool AssetThumbnailCacheWorker::IsRequestStaleLocked(
+        const std::string& res_path,
+        std::uint64_t project_epoch,
+        std::uint64_t request_epoch,
+        std::uint64_t asset_generation) const {
+    return project_epoch < min_valid_project_epoch_ ||
+           request_epoch < min_valid_epoch_ ||
+           IsAssetGenerationStaleLocked(res_path, asset_generation);
+}
+
 void AssetThumbnailCacheWorker::RequestLookup(ThumbnailLookupRequest request) {
     request.res_path = ProjectAssetIndex::NormalizeResPath(request.res_path);
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (request.request_epoch < min_valid_epoch_ ||
-            IsAssetGenerationStaleLocked(request.res_path, request.asset_generation)) {
+        if (stop_ || IsRequestStaleLocked(
+                             request.res_path, request.project_epoch,
+                             request.request_epoch, request.asset_generation)) {
             ++stats_.cancelled_requests;
             return;
         }
         // Deduplicate queued lookups for the same asset; promote newer generation/seq/epoch or Visible priority.
         for (auto it = lookup_queue_.begin(); it != lookup_queue_.end(); ++it) {
-            if (it->res_path == request.res_path && it->project_root == request.project_root) {
+            if (it->res_path == request.res_path && it->project_root == request.project_root &&
+                it->project_epoch == request.project_epoch) {
                 const bool newer_or_equal =
                         (request.asset_generation > it->asset_generation) ||
                         (request.asset_generation == it->asset_generation &&
@@ -1150,9 +1168,42 @@ void AssetThumbnailCacheWorker::CancelStaleRequests(std::uint64_t min_valid_epoc
     }
 }
 
+void AssetThumbnailCacheWorker::CancelStaleProjectEpoch(std::uint64_t min_valid_project_epoch) {
+    key_engine_.ClearMemoizationCache();
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (min_valid_project_epoch > min_valid_project_epoch_) {
+        min_valid_project_epoch_ = min_valid_project_epoch;
+    }
+    for (auto it = lookup_queue_.begin(); it != lookup_queue_.end();) {
+        if (it->project_epoch < min_valid_project_epoch_) {
+            it = lookup_queue_.erase(it);
+            ++stats_.cancelled_requests;
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = completed_events_.begin(); it != completed_events_.end();) {
+        if (it->kind != ThumbnailCacheEventKind::DiskStoreCompleted &&
+            it->project_epoch < min_valid_project_epoch_) {
+            it = completed_events_.erase(it);
+            ++stats_.cancelled_requests;
+        } else {
+            ++it;
+        }
+    }
+}
+
+void AssetThumbnailCacheWorker::SetDiskCacheMissHandler(DiskCacheMissHandler handler) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    disk_cache_miss_handler_ = std::move(handler);
+}
+
 void AssetThumbnailCacheWorker::EnqueueDiskStore(std::string cache_key, ThumbnailPixelBuffer pixels) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (stop_) {
+            return;
+        }
         store_queue_.push_back(PendingStoreJob{std::move(cache_key), std::move(pixels)});
     }
     cv_.notify_one();
@@ -1180,6 +1231,11 @@ ThumbnailCacheWorkerStats AssetThumbnailCacheWorker::GetStats() const {
 
 ThumbnailDiskCacheStats AssetThumbnailCacheWorker::GetDiskCacheStats() const {
     return disk_cache_.GetStats();
+}
+
+bool AssetThumbnailCacheWorker::IsIdle() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return !worker_busy_ && lookup_queue_.empty() && store_queue_.empty();
 }
 
 void AssetThumbnailCacheWorker::SetLookupStartHookForTesting(LookupStartHook hook) {
@@ -1243,8 +1299,9 @@ void AssetThumbnailCacheWorker::WorkerLoop() {
             LookupStartHook hook;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                if (lookup_job->request_epoch < min_valid_epoch_ ||
-                    IsAssetGenerationStaleLocked(lookup_job->res_path, lookup_job->asset_generation)) {
+                if (stop_ || IsRequestStaleLocked(
+                                     lookup_job->res_path, lookup_job->project_epoch,
+                                     lookup_job->request_epoch, lookup_job->asset_generation)) {
                     ++stats_.cancelled_requests;
                     worker_busy_ = false;
                     idle_cv_.notify_all();
@@ -1266,6 +1323,7 @@ void AssetThumbnailCacheWorker::WorkerLoop() {
             ev.file_kind = lookup_job->file_kind;
             ev.render_config = lookup_job->render_config;
             ev.priority = lookup_job->priority;
+            ev.project_epoch = lookup_job->project_epoch;
             ev.request_epoch = lookup_job->request_epoch;
             ev.asset_generation = lookup_job->asset_generation;
             ev.request_seq = lookup_job->request_seq;
@@ -1295,11 +1353,22 @@ void AssetThumbnailCacheWorker::WorkerLoop() {
                 }
             }
 
+            DiskCacheMissHandler miss_handler;
+            bool should_invoke_miss_handler = false;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                if (lookup_job->request_epoch < min_valid_epoch_ ||
-                    IsAssetGenerationStaleLocked(lookup_job->res_path, lookup_job->asset_generation)) {
+                if (stop_ || IsRequestStaleLocked(
+                                     lookup_job->res_path, lookup_job->project_epoch,
+                                     lookup_job->request_epoch, lookup_job->asset_generation)) {
                     ++stats_.cancelled_requests;
+                    worker_busy_ = false;
+                } else if (ev.kind == ThumbnailCacheEventKind::DiskCacheMiss &&
+                           disk_cache_miss_handler_) {
+                    ++stats_.cache_misses;
+                    miss_handler = disk_cache_miss_handler_;
+                    should_invoke_miss_handler = true;
+                    // Keep worker_busy_ = true until miss_handler finishes enqueuing downstream
+                    // so WaitForIdle observes handoff atomically.
                 } else {
                     if (ev.kind == ThumbnailCacheEventKind::DiskCacheHit) {
                         ++stats_.cache_hits;
@@ -1309,8 +1378,21 @@ void AssetThumbnailCacheWorker::WorkerLoop() {
                         ++stats_.failed_requests;
                     }
                     completed_events_.push_back(std::move(ev));
+                    worker_busy_ = false;
                 }
-                worker_busy_ = false;
+            }
+
+            if (should_invoke_miss_handler) {
+                const bool handled = miss_handler(ev);
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (!handled && !stop_ &&
+                        !IsRequestStaleLocked(lookup_job->res_path, lookup_job->project_epoch,
+                                              lookup_job->request_epoch, lookup_job->asset_generation)) {
+                        completed_events_.push_back(std::move(ev));
+                    }
+                    worker_busy_ = false;
+                }
             }
             idle_cv_.notify_all();
         }

@@ -195,6 +195,21 @@ private:
 
 class GOBOT_EXPORT ResourceCache {
 public:
+    // Thread-local RAII guard isolating off-thread asset preparation from ResourceCache reads and writes
+    // so background loads never share mutable cached resources with the main thread or leak into cache.
+    class GOBOT_EXPORT ScopedBypass {
+    public:
+        ScopedBypass() noexcept;
+        ~ScopedBypass() noexcept;
+        ScopedBypass(const ScopedBypass&) = delete;
+        ScopedBypass& operator=(const ScopedBypass&) = delete;
+
+    private:
+        bool previous_{false};
+    };
+
+    static bool IsBypassedOnCurrentThread() noexcept;
+
     static std::string ResolveKey(const std::string& path);
     static bool Has(const std::string &path);
 
