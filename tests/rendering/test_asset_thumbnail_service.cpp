@@ -1,0 +1,392 @@
+/*
+ * The gobot is a robot simulation platform.
+ * Copyright(c) 2021-2026, RobSimulatorGroup, Qiqi Wu<1258552199@qq.com>.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <gtest/gtest.h>
+
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+
+#include <glad/glad.h>
+
+#include "gobot/core/config/project_setting.hpp"
+#include "gobot/core/io/resource_format_mesh.hpp"
+#include "gobot/core/io/resource_format_scene.hpp"
+#include "gobot/core/io/resource_loader.hpp"
+#include "gobot/core/io/resource_saver.hpp"
+#include "gobot/rendering/asset_thumbnail_service.hpp"
+#include "gobot/rendering/headless_render_context.hpp"
+#include "gobot/rendering/render_server.hpp"
+#include "gobot/scene/mesh_instance_3d.hpp"
+#include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/resources/packed_scene.hpp"
+#include "gobot/scene/resources/material.hpp"
+#include "gobot/scene/resources/primitive_mesh.hpp"
+
+namespace {
+
+using namespace gobot;
+
+struct TempThumbProject {
+    std::filesystem::path project_root;
+    std::filesystem::path cache_root;
+
+    explicit TempThumbProject(const std::string& name) {
+        const auto base = std::filesystem::temp_directory_path() / name;
+        std::error_code ec;
+        std::filesystem::remove_all(base, ec);
+        project_root = base / "project";
+        cache_root = base / "cache";
+        std::filesystem::create_directories(project_root, ec);
+        std::filesystem::create_directories(cache_root, ec);
+        EXPECT_FALSE(ec);
+    }
+
+    ~TempThumbProject() {
+        std::error_code ec;
+        std::filesystem::remove_all(project_root.parent_path(), ec);
+    }
+
+    std::filesystem::path WriteFile(const std::string& rel, const std::string& content) const {
+        const std::filesystem::path full = project_root / rel;
+        std::filesystem::create_directories(full.parent_path());
+        std::ofstream ofs(full, std::ios::binary | std::ios::trunc);
+        EXPECT_TRUE(ofs.is_open()) << "Failed to write " << full;
+        ofs << content;
+        ofs.flush();
+        return full;
+    }
+
+    std::set<std::string> ListFiles(const std::filesystem::path& dir) const {
+        std::set<std::string> out;
+        std::error_code ec;
+        if (!std::filesystem::exists(dir, ec)) return out;
+        for (const auto& entry : std::filesystem::recursive_directory_iterator(dir, ec)) {
+            if (entry.is_regular_file(ec)) {
+                out.insert(entry.path().lexically_relative(dir).generic_string());
+            }
+        }
+        return out;
+    }
+};
+
+std::string MakeSimpleSceneJson(const std::string& name) {
+    return std::string(R"JSON({
+  "__META_TYPE__": "SCENE",
+  "__VERSION__": 1,
+  "__EXT_RESOURCES__": [],
+  "__NODES__": [
+    {"name": ")JSON") + name + R"JSON(", "type": "Node3D", "parent": -1, "properties": {}}
+  ]
+})JSON";
+}
+
+TEST(TestAssetThumbnailService, GracefulNoGpuFallbackNeverPollutesDiskCacheOrSourceProject) {
+    TempThumbProject dirs("gobot_s246b2_no_gpu_fallback");
+    dirs.WriteFile("scenes/a.jscn", MakeSimpleSceneJson("SceneA"));
+    dirs.WriteFile("scripts/run.py", "print('ok')\n");
+    const auto project_before = dirs.ListFiles(dirs.project_root);
+
+    RenderServer render_server;  // Uses TestRasterizer stub in unit tests
+    AssetThumbnailServiceOptions opts;
+    opts.disk_cache_options.cache_root_dir = dirs.cache_root.string();
+    opts.render_config.resolution_px = 64;
+
+    AssetThumbnailService service(opts);
+    service.SetProjectRoot(dirs.project_root.string());
+
+    // Non-renderable script immediately returns FallbackBadge
+    const auto py_view = service.RequestOrGet("res://scripts/run.py", AssetFileKind::PythonScript);
+    EXPECT_EQ(py_view.state, AssetThumbnailState::FallbackBadge);
+
+    // Scene on stub rasterizer falls back cleanly without writing bogus zero PNGs to cache
+    const auto sc_pending = service.RequestOrGet("res://scenes/a.jscn", AssetFileKind::SceneJscn);
+    EXPECT_EQ(sc_pending.state, AssetThumbnailState::Pending);
+    ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+    service.TickMainThread();
+
+    const auto sc_after = service.RequestOrGet("res://scenes/a.jscn", AssetFileKind::SceneJscn);
+    EXPECT_EQ(sc_after.state, AssetThumbnailState::FallbackBadge);
+    EXPECT_TRUE(dirs.ListFiles(dirs.cache_root).empty());
+    EXPECT_EQ(dirs.ListFiles(dirs.project_root), project_before);
+}
+
+TEST(TestAssetThumbnailService, EnforcesFrameBudgetGpuLruByteCapAndDiskHitReload) {
+    TempThumbProject dirs("gobot_s246b2_gpu_lru_and_budget");
+    dirs.WriteFile("scenes/a.jscn", MakeSimpleSceneJson("A"));
+    dirs.WriteFile("scenes/b.jscn", MakeSimpleSceneJson("B"));
+    dirs.WriteFile("scenes/c.jscn", MakeSimpleSceneJson("C"));
+    dirs.WriteFile("scenes/d.jscn", MakeSimpleSceneJson("D"));
+
+    RenderServer render_server;
+    constexpr std::size_t kRes = 64u;
+    constexpr std::size_t kThumbBytes = kRes * kRes * 3u;
+
+    AssetThumbnailServiceOptions opts;
+    opts.disk_cache_options.cache_root_dir = dirs.cache_root.string();
+    opts.render_config.resolution_px = static_cast<std::uint32_t>(kRes);
+    opts.main_thread_frame_budget_ms = 2.0;
+    opts.max_gpu_renders_per_tick = 1u;
+    opts.max_gpu_cache_bytes = 2u * kThumbBytes;  // Fits at most 2 textures in GPU VRAM!
+
+    AssetThumbnailService service(opts);
+    service.SetProjectRoot(dirs.project_root.string());
+    service.SetPixelRendererOverrideForTesting(
+            [](const std::string&,
+               const std::string& res_path,
+               AssetFileKind,
+               const ThumbnailRenderConfig& cfg,
+               ThumbnailPixelBuffer* out_pixels,
+               std::string*) -> bool {
+                const int px = static_cast<int>(cfg.ClampedResolutionPx());
+                out_pixels->width = px;
+                out_pixels->height = px;
+                out_pixels->channels = 3;
+                out_pixels->pixels.assign(
+                        static_cast<std::size_t>(px) * static_cast<std::size_t>(px) * 3u,
+                        static_cast<std::uint8_t>(res_path.back()));
+                return true;
+            });
+
+    // Request 4 assets on demand
+    for (const char* p : {"res://scenes/a.jscn", "res://scenes/b.jscn",
+                          "res://scenes/c.jscn", "res://scenes/d.jscn"}) {
+        EXPECT_EQ(service.RequestOrGet(p, AssetFileKind::SceneJscn).state, AssetThumbnailState::Pending);
+    }
+    ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+
+    // Bounded main-thread scheduling: each TickMainThread renders at most 1 asset!
+    EXPECT_EQ(service.TickMainThread(), 1u);
+    EXPECT_EQ(service.GetStats().gpu_renders_completed, 1u);
+    EXPECT_EQ(service.TickMainThread(), 1u);
+    EXPECT_EQ(service.GetStats().gpu_renders_completed, 2u);
+    EXPECT_EQ(service.TickMainThread(), 1u);
+    EXPECT_EQ(service.GetStats().gpu_renders_completed, 3u);
+    EXPECT_EQ(service.TickMainThread(), 1u);
+    EXPECT_EQ(service.GetStats().gpu_renders_completed, 4u);
+
+    // Wait for background PNG disk stores to finish
+    ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+    service.TickMainThread();
+
+    const auto st = service.GetStats();
+    EXPECT_LE(st.gpu_cache_bytes, 2u * kThumbBytes);
+    EXPECT_LE(st.gpu_cache_entry_count, 2u);
+    EXPECT_GE(st.gpu_cache_evictions, 2u);
+    EXPECT_EQ(st.worker_stats.disk_stores, 4u);
+
+    // Re-requesting evicted "a.jscn" MUST reload from disk cache without re-rendering!
+    const auto a_again = service.RequestOrGet("res://scenes/a.jscn", AssetFileKind::SceneJscn);
+    EXPECT_EQ(a_again.state, AssetThumbnailState::Pending);
+    ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+    EXPECT_GE(service.TickMainThread(), 1u);
+    const auto st2 = service.GetStats();
+    EXPECT_EQ(st2.gpu_renders_completed, 4u);  // Zero extra GPU renders!
+    EXPECT_EQ(st2.worker_stats.cache_hits, 1u);
+    EXPECT_EQ(service.RequestOrGet("res://scenes/a.jscn", AssetFileKind::SceneJscn).state,
+              AssetThumbnailState::Ready);
+
+    // Shrinking GPU budget dynamically immediately evicts LRU entries.
+    service.SetGpuCacheBudgetBytes(kThumbBytes);
+    EXPECT_EQ(service.GetStats().gpu_cache_entry_count, 1u);
+    EXPECT_LE(service.GetStats().gpu_cache_bytes, kThumbBytes);
+}
+
+TEST(TestAssetThumbnailService, CancelsOffscreenRequestsAndRebuildsOnRenderConfigChange) {
+    TempThumbProject dirs("gobot_s246b2_cancel_and_config");
+    dirs.WriteFile("scenes/a.jscn", MakeSimpleSceneJson("A"));
+    dirs.WriteFile("scenes/b.jscn", MakeSimpleSceneJson("B"));
+
+    RenderServer render_server;
+    AssetThumbnailServiceOptions opts;
+    opts.disk_cache_options.cache_root_dir = dirs.cache_root.string();
+    opts.render_config.resolution_px = 64;
+
+    AssetThumbnailService service(opts);
+    service.SetProjectRoot(dirs.project_root.string());
+    service.SetPixelRendererOverrideForTesting(
+            [](const std::string&, const std::string&, AssetFileKind,
+               const ThumbnailRenderConfig& cfg, ThumbnailPixelBuffer* out, std::string*) {
+                const int px = static_cast<int>(cfg.ClampedResolutionPx());
+                out->width = px;
+                out->height = px;
+                out->channels = 3;
+                out->pixels.assign(static_cast<std::size_t>(px) * static_cast<std::size_t>(px) * 3u, 128u);
+                return true;
+            });
+
+    // Path A: Cancel while completed miss sits in worker queue -> cancelled in worker before main thread!
+    service.SetActiveEpoch(1);
+    service.RequestOrGet("res://scenes/a.jscn", AssetFileKind::SceneJscn);
+    ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+    service.CancelOffscreenRequests(2);
+    service.TickMainThread();
+    EXPECT_EQ(service.GetStats().gpu_renders_completed, 0u);
+    EXPECT_GE(service.GetStats().worker_stats.cancelled_requests, 1u);
+
+    // Path B: Cancel while queued in main-thread pending_renders_ (max_gpu_renders_per_tick=1) ->
+    // 1st renders, 2nd stays in pending_renders_ and is dropped when epoch advances!
+    service.SetActiveEpoch(2);
+    service.RequestOrGet("res://scenes/b.jscn", AssetFileKind::SceneJscn);
+    service.RequestOrGet("res://scenes/a.jscn", AssetFileKind::SceneJscn);
+    ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+    ASSERT_EQ(service.TickMainThread(), 1u);
+    EXPECT_EQ(service.GetStats().pending_render_queue_size, 1u);
+    service.CancelOffscreenRequests(3);
+    EXPECT_GE(service.GetStats().cancelled_main_thread_jobs, 1u);
+    EXPECT_EQ(service.GetStats().pending_render_queue_size, 0u);
+    ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+
+    const auto b_v1 = service.RequestOrGet("res://scenes/b.jscn", AssetFileKind::SceneJscn);
+    ASSERT_EQ(b_v1.state, AssetThumbnailState::Ready);
+
+    // Upgrading lighting preset invalidates cache key and forces a fresh render
+    auto cfg2 = service.GetRenderConfig();
+    cfg2.lighting_background_preset = "studio_high_contrast_v1";
+    service.SetRenderConfig(cfg2);
+
+    service.RequestOrGet("res://scenes/b.jscn", AssetFileKind::SceneJscn);
+    ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+    service.TickMainThread();
+    const auto b_v2 = service.RequestOrGet("res://scenes/b.jscn", AssetFileKind::SceneJscn);
+    ASSERT_EQ(b_v2.state, AssetThumbnailState::Ready);
+    EXPECT_NE(b_v2.cache_key, b_v1.cache_key);
+    EXPECT_EQ(service.GetStats().gpu_renders_completed, 2u);
+}
+
+TEST(TestAssetThumbnailService, RealHeadlessEglRendersNonBlankStudioThumbnailsAndReloadsFromDisk) {
+    if (std::getenv("GOBOT_RUN_RENDER_GPU_TEST") == nullptr) {
+        GTEST_SKIP() << "Set GOBOT_RUN_RENDER_GPU_TEST=1 on an EGL runner.";
+    }
+
+    HeadlessRenderContext egl_ctx;
+    ASSERT_TRUE(egl_ctx.Initialize()) << egl_ctx.GetLastError();
+
+    TempThumbProject dirs("gobot_s246b2_real_egl_studio");
+    ProjectSettings settings(/*register_singleton=*/true);
+    ASSERT_TRUE(settings.SetProjectPath(dirs.project_root.string()));
+
+    Ref<ResourceFormatLoaderScene> scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    Ref<ResourceFormatSaverScene> scene_saver = MakeRef<ResourceFormatSaverScene>();
+    Ref<ResourceFormatLoaderMesh> mesh_loader = MakeRef<ResourceFormatLoaderMesh>();
+    ResourceLoader::AddResourceFormatLoader(scene_loader, true);
+    ResourceLoader::AddResourceFormatLoader(mesh_loader, true);
+    ResourceSaver::AddResourceFormatSaver(scene_saver, true);
+
+    // Author a real .jscn scene with a brightly colored box mesh and a real .obj mesh.
+    {
+        auto* root = Object::New<Node3D>();
+        root->SetName("StudioTestAsset");
+        auto* mi = Object::New<MeshInstance3D>();
+        mi->SetName("ColoredBlock");
+        auto box = MakeRef<BoxMesh>();
+        box->SetSize(Vector3(0.4, 0.3, 0.5));
+        auto mat = MakeRef<PBRMaterial3D>();
+        mat->SetAlbedo(Color(0.92f, 0.32f, 0.14f, 1.0f));
+        box->SetMaterial(mat);
+        mi->SetMesh(box);
+        root->AddChild(mi);
+        Ref<PackedScene> packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        ASSERT_TRUE(ResourceSaver::Save(packed, "res://scenes/studio_box.jscn"));
+        ASSERT_TRUE(ResourceSaver::Save(mat, "res://materials/orange_paint.jres"));
+        Object::Delete(root);
+    }
+    dirs.WriteFile("meshes/tetra.obj",
+                   "v 0.0 0.0 0.0\n"
+                   "v 0.6 0.0 0.0\n"
+                   "v 0.3 0.6 0.0\n"
+                   "v 0.3 0.3 0.6\n"
+                   "f 1 3 2\n"
+                   "f 1 2 4\n"
+                   "f 2 3 4\n"
+                   "f 3 1 4\n");
+
+    const auto project_files_before = dirs.ListFiles(dirs.project_root);
+
+    AssetThumbnailServiceOptions opts;
+    opts.disk_cache_options.cache_root_dir = dirs.cache_root.string();
+    opts.render_config.resolution_px = 128;
+    opts.main_thread_frame_budget_ms = 200.0;  // Generous in headless software llvmpipe
+    opts.max_gpu_renders_per_tick = 4;
+
+    std::string scene_cache_key;
+    {
+        AssetThumbnailService service(opts);
+        service.SetProjectRoot(dirs.project_root.string());
+
+        service.RequestOrGet("res://scenes/studio_box.jscn", AssetFileKind::SceneJscn);
+        service.RequestOrGet("res://meshes/tetra.obj", AssetFileKind::Mesh);
+        service.RequestOrGet("res://materials/orange_paint.jres", AssetFileKind::ResourceJres);
+        ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+        ASSERT_EQ(service.TickMainThread(), 3u);
+        ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+
+        const auto scene_view = service.RequestOrGet("res://scenes/studio_box.jscn", AssetFileKind::SceneJscn);
+        const auto mesh_view = service.RequestOrGet("res://meshes/tetra.obj", AssetFileKind::Mesh);
+        const auto mat_view = service.RequestOrGet("res://materials/orange_paint.jres", AssetFileKind::ResourceJres);
+
+        ASSERT_TRUE(scene_view.HasGpuTexture());
+        ASSERT_TRUE(mesh_view.HasGpuTexture());
+        ASSERT_TRUE(mat_view.HasGpuTexture());
+        EXPECT_EQ(scene_view.width, 128);
+        EXPECT_EQ(scene_view.height, 128);
+        scene_cache_key = scene_view.cache_key;
+
+        // Verify persisted PNG contains genuine non-uniform studio foreground vs background pixels!
+        AssetThumbnailDiskCache verifier(opts.disk_cache_options);
+        for (const std::string& key : {scene_view.cache_key, mesh_view.cache_key, mat_view.cache_key}) {
+            ThumbnailPixelBuffer decoded;
+            ASSERT_TRUE(verifier.TryLoad(key, &decoded));
+            ASSERT_EQ(decoded.width, 128);
+            ASSERT_EQ(decoded.height, 128);
+            std::size_t distinct_from_corner = 0;
+            const std::uint8_t bg_r = decoded.pixels[0];
+            const std::uint8_t bg_g = decoded.pixels[1];
+            const std::uint8_t bg_b = decoded.pixels[2];
+            for (std::size_t i = 0; i + 2 < decoded.pixels.size(); i += 3) {
+                if (std::abs(int(decoded.pixels[i]) - int(bg_r)) > 15 ||
+                    std::abs(int(decoded.pixels[i + 1]) - int(bg_g)) > 15 ||
+                    std::abs(int(decoded.pixels[i + 2]) - int(bg_b)) > 15) {
+                    ++distinct_from_corner;
+                }
+            }
+            EXPECT_GT(distinct_from_corner, 500u)
+                    << "Rendered studio thumbnail appears blank/uniform for cache_key=" << key;
+        }
+    }
+
+    // Second cold service instance MUST hit disk cache without performing any GPU offscreen render!
+    {
+        AssetThumbnailService cold_service(opts);
+        cold_service.SetProjectRoot(dirs.project_root.string());
+        cold_service.RequestOrGet("res://scenes/studio_box.jscn", AssetFileKind::SceneJscn);
+        ASSERT_TRUE(cold_service.WaitForWorkerIdleForTesting());
+        ASSERT_EQ(cold_service.TickMainThread(), 1u);
+
+        const auto cached_view =
+                cold_service.RequestOrGet("res://scenes/studio_box.jscn", AssetFileKind::SceneJscn);
+        ASSERT_TRUE(cached_view.HasGpuTexture());
+        EXPECT_EQ(cached_view.cache_key, scene_cache_key);
+        EXPECT_EQ(cold_service.GetStats().gpu_renders_completed, 0u);
+        EXPECT_EQ(cold_service.GetStats().worker_stats.cache_hits, 1u);
+    }
+
+    // Zero files written into source project directory!
+    EXPECT_EQ(dirs.ListFiles(dirs.project_root), project_files_before);
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+
+    ResourceLoader::RemoveResourceFormatLoader(scene_loader);
+    ResourceLoader::RemoveResourceFormatLoader(mesh_loader);
+    ResourceSaver::RemoveResourceFormatSaver(scene_saver);
+    egl_ctx.Shutdown();
+}
+
+} // namespace
