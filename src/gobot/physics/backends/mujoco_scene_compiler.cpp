@@ -1472,7 +1472,8 @@ bool ModelBuilder::AddInitialStateKeyframeToSpec(void* spec_ptr, const void* mod
     }
 
     const auto canonicalize_quat = [](const Matrix3& linear) -> Quaterniond {
-        Quaterniond q(linear.cast<double>());
+        const Matrix3d linear_d = linear.cast<double>();
+        Quaterniond q(linear_d);
         if (!q.coeffs().allFinite() || q.norm() <= 1e-12) {
             return Quaterniond::Identity();
         }
@@ -1507,7 +1508,8 @@ bool ModelBuilder::AddInitialStateKeyframeToSpec(void* spec_ptr, const void* mod
                 const Quaterniond q = canonicalize_quat(link.global_transform.linear());
                 const Vector3d pos = link.global_transform.translation().cast<double>();
                 const Vector3d lin_vel = link.initial_linear_velocity.cast<double>();
-                const Vector3d ang_vel_body = q.conjugate() * link.initial_angular_velocity.cast<double>();
+                const Vector3d ang_vel_world = link.initial_angular_velocity.cast<double>();
+                const Vector3d ang_vel_body = q.conjugate() * ang_vel_world;
                 if (qadr >= 0 && qadr + 6 < model->nq) {
                     key_qpos[static_cast<std::size_t>(qadr + 0)] = pos.x();
                     key_qpos[static_cast<std::size_t>(qadr + 1)] = pos.y();
@@ -1553,10 +1555,10 @@ bool ModelBuilder::AddInitialStateKeyframeToSpec(void* spec_ptr, const void* mod
                 const Quaterniond q = canonicalize_quat(tf.linear());
                 const Vector3d pos = tf.translation().cast<double>();
                 const Vector3d lin_vel = child != nullptr
-                                                 ? child->initial_linear_velocity.cast<double>()
+                                                 ? Vector3d(child->initial_linear_velocity.cast<double>())
                                                  : Vector3d::Zero();
                 const Vector3d ang_vel_world = child != nullptr
-                                                       ? child->initial_angular_velocity.cast<double>()
+                                                       ? Vector3d(child->initial_angular_velocity.cast<double>())
                                                        : Vector3d::Zero();
                 const Vector3d ang_vel_body = q.conjugate() * ang_vel_world;
                 if (qadr >= 0 && qadr + 6 < model->nq) {
