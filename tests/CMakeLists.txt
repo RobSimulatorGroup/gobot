@@ -460,6 +460,7 @@ package_add_test(test_physics_settings_and_initial_state
 if(GOB_BUILD_MUJOCO AND GOBOT_MUJOCO_TARGET)
     target_link_libraries(test_physics_settings_and_initial_state ${GOBOT_MUJOCO_TARGET})
 endif()
+package_add_test(test_asset_index scene/test_asset_index.cpp)
 package_add_test(test_readonly_scene_consumption scene/test_readonly_scene_consumption.cpp)
 target_compile_definitions(test_readonly_scene_consumption PRIVATE
         GOBOT_SCENE_EXPORT_BIN="$<TARGET_FILE:gobot_scene_export>")
