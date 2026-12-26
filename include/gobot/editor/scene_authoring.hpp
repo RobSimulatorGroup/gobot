@@ -311,7 +311,8 @@ public:
     static AssignStableIdsPlan PlanAssignMissingStableIds(
             const Node* scope_root,
             const Node* edited_scene_root,
-            bool include_inherited_descendants = false);
+            bool include_inherited_descendants = false,
+            bool include_attached_collision_shapes = false);
 
     // Pure read-only forward & reverse dependency scan for a .jscn scene across the active project,
     // including transitive chains, missing references, and cycle diagnostics.

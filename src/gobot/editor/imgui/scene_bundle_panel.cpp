@@ -1,0 +1,1070 @@
+/*
+ * The gobot is a robot simulation platform.
+ * Copyright(c) 2021-2026, RobSimulatorGroup, Qiqi Wu<1258552199@qq.com>.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "gobot/editor/imgui/scene_bundle_panel.hpp"
+
+#include <algorithm>
+#include <filesystem>
+#include <sstream>
+#include <utility>
+
+#include "gobot/core/config/project_setting.hpp"
+#include "gobot/core/registration.hpp"
+#include "gobot/editor/editor.hpp"
+#include "gobot/editor/node3d_editor.hpp"
+#include "gobot/scene/node_3d.hpp"
+#include "imgui.h"
+#include "imgui_stdlib.h"
+#include "imgui_extension/icon_fonts/icons_material_design_icons.h"
+
+namespace gobot {
+namespace {
+
+std::string ShortHash(const std::string& sha) {
+    if (sha.size() <= 12) {
+        return sha;
+    }
+    return sha.substr(0, 12);
+}
+
+const char* JobKindLabel(SceneBundleAsyncJobKind kind) {
+    switch (kind) {
+        case SceneBundleAsyncJobKind::None: return "Idle";
+        case SceneBundleAsyncJobKind::VerifyBundle: return "Verifying Scene Bundle";
+        case SceneBundleAsyncJobKind::DiffBundles: return "Diffing Scene Bundles";
+        case SceneBundleAsyncJobKind::PreviewOverwriteDiff: return "Previewing Pre-Overwrite Diff";
+    }
+    return "Working";
+}
+
+std::string JoinCategories(const std::vector<std::string>& cats) {
+    std::string out;
+    for (std::size_t i = 0; i < cats.size(); ++i) {
+        if (i > 0) out += ", ";
+        out += cats[i];
+    }
+    return out;
+}
+
+std::string FormatCompactScenePath(const std::string& path) {
+    constexpr std::size_t kMaxLen = 48;
+    if (path.size() <= kMaxLen) {
+        return path;
+    }
+    const std::size_t last_slash = path.find_last_of('/');
+    if (last_slash == std::string::npos || last_slash + 1 >= path.size()) {
+        return path;
+    }
+    const std::string leaf = path.substr(last_slash + 1);
+    const std::size_t prev_slash = last_slash > 0 ? path.find_last_of('/', last_slash - 1) : std::string::npos;
+    if (prev_slash != std::string::npos && prev_slash < last_slash) {
+        const std::string parent = path.substr(prev_slash + 1, last_slash - prev_slash - 1);
+        return leaf + "  (.../" + parent + "/" + leaf + ")";
+    }
+    return leaf + "  (" + path + ")";
+}
+
+} // namespace
+
+SceneBundlePanel::SceneBundlePanel()
+    : async_worker_(std::make_unique<SceneBundleAsyncWorker>()) {
+    SetName("SceneBundlePanel");
+    SetImGuiWindow(ICON_MDI_PACKAGE_VARIANT " Scene Bundle", "scene_bundle");
+    SetImGuiWindowSize(Vector2f(820, 420), ImGuiCond_FirstUseEver);
+}
+
+SceneBundlePanel::~SceneBundlePanel() {
+    if (async_worker_) {
+        async_worker_->InvalidatePendingResults();
+        async_worker_.reset();
+    }
+}
+
+void SceneBundlePanel::NotificationCallBack(NotificationType notification) {
+    if (notification == NotificationType::PreDelete) {
+        if (async_worker_) {
+            async_worker_->InvalidatePendingResults();
+        }
+    }
+}
+
+void SceneBundlePanel::OpenAndFocusTab(Tab tab, bool trigger_default_action) {
+    SetOpen(true);
+    pending_select_tab_ = tab;
+    active_tab_ = tab;
+    if (Editor* editor = Editor::GetInstanceOrNull(); editor != nullptr) {
+        editor->FocusSceneBundlePanel();
+    } else {
+        RequestFocus();
+    }
+    if (trigger_default_action) {
+        if (tab == Tab::Validate) {
+            TriggerValidate(SceneBundleValidationSource::LiveScene);
+        } else if (tab == Tab::Audit && !verify_bundle_dir_.empty()) {
+            TriggerVerifyBundleAsync();
+        }
+    }
+}
+
+void SceneBundlePanel::SelectTab(Tab tab) {
+    active_tab_ = tab;
+    pending_select_tab_ = tab;
+}
+
+void SceneBundlePanel::SetOutputBundleDir(std::string dir) {
+    output_bundle_dir_ = std::move(dir);
+    has_pre_overwrite_preview_ = false;
+    if (Editor* editor = Editor::GetInstanceOrNull();
+        editor != nullptr && editor->HasCurrentScenePath() && !output_bundle_dir_.empty()) {
+        last_export_dir_by_scene_[editor->GetCurrentScenePath()] = output_bundle_dir_;
+    }
+}
+
+void SceneBundlePanel::SetVerifyBundleDir(std::string dir) {
+    verify_bundle_dir_ = std::move(dir);
+    pending_reverify_after_save_ = false;
+}
+
+void SceneBundlePanel::SetDiffBaselineDir(std::string dir) {
+    diff_baseline_dir_ = std::move(dir);
+}
+
+void SceneBundlePanel::SetDiffTargetDir(std::string dir) {
+    diff_target_dir_ = std::move(dir);
+}
+
+ReadOnlySceneExportOptions SceneBundlePanel::BuildExportOptions(bool for_validation) const {
+    ReadOnlySceneExportOptions opts;
+    opts.include_compiled_mujoco_artifact =
+            include_compiled_mujoco_artifact_ && ReadOnlySceneExtractor::IsMuJoCoArtifactSupported();
+    opts.require_authored_stable_ids = require_authored_stable_ids_;
+    opts.fail_on_compile_warnings = fail_on_compile_warnings_;
+    opts.fail_on_unresolved_overrides = true;
+    opts.stage_external_mesh_assets = true;
+    if (ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
+        opts.require_double_precision = true;
+    } else {
+        // In f32 builds, Validate allows inspecting structural/physics diagnostics (clearly labeled
+        // as f32 preview), whereas Export remains fail-closed unless the user explicitly opts in.
+        opts.require_double_precision = for_validation ? false : !allow_f32_preview_export_;
+    }
+    return opts;
+}
+
+bool SceneBundlePanel::TriggerValidate(SceneBundleValidationSource source) {
+    Editor* editor = Editor::GetInstanceOrNull();
+    if (editor == nullptr) {
+        return false;
+    }
+    EditorSceneValidationOptions opts;
+    opts.source = (source == SceneBundleValidationSource::SavedScene)
+                          ? SceneBundleValidationSource::SavedScene
+                          : SceneBundleValidationSource::LiveScene;
+    opts.export_options = BuildExportOptions(/*for_validation=*/true);
+    last_validation_ = editor->ValidateEditedScene(opts);
+    has_validation_result_ = true;
+    last_status_is_error_ = !last_validation_.report.ok;
+    if (last_validation_.report.ok) {
+        last_status_banner_ = std::string("Validation PASSED (source: ") +
+                              ToString(last_validation_.source) + ", precision: " +
+                              last_validation_.report.build_real_precision + ").";
+    } else {
+        last_status_banner_ = last_validation_.report.error.empty()
+                                      ? "Scene validation failed."
+                                      : last_validation_.report.error;
+    }
+    return last_validation_.report.ok;
+}
+
+bool SceneBundlePanel::TriggerExport(bool save_dirty_dependencies_first) {
+    Editor* editor = Editor::GetInstanceOrNull();
+    if (editor == nullptr) {
+        return false;
+    }
+
+    EditorSceneBundleExportOptions opts;
+    opts.output_dir = output_bundle_dir_;
+    opts.export_options = BuildExportOptions(/*for_validation=*/false);
+    opts.write_options.overwrite_existing = overwrite_existing_;
+    opts.save_dirty_dependencies_before_export = save_dirty_dependencies_first;
+    opts.verify_after_export = true;
+    opts.diff_previous_bundle_on_overwrite = true;
+
+    last_export_ = editor->ExportEditedSceneBundle(opts);
+    has_export_result_ = true;
+    if (!last_export_.ok) {
+        last_status_is_error_ = true;
+        last_status_banner_ = last_export_.error;
+        return false;
+    }
+
+    if (editor->HasCurrentScenePath() && !output_bundle_dir_.empty()) {
+        last_export_dir_by_scene_[editor->GetCurrentScenePath()] = output_bundle_dir_;
+    }
+    verify_bundle_dir_ = output_bundle_dir_;
+    diff_target_dir_ = output_bundle_dir_;
+    pending_reverify_after_save_ = false;
+    has_pre_overwrite_preview_ = false;
+    if (last_export_.has_verify_report) {
+        last_verify_report_ = last_export_.verify_report;
+        has_verify_report_ = true;
+    }
+    if (last_export_.has_overwrite_diff) {
+        last_diff_report_ = last_export_.overwrite_diff;
+        last_diff_highlights_ = last_export_.overwrite_highlights;
+        last_diff_heading_ = "Post-Overwrite Diff (Prev -> New)";
+        has_diff_report_ = true;
+    }
+    last_status_is_error_ = false;
+    last_status_banner_ = "Exported Scene Bundle to '" + output_bundle_dir_ + "' (SHA-256: " +
+                          ShortHash(last_export_.export_report.descriptor_sha256) + "...).";
+    SelectTab(Tab::Audit);
+    return true;
+}
+
+std::uint64_t SceneBundlePanel::TriggerPreviewOverwriteDiffAsync() {
+    Editor* editor = Editor::GetInstanceOrNull();
+    if (editor == nullptr || !async_worker_) {
+        return 0;
+    }
+    if (output_bundle_dir_.empty()) {
+        has_pre_overwrite_preview_ = true;
+        last_pre_overwrite_preview_ = {};
+        last_pre_overwrite_preview_.error_code = "invalid_argument";
+        last_pre_overwrite_preview_.error = "Specify an Output Bundle Directory first.";
+        return 0;
+    }
+
+    // Extract candidate snapshot strictly on the Editor main thread (safe for SceneTree).
+    const ReadOnlySceneExportOptions export_opts = BuildExportOptions(/*for_validation=*/true);
+    SceneBundleDescriptorSnapshot candidate;
+    SceneBundleValidationSource actual_source = SceneBundleValidationSource::None;
+    std::string extract_err;
+    if (!editor->ExtractCandidateDescriptorSnapshot(
+                SceneBundleValidationSource::None, export_opts, &candidate, &actual_source, &extract_err)) {
+        has_pre_overwrite_preview_ = true;
+        last_pre_overwrite_preview_ = {};
+        last_pre_overwrite_preview_.target_bundle_dir = output_bundle_dir_;
+        last_pre_overwrite_preview_.error_code = "validation_error";
+        last_pre_overwrite_preview_.error = "Cannot build candidate snapshot for preview: " + extract_err;
+        return 0;
+    }
+
+    const bool require_f64 = ReadOnlySceneExtractor::IsDoublePrecisionBuild() && !inspect_f32_preview_bundles_;
+    SceneBundleVerifyOptions verify_opts;
+    verify_opts.require_double_precision = require_f64;
+    verify_opts.verify_sha256 = true;
+
+    SceneBundleDiffOptions diff_opts;
+    diff_opts.require_double_precision = require_f64;
+
+    return async_worker_->SubmitPreviewOverwriteDiff(
+            output_bundle_dir_, std::move(candidate), actual_source, std::move(verify_opts), std::move(diff_opts));
+}
+
+std::uint64_t SceneBundlePanel::TriggerVerifyBundleAsync() {
+    if (!async_worker_ || verify_bundle_dir_.empty()) {
+        return 0;
+    }
+    SceneBundleVerifyOptions opts;
+    opts.require_double_precision = !inspect_f32_preview_bundles_;
+    opts.verify_sha256 = true;
+    if (ProjectSettings::HasInstance()) {
+        const std::string proj = ProjectSettings::GetInstance()->GetProjectPath();
+        if (!proj.empty()) {
+            opts.against_project_dir = proj;
+        }
+    }
+    pending_reverify_after_save_ = false;
+    return async_worker_->SubmitVerifyBundle(verify_bundle_dir_, std::move(opts));
+}
+
+std::uint64_t SceneBundlePanel::TriggerDiffBundlesAsync() {
+    if (!async_worker_ || diff_baseline_dir_.empty() || diff_target_dir_.empty()) {
+        return 0;
+    }
+    SceneBundleDiffOptions opts;
+    opts.require_double_precision = !inspect_f32_preview_bundles_;
+    return async_worker_->SubmitDiffBundles(diff_baseline_dir_, diff_target_dir_, std::move(opts));
+}
+
+void SceneBundlePanel::CancelBackgroundJob() {
+    if (async_worker_) {
+        async_worker_->CancelActiveJob();
+    }
+}
+
+bool SceneBundlePanel::PollAsyncResults() {
+    if (!async_worker_) {
+        return false;
+    }
+    auto completed = async_worker_->PollCompletedResult();
+    if (!completed.has_value()) {
+        return false;
+    }
+    if (completed->cancelled) {
+        last_status_is_error_ = false;
+        last_status_banner_ = "Background Scene Bundle operation cancelled.";
+        return true;
+    }
+    if (completed->kind == SceneBundleAsyncJobKind::VerifyBundle) {
+        last_verify_report_ = std::move(completed->verify_report);
+        has_verify_report_ = true;
+        last_status_is_error_ = !last_verify_report_.ok && !last_verify_report_.stale;
+        if (last_verify_report_.ok) {
+            last_status_banner_ = "Bundle verified FRESH (" +
+                                  std::to_string(last_verify_report_.checked_file_count) + " bundle files, " +
+                                  std::to_string(last_verify_report_.checked_scene_count) + " scenes, " +
+                                  std::to_string(last_verify_report_.checked_resource_count) + " resources).";
+        } else {
+            last_status_banner_ = last_verify_report_.error;
+        }
+    } else if (completed->kind == SceneBundleAsyncJobKind::DiffBundles) {
+        last_diff_report_ = std::move(completed->diff_report);
+        last_diff_highlights_ = std::move(completed->diff_highlights);
+        last_diff_heading_ = "Manual Bundle Diff";
+        has_diff_report_ = true;
+        last_status_is_error_ = !last_diff_report_.ok;
+        last_status_banner_ = last_diff_report_.ok
+                                      ? ("Diff complete: " + std::to_string(last_diff_report_.breaking_change_count) +
+                                         " breaking change(s).")
+                                      : last_diff_report_.error;
+    } else if (completed->kind == SceneBundleAsyncJobKind::PreviewOverwriteDiff) {
+        last_pre_overwrite_preview_ = std::move(completed->preview_diff_result);
+        has_pre_overwrite_preview_ = true;
+        last_status_is_error_ = !last_pre_overwrite_preview_.ok;
+        if (last_pre_overwrite_preview_.ok) {
+            last_diff_report_ = last_pre_overwrite_preview_.diff_report;
+            last_diff_highlights_ = last_pre_overwrite_preview_.highlights;
+            last_diff_heading_ = std::string("Pre-Overwrite Preview (Existing Bundle -> ") +
+                                 ToString(last_pre_overwrite_preview_.candidate_source) + ")";
+            has_diff_report_ = true;
+            last_status_banner_ = "Pre-overwrite diff preview ready: " +
+                                  std::to_string(last_pre_overwrite_preview_.diff_report.breaking_change_count) +
+                                  " breaking change(s).";
+        } else {
+            last_status_banner_ = last_pre_overwrite_preview_.error;
+        }
+    }
+    return true;
+}
+
+void SceneBundlePanel::NotifySceneSavedOrChanged() {
+    has_pre_overwrite_preview_ = false;
+    if (!verify_bundle_dir_.empty()) {
+        pending_reverify_after_save_ = true;
+    }
+}
+
+void SceneBundlePanel::NotifySceneSwitched(const std::string& new_scene_path) {
+    if (async_worker_) {
+        async_worker_->InvalidatePendingResults();
+    }
+    has_validation_result_ = false;
+    has_export_result_ = false;
+    has_pre_overwrite_preview_ = false;
+    pending_reverify_after_save_ = false;
+    last_status_banner_.clear();
+    if (!new_scene_path.empty()) {
+        if (const auto it = last_export_dir_by_scene_.find(new_scene_path); it != last_export_dir_by_scene_.end()) {
+            output_bundle_dir_ = it->second;
+            verify_bundle_dir_ = it->second;
+        }
+    }
+}
+
+SceneBundleAsyncStatus SceneBundlePanel::GetAsyncStatus() const {
+    return async_worker_ ? async_worker_->GetStatus() : SceneBundleAsyncStatus{};
+}
+
+bool SceneBundlePanel::WaitForAsyncIdleForTesting(std::chrono::milliseconds timeout) {
+    if (!async_worker_) {
+        return true;
+    }
+    const bool idle = async_worker_->WaitForIdleForTesting(timeout);
+    PollAsyncResults();
+    return idle;
+}
+
+void SceneBundlePanel::JumpToScenePath(const std::string& scene_path, bool focus_camera) {
+    Editor* editor = Editor::GetInstanceOrNull();
+    if (editor == nullptr) {
+        return;
+    }
+    Node* target = Editor::ResolveNodeByScenePath(editor->GetEditedSceneRoot(), scene_path);
+    if (target == nullptr) {
+        return;
+    }
+    editor->SetSelected(target);
+    if (focus_camera) {
+        if (auto* node3d = Object::PointerCastTo<Node3D>(target);
+            node3d != nullptr && editor->GetNode3dEditor() != nullptr) {
+            editor->GetNode3dEditor()->FocusNode(node3d);
+        }
+    }
+}
+
+void SceneBundlePanel::DrawPrecisionBanner(bool compact) {
+    const bool is_f64 = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    if (is_f64) {
+        ImGui::TextColored(ImVec4(0.32f, 0.85f, 0.42f, 1.0f),
+                           ICON_MDI_SHIELD_CHECK " Precision: f64 (Production Ready)");
+    } else {
+        ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.22f, 1.0f),
+                           ICON_MDI_SHIELD_OFF " Precision: f32 (Preview Only — Production export requires f64)");
+        if (!compact) {
+            ImGui::TextWrapped(
+                    "This Editor binary was built with RealType=f32. Production Scene Bundles must be exported "
+                    "with an f64 build (GOB_REAL_T_IS_DOUBLE=ON). Preview f32 exports are marked "
+                    "allow_f32_preview=true and rejected by strict f64 consumers.");
+        }
+    }
+}
+
+void SceneBundlePanel::DrawAsyncProgressBar() {
+    const SceneBundleAsyncStatus status = GetAsyncStatus();
+    if (!status.running) {
+        return;
+    }
+    ImGui::Separator();
+    ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f), "%s [%s]",
+                       JobKindLabel(status.kind), status.progress.stage.c_str());
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Cancel##SceneBundleAsyncCancel")) {
+        CancelBackgroundJob();
+    }
+    if (status.progress.total > 0) {
+        const float frac = std::clamp(
+                static_cast<float>(status.progress.completed) / static_cast<float>(status.progress.total),
+                0.0f, 1.0f);
+        std::string overlay = std::to_string(status.progress.completed) + " / " +
+                              std::to_string(status.progress.total);
+        ImGui::ProgressBar(frac, ImVec2(-1.0f, 0.0f), overlay.c_str());
+    } else {
+        std::string overlay = status.progress.completed > 0
+                                      ? ("Hashed " + std::to_string(status.progress.completed) + " item(s)...")
+                                      : "Working...";
+        ImGui::ProgressBar(-1.0f * static_cast<float>(ImGui::GetTime()), ImVec2(-1.0f, 0.0f), overlay.c_str());
+    }
+    if (!status.progress.current_path.empty()) {
+        ImGui::TextDisabled("Current: %s", status.progress.current_path.c_str());
+    }
+}
+
+void SceneBundlePanel::DrawDiffHighlightsSection(const SceneBundleDiffHighlights& h, const char* id_prefix) {
+    ImGui::PushID(id_prefix);
+    if (!h.HasAny()) {
+        ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.50f, 1.0f),
+                           "High-Impact Physical/Identity Highlights: None detected.");
+        ImGui::PopID();
+        return;
+    }
+
+    auto draw_bucket = [](const char* title, const std::vector<std::string>& items, ImVec4 color) {
+        if (items.empty()) {
+            return;
+        }
+        ImGui::PushStyleColor(ImGuiCol_Text, color);
+        const std::string header = std::string(title) + " (" + std::to_string(items.size()) + ")";
+        const bool open = ImGui::TreeNodeEx(title, ImGuiTreeNodeFlags_DefaultOpen, "%s", header.c_str());
+        ImGui::PopStyleColor();
+        if (open) {
+            for (const std::string& line : items) {
+                ImGui::BulletText("%s", line.c_str());
+            }
+            ImGui::TreePop();
+        }
+    };
+
+    draw_bucket("Robot Instance Replacements", h.robot_instance_replacements, ImVec4(0.98f, 0.45f, 0.35f, 1.0f));
+    draw_bucket("Stable ID Changes", h.stable_id_changes, ImVec4(0.98f, 0.62f, 0.25f, 1.0f));
+    draw_bucket("Joint & Actuator Parameter Changes", h.joint_and_actuator_changes, ImVec4(0.96f, 0.78f, 0.30f, 1.0f));
+    draw_bucket("Collision Geometry Changes", h.collision_geometry_changes, ImVec4(0.96f, 0.78f, 0.30f, 1.0f));
+    draw_bucket("Attachment Pad Overload & Compliance Changes", h.attachment_pad_overload_changes,
+                ImVec4(0.98f, 0.45f, 0.35f, 1.0f));
+    draw_bucket("Physics Timestep & Solver Changes", h.physics_timestep_and_solver_changes,
+                ImVec4(0.98f, 0.55f, 0.30f, 1.0f));
+    ImGui::PopID();
+}
+
+void SceneBundlePanel::DrawDiffReportDetails(const SceneBundleDiffReport& diff,
+                                             const SceneBundleDiffHighlights& highlights,
+                                             const char* id_prefix) {
+    ImGui::PushID(id_prefix);
+    if (!diff.ok) {
+        ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
+                           "Diff Failed [%s]: %s", diff.error_code.c_str(), diff.error.c_str());
+        ImGui::PopID();
+        return;
+    }
+
+    const ImVec4 break_col = diff.has_breaking_changes ? ImVec4(0.98f, 0.36f, 0.36f, 1.0f)
+                                                       : ImVec4(0.35f, 0.85f, 0.45f, 1.0f);
+    ImGui::TextColored(break_col, "Brk:%llu", static_cast<unsigned long long>(diff.breaking_change_count));
+    ImGui::SameLine();
+    ImGui::Text("| Phys:%llu | Mov:%llu | Ren:%llu | Rep:%llu | Meta:%llu | +%llu/-%llu",
+                static_cast<unsigned long long>(diff.physics_changed_count),
+                static_cast<unsigned long long>(diff.moved_count),
+                static_cast<unsigned long long>(diff.renamed_count),
+                static_cast<unsigned long long>(diff.instance_replaced_count),
+                static_cast<unsigned long long>(diff.metadata_changed_count),
+                static_cast<unsigned long long>(diff.added_count),
+                static_cast<unsigned long long>(diff.removed_count));
+
+    DrawDiffHighlightsSection(highlights, "Highlights");
+
+    if (!diff.provenance_changes.empty() && ImGui::TreeNode("Provenance Dependency Changes")) {
+        for (const auto& dep : diff.provenance_changes) {
+            ImGui::BulletText("[%s] %s (%s): %s -> %s",
+                              dep.kind.c_str(), dep.path.c_str(), dep.reason.c_str(),
+                              ShortHash(dep.expected_sha256).c_str(), ShortHash(dep.actual_sha256).c_str());
+        }
+        ImGui::TreePop();
+    }
+
+    if (!diff.entity_diffs.empty() && ImGui::TreeNode("Entity Diffs (Click to Select Node)")) {
+        if (ImGui::BeginTable("EntityDiffTable", 5,
+                              ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
+                                      ImGuiTableFlags_ScrollY,
+                              ImVec2(0.0f, 180.0f))) {
+            ImGui::TableSetupColumn("Kind", ImGuiTableColumnFlags_WidthFixed, 90.0f);
+            ImGui::TableSetupColumn("Stable Key");
+            ImGui::TableSetupColumn("Categories", ImGuiTableColumnFlags_WidthFixed, 150.0f);
+            ImGui::TableSetupColumn("Breaking", ImGuiTableColumnFlags_WidthFixed, 65.0f);
+            ImGui::TableSetupColumn("Fields");
+            ImGui::TableHeadersRow();
+            for (std::size_t i = 0; i < diff.entity_diffs.size(); ++i) {
+                const auto& ed = diff.entity_diffs[i];
+                ImGui::TableNextRow();
+                ImGui::PushID(static_cast<int>(i));
+                ImGui::TableSetColumnIndex(0);
+                ImGui::TextUnformatted(ed.entity_kind.c_str());
+                ImGui::TableSetColumnIndex(1);
+                const std::string jump_path = !ed.after_scene_path.empty() ? ed.after_scene_path : ed.before_scene_path;
+                if (ImGui::Selectable(ed.stable_key.c_str(), false, ImGuiSelectableFlags_SpanAllColumns)) {
+                    if (!jump_path.empty()) {
+                        JumpToScenePath(jump_path, false);
+                    }
+                }
+                ImGui::TableSetColumnIndex(2);
+                ImGui::TextUnformatted(JoinCategories(ed.categories).c_str());
+                ImGui::TableSetColumnIndex(3);
+                ImGui::TextColored(ed.breaking ? ImVec4(0.95f, 0.35f, 0.35f, 1.0f)
+                                               : ImVec4(0.65f, 0.65f, 0.65f, 1.0f),
+                                   "%s", ed.breaking ? "YES" : "no");
+                ImGui::TableSetColumnIndex(4);
+                std::string fields;
+                for (std::size_t fi = 0; fi < ed.field_deltas.size(); ++fi) {
+                    if (fi > 0) fields += ", ";
+                    fields += ed.field_deltas[fi].field;
+                }
+                ImGui::TextUnformatted(fields.c_str());
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+        }
+        ImGui::TreePop();
+    }
+    ImGui::PopID();
+}
+
+void SceneBundlePanel::DrawValidateTab() {
+    Editor* editor = Editor::GetInstanceOrNull();
+    if (editor == nullptr) {
+        ImGui::TextDisabled("Editor instance unavailable.");
+        return;
+    }
+
+    // Compact row 1: primary actions + inline quick-fix + precision badge.
+    if (ImGui::Button("Validate Live Scene##BtnValidateLive")) {
+        TriggerValidate(SceneBundleValidationSource::LiveScene);
+    }
+    ImGui::SameLine();
+    const bool has_saved_path = editor->HasCurrentScenePath();
+    if (!has_saved_path) ImGui::BeginDisabled();
+    if (ImGui::Button("Validate Saved Scene (.jscn)##BtnValidateSaved")) {
+        TriggerValidate(SceneBundleValidationSource::SavedScene);
+    }
+    if (!has_saved_path) ImGui::EndDisabled();
+
+    if (has_validation_result_ && !last_validation_.report.path_fallback_entity_paths.empty() &&
+        !editor->IsPlayActiveOrResetPending()) {
+        ImGui::SameLine();
+        const std::string btn_label =
+                "Assign Missing Stable IDs (" +
+                std::to_string(last_validation_.report.path_fallback_entity_paths.size()) + ")";
+        if (ImGui::Button(btn_label.c_str())) {
+            std::size_t assigned = 0;
+            std::string err;
+            if (editor->AssignMissingStableIds(
+                        editor->GetEditedSceneRoot(),
+                        &assigned,
+                        &err,
+                        /*include_attached_collision_shapes=*/true)) {
+                TriggerValidate(SceneBundleValidationSource::LiveScene);
+            } else {
+                last_status_is_error_ = true;
+                last_status_banner_ = err;
+            }
+        }
+    }
+
+    ImGui::SameLine();
+    DrawPrecisionBanner(/*compact=*/true);
+
+    // Compact row 2: validation gates.
+    const bool mujoco_available = ReadOnlySceneExtractor::IsMuJoCoArtifactSupported();
+    if (!mujoco_available) {
+        ImGui::BeginDisabled();
+        bool disabled_val = false;
+        ImGui::Checkbox("MuJoCo XML (disabled in build)", &disabled_val);
+        ImGui::EndDisabled();
+    } else {
+        ImGui::Checkbox("Include compiled MuJoCo artifact", &include_compiled_mujoco_artifact_);
+    }
+    ImGui::SameLine();
+    ImGui::Checkbox("Require authored stable IDs", &require_authored_stable_ids_);
+    ImGui::SameLine();
+    ImGui::Checkbox("Fail on compile warnings", &fail_on_compile_warnings_);
+
+    if (!has_validation_result_) {
+        ImGui::TextDisabled("Click 'Validate Live Scene' (in-memory) or 'Validate Saved Scene' (on-disk .jscn) to run preflight checks.");
+        return;
+    }
+
+    ImGui::Separator();
+    const SceneValidationReport& r = last_validation_.report;
+    if (ImGui::BeginTable("ValidateSplit", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
+        ImGui::TableSetupColumn("Summary", ImGuiTableColumnFlags_WidthStretch, 0.50f);
+        ImGui::TableSetupColumn("Diagnostics", ImGuiTableColumnFlags_WidthStretch, 0.50f);
+        ImGui::TableNextRow();
+
+        ImGui::TableSetColumnIndex(0);
+        // Constraint 1: Explicit validation source banner.
+        if (last_validation_.source == SceneBundleValidationSource::LiveScene) {
+            if (last_validation_.scene_was_dirty || !last_validation_.has_saved_scene_path) {
+                ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.22f, 1.0f),
+                                   "Source: LIVE SCENE (In-Memory Draft — Unsaved Edits)");
+            } else {
+                ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f),
+                                   "Source: LIVE SCENE (In-Memory Buffer)");
+            }
+        } else if (last_validation_.source == SceneBundleValidationSource::SavedScene) {
+            ImGui::TextColored(ImVec4(0.35f, 0.85f, 0.55f, 1.0f),
+                               "Source: SAVED SCENE (%s)",
+                               last_validation_.report.source_scene_path.c_str());
+            if (editor->IsSceneDirty()) {
+                ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.22f, 1.0f),
+                                   "Note: Live Scene has unsaved edits differing from disk.");
+            }
+        }
+
+        if (r.ok) {
+            ImGui::TextColored(ImVec4(0.35f, 0.85f, 0.45f, 1.0f),
+                               ICON_MDI_CHECK_CIRCLE " Validation PASSED (%s%s)",
+                               r.build_real_precision.c_str(),
+                               r.allow_f32_preview ? " preview" : "");
+        } else {
+            ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
+                               "Validation FAILED [%s]: %s",
+                               ToString(r.error_code), r.error.c_str());
+        }
+
+        ImGui::Text("Robots: %llu | Links: %llu | Joints: %llu | Pads: %llu | Cams: %llu | Shapes: %llu",
+                    static_cast<unsigned long long>(r.robot_count),
+                    static_cast<unsigned long long>(r.link_count),
+                    static_cast<unsigned long long>(r.joint_count),
+                    static_cast<unsigned long long>(r.attachment_pad_count),
+                    static_cast<unsigned long long>(r.camera_count),
+                    static_cast<unsigned long long>(r.loose_collision_shape_count));
+        ImGui::Text("Scenes: %llu | Resources: %llu | Errors: %llu | Warnings: %llu | PathFallback: %zu",
+                    static_cast<unsigned long long>(r.referenced_scene_count),
+                    static_cast<unsigned long long>(r.referenced_resource_count),
+                    static_cast<unsigned long long>(r.error_count),
+                    static_cast<unsigned long long>(r.warning_count),
+                    r.path_fallback_entity_paths.size());
+
+        ImGui::TableSetColumnIndex(1);
+        if (r.diagnostics.empty() && r.path_fallback_entity_paths.empty()) {
+            ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.50f, 1.0f), "No diagnostics or PathFallback identities.");
+        }
+        if (!r.diagnostics.empty() && ImGui::TreeNodeEx("Diagnostics", ImGuiTreeNodeFlags_DefaultOpen)) {
+            for (std::size_t i = 0; i < r.diagnostics.size(); ++i) {
+                const auto& diag = r.diagnostics[i];
+                ImGui::PushID(static_cast<int>(i));
+                const bool is_err = (diag.severity == PhysicsSceneCompileSeverity::Error);
+                const ImVec4 col = is_err ? ImVec4(0.95f, 0.35f, 0.35f, 1.0f) : ImVec4(0.95f, 0.78f, 0.30f, 1.0f);
+                ImGui::TextColored(col, "%s", is_err ? "[ERROR]" : "[WARN]");
+                ImGui::SameLine();
+                const std::string line = (diag.path.empty() ? std::string() : (diag.path + ": ")) + diag.message;
+                if (ImGui::Selectable(line.c_str(), false)) {
+                    if (!diag.path.empty()) {
+                        JumpToScenePath(diag.path, false);
+                    }
+                }
+                if (!diag.path.empty() && ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(0)) {
+                    JumpToScenePath(diag.path, true);
+                }
+                ImGui::PopID();
+            }
+            ImGui::TreePop();
+        }
+        if (!r.path_fallback_entity_paths.empty() &&
+            ImGui::TreeNodeEx("PathFallbackEntities", ImGuiTreeNodeFlags_DefaultOpen,
+                              "PathFallback Entities (%zu) — Click to Select",
+                              r.path_fallback_entity_paths.size())) {
+            for (std::size_t i = 0; i < r.path_fallback_entity_paths.size(); ++i) {
+                const std::string& p = r.path_fallback_entity_paths[i];
+                const std::string compact = FormatCompactScenePath(p);
+                ImGui::PushID(static_cast<int>(i));
+                if (ImGui::SmallButton("Focus")) {
+                    JumpToScenePath(p, true);
+                }
+                ImGui::SameLine();
+                if (ImGui::Selectable(compact.c_str(), false)) {
+                    JumpToScenePath(p, false);
+                }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("%s", p.c_str());
+                }
+                ImGui::PopID();
+            }
+            ImGui::TreePop();
+        }
+        ImGui::EndTable();
+    }
+}
+
+void SceneBundlePanel::DrawExportTab() {
+    Editor* editor = Editor::GetInstanceOrNull();
+    if (editor == nullptr) {
+        ImGui::TextDisabled("Editor instance unavailable.");
+        return;
+    }
+
+    const bool is_f64 = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    const bool play_active = editor->IsPlayActiveOrResetPending();
+    const EditorExportDirtyState dirty = editor->InspectExportDirtyDependencies();
+    const ReadOnlySceneExportOptions cli_export_opts = BuildExportOptions(/*for_validation=*/false);
+    ReadOnlySceneBundleWriteOptions cli_write_opts;
+    cli_write_opts.overwrite_existing = overwrite_existing_;
+
+    std::error_code target_ec;
+    const bool target_dir_exists = !output_bundle_dir_.empty() &&
+                                   std::filesystem::exists(output_bundle_dir_, target_ec) && !target_ec;
+
+    // Row 1: Always-visible action toolbar (Export / Save & Export + Pre-Overwrite Diff + CLI Copy + Precision).
+    const bool precision_allowed = is_f64 || allow_f32_preview_export_;
+    const bool can_export_directly = !play_active && precision_allowed && !output_bundle_dir_.empty() &&
+                                     !dirty.HasBlockingDirtyAssets();
+    const bool can_save_and_export = !play_active && precision_allowed && !output_bundle_dir_.empty() &&
+                                     dirty.HasBlockingDirtyAssets() && dirty.CanAutoSaveAllBlocking();
+
+    if (dirty.root_scene_unsaved) {
+        if (ImGui::Button("Save Scene As...##BtnExportSaveAs")) {
+            editor->SaveCurrentScene();
+        }
+        ImGui::SameLine();
+    }
+    if (can_save_and_export) {
+        const char* save_export_label =
+                is_f64 ? ICON_MDI_EXPORT " Save Dirty Assets & Export (f64)"
+                       : ICON_MDI_EXPORT " Save Dirty & Export f32 Preview";
+        if (ImGui::Button(save_export_label)) {
+            TriggerExport(/*save_dirty_dependencies_first=*/true);
+        }
+    } else {
+        if (!can_export_directly) ImGui::BeginDisabled();
+        const char* export_label = is_f64 ? ICON_MDI_EXPORT " Export Scene Bundle (f64)"
+                                          : ICON_MDI_EXPORT " Export f32 Preview Bundle";
+        if (ImGui::Button(export_label)) {
+            TriggerExport(/*save_dirty_dependencies_first=*/false);
+        }
+        if (!can_export_directly) ImGui::EndDisabled();
+    }
+    if (target_dir_exists) {
+        ImGui::SameLine();
+        if (ImGui::Button("Preview Overwrite Diff##BtnPreOverwriteDiff")) {
+            TriggerPreviewOverwriteDiffAsync();
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Copy f64 CLI##BtnCopyCli")) {
+        const std::string cli_cmd = editor->FormatCliExportCommand(
+                output_bundle_dir_, cli_export_opts, cli_write_opts, /*force_production_f64=*/true);
+        ImGui::SetClipboardText(cli_cmd.c_str());
+        last_status_is_error_ = false;
+        last_status_banner_ = "Copied production f64 CLI export command to clipboard.";
+    }
+    ImGui::SameLine();
+    DrawPrecisionBanner(/*compact=*/true);
+
+    // Row 2: Output directory + Browse + compact checkboxes on a single row when space permits.
+    ImGui::SetNextItemWidth(std::max(260.0f, ImGui::GetContentRegionAvail().x * 0.44f));
+    if (ImGui::InputTextWithHint("##OutputBundleDir", "Output Scene Bundle directory...", &output_bundle_dir_)) {
+        has_pre_overwrite_preview_ = false;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Browse...##BrowseExportDir")) {
+        editor->OpenExportSceneBundleDirDialog();
+    }
+    ImGui::SameLine();
+    const bool mujoco_available = ReadOnlySceneExtractor::IsMuJoCoArtifactSupported();
+    if (!mujoco_available) {
+        ImGui::BeginDisabled();
+        bool disabled_val = false;
+        ImGui::Checkbox("MuJoCo XML (off)##ExpMj", &disabled_val);
+        ImGui::EndDisabled();
+    } else {
+        ImGui::Checkbox("MuJoCo XML##ExpMj", &include_compiled_mujoco_artifact_);
+    }
+    ImGui::SameLine();
+    ImGui::Checkbox("Authored IDs##ExpIds", &require_authored_stable_ids_);
+    ImGui::SameLine();
+    ImGui::Checkbox("Fail Warn##ExpWarn", &fail_on_compile_warnings_);
+    ImGui::SameLine();
+    ImGui::Checkbox("Overwrite##ExpOverwrite", &overwrite_existing_);
+
+    if (!is_f64) {
+        ImGui::Checkbox("Allow f32 preview export (non-production; rejected by f64 consumers)",
+                        &allow_f32_preview_export_);
+    }
+    if (play_active) {
+        ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
+                           "Scene Play is active. Stop simulation before exporting.");
+    }
+
+    ImGui::Separator();
+    // Row 3: 2-column body -> Left: Dirty Dependencies & Status; Right: Pre-Overwrite Diff Preview (Constraint 3).
+    if (ImGui::BeginTable("ExportSplit", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
+        ImGui::TableSetupColumn("SaveState", ImGuiTableColumnFlags_WidthStretch, 0.44f);
+        ImGui::TableSetupColumn("PreOverwrite", ImGuiTableColumnFlags_WidthStretch, 0.56f);
+        ImGui::TableNextRow();
+
+        ImGui::TableSetColumnIndex(0);
+        if (dirty.HasBlockingDirtyAssets() || dirty.HasWarnings()) {
+            ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.22f, 1.0f), "Dirty / Out-of-Sync Dependencies:");
+            for (const auto& entry : dirty.entries) {
+                const ImVec4 col = entry.blocks_export ? ImVec4(0.98f, 0.50f, 0.32f, 1.0f)
+                                                       : ImVec4(0.95f, 0.78f, 0.35f, 1.0f);
+                ImGui::TextColored(col, "[%s] %s", entry.kind.c_str(), entry.path.c_str());
+                ImGui::TextWrapped("  %s", entry.reason.c_str());
+            }
+        } else {
+            ImGui::TextColored(ImVec4(0.35f, 0.85f, 0.45f, 1.0f),
+                               ICON_MDI_CHECK_CIRCLE " Clean Saved Scene — ready for formal export.");
+        }
+        if (has_export_result_ && !last_export_.ok) {
+            ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
+                               "Export Blocked [%s]: %s",
+                               last_export_.error_code.c_str(), last_export_.error.c_str());
+        }
+
+        ImGui::TableSetColumnIndex(1);
+        if (!target_dir_exists) {
+            ImGui::TextDisabled("Pre-Overwrite Diff Preview: target directory does not exist yet (fresh export).");
+        } else if (!has_pre_overwrite_preview_) {
+            ImGui::TextDisabled("Target directory exists. Click 'Preview Overwrite Diff' to inspect changes before writing.");
+        } else if (last_pre_overwrite_preview_.ok) {
+            ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f),
+                               "Pre-Overwrite Preview (Existing Bundle -> %s)",
+                               ToString(last_pre_overwrite_preview_.candidate_source));
+            DrawDiffReportDetails(last_pre_overwrite_preview_.diff_report,
+                                  last_pre_overwrite_preview_.highlights,
+                                  "PreOverwrite");
+        } else {
+            ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
+                               "Pre-Overwrite Check [%s]: %s",
+                               last_pre_overwrite_preview_.error_code.c_str(),
+                               last_pre_overwrite_preview_.error.c_str());
+        }
+        ImGui::EndTable();
+    }
+}
+
+void SceneBundlePanel::DrawAuditTab() {
+    Editor* editor = Editor::GetInstanceOrNull();
+    if (editor == nullptr) {
+        ImGui::TextDisabled("Editor instance unavailable.");
+        return;
+    }
+
+    if (pending_reverify_after_save_ && !verify_bundle_dir_.empty() && !GetAsyncStatus().running) {
+        TriggerVerifyBundleAsync();
+    }
+
+    // 2-column horizontal layout fits both Verify/Stale AND Semantic Diff cleanly above the fold at 1080p.
+    if (ImGui::BeginTable("AuditSplit", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
+        ImGui::TableSetupColumn("VerifyBundle", ImGuiTableColumnFlags_WidthStretch, 0.48f);
+        ImGui::TableSetupColumn("DiffBundles", ImGuiTableColumnFlags_WidthStretch, 0.52f);
+        ImGui::TableNextRow();
+
+        // Left column: Verify Exported Bundle + Stale Dependencies
+        ImGui::TableSetColumnIndex(0);
+        ImGui::TextColored(ImVec4(0.45f, 0.82f, 0.95f, 1.0f),
+                           "Source: EXPORTED BUNDLE (On-Disk Consumer Artifact)");
+        ImGui::SameLine();
+        ImGui::Checkbox("f32##AuditAllowF32", &inspect_f32_preview_bundles_);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Inspect f32 preview bundles (relax strict f64 check)");
+        }
+
+        ImGui::SetNextItemWidth(std::max(140.0f, ImGui::GetContentRegionAvail().x - 165.0f));
+        ImGui::InputTextWithHint("##VerifyBundleDir", "Bundle directory...", &verify_bundle_dir_);
+        ImGui::SameLine();
+        if (ImGui::Button("Browse##BrowseVerify")) {
+            editor->OpenVerifySceneBundleDirDialog();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Verify##BtnVerifyBundle")) {
+            TriggerVerifyBundleAsync();
+        }
+
+        if (has_verify_report_) {
+            const SceneBundleVerifyReport& v = last_verify_report_;
+            if (v.ok) {
+                if (editor->IsSceneDirty()) {
+                    ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f),
+                                       "STATUS: VERIFIED · EDITOR DIRTY");
+                } else {
+                    ImGui::TextColored(ImVec4(0.32f, 0.85f, 0.42f, 1.0f),
+                                       ICON_MDI_SHIELD_CHECK " STATUS: VERIFIED · FRESH");
+                }
+            } else if (v.stale) {
+                ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.22f, 1.0f),
+                                   "STATUS: STALE · %zu DEPENDENCY CHANGE(S)", v.stale_dependencies.size());
+            } else {
+                ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
+                                   "STATUS: INVALID [%s] — %s", v.error_code.c_str(), v.error.c_str());
+            }
+
+            ImGui::Text("%s%s | Files:%llu | Scenes:%llu | Res:%llu | XML:%s",
+                        v.build_real_precision.c_str(),
+                        v.allow_f32_preview ? " [PREVIEW]" : "",
+                        static_cast<unsigned long long>(v.checked_file_count),
+                        static_cast<unsigned long long>(v.checked_scene_count),
+                        static_cast<unsigned long long>(v.checked_resource_count),
+                        v.has_compiled_mujoco_artifact ? "yes" : "no");
+            if (!v.descriptor_sha256.empty()) {
+                ImGui::Text("SHA-256: %s...", ShortHash(v.descriptor_sha256).c_str());
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Copy SHA-256")) {
+                    ImGui::SetClipboardText(v.descriptor_sha256.c_str());
+                }
+            }
+            if (has_export_result_ && last_export_.ok && last_export_.export_report.output_dir == v.bundle_dir &&
+                last_export_.export_report.extracted.descriptor.compiled_physics_artifact.has_value()) {
+                const auto& art = *last_export_.export_report.extracted.descriptor.compiled_physics_artifact;
+                ImGui::SameLine();
+                ImGui::TextDisabled("(nq=%llu nv=%llu nu=%llu)",
+                                    static_cast<unsigned long long>(art.nq),
+                                    static_cast<unsigned long long>(art.nv),
+                                    static_cast<unsigned long long>(art.nu));
+            }
+            if (!v.stale_dependencies.empty() &&
+                ImGui::TreeNodeEx("StaleDeps", ImGuiTreeNodeFlags_DefaultOpen,
+                                  "Stale Dependencies (%zu)", v.stale_dependencies.size())) {
+                for (const auto& dep : v.stale_dependencies) {
+                    ImGui::BulletText("[%s] %s (%s): %s -> %s",
+                                      dep.kind.c_str(), dep.path.c_str(), dep.reason.c_str(),
+                                      ShortHash(dep.expected_sha256).c_str(), ShortHash(dep.actual_sha256).c_str());
+                }
+                ImGui::TreePop();
+            }
+        }
+
+        // Right column: Semantic & Physics Diff + always-visible Diff Two Bundles toggle.
+        ImGui::TableSetColumnIndex(1);
+        if (!last_diff_heading_.empty() && has_diff_report_) {
+            ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f), "%s", last_diff_heading_.c_str());
+        } else {
+            ImGui::TextUnformatted("Semantic & Physics Diff");
+        }
+        ImGui::SameLine();
+        ImGuiStorage* storage = ImGui::GetStateStorage();
+        const ImGuiID manual_diff_id = ImGui::GetID("ShowManualTwoBundleDiff");
+        bool show_manual_diff = storage != nullptr && storage->GetBool(manual_diff_id, !has_diff_report_);
+        if (ImGui::SmallButton(show_manual_diff ? "Hide Diff##BtnToggleDiff"
+                                                : "Diff Bundles##BtnToggleDiff")) {
+            show_manual_diff = !show_manual_diff;
+            if (storage != nullptr) {
+                storage->SetBool(manual_diff_id, show_manual_diff);
+            }
+        }
+        if (show_manual_diff) {
+            ImGui::SetNextItemWidth(std::max(140.0f, ImGui::GetContentRegionAvail().x - 85.0f));
+            ImGui::InputTextWithHint("##DiffBaseline", "Baseline bundle dir...", &diff_baseline_dir_);
+            ImGui::SameLine();
+            if (ImGui::Button("Browse##BrowseBase")) {
+                editor->OpenDiffBaselineBundleDirDialog();
+            }
+            ImGui::SetNextItemWidth(std::max(140.0f, ImGui::GetContentRegionAvail().x - 160.0f));
+            ImGui::InputTextWithHint("##DiffTarget", "Target bundle dir...", &diff_target_dir_);
+            ImGui::SameLine();
+            if (ImGui::Button("Browse##BrowseTarget")) {
+                editor->OpenDiffTargetBundleDirDialog();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Run Diff##BtnRunDiff")) {
+                TriggerDiffBundlesAsync();
+            }
+            if (has_diff_report_) {
+                ImGui::Separator();
+            }
+        }
+        if (has_diff_report_) {
+            DrawDiffReportDetails(last_diff_report_, last_diff_highlights_, "AuditDiff");
+        }
+        ImGui::EndTable();
+    }
+}
+
+void SceneBundlePanel::OnImGuiContent() {
+    PollAsyncResults();
+
+    if (ImGui::BeginTabBar("SceneBundleTabs")) {
+        auto tab_flags = [&](Tab t) -> ImGuiTabItemFlags {
+            return (pending_select_tab_.has_value() && *pending_select_tab_ == t)
+                           ? ImGuiTabItemFlags_SetSelected
+                           : ImGuiTabItemFlags_None;
+        };
+
+        if (ImGui::BeginTabItem("Validate", nullptr, tab_flags(Tab::Validate))) {
+            active_tab_ = Tab::Validate;
+            DrawValidateTab();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Export", nullptr, tab_flags(Tab::Export))) {
+            active_tab_ = Tab::Export;
+            DrawExportTab();
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Audit / Verify / Diff", nullptr, tab_flags(Tab::Audit))) {
+            active_tab_ = Tab::Audit;
+            DrawAuditTab();
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+        pending_select_tab_.reset();
+    }
+
+    DrawAsyncProgressBar();
+
+    if (!last_status_banner_.empty()) {
+        ImGui::Separator();
+        const ImVec4 col = last_status_is_error_ ? ImVec4(0.95f, 0.35f, 0.35f, 1.0f)
+                                                 : ImVec4(0.75f, 0.85f, 0.78f, 1.0f);
+        ImGui::TextColored(col, "%s", last_status_banner_.c_str());
+    }
+    ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().FramePadding.y * 2.0f));
+}
+
+} // namespace gobot
+
+GOBOT_REGISTRATION {
+    gobot::Class_<gobot::SceneBundlePanel>("SceneBundlePanel")
+            .constructor()(gobot::CtorAsRawPtr);
+};

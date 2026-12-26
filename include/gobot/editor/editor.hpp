@@ -8,13 +8,16 @@
 #pragma once
 
 #include <chrono>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 
 #include "gobot/core/math/geometry.hpp"
 #include "gobot/editor/scene_authoring.hpp"
+#include "gobot/editor/scene_bundle_async_worker.hpp"
 #include "gobot/editor/scene_play_session.hpp"
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/node_path.hpp"
@@ -35,6 +38,7 @@ class EngineContext;
 class InspectorPanel;
 class ResourcePanel;
 class PythonPanel;
+class SceneBundlePanel;
 class SceneEditorPanel;
 class ProjectHookRunner;
 class SceneTree;
@@ -64,6 +68,8 @@ public:
     FORCE_INLINE InspectorPanel* GetInspectorPanel() const { return inspector_panel_; }
 
     FORCE_INLINE SceneEditorPanel* GetSceneEditorPanel() const { return scene_editor_panel_; }
+
+    FORCE_INLINE SceneBundlePanel* GetSceneBundlePanel() const { return scene_bundle_panel_; }
 
     FORCE_INLINE ImGui::FileBrowser* GetFileBrowser() { return file_browser_; }
 
@@ -203,7 +209,8 @@ public:
     // a stable_id under scope_root (defaults to edited scene root), wrapped in a single Undo command.
     bool AssignMissingStableIds(Node* scope_root = nullptr,
                                 std::size_t* out_assigned_count = nullptr,
-                                std::string* out_error = nullptr);
+                                std::string* out_error = nullptr,
+                                bool include_attached_collision_shapes = false);
 
     void RequestShowSceneReferences(const std::string& scene_path);
 
@@ -262,6 +269,57 @@ public:
     void FocusSceneViewerPanel();
 
     void FocusPythonPanel();
+
+    void FocusSceneBundlePanel();
+
+    // S4.4d Unified Scene Bundle Preflight, Production Export, Verification & Diff APIs
+    // (Single authoritative C++ pipeline delegated to SceneBundleWorkflow & ReadOnlySceneExtractor).
+    static Node* ResolveNodeByScenePath(Node* scene_root, const std::string& scene_path);
+
+    static void SetDirtyAssetProvider(EditorDirtyAssetProvider provider);
+
+    [[nodiscard]] EditorExportDirtyState InspectExportDirtyDependencies() const;
+
+    bool SaveDirtyExportDependencies(std::string* out_error = nullptr);
+
+    [[nodiscard]] EditorSceneValidationResult ValidateEditedScene(
+            const EditorSceneValidationOptions& options = {}) const;
+
+    bool ExtractCandidateDescriptorSnapshot(
+            SceneBundleValidationSource preferred_source,
+            const ReadOnlySceneExportOptions& options,
+            SceneBundleDescriptorSnapshot* out_snapshot,
+            SceneBundleValidationSource* out_actual_source = nullptr,
+            std::string* out_error = nullptr) const;
+
+    [[nodiscard]] EditorPreOverwriteDiffResult PreviewOverwriteSceneBundleDiff(
+            const std::string& target_bundle_dir,
+            const ReadOnlySceneExportOptions& export_options = {},
+            bool allow_f32_existing_bundle = false) const;
+
+    EditorSceneBundleExportResult ExportEditedSceneBundle(
+            const EditorSceneBundleExportOptions& options);
+
+    [[nodiscard]] SceneBundleVerifyReport VerifySceneBundleAtPath(
+            const std::string& bundle_dir,
+            bool require_double_precision = true,
+            bool against_current_project = true) const;
+
+    [[nodiscard]] SceneBundleDiffReport DiffSceneBundlesAtPath(
+            const std::string& before_dir,
+            const std::string& after_dir,
+            bool require_double_precision = true) const;
+
+    [[nodiscard]] std::string FormatCliExportCommand(
+            const std::string& output_dir,
+            const ReadOnlySceneExportOptions& export_options,
+            const ReadOnlySceneBundleWriteOptions& write_options,
+            bool force_production_f64 = true) const;
+
+    void OpenExportSceneBundleDirDialog();
+    void OpenVerifySceneBundleDirDialog();
+    void OpenDiffBaselineBundleDirDialog();
+    void OpenDiffTargetBundleDirDialog();
 
     void MarkSceneDirty();
 
@@ -348,6 +406,10 @@ private:
         ExportFlattened,
         ExportTrajectory,
         ImportTrajectory,
+        ExportSceneBundleDir,
+        VerifySceneBundleDir,
+        DiffBaselineBundleDir,
+        DiffTargetBundleDir,
     };
 
     void DrawMenuBar();
@@ -434,6 +496,8 @@ private:
 
     void UpdatePythonPanelFromSceneRootScript();
 
+    void RecordLoadedDependencyDiskState();
+
     static bool IsNativeScenePath(const std::string& path);
 
     void BeginDockSpace();
@@ -452,6 +516,7 @@ private:
     InspectorPanel* inspector_panel_{nullptr};
     ResourcePanel* resource_panel_{nullptr};
     PythonPanel* python_panel_{nullptr};
+    SceneBundlePanel* scene_bundle_panel_{nullptr};
     std::unique_ptr<ScenePlaySession> scene_play_session_;
     std::unique_ptr<PlanningSceneBridge> planning_scene_bridge_;
     std::unique_ptr<InteractiveIKGhostSession> ik_ghost_session_;
@@ -485,6 +550,7 @@ private:
     bool pending_quit_request_{false};
     bool request_scene_viewer_focus_{true};
     bool request_python_panel_focus_{false};
+    bool request_scene_bundle_panel_focus_{false};
     std::function<void()> pending_scene_switch_action_;
     std::string play_error_dialog_message_;
     std::string export_notice_dialog_title_;
@@ -507,6 +573,13 @@ private:
     bool scene_references_dialog_open_{false};
     std::string scene_references_target_path_;
     SceneReferencesReport scene_references_report_;
+
+    struct LoadedDependencyDiskFingerprint {
+        std::string normalized_path;
+        std::uintmax_t file_size{0};
+        std::filesystem::file_time_type last_write_time{};
+    };
+    std::unordered_map<std::string, LoadedDependencyDiskFingerprint> loaded_dependency_disk_state_;
 
 };
 

@@ -66,6 +66,7 @@
 #include "imgui_extension/gizmos/ImGuizmo.h"
 #include "gobot/editor/imgui/python_panel.hpp"
 #include "gobot/editor/imgui/resource_panel.hpp"
+#include "gobot/editor/imgui/scene_bundle_panel.hpp"
 #include "gobot/editor/property_inspector/editor_inspector.hpp"
 #include "gobot/editor/ik_ghost_session.hpp"
 #include "gobot/editor/motion_planning_session.hpp"
@@ -109,6 +110,50 @@ std::string ToLower(std::string value) {
 }
 
 thread_local Editor::SaveBranchTestHooksForTesting g_save_branch_test_hooks;
+thread_local EditorDirtyAssetProvider g_dirty_asset_provider;
+
+std::string QuoteShellArg(const std::string& arg) {
+    if (arg.empty()) {
+        return "''";
+    }
+    bool simple = true;
+    for (char c : arg) {
+        const unsigned char uc = static_cast<unsigned char>(c);
+        if (!(std::isalnum(uc) || c == '/' || c == '.' || c == '_' || c == '-' || c == ':' || c == '+')) {
+            simple = false;
+            break;
+        }
+    }
+    if (simple) {
+        return arg;
+    }
+    std::string quoted = "'";
+    for (char c : arg) {
+        if (c == '\'') {
+            quoted += "'\\''";
+        } else {
+            quoted.push_back(c);
+        }
+    }
+    quoted.push_back('\'');
+    return quoted;
+}
+
+void CollectReferencedScriptPathsFromTree(const Node* node, std::unordered_set<std::string>* out_paths) {
+    if (node == nullptr || out_paths == nullptr) {
+        return;
+    }
+    if (const Ref<PythonScript> script = node->GetScript(); script.IsValid() && !script->GetPath().empty()) {
+        std::string p = script->GetPath();
+        if (ProjectSettings::HasInstance()) {
+            p = ProjectSettings::GetInstance()->LocalizePath(p);
+        }
+        out_paths->insert(std::move(p));
+    }
+    for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+        CollectReferencedScriptPathsFromTree(node->GetChild(static_cast<int>(i)), out_paths);
+    }
+}
 
 std::uint64_t CurrentProcessIdValue() {
 #ifdef _WIN32
@@ -1092,6 +1137,8 @@ Editor::Editor(WindowInterface* host_window) {
     AddChild(Object::New<ConsolePanel>());
     python_panel_ = Object::New<PythonPanel>();
     AddChild(python_panel_);
+    scene_bundle_panel_ = Object::New<SceneBundlePanel>();
+    AddChild(scene_bundle_panel_);
     scene_editor_panel_ = Object::New<SceneEditorPanel>();
     AddChild(scene_editor_panel_);
     inspector_panel_ = Object::New<InspectorPanel>();
@@ -1573,6 +1620,10 @@ bool Editor::SaveCurrentScene() {
 
     if (SaveEditedScene(current_scene_path_)) {
         ClearSceneDirty();
+        RecordLoadedDependencyDiskState();
+        if (scene_bundle_panel_ != nullptr) {
+            scene_bundle_panel_->NotifySceneSavedOrChanged();
+        }
         LOG_INFO("Saved scene: {}", current_scene_path_);
         return true;
     }
@@ -1608,6 +1659,10 @@ bool Editor::OpenSceneFromPath(const std::string& path) {
     ClearSceneDirty();
     RestoreCurrentSceneViewState();
     UpdatePythonPanelFromSceneRootScript();
+    RecordLoadedDependencyDiskState();
+    if (scene_bundle_panel_ != nullptr) {
+        scene_bundle_panel_->NotifySceneSwitched(current_scene_path_);
+    }
     LOG_INFO("Opened scene: {}", current_scene_path_);
     return true;
 }
@@ -1633,6 +1688,10 @@ bool Editor::NewEditedScene() {
     BindEngineContextToEditedScene();
     node3d_editor_->ResetCamera();
     ClearSceneDirty();
+    loaded_dependency_disk_state_.clear();
+    if (scene_bundle_panel_ != nullptr) {
+        scene_bundle_panel_->NotifySceneSwitched({});
+    }
     LOG_INFO("Created a new scene.");
     return true;
 }
@@ -2284,6 +2343,10 @@ bool Editor::SaveBranchAsScene(Node* branch_root,
     if (resource_panel_ != nullptr) {
         resource_panel_->Refresh();
     }
+    RecordLoadedDependencyDiskState();
+    if (scene_bundle_panel_ != nullptr) {
+        scene_bundle_panel_->NotifySceneSavedOrChanged();
+    }
 
     if (out_report != nullptr) {
         *out_report = std::move(local_report);
@@ -2298,7 +2361,8 @@ bool Editor::SaveBranchAsScene(Node* branch_root,
 
 bool Editor::AssignMissingStableIds(Node* scope_root,
                                     std::size_t* out_assigned_count,
-                                    std::string* out_error) {
+                                    std::string* out_error,
+                                    bool include_attached_collision_shapes) {
     if (out_assigned_count != nullptr) {
         *out_assigned_count = 0;
     }
@@ -2323,7 +2387,10 @@ bool Editor::AssignMissingStableIds(Node* scope_root,
     }
 
     const AssignStableIdsPlan plan = SceneAuthoring::PlanAssignMissingStableIds(
-            effective_scope, edited_root, /*include_inherited_descendants=*/false);
+            effective_scope,
+            edited_root,
+            /*include_inherited_descendants=*/false,
+            include_attached_collision_shapes);
     if (plan.assignments.empty()) {
         std::string msg = "No missing stable IDs to assign";
         if (plan.skipped_inherited_descendants > 0) {
@@ -3016,14 +3083,717 @@ void Editor::RestoreCurrentSceneViewState() {
 void Editor::FocusSceneViewerPanel() {
     request_scene_viewer_focus_ = true;
     request_python_panel_focus_ = false;
+    request_scene_bundle_panel_focus_ = false;
 }
 
 void Editor::FocusPythonPanel() {
     request_python_panel_focus_ = true;
     request_scene_viewer_focus_ = false;
+    request_scene_bundle_panel_focus_ = false;
     if (python_panel_ != nullptr) {
         python_panel_->RequestFocus();
     }
+}
+
+void Editor::FocusSceneBundlePanel() {
+    request_scene_bundle_panel_focus_ = true;
+    request_scene_viewer_focus_ = false;
+    request_python_panel_focus_ = false;
+    if (scene_bundle_panel_ != nullptr) {
+        scene_bundle_panel_->SetOpen(true);
+        scene_bundle_panel_->RequestFocus();
+    }
+}
+
+Node* Editor::ResolveNodeByScenePath(Node* scene_root, const std::string& scene_path) {
+    if (scene_root == nullptr) {
+        return nullptr;
+    }
+    if (scene_path.empty() || scene_path == "." || scene_path == "/") {
+        return scene_root;
+    }
+    const std::string root_name = scene_root->GetName();
+    if (scene_path == root_name || scene_path == ("/" + root_name)) {
+        return scene_root;
+    }
+
+    std::vector<std::string> segments;
+    std::size_t pos = 0;
+    while (pos < scene_path.size()) {
+        while (pos < scene_path.size() && scene_path[pos] == '/') {
+            ++pos;
+        }
+        if (pos >= scene_path.size()) {
+            break;
+        }
+        const std::size_t next = scene_path.find('/', pos);
+        if (next == std::string::npos) {
+            segments.push_back(scene_path.substr(pos));
+            break;
+        }
+        segments.push_back(scene_path.substr(pos, next - pos));
+        pos = next + 1;
+    }
+    if (segments.empty()) {
+        return scene_root;
+    }
+
+    // Build scene_root's ancestor name chain (e.g. ["root", "EditedScene", "Scene"]) so both
+    // full SceneTree canonical paths ("/root/EditedScene/Scene/...") and scene-root-prefixed
+    // paths ("/Scene/..." or "Scene/...") resolve cleanly to descendants of scene_root.
+    std::vector<std::string> root_ancestors;
+    for (const Node* n = scene_root; n != nullptr; n = n->GetParent()) {
+        root_ancestors.push_back(n->GetName());
+    }
+    std::reverse(root_ancestors.begin(), root_ancestors.end());
+
+    auto walk_from_root = [&](std::size_t start_idx) -> Node* {
+        Node* cur = scene_root;
+        for (std::size_t i = start_idx; i < segments.size(); ++i) {
+            Node* found = nullptr;
+            for (std::size_t c = 0; c < cur->GetChildCount(); ++c) {
+                Node* child = cur->GetChild(static_cast<int>(c));
+                if (child != nullptr && child->GetName() == segments[i]) {
+                    found = child;
+                    break;
+                }
+            }
+            if (found == nullptr) {
+                return nullptr;
+            }
+            cur = found;
+        }
+        return cur;
+    };
+
+    // 1. Exact full ancestor chain match (e.g. "/root/EditedScene/Scene/Child").
+    if (segments.size() >= root_ancestors.size() &&
+        std::equal(root_ancestors.begin(), root_ancestors.end(), segments.begin())) {
+        if (Node* resolved = walk_from_root(root_ancestors.size()); resolved != nullptr) {
+            return resolved;
+        }
+    }
+    // 2. Leading root-name match (e.g. "/Scene/Child" or "Scene/Child").
+    if (segments.front() == root_name) {
+        if (Node* resolved = walk_from_root(1); resolved != nullptr) {
+            return resolved;
+        }
+    }
+    // 3. Direct relative path under scene_root (e.g. "Child/Sub" or "/Child/Sub").
+    if (Node* resolved = walk_from_root(0); resolved != nullptr) {
+        return resolved;
+    }
+
+    if (scene_path.front() != '/') {
+        if (Node* resolved = scene_root->GetNodeOrNull(NodePath(scene_path)); resolved != nullptr) {
+            return resolved;
+        }
+    }
+    return nullptr;
+}
+
+void Editor::SetDirtyAssetProvider(EditorDirtyAssetProvider provider) {
+    g_dirty_asset_provider = std::move(provider);
+}
+
+void Editor::RecordLoadedDependencyDiskState() {
+    loaded_dependency_disk_state_.clear();
+    Node* root = GetEditedSceneRoot();
+    if (root == nullptr) {
+        return;
+    }
+    std::unordered_set<std::string> ref_paths;
+    std::string err;
+    PackedScene::CollectReferencedScenePaths(root, &ref_paths, &err);
+    if (!current_scene_path_.empty()) {
+        PackedScene::CollectReferencedScenePaths(current_scene_path_, &ref_paths, &err);
+    }
+
+    const std::string current_abs =
+            !current_scene_path_.empty() ? ResolveAbsoluteResourcePath(current_scene_path_) : std::string();
+    for (const std::string& abs_path : ref_paths) {
+        if (abs_path.empty() || abs_path == current_abs) {
+            continue;
+        }
+        std::error_code ec;
+        const std::filesystem::path fs_path(abs_path);
+        if (!std::filesystem::is_regular_file(fs_path, ec) || ec) {
+            continue;
+        }
+        const std::uintmax_t sz = std::filesystem::file_size(fs_path, ec);
+        if (ec) {
+            continue;
+        }
+        const auto mtime = std::filesystem::last_write_time(fs_path, ec);
+        if (ec) {
+            continue;
+        }
+        std::string norm = abs_path;
+        if (ProjectSettings::HasInstance()) {
+            norm = ProjectSettings::GetInstance()->LocalizePath(abs_path);
+        }
+        loaded_dependency_disk_state_[abs_path] = LoadedDependencyDiskFingerprint{std::move(norm), sz, mtime};
+    }
+}
+
+EditorExportDirtyState Editor::InspectExportDirtyDependencies() const {
+    EditorExportDirtyState state;
+    state.root_scene_unsaved = !HasCurrentScenePath();
+    state.root_scene_dirty = IsSceneDirty();
+
+    if (state.root_scene_unsaved) {
+        state.entries.push_back(EditorDirtyDependencyEntry{
+                "root_scene",
+                "[unsaved]",
+                "Current scene has never been saved to a .jscn file. Save Scene As... before exporting.",
+                /*can_auto_save=*/false,
+                /*blocks_export=*/true});
+    } else if (state.root_scene_dirty) {
+        state.entries.push_back(EditorDirtyDependencyEntry{
+                "root_scene",
+                current_scene_path_,
+                "Current scene has unsaved in-memory edits.",
+                /*can_auto_save=*/true,
+                /*blocks_export=*/true});
+    }
+
+    std::unordered_set<std::string> referenced_abs_paths;
+    std::string scan_err;
+    if (Node* root = GetEditedSceneRoot(); root != nullptr) {
+        PackedScene::CollectReferencedScenePaths(root, &referenced_abs_paths, &scan_err);
+    }
+    if (!current_scene_path_.empty()) {
+        PackedScene::CollectReferencedScenePaths(current_scene_path_, &referenced_abs_paths, &scan_err);
+    }
+
+    std::vector<std::string> candidate_asset_paths;
+    std::unordered_set<std::string> seen_norm_paths;
+    const std::string current_norm =
+            (!current_scene_path_.empty() && ProjectSettings::HasInstance())
+                    ? ProjectSettings::GetInstance()->LocalizePath(current_scene_path_)
+                    : current_scene_path_;
+    const std::string current_abs =
+            !current_scene_path_.empty() ? ResolveAbsoluteResourcePath(current_scene_path_) : std::string();
+
+    auto register_candidate = [&](const std::string& raw_path) {
+        if (raw_path.empty()) {
+            return;
+        }
+        std::string norm = raw_path;
+        if (ProjectSettings::HasInstance()) {
+            norm = ProjectSettings::GetInstance()->LocalizePath(raw_path);
+        }
+        if (norm == current_norm || raw_path == current_abs) {
+            return;
+        }
+        if (seen_norm_paths.insert(norm).second) {
+            candidate_asset_paths.push_back(std::move(norm));
+        }
+    };
+
+    for (const std::string& abs_path : referenced_abs_paths) {
+        register_candidate(abs_path);
+    }
+    if (!current_scene_path_.empty()) {
+        SceneDependencyClosure closure;
+        if (ReadOnlySceneExtractor::CollectSceneDependencyClosure(current_scene_path_, &closure)) {
+            for (const auto& s : closure.referenced_scenes) {
+                register_candidate(s.path);
+            }
+            for (const auto& r : closure.referenced_resources) {
+                register_candidate(r.path);
+            }
+        }
+    }
+    std::sort(candidate_asset_paths.begin(), candidate_asset_paths.end());
+
+    // 1. Check registered open-document / sub-scene dirty provider for any referenced sub-scene or resource.
+    if (g_dirty_asset_provider.inspect_dirty_asset) {
+        for (const std::string& asset_path : candidate_asset_paths) {
+            std::string kind = "sub_scene";
+            std::string reason;
+            bool can_auto_save = static_cast<bool>(g_dirty_asset_provider.save_dirty_asset);
+            if (g_dirty_asset_provider.inspect_dirty_asset(asset_path, &kind, &reason, &can_auto_save)) {
+                state.entries.push_back(EditorDirtyDependencyEntry{
+                        kind.empty() ? "sub_scene" : kind,
+                        asset_path,
+                        reason.empty() ? ("Open referenced asset '" + asset_path + "' has unsaved edits.") : reason,
+                        can_auto_save && static_cast<bool>(g_dirty_asset_provider.save_dirty_asset),
+                        /*blocks_export=*/true});
+            }
+        }
+    }
+
+    // 2. Check PythonPanel for unsaved edits to any script referenced by the active scene tree.
+    if (python_panel_ != nullptr && python_panel_->IsScriptDirty() && !python_panel_->GetScriptLocalPath().empty()) {
+        std::unordered_set<std::string> scene_scripts;
+        CollectReferencedScriptPathsFromTree(GetEditedSceneRoot(), &scene_scripts);
+        const std::string dirty_script = python_panel_->GetScriptLocalPath();
+        if (scene_scripts.contains(dirty_script)) {
+            state.entries.push_back(EditorDirtyDependencyEntry{
+                    "script",
+                    dirty_script,
+                    "Referenced Python script has unsaved edits in the Python panel.",
+                    /*can_auto_save=*/true,
+                    /*blocks_export=*/true});
+        }
+    }
+
+    // 3. Detect referenced sub-scenes modified on disk since this scene was opened/saved.
+    std::vector<std::string> sorted_drift_keys;
+    for (const auto& [abs_path, fp] : loaded_dependency_disk_state_) {
+        std::error_code ec;
+        const std::filesystem::path fs_path(abs_path);
+        if (!std::filesystem::is_regular_file(fs_path, ec) || ec) {
+            sorted_drift_keys.push_back(abs_path);
+            continue;
+        }
+        const std::uintmax_t sz = std::filesystem::file_size(fs_path, ec);
+        const auto mtime = !ec ? std::filesystem::last_write_time(fs_path, ec)
+                               : std::filesystem::file_time_type{};
+        if (ec || sz != fp.file_size || mtime != fp.last_write_time) {
+            sorted_drift_keys.push_back(abs_path);
+        }
+    }
+    std::sort(sorted_drift_keys.begin(), sorted_drift_keys.end());
+    for (const std::string& abs_path : sorted_drift_keys) {
+        const auto& fp = loaded_dependency_disk_state_.at(abs_path);
+        state.entries.push_back(EditorDirtyDependencyEntry{
+                "external_disk_drift",
+                fp.normalized_path,
+                "Referenced sub-scene changed on disk since this scene was opened; formal export will use the on-disk file.",
+                /*can_auto_save=*/false,
+                /*blocks_export=*/false});
+    }
+
+    return state;
+}
+
+bool Editor::SaveDirtyExportDependencies(std::string* out_error) {
+    auto fail = [&](std::string msg) {
+        if (out_error != nullptr) {
+            *out_error = std::move(msg);
+        }
+        return false;
+    };
+
+    const EditorExportDirtyState initial = InspectExportDirtyDependencies();
+    if (!initial.HasBlockingDirtyAssets()) {
+        return true;
+    }
+    if (!initial.CanAutoSaveAllBlocking()) {
+        std::string blocking;
+        for (const auto& e : initial.entries) {
+            if (e.blocks_export && !e.can_auto_save) {
+                if (!blocking.empty()) blocking += ", ";
+                blocking += e.path;
+            }
+        }
+        return fail("Cannot auto-save all dirty export dependencies; please save manually first: " + blocking);
+    }
+
+    for (const auto& entry : initial.entries) {
+        if (!entry.blocks_export || entry.kind == "root_scene" || entry.kind == "script") {
+            continue;
+        }
+        if (!g_dirty_asset_provider.save_dirty_asset) {
+            return fail("No save handler registered for dirty referenced asset '" + entry.path + "'.");
+        }
+        std::string asset_err;
+        if (!g_dirty_asset_provider.save_dirty_asset(entry.path, &asset_err)) {
+            return fail("Failed to save referenced asset '" + entry.path + "': " +
+                        (asset_err.empty() ? "save failed" : asset_err));
+        }
+    }
+
+    for (const auto& entry : initial.entries) {
+        if (entry.blocks_export && entry.kind == "script" && python_panel_ != nullptr) {
+            if (!python_panel_->SaveScript()) {
+                return fail("Failed to save dirty referenced Python script '" + entry.path + "'.");
+            }
+        }
+    }
+
+    if (initial.root_scene_dirty) {
+        if (!SaveCurrentScene()) {
+            return fail("Failed to save current scene '" + current_scene_path_ + "'.");
+        }
+    }
+
+    const EditorExportDirtyState after = InspectExportDirtyDependencies();
+    if (after.HasBlockingDirtyAssets()) {
+        std::string remaining;
+        for (const auto& e : after.entries) {
+            if (e.blocks_export) {
+                if (!remaining.empty()) remaining += ", ";
+                remaining += e.path;
+            }
+        }
+        return fail("Unsaved dependencies remain after save attempt: " + remaining);
+    }
+    return true;
+}
+
+EditorSceneValidationResult Editor::ValidateEditedScene(
+        const EditorSceneValidationOptions& options) const {
+    EditorSceneValidationResult result;
+    result.source = options.source;
+    result.scene_was_dirty = IsSceneDirty();
+    result.has_saved_scene_path = HasCurrentScenePath();
+    result.dirty_state = InspectExportDirtyDependencies();
+
+    if (options.source == SceneBundleValidationSource::SavedScene) {
+        if (!HasCurrentScenePath()) {
+            result.executed = false;
+            result.report.ok = false;
+            result.report.error_code = ReadOnlySceneExportErrorCode::InvalidArgument;
+            result.report.error = "Cannot validate Saved Scene: current scene has not been saved to a .jscn file.";
+            result.report.build_real_precision = ReadOnlySceneExtractor::GetBuildRealPrecision();
+            result.report.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+            return result;
+        }
+        result.executed = true;
+        result.report = SceneBundleWorkflow::ValidateSceneFromPath(current_scene_path_, options.export_options);
+        return result;
+    }
+
+    result.source = SceneBundleValidationSource::LiveScene;
+    Node* root = GetEditedSceneRoot();
+    if (root == nullptr) {
+        result.executed = false;
+        result.report.ok = false;
+        result.report.error_code = ReadOnlySceneExportErrorCode::InvalidArgument;
+        result.report.error = "Cannot validate Live Scene: edited scene root is null.";
+        result.report.build_real_precision = ReadOnlySceneExtractor::GetBuildRealPrecision();
+        result.report.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+        return result;
+    }
+    result.executed = true;
+    result.report = SceneBundleWorkflow::ValidateSceneFromNode(root, current_scene_path_, options.export_options);
+    return result;
+}
+
+bool Editor::ExtractCandidateDescriptorSnapshot(
+        SceneBundleValidationSource preferred_source,
+        const ReadOnlySceneExportOptions& options,
+        SceneBundleDescriptorSnapshot* out_snapshot,
+        SceneBundleValidationSource* out_actual_source,
+        std::string* out_error) const {
+    auto fail = [&](std::string msg) {
+        if (out_error != nullptr) {
+            *out_error = std::move(msg);
+        }
+        return false;
+    };
+
+    const EditorExportDirtyState dirty = InspectExportDirtyDependencies();
+    SceneBundleValidationSource actual = preferred_source;
+    if (actual == SceneBundleValidationSource::None || actual == SceneBundleValidationSource::ExportedBundle) {
+        actual = (!dirty.HasBlockingDirtyAssets() && HasCurrentScenePath())
+                         ? SceneBundleValidationSource::SavedScene
+                         : SceneBundleValidationSource::LiveScene;
+    }
+    if (actual == SceneBundleValidationSource::SavedScene && !HasCurrentScenePath()) {
+        actual = SceneBundleValidationSource::LiveScene;
+    }
+
+    ReadOnlySceneExportResult extracted;
+    std::string label;
+    if (actual == SceneBundleValidationSource::SavedScene) {
+        extracted = ReadOnlySceneExtractor::LoadAndExtractFromPath(current_scene_path_, options);
+        label = "Saved Scene (" + current_scene_path_ + ")";
+    } else {
+        Node* root = GetEditedSceneRoot();
+        if (root == nullptr) {
+            return fail("Edited scene root is null.");
+        }
+        extracted = ReadOnlySceneExtractor::Extract(root, current_scene_path_, options);
+        if (extracted.ok && HasCurrentScenePath()) {
+            const std::filesystem::path fs_path = ResolveAbsoluteResourcePath(current_scene_path_);
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(fs_path, ec) && !ec) {
+                ReadOnlySceneExtractor::PopulateOnDiskDependencyProvenance(current_scene_path_, &extracted);
+            }
+        }
+        label = HasCurrentScenePath() ? ("Live Scene Draft (" + current_scene_path_ + ")")
+                                      : "Live Scene Draft ([unsaved])";
+    }
+    if (!extracted.ok) {
+        return fail(extracted.error.empty() ? ToString(extracted.error_code) : extracted.error);
+    }
+
+    Json desc_json = ReadOnlySceneExtractor::ToJson(extracted.descriptor);
+    const std::string desc_text = desc_json.dump(2) + "\n";
+    if (out_snapshot != nullptr) {
+        out_snapshot->label = std::move(label);
+        out_snapshot->descriptor_sha256 = ReadOnlySceneExtractor::ComputeSha256Hex(desc_text);
+        out_snapshot->descriptor_json = std::move(desc_json);
+        out_snapshot->build_real_precision = extracted.descriptor.provenance.build_real_precision;
+        out_snapshot->allow_f32_preview = extracted.descriptor.provenance.allow_f32_preview;
+        out_snapshot->source_scene_path = extracted.descriptor.provenance.source_scene_path;
+        out_snapshot->has_compiled_mujoco_artifact = extracted.descriptor.compiled_physics_artifact.has_value();
+    }
+    if (out_actual_source != nullptr) {
+        *out_actual_source = actual;
+    }
+    return true;
+}
+
+EditorPreOverwriteDiffResult Editor::PreviewOverwriteSceneBundleDiff(
+        const std::string& target_bundle_dir,
+        const ReadOnlySceneExportOptions& export_options,
+        bool allow_f32_existing_bundle) const {
+    EditorPreOverwriteDiffResult result;
+    result.target_bundle_dir = target_bundle_dir;
+
+    std::error_code ec;
+    result.target_exists = !target_bundle_dir.empty() && std::filesystem::exists(target_bundle_dir, ec) && !ec;
+    if (!result.target_exists) {
+        result.error_code = "missing_target";
+        result.error = "Target directory does not exist yet; nothing will be overwritten.";
+        return result;
+    }
+
+    SceneBundleVerifyOptions verify_opts;
+    verify_opts.require_double_precision = !allow_f32_existing_bundle && export_options.require_double_precision;
+    verify_opts.verify_sha256 = true;
+
+    SceneBundleDescriptorSnapshot before_snap;
+    if (!SceneBundleWorkflow::CaptureVerifiedBundleSnapshot(
+                target_bundle_dir, verify_opts, &before_snap, &result.existing_bundle_verify)) {
+        result.target_is_verified_bundle = false;
+        result.error_code = result.existing_bundle_verify.error_code;
+        result.error = result.existing_bundle_verify.error;
+        return result;
+    }
+    result.target_is_verified_bundle = true;
+
+    SceneBundleDescriptorSnapshot candidate_snap;
+    std::string extract_err;
+    if (!ExtractCandidateDescriptorSnapshot(
+                SceneBundleValidationSource::None,
+                export_options,
+                &candidate_snap,
+                &result.candidate_source,
+                &extract_err)) {
+        result.error_code = "validation_error";
+        result.error = "Failed to extract candidate scene for overwrite preview: " + extract_err;
+        return result;
+    }
+
+    SceneBundleDiffOptions diff_opts;
+    diff_opts.require_double_precision = !allow_f32_existing_bundle && export_options.require_double_precision;
+    result.diff_report = SceneBundleWorkflow::DiffSceneDescriptorSnapshots(before_snap, candidate_snap, diff_opts);
+    if (!result.diff_report.ok) {
+        result.error_code = result.diff_report.error_code;
+        result.error = result.diff_report.error;
+        return result;
+    }
+    result.highlights = SceneBundleWorkflow::SummarizeDiffHighlights(result.diff_report);
+    result.ok = true;
+    result.error_code = "ok";
+    return result;
+}
+
+EditorSceneBundleExportResult Editor::ExportEditedSceneBundle(
+        const EditorSceneBundleExportOptions& options) {
+    EditorSceneBundleExportResult result;
+    result.dirty_state = InspectExportDirtyDependencies();
+
+    auto fail = [&](std::string code, std::string msg) -> EditorSceneBundleExportResult {
+        result.ok = false;
+        result.error_code = std::move(code);
+        result.error = std::move(msg);
+        return result;
+    };
+
+    if (IsPlayActiveOrResetPending() ||
+        (trajectory_execution_session_ != nullptr &&
+         (trajectory_execution_session_->IsInitializing() ||
+          trajectory_execution_session_->GetState() == TrajectoryExecutionState::Executing ||
+          trajectory_execution_session_->GetState() == TrajectoryExecutionState::HoldingGoal))) {
+        result.blocked_by_play_mode = true;
+        return fail("play_mode_active",
+                    "Cannot export Scene Bundle while Scene Play or trajectory execution is active. Stop simulation first.");
+    }
+
+    if (options.export_options.require_double_precision && !ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
+        result.blocked_by_precision = true;
+        return fail("precision_mismatch",
+                    "Production Scene Bundle export requires a double-precision (f64) Gobot build "
+                    "(GOB_REAL_T_IS_DOUBLE=ON). Explicitly opt in to f32 preview export or use the f64 CLI.");
+    }
+
+    if (options.output_dir.empty()) {
+        return fail("invalid_argument", "Output Scene Bundle directory must not be empty.");
+    }
+
+    if (result.dirty_state.HasBlockingDirtyAssets()) {
+        if (!options.save_dirty_dependencies_before_export) {
+            result.blocked_by_dirty_scene = true;
+            std::string paths;
+            for (const auto& entry : result.dirty_state.entries) {
+                if (entry.blocks_export) {
+                    if (!paths.empty()) paths += ", ";
+                    paths += entry.path;
+                }
+            }
+            return fail("dirty_scene",
+                        "Formal Scene Bundle export requires a clean saved scene and clean referenced assets. "
+                        "Unsaved item(s): " + paths);
+        }
+        std::string save_err;
+        if (!SaveDirtyExportDependencies(&save_err)) {
+            result.blocked_by_dirty_scene = true;
+            result.dirty_state = InspectExportDirtyDependencies();
+            return fail("dirty_scene_save_failed", save_err);
+        }
+        result.dirty_state = InspectExportDirtyDependencies();
+    }
+
+    if (!HasCurrentScenePath()) {
+        result.blocked_by_dirty_scene = true;
+        return fail("unsaved_scene", "Current scene has no saved .jscn path.");
+    }
+
+    bool has_before_snapshot = false;
+    SceneBundleDescriptorSnapshot before_snapshot;
+    if (options.write_options.overwrite_existing && options.diff_previous_bundle_on_overwrite) {
+        std::error_code ec;
+        if (std::filesystem::is_directory(options.output_dir, ec) && !ec) {
+            SceneBundleVerifyOptions pre_verify;
+            pre_verify.require_double_precision = options.export_options.require_double_precision;
+            pre_verify.verify_sha256 = true;
+            has_before_snapshot = SceneBundleWorkflow::CaptureVerifiedBundleSnapshot(
+                    options.output_dir, pre_verify, &before_snapshot, nullptr);
+        }
+    }
+
+    result.export_report = SceneBundleWorkflow::ExportSceneBundleFromPath(
+            current_scene_path_,
+            options.output_dir,
+            options.export_options,
+            options.write_options);
+    if (!result.export_report.ok) {
+        return fail(ToString(result.export_report.error_code),
+                    result.export_report.error.empty()
+                            ? "Scene Bundle export failed."
+                            : result.export_report.error);
+    }
+
+    if (options.verify_after_export) {
+        result.verify_report = VerifySceneBundleAtPath(
+                options.output_dir,
+                options.export_options.require_double_precision,
+                /*against_current_project=*/true);
+        result.has_verify_report = true;
+    }
+
+    if (has_before_snapshot) {
+        SceneBundleDescriptorSnapshot after_snapshot;
+        after_snapshot.label = options.output_dir;
+        after_snapshot.descriptor_json = ReadOnlySceneExtractor::ToJson(result.export_report.extracted.descriptor);
+        after_snapshot.descriptor_sha256 = result.export_report.descriptor_sha256;
+        after_snapshot.build_real_precision = result.export_report.build_real_precision;
+        after_snapshot.allow_f32_preview = result.export_report.allow_f32_preview;
+        after_snapshot.source_scene_path = result.export_report.source_scene_path;
+        after_snapshot.has_compiled_mujoco_artifact = result.export_report.has_compiled_mujoco_artifact;
+
+        SceneBundleDiffOptions diff_opts;
+        diff_opts.require_double_precision = options.export_options.require_double_precision;
+        result.overwrite_diff = SceneBundleWorkflow::DiffSceneDescriptorSnapshots(
+                before_snapshot, after_snapshot, diff_opts);
+        if (result.overwrite_diff.ok) {
+            result.overwrite_highlights = SceneBundleWorkflow::SummarizeDiffHighlights(result.overwrite_diff);
+            result.has_overwrite_diff = true;
+        }
+    }
+
+    if (resource_panel_ != nullptr) {
+        resource_panel_->Refresh();
+    }
+    RecordLoadedDependencyDiskState();
+    result.ok = true;
+    result.error_code = "ok";
+    LOG_INFO("Exported Scene Bundle: '{}' -> '{}' (sha256={})",
+             current_scene_path_, options.output_dir, result.export_report.descriptor_sha256);
+    return result;
+}
+
+SceneBundleVerifyReport Editor::VerifySceneBundleAtPath(
+        const std::string& bundle_dir,
+        bool require_double_precision,
+        bool against_current_project) const {
+    SceneBundleVerifyOptions opts;
+    opts.require_double_precision = require_double_precision;
+    opts.verify_sha256 = true;
+    if (against_current_project && ProjectSettings::HasInstance()) {
+        const std::string proj = ProjectSettings::GetInstance()->GetProjectPath();
+        if (!proj.empty()) {
+            opts.against_project_dir = proj;
+        }
+    }
+    return SceneBundleWorkflow::VerifySceneBundle(bundle_dir, opts);
+}
+
+SceneBundleDiffReport Editor::DiffSceneBundlesAtPath(
+        const std::string& before_dir,
+        const std::string& after_dir,
+        bool require_double_precision) const {
+    SceneBundleDiffOptions opts;
+    opts.require_double_precision = require_double_precision;
+    return SceneBundleWorkflow::DiffSceneBundles(before_dir, after_dir, opts);
+}
+
+std::string Editor::FormatCliExportCommand(
+        const std::string& output_dir,
+        const ReadOnlySceneExportOptions& export_options,
+        const ReadOnlySceneBundleWriteOptions& write_options,
+        bool force_production_f64) const {
+    std::string project_dir = "<project_dir>";
+    if (ProjectSettings::HasInstance() && !ProjectSettings::GetInstance()->GetProjectPath().empty()) {
+        project_dir = ProjectSettings::GetInstance()->GetProjectPath();
+    }
+    const std::string scene_arg = HasCurrentScenePath() ? current_scene_path_ : "<scene.jscn>";
+    const std::string out_arg = !output_dir.empty() ? output_dir : "<bundle_output_dir>";
+
+    std::ostringstream cmd;
+    cmd << "gobot_scene_export export"
+        << " --project " << QuoteShellArg(project_dir)
+        << " --scene " << QuoteShellArg(scene_arg)
+        << " --out " << QuoteShellArg(out_arg);
+    if (export_options.include_compiled_mujoco_artifact) {
+        cmd << " --with-mujoco-artifact";
+    }
+    if (export_options.require_authored_stable_ids) {
+        cmd << " --require-authored-stable-ids";
+    }
+    if (export_options.fail_on_compile_warnings) {
+        cmd << " --fail-on-warnings";
+    }
+    if (write_options.overwrite_existing) {
+        cmd << " --overwrite";
+    }
+    if (!force_production_f64 && !export_options.require_double_precision) {
+        cmd << " --allow-f32";
+    }
+    return cmd.str();
+}
+
+void Editor::OpenExportSceneBundleDirDialog() {
+    OpenSceneFileDialog(SceneFileDialogMode::ExportSceneBundleDir);
+}
+
+void Editor::OpenVerifySceneBundleDirDialog() {
+    OpenSceneFileDialog(SceneFileDialogMode::VerifySceneBundleDir);
+}
+
+void Editor::OpenDiffBaselineBundleDirDialog() {
+    OpenSceneFileDialog(SceneFileDialogMode::DiffBaselineBundleDir);
+}
+
+void Editor::OpenDiffTargetBundleDirDialog() {
+    OpenSceneFileDialog(SceneFileDialogMode::DiffTargetBundleDir);
 }
 
 void Editor::MarkSceneDirty() {
@@ -3926,6 +4696,7 @@ void Editor::NotificationCallBack(NotificationType notification) {
         inspector_panel_ = nullptr;
         resource_panel_ = nullptr;
         python_panel_ = nullptr;
+        scene_bundle_panel_ = nullptr;
         edited_scene_ = nullptr;
         return;
     }
@@ -3959,6 +4730,9 @@ bool Editor::Begin() {
     } else if (request_python_panel_focus_) {
         ImGui::SetWindowFocus("###python");
         request_python_panel_focus_ = false;
+    } else if (request_scene_bundle_panel_focus_) {
+        ImGui::SetWindowFocus("###scene_bundle");
+        request_scene_bundle_panel_focus_ = false;
     }
 
     return true;
@@ -4050,6 +4824,22 @@ void Editor::DrawMenuBar() {
             }
             if (ImGui::MenuItem("Export Flattened Snapshot...", nullptr, false, !play_running)) {
                 OpenSceneFileDialog(SceneFileDialogMode::ExportFlattened);
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Validate Scene...")) {
+                if (scene_bundle_panel_ != nullptr) {
+                    scene_bundle_panel_->OpenAndFocusTab(SceneBundlePanel::Tab::Validate, true);
+                }
+            }
+            if (ImGui::MenuItem("Export Scene Bundle...", nullptr, false, !play_running)) {
+                if (scene_bundle_panel_ != nullptr) {
+                    scene_bundle_panel_->OpenAndFocusTab(SceneBundlePanel::Tab::Export, false);
+                }
+            }
+            if (ImGui::MenuItem("Verify / Diff Scene Bundle...")) {
+                if (scene_bundle_panel_ != nullptr) {
+                    scene_bundle_panel_->OpenAndFocusTab(SceneBundlePanel::Tab::Audit, false);
+                }
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Load Scene...")) {
@@ -4655,6 +5445,7 @@ void Editor::OpenSceneFileDialog(SceneFileDialogMode mode) {
     }
     if ((mode == SceneFileDialogMode::AddScene ||
          mode == SceneFileDialogMode::ExportFlattened ||
+         mode == SceneFileDialogMode::ExportSceneBundleDir ||
          mode == SceneFileDialogMode::ExportTrajectory ||
          mode == SceneFileDialogMode::ImportTrajectory) &&
         IsPlayActiveOrResetPending()) {
@@ -4667,6 +5458,11 @@ void Editor::OpenSceneFileDialog(SceneFileDialogMode mode) {
         mode == SceneFileDialogMode::ExportFlattened ||
         mode == SceneFileDialogMode::ExportTrajectory) {
         file_browser_->SetFlags(ImGuiFileBrowserFlags_EnterNewFilename);
+    } else if (mode == SceneFileDialogMode::ExportSceneBundleDir ||
+               mode == SceneFileDialogMode::VerifySceneBundleDir ||
+               mode == SceneFileDialogMode::DiffBaselineBundleDir ||
+               mode == SceneFileDialogMode::DiffTargetBundleDir) {
+        file_browser_->SetFlags(ImGuiFileBrowserFlags_SelectDirectory | ImGuiFileBrowserFlags_CreateNewDir);
     } else {
         file_browser_->SetFlags(0);
     }
@@ -4679,6 +5475,22 @@ void Editor::OpenSceneFileDialog(SceneFileDialogMode mode) {
         file_browser_->SetTitle("Export Flattened Snapshot");
         file_browser_->SetOkText("Export");
         file_browser_->SetFileFilters({".jscn"});
+    } else if (mode == SceneFileDialogMode::ExportSceneBundleDir) {
+        file_browser_->SetTitle("Select Scene Bundle Output Directory");
+        file_browser_->SetOkText("Select");
+        file_browser_->ClearFilters();
+    } else if (mode == SceneFileDialogMode::VerifySceneBundleDir) {
+        file_browser_->SetTitle("Select Scene Bundle Directory to Verify");
+        file_browser_->SetOkText("Verify");
+        file_browser_->ClearFilters();
+    } else if (mode == SceneFileDialogMode::DiffBaselineBundleDir) {
+        file_browser_->SetTitle("Select Baseline Scene Bundle Directory");
+        file_browser_->SetOkText("Select");
+        file_browser_->ClearFilters();
+    } else if (mode == SceneFileDialogMode::DiffTargetBundleDir) {
+        file_browser_->SetTitle("Select Target Scene Bundle Directory");
+        file_browser_->SetOkText("Select");
+        file_browser_->ClearFilters();
     } else if (mode == SceneFileDialogMode::ExportTrajectory) {
         file_browser_->SetTitle("Export Trajectory (.gtraj.json)");
         file_browser_->SetOkText("Export");
@@ -4796,6 +5608,23 @@ void Editor::HandleSceneFileDialogSelection() {
         }
     } else if (scene_file_dialog_mode_ == SceneFileDialogMode::Import) {
         RequestImportSceneFromPath(scene_path);
+    } else if (scene_file_dialog_mode_ == SceneFileDialogMode::ExportSceneBundleDir) {
+        if (scene_bundle_panel_ != nullptr) {
+            scene_bundle_panel_->SetOutputBundleDir(selected_path.string());
+        }
+    } else if (scene_file_dialog_mode_ == SceneFileDialogMode::VerifySceneBundleDir) {
+        if (scene_bundle_panel_ != nullptr) {
+            scene_bundle_panel_->SetVerifyBundleDir(selected_path.string());
+            scene_bundle_panel_->TriggerVerifyBundleAsync();
+        }
+    } else if (scene_file_dialog_mode_ == SceneFileDialogMode::DiffBaselineBundleDir) {
+        if (scene_bundle_panel_ != nullptr) {
+            scene_bundle_panel_->SetDiffBaselineDir(selected_path.string());
+        }
+    } else if (scene_file_dialog_mode_ == SceneFileDialogMode::DiffTargetBundleDir) {
+        if (scene_bundle_panel_ != nullptr) {
+            scene_bundle_panel_->SetDiffTargetDir(selected_path.string());
+        }
     }
 
     file_browser_->ClearSelected();

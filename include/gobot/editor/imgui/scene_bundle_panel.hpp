@@ -1,0 +1,156 @@
+/*
+ * The gobot is a robot simulation platform.
+ * Copyright(c) 2021-2026, RobSimulatorGroup, Qiqi Wu<1258552199@qq.com>.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#pragma once
+
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+
+#include "gobot/editor/scene_bundle_async_worker.hpp"
+#include "gobot/scene/imgui_window.hpp"
+
+namespace gobot {
+
+class GOBOT_EXPORT SceneBundlePanel : public ImGuiWindow {
+    GOBCLASS(SceneBundlePanel, ImGuiWindow)
+
+public:
+    enum class Tab : std::uint8_t {
+        Validate = 0,
+        Export = 1,
+        Audit = 2,
+    };
+
+    SceneBundlePanel();
+    ~SceneBundlePanel() override;
+
+    void NotificationCallBack(NotificationType notification);
+
+    void OnImGuiContent() override;
+
+    void OpenAndFocusTab(Tab tab, bool trigger_default_action = false);
+    void SelectTab(Tab tab);
+    [[nodiscard]] Tab GetActiveTab() const noexcept { return active_tab_; }
+
+    // Directory selection targets (populated by Editor FileBrowser or programmatic tests).
+    void SetOutputBundleDir(std::string dir);
+    void SetVerifyBundleDir(std::string dir);
+    void SetDiffBaselineDir(std::string dir);
+    void SetDiffTargetDir(std::string dir);
+
+    [[nodiscard]] const std::string& GetOutputBundleDir() const noexcept { return output_bundle_dir_; }
+    [[nodiscard]] const std::string& GetVerifyBundleDir() const noexcept { return verify_bundle_dir_; }
+    [[nodiscard]] const std::string& GetDiffBaselineDir() const noexcept { return diff_baseline_dir_; }
+    [[nodiscard]] const std::string& GetDiffTargetDir() const noexcept { return diff_target_dir_; }
+
+    // Options accessors for UI and automated tests.
+    void SetIncludeCompiledMuJoCoArtifact(bool enable) noexcept { include_compiled_mujoco_artifact_ = enable; }
+    void SetRequireAuthoredStableIds(bool enable) noexcept { require_authored_stable_ids_ = enable; }
+    void SetFailOnCompileWarnings(bool enable) noexcept { fail_on_compile_warnings_ = enable; }
+    void SetOverwriteExisting(bool enable) noexcept { overwrite_existing_ = enable; }
+    void SetAllowF32PreviewExport(bool enable) noexcept { allow_f32_preview_export_ = enable; }
+    void SetInspectF32PreviewBundles(bool enable) noexcept { inspect_f32_preview_bundles_ = enable; }
+
+    [[nodiscard]] bool IsAllowF32PreviewExportChecked() const noexcept { return allow_f32_preview_export_; }
+    [[nodiscard]] bool IsOverwriteExistingChecked() const noexcept { return overwrite_existing_; }
+
+    // Programmatic actions (identical paths invoked by ImGui buttons).
+    bool TriggerValidate(SceneBundleValidationSource source = SceneBundleValidationSource::LiveScene);
+    bool TriggerExport(bool save_dirty_dependencies_first = false);
+    std::uint64_t TriggerPreviewOverwriteDiffAsync();
+    std::uint64_t TriggerVerifyBundleAsync();
+    std::uint64_t TriggerDiffBundlesAsync();
+    void CancelBackgroundJob();
+
+    // Polls completed background verify/diff/preview results on the Editor main thread.
+    bool PollAsyncResults();
+
+    // Lifecycle notifications from Editor.
+    void NotifySceneSavedOrChanged();
+    void NotifySceneSwitched(const std::string& new_scene_path);
+
+    // State inspection for tests and diagnostics.
+    [[nodiscard]] SceneBundleAsyncStatus GetAsyncStatus() const;
+    bool WaitForAsyncIdleForTesting(std::chrono::milliseconds timeout = std::chrono::milliseconds(10000));
+
+    [[nodiscard]] const EditorSceneValidationResult& GetLastValidationResult() const noexcept {
+        return last_validation_;
+    }
+    [[nodiscard]] const EditorSceneBundleExportResult& GetLastExportResult() const noexcept {
+        return last_export_;
+    }
+    [[nodiscard]] bool HasLastVerifyReport() const noexcept { return has_verify_report_; }
+    [[nodiscard]] const SceneBundleVerifyReport& GetLastVerifyReport() const noexcept {
+        return last_verify_report_;
+    }
+    [[nodiscard]] bool HasLastDiffReport() const noexcept { return has_diff_report_; }
+    [[nodiscard]] const SceneBundleDiffReport& GetLastDiffReport() const noexcept {
+        return last_diff_report_;
+    }
+    [[nodiscard]] const SceneBundleDiffHighlights& GetLastDiffHighlights() const noexcept {
+        return last_diff_highlights_;
+    }
+    [[nodiscard]] const std::string& GetLastDiffHeading() const noexcept {
+        return last_diff_heading_;
+    }
+    [[nodiscard]] bool HasLastPreOverwritePreview() const noexcept { return has_pre_overwrite_preview_; }
+    [[nodiscard]] const EditorPreOverwriteDiffResult& GetLastPreOverwritePreview() const noexcept {
+        return last_pre_overwrite_preview_;
+    }
+
+private:
+    void DrawPrecisionBanner(bool compact);
+    void DrawAsyncProgressBar();
+    void DrawValidateTab();
+    void DrawExportTab();
+    void DrawAuditTab();
+    void DrawDiffHighlightsSection(const SceneBundleDiffHighlights& highlights, const char* id_prefix);
+    void DrawDiffReportDetails(const SceneBundleDiffReport& diff,
+                               const SceneBundleDiffHighlights& highlights,
+                               const char* id_prefix);
+    void JumpToScenePath(const std::string& scene_path, bool focus_camera);
+
+    ReadOnlySceneExportOptions BuildExportOptions(bool for_validation) const;
+
+    Tab active_tab_{Tab::Validate};
+    std::optional<Tab> pending_select_tab_;
+
+    // Export / Validate / Audit inputs (session-only; never written to .jscn).
+    std::string output_bundle_dir_;
+    std::string verify_bundle_dir_;
+    std::string diff_baseline_dir_;
+    std::string diff_target_dir_;
+    std::unordered_map<std::string, std::string> last_export_dir_by_scene_;
+
+    bool include_compiled_mujoco_artifact_{false};
+    bool require_authored_stable_ids_{false};
+    bool fail_on_compile_warnings_{false};
+    bool overwrite_existing_{false};
+    bool allow_f32_preview_export_{false};
+    bool inspect_f32_preview_bundles_{false};
+
+    bool pending_reverify_after_save_{false};
+    bool has_validation_result_{false};
+    EditorSceneValidationResult last_validation_;
+    bool has_export_result_{false};
+    EditorSceneBundleExportResult last_export_;
+    bool has_pre_overwrite_preview_{false};
+    EditorPreOverwriteDiffResult last_pre_overwrite_preview_;
+    bool has_verify_report_{false};
+    SceneBundleVerifyReport last_verify_report_;
+    bool has_diff_report_{false};
+    SceneBundleDiffReport last_diff_report_;
+    SceneBundleDiffHighlights last_diff_highlights_;
+    std::string last_diff_heading_;
+    std::string last_status_banner_;
+    bool last_status_is_error_{false};
+
+    std::unique_ptr<SceneBundleAsyncWorker> async_worker_;
+};
+
+} // namespace gobot
