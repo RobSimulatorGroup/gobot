@@ -54,6 +54,7 @@ enum class SceneDropActionKind {
     Invalid = 0,
     InstantiateUnderNode = 1,
     MountRobotOnJoint = 2,
+    ReplaceMountedInstance = 3,
 };
 
 struct GOBOT_EXPORT SceneDropValidation {
@@ -61,6 +62,8 @@ struct GOBOT_EXPORT SceneDropValidation {
     SceneDropActionKind action_kind{SceneDropActionKind::Invalid};
     ObjectID target_parent_id{};
     std::string target_parent_name;
+    ObjectID replace_target_node_id{};
+    bool replace_requires_confirmation{false};
     std::string summary;
     std::string reason;
     std::string advisory_warning;
@@ -75,6 +78,7 @@ struct GOBOT_EXPORT SceneMountCandidate {
     Vector3 world_position{Vector3::Zero()};
     Affine3 world_transform{Affine3::Identity()};
     bool occupied_by_mounted_robot{false};
+    ObjectID mounted_robot_id{};
     std::string mounted_robot_name;
     bool motion_locked{false};
 };
@@ -268,6 +272,18 @@ public:
             const EditorViewportRenderer* viewport_renderer,
             const std::string& owner_scene_path,
             bool is_read_only);
+
+    // Resolve a 3D world placement point (surface pick or z = 0 ground plane) from a viewport cursor.
+    static bool ResolveViewportPlacementPoint(
+            Node* scene_root,
+            const Camera3D* camera,
+            const ImVec2& viewport_position,
+            const ImVec2& viewport_size,
+            const ImVec2& mouse_position,
+            const EditorViewportRenderer* viewport_renderer,
+            Vector3* out_point,
+            Node** out_hit_node = nullptr,
+            bool* out_hit_surface = nullptr);
 
     // Build non-mutating translucent 3D ghost meshes and world-space axes/reticle primitives for a viewport drop.
     static void BuildDropPreviewOverlays(

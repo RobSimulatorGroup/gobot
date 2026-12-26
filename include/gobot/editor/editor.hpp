@@ -37,6 +37,7 @@ class EditedScene;
 class EngineContext;
 class InspectorPanel;
 class ResourcePanel;
+class AssetBrowserPanel;
 class PythonPanel;
 class SceneBundlePanel;
 class SceneEditorPanel;
@@ -70,6 +71,8 @@ public:
     FORCE_INLINE SceneEditorPanel* GetSceneEditorPanel() const { return scene_editor_panel_; }
 
     FORCE_INLINE SceneBundlePanel* GetSceneBundlePanel() const { return scene_bundle_panel_; }
+
+    FORCE_INLINE AssetBrowserPanel* GetAssetBrowserPanel() const { return asset_browser_panel_; }
 
     FORCE_INLINE ImGui::FileBrowser* GetFileBrowser() { return file_browser_; }
 
@@ -174,6 +177,23 @@ public:
                                           bool apply_world_transform,
                                           std::string* out_error = nullptr);
 
+    // S2.4.6d: Undoable Asset Browser drag-and-drop & insert commands for meshes, materials, and URDF/MJCF.
+    bool AddMeshToEditedSceneAtTransform(const std::string& mesh_path,
+                                         Node* parent,
+                                         const Affine3& world_transform,
+                                         bool apply_world_transform,
+                                         std::string* out_error = nullptr);
+
+    bool ApplyMaterialToNode(Node* target_node,
+                             const std::string& material_path,
+                             std::string* out_error = nullptr);
+
+    bool ImportRobotModelToEditedSceneAtTransform(const std::string& model_path,
+                                                  Node* parent,
+                                                  const Affine3& world_transform,
+                                                  bool apply_world_transform,
+                                                  std::string* out_error = nullptr);
+
     bool ReplaceSceneInstance(Node* instance_root,
                               const std::string& new_scene_path,
                               ReplaceSceneInstanceReport* out_report = nullptr,
@@ -271,6 +291,8 @@ public:
     void FocusPythonPanel();
 
     void FocusSceneBundlePanel();
+
+    void FocusAssetBrowserPanel();
 
     // S4.4d Unified Scene Bundle Preflight, Production Export, Verification & Diff APIs
     // (Single authoritative C++ pipeline delegated to SceneBundleWorkflow & ReadOnlySceneExtractor).
@@ -525,6 +547,7 @@ private:
     SceneEditorPanel* scene_editor_panel_{nullptr};
     InspectorPanel* inspector_panel_{nullptr};
     ResourcePanel* resource_panel_{nullptr};
+    AssetBrowserPanel* asset_browser_panel_{nullptr};
     PythonPanel* python_panel_{nullptr};
     SceneBundlePanel* scene_bundle_panel_{nullptr};
     std::unique_ptr<ScenePlaySession> scene_play_session_;
@@ -561,6 +584,7 @@ private:
     bool request_scene_viewer_focus_{true};
     bool request_python_panel_focus_{false};
     bool request_scene_bundle_panel_focus_{false};
+    bool request_asset_browser_panel_focus_{false};
     std::function<void()> pending_scene_switch_action_;
     std::string play_error_dialog_message_;
     std::string export_notice_dialog_title_;

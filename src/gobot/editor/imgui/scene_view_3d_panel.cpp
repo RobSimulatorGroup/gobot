@@ -19,6 +19,7 @@
 #include "gobot/scene/camera_3d.hpp"
 #include "gobot/scene/joint_3d.hpp"
 #include "gobot/scene/link_3d.hpp"
+#include "gobot/scene/mesh_instance_3d.hpp"
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/robot_3d.hpp"
 #include "gobot/scene/scene_command.hpp"
@@ -38,6 +39,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <string>
@@ -523,31 +525,74 @@ void SceneView3DPanel::OnImGuiContent()
     const bool play_session_active_early = editor->IsPlayActiveOrResetPending();
     bool has_viewport_drop_preview = false;
     ViewportSceneDropResult viewport_drop_preview;
+    bool has_mesh_or_model_preview = false;
+    Vector3 mesh_or_model_preview_point = Vector3::Zero();
+    bool has_material_preview = false;
+    Node* material_preview_hit_mesh = nullptr;
+    Vector3 material_preview_hit_point = Vector3::Zero();
     if (!play_session_active_early && scene_root != nullptr) {
         const ImGuiPayload* active_payload = ImGui::GetDragDropPayload();
         if (active_payload != nullptr &&
-            active_payload->IsDataType("GobotSceneResource") &&
             active_payload->Data != nullptr &&
             active_payload->DataSize > 0 &&
             ImGui::IsMouseHoveringRect(min_bound, max_bound, false)) {
-            const std::string dragged_scene_path(static_cast<const char*>(active_payload->Data));
-            const std::string owner_scene_path =
-                    (engine_context != nullptr && !engine_context->GetSceneSourcePath().empty())
-                            ? engine_context->GetSceneSourcePath()
-                            : editor->GetCurrentScenePath();
-            viewport_drop_preview = SceneAuthoring::ResolveViewportSceneDrop(
-                    dragged_scene_path,
-                    scene_root,
-                    camera_3d,
-                    scene_view_position,
-                    scene_view_size,
-                    ImGui::GetMousePos(),
-                    viewport_renderer_.get(),
-                    owner_scene_path,
-                    editor->IsSceneTreeReadOnly());
-            has_viewport_drop_preview = true;
-            SceneAuthoring::BuildDropPreviewOverlays(
-                    viewport_drop_preview, &overlay_meshes, &debug_primitives);
+            if (active_payload->IsDataType("GobotSceneResource")) {
+                const std::string dragged_scene_path(static_cast<const char*>(active_payload->Data));
+                const std::string owner_scene_path =
+                        (engine_context != nullptr && !engine_context->GetSceneSourcePath().empty())
+                                ? engine_context->GetSceneSourcePath()
+                                : editor->GetCurrentScenePath();
+                viewport_drop_preview = SceneAuthoring::ResolveViewportSceneDrop(
+                        dragged_scene_path,
+                        scene_root,
+                        camera_3d,
+                        scene_view_position,
+                        scene_view_size,
+                        ImGui::GetMousePos(),
+                        viewport_renderer_.get(),
+                        owner_scene_path,
+                        editor->IsSceneTreeReadOnly());
+                has_viewport_drop_preview = true;
+                SceneAuthoring::BuildDropPreviewOverlays(
+                        viewport_drop_preview, &overlay_meshes, &debug_primitives);
+            } else if (active_payload->IsDataType("GobotMeshResource") ||
+                       active_payload->IsDataType("GobotRobotModelResource")) {
+                has_mesh_or_model_preview = SceneAuthoring::ResolveViewportPlacementPoint(
+                        scene_root, camera_3d, scene_view_position, scene_view_size,
+                        ImGui::GetMousePos(), viewport_renderer_.get(),
+                        &mesh_or_model_preview_point);
+                if (has_mesh_or_model_preview) {
+                    const Vector3 o = mesh_or_model_preview_point;
+                    constexpr RealType kAxisLen = static_cast<RealType>(0.18);
+                    debug_primitives.lines.push_back({o, o + Vector3::UnitX() * kAxisLen, Color(0.95f, 0.28f, 0.28f, 0.95f), 2.5f});
+                    debug_primitives.lines.push_back({o, o + Vector3::UnitY() * kAxisLen, Color(0.28f, 0.92f, 0.36f, 0.95f), 2.5f});
+                    debug_primitives.lines.push_back({o, o + Vector3::UnitZ() * kAxisLen, Color(0.28f, 0.56f, 0.98f, 0.95f), 2.5f});
+                    debug_primitives.spheres.push_back({o, static_cast<RealType>(0.025), Color(0.20f, 0.88f, 0.68f, 0.95f), 2.0f});
+                }
+            } else if (active_payload->IsDataType("GobotMaterialResource")) {
+                Node* hit_node = nullptr;
+                bool hit_surf = false;
+                if (SceneAuthoring::ResolveViewportPlacementPoint(
+                            scene_root, camera_3d, scene_view_position, scene_view_size,
+                            ImGui::GetMousePos(), viewport_renderer_.get(),
+                            &material_preview_hit_point, &hit_node, &hit_surf) &&
+                    hit_surf && hit_node != nullptr) {
+                    for (Node* c = hit_node; c != nullptr; c = c->GetParent()) {
+                        if (Object::PointerCastTo<MeshInstance3D>(c) != nullptr) {
+                            material_preview_hit_mesh = c;
+                            break;
+                        }
+                        if (c == scene_root) break;
+                    }
+                    has_material_preview = true;
+                    debug_primitives.spheres.push_back(
+                            {material_preview_hit_point,
+                             static_cast<RealType>(0.028),
+                             material_preview_hit_mesh != nullptr ? Color(0.20f, 0.95f, 0.65f, 0.95f)
+                                                                  : Color(0.96f, 0.30f, 0.30f, 0.95f),
+                             2.0f});
+                }
+            }
         }
     }
 
@@ -569,13 +614,13 @@ void SceneView3DPanel::OnImGuiContent()
                           {0.0f, 1.0f},
                           {1.0f, 0.0f});
 
-    // Accept .jscn drops directly onto the 3D Viewport (world placement or Joint3D mount snap).
+    // Accept .jscn, mesh, material, and URDF/MJCF drops directly onto the 3D Viewport.
     if (!play_session_active_early && scene_root != nullptr && ImGui::BeginDragDropTarget()) {
-        const ImGuiPayload* delivered = ImGui::AcceptDragDropPayload(
-                "GobotSceneResource", ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
-        if (delivered != nullptr && delivered->IsDelivery() &&
-            delivered->Data != nullptr && delivered->DataSize > 0) {
-            const std::string dragged_scene_path(static_cast<const char*>(delivered->Data));
+        if (const ImGuiPayload* peek = ImGui::AcceptDragDropPayload(
+                    "GobotSceneResource",
+                    ImGuiDragDropFlags_AcceptPeekOnly | ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+            peek != nullptr && peek->Data != nullptr && peek->DataSize > 0) {
+            const std::string dragged_scene_path(static_cast<const char*>(peek->Data));
             const std::string owner_scene_path =
                     (engine_context != nullptr && !engine_context->GetSceneSourcePath().empty())
                             ? engine_context->GetSceneSourcePath()
@@ -592,21 +637,143 @@ void SceneView3DPanel::OnImGuiContent()
                               viewport_renderer_.get(),
                               owner_scene_path,
                               editor->IsSceneTreeReadOnly());
+            ImGui::BeginTooltip();
             if (drop.validation.valid) {
-                Node* drop_parent = Object::PointerCastTo<Node>(
-                        ObjectDB::GetInstance(drop.validation.target_parent_id));
-                if (drop_parent == nullptr) {
-                    drop_parent = scene_root;
+                const bool is_replace =
+                        drop.validation.action_kind == SceneDropActionKind::ReplaceMountedInstance;
+                ImGui::TextColored(
+                        is_replace ? ImVec4(0.32f, 0.86f, 0.98f, 1.0f) : ImVec4(0.35f, 0.92f, 0.58f, 1.0f),
+                        "%s %s",
+                        is_replace ? ICON_MDI_SWAP_HORIZONTAL : ICON_MDI_CHECK_CIRCLE,
+                        drop.validation.summary.c_str());
+                if (!drop.validation.advisory_warning.empty()) {
+                    ImGui::TextColored({0.96f, 0.74f, 0.26f, 1.0f}, "%s",
+                                       drop.validation.advisory_warning.c_str());
                 }
-                const bool apply_world_tf =
-                        drop.validation.action_kind != SceneDropActionKind::MountRobotOnJoint;
-                editor->AddSceneToEditedSceneAtTransform(
-                        dragged_scene_path,
-                        drop_parent,
-                        drop.ghost_world_transform,
-                        apply_world_tf);
             } else if (!drop.validation.reason.empty()) {
-                editor->SetAuthoringStatusNotice(true, drop.validation.reason);
+                ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f}, "%s %s",
+                                   ICON_MDI_ALERT_CIRCLE, drop.validation.reason.c_str());
+            }
+            ImGui::EndTooltip();
+
+            const ImGuiPayload* delivered = ImGui::AcceptDragDropPayload(
+                    "GobotSceneResource", ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+            if (delivered != nullptr && delivered->IsDelivery()) {
+                if (drop.validation.valid) {
+                    if (drop.validation.action_kind == SceneDropActionKind::ReplaceMountedInstance) {
+                        Node* replace_target = Object::PointerCastTo<Node>(
+                                ObjectDB::GetInstance(drop.validation.replace_target_node_id));
+                        if (replace_target != nullptr) {
+                            editor->RequestReplaceSceneInstance(replace_target, dragged_scene_path);
+                        }
+                    } else {
+                        Node* drop_parent = Object::PointerCastTo<Node>(
+                                ObjectDB::GetInstance(drop.validation.target_parent_id));
+                        if (drop_parent == nullptr) {
+                            drop_parent = scene_root;
+                        }
+                        const bool apply_world_tf =
+                                drop.validation.action_kind != SceneDropActionKind::MountRobotOnJoint;
+                        editor->AddSceneToEditedSceneAtTransform(
+                                dragged_scene_path,
+                                drop_parent,
+                                drop.ghost_world_transform,
+                                apply_world_tf);
+                    }
+                } else if (!drop.validation.reason.empty()) {
+                    editor->SetAuthoringStatusNotice(true, drop.validation.reason);
+                }
+            }
+        } else if (const ImGuiPayload* mesh_peek = ImGui::AcceptDragDropPayload(
+                           "GobotMeshResource",
+                           ImGuiDragDropFlags_AcceptPeekOnly | ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+                   mesh_peek != nullptr && mesh_peek->Data != nullptr && mesh_peek->DataSize > 0) {
+            const std::string mesh_path(static_cast<const char*>(mesh_peek->Data));
+            Vector3 pt = mesh_or_model_preview_point;
+            if (!has_mesh_or_model_preview) {
+                SceneAuthoring::ResolveViewportPlacementPoint(
+                        scene_root, camera_3d, scene_view_position, scene_view_size,
+                        ImGui::GetMousePos(), viewport_renderer_.get(), &pt);
+            }
+            ImGui::BeginTooltip();
+            ImGui::TextColored({0.35f, 0.92f, 0.58f, 1.0f}, "%s Place mesh '%s'",
+                               ICON_MDI_CHECK_CIRCLE,
+                               std::filesystem::path(mesh_path).filename().string().c_str());
+            ImGui::EndTooltip();
+            const ImGuiPayload* delivered = ImGui::AcceptDragDropPayload(
+                    "GobotMeshResource", ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+            if (delivered != nullptr && delivered->IsDelivery()) {
+                Affine3 tf = Affine3::Identity();
+                tf.translation() = pt;
+                editor->AddMeshToEditedSceneAtTransform(mesh_path, scene_root, tf, true);
+            }
+        } else if (const ImGuiPayload* mat_peek = ImGui::AcceptDragDropPayload(
+                           "GobotMaterialResource",
+                           ImGuiDragDropFlags_AcceptPeekOnly | ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+                   mat_peek != nullptr && mat_peek->Data != nullptr && mat_peek->DataSize > 0) {
+            const std::string mat_path(static_cast<const char*>(mat_peek->Data));
+            Node* target_mesh = material_preview_hit_mesh;
+            if (!has_material_preview) {
+                Node* hit_node = nullptr;
+                bool hit_surf = false;
+                Vector3 hit_pt = Vector3::Zero();
+                if (SceneAuthoring::ResolveViewportPlacementPoint(
+                            scene_root, camera_3d, scene_view_position, scene_view_size,
+                            ImGui::GetMousePos(), viewport_renderer_.get(),
+                            &hit_pt, &hit_node, &hit_surf) &&
+                    hit_surf && hit_node != nullptr) {
+                    for (Node* c = hit_node; c != nullptr; c = c->GetParent()) {
+                        if (Object::PointerCastTo<MeshInstance3D>(c) != nullptr) {
+                            target_mesh = c;
+                            break;
+                        }
+                        if (c == scene_root) break;
+                    }
+                }
+            }
+            ImGui::BeginTooltip();
+            if (target_mesh != nullptr) {
+                ImGui::TextColored({0.35f, 0.92f, 0.58f, 1.0f}, "%s Apply material '%s' to '%s'",
+                                   ICON_MDI_CHECK_CIRCLE,
+                                   std::filesystem::path(mat_path).filename().string().c_str(),
+                                   target_mesh->GetName().c_str());
+            } else {
+                ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f},
+                                   "%s Hover a MeshInstance3D to apply material",
+                                   ICON_MDI_ALERT_CIRCLE);
+            }
+            ImGui::EndTooltip();
+            const ImGuiPayload* delivered = ImGui::AcceptDragDropPayload(
+                    "GobotMaterialResource", ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+            if (delivered != nullptr && delivered->IsDelivery()) {
+                if (target_mesh != nullptr) {
+                    editor->ApplyMaterialToNode(target_mesh, mat_path);
+                } else {
+                    editor->SetAuthoringStatusNotice(true, "Material drop did not hit a MeshInstance3D.");
+                }
+            }
+        } else if (const ImGuiPayload* model_peek = ImGui::AcceptDragDropPayload(
+                           "GobotRobotModelResource",
+                           ImGuiDragDropFlags_AcceptPeekOnly | ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+                   model_peek != nullptr && model_peek->Data != nullptr && model_peek->DataSize > 0) {
+            const std::string model_path(static_cast<const char*>(model_peek->Data));
+            Vector3 pt = mesh_or_model_preview_point;
+            if (!has_mesh_or_model_preview) {
+                SceneAuthoring::ResolveViewportPlacementPoint(
+                        scene_root, camera_3d, scene_view_position, scene_view_size,
+                        ImGui::GetMousePos(), viewport_renderer_.get(), &pt);
+            }
+            ImGui::BeginTooltip();
+            ImGui::TextColored({0.35f, 0.92f, 0.58f, 1.0f}, "%s Import robot model '%s' in-memory",
+                               ICON_MDI_CHECK_CIRCLE,
+                               std::filesystem::path(model_path).filename().string().c_str());
+            ImGui::EndTooltip();
+            const ImGuiPayload* delivered = ImGui::AcceptDragDropPayload(
+                    "GobotRobotModelResource", ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+            if (delivered != nullptr && delivered->IsDelivery()) {
+                Affine3 tf = Affine3::Identity();
+                tf.translation() = pt;
+                editor->ImportRobotModelToEditedSceneAtTransform(model_path, scene_root, tf, true);
             }
         }
         ImGui::EndDragDropTarget();

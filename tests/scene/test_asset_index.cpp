@@ -170,11 +170,12 @@ TEST(TestAssetIndex, ClassifiesRoboticsAssetsDropBehaviorsAndReverseRefsHeadless
     proj.WriteFile("models/plain.xml", "<config><item value=\"1\"/></config>");
     proj.WriteFile("meshes/palm.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
     proj.WriteFile("materials/aluminum.jres", R"({"__META_TYPE__":"RESOURCE","__RESOURCE__":{"__TYPE__":"PBRMaterial3D","resource_name":"BrushedAlu"}})");
+    proj.WriteFile("materials/safety_orange.jres", R"({"__TYPE__":"PBRMaterial3D","__RESOURCE__":{"resource_name":"SafetyOrange"}})");
     proj.WriteFile("scripts/controller.py", "print('hello')\n");
 
     const AssetIndexSnapshot snap = ProjectAssetIndex::ScanProjectSync(proj.root.string());
     ASSERT_TRUE(snap.ok) << snap.error;
-    EXPECT_EQ(snap.entries.size(), 13u);
+    EXPECT_EQ(snap.entries.size(), 14u);
 
     const auto* robot = snap.FindByResPath("res://robots/dual_arm.jscn");
     ASSERT_NE(robot, nullptr);
@@ -259,6 +260,13 @@ TEST(TestAssetIndex, ClassifiesRoboticsAssetsDropBehaviorsAndReverseRefsHeadless
     ASSERT_NE(mat, nullptr);
     EXPECT_EQ(mat->category, RoboticsAssetCategory::Material);
     EXPECT_EQ(mat->default_drop_behavior, AssetDropBehavior::ApplyMaterialResource);
+
+    const auto* top_level_mat = snap.FindByResPath("res://materials/safety_orange.jres");
+    ASSERT_NE(top_level_mat, nullptr);
+    EXPECT_EQ(top_level_mat->category, RoboticsAssetCategory::Material);
+    EXPECT_EQ(top_level_mat->default_drop_behavior, AssetDropBehavior::ApplyMaterialResource);
+    EXPECT_EQ(top_level_mat->root_type, "PBRMaterial3D");
+    EXPECT_EQ(top_level_mat->root_name, "SafetyOrange");
 
     const auto* script = snap.FindByResPath("res://scripts/controller.py");
     ASSERT_NE(script, nullptr);
@@ -358,13 +366,21 @@ TEST(TestAssetIndex, EvaluatesJoint3DMountCompatibilityAndRejectsIncompatibleWit
     EXPECT_FALSE(bad_prop.compatible);
     EXPECT_NE(bad_prop.reason.find("Robot3D"), std::string::npos);
 
-    // Self-reference cycle rejection
+    // Self-reference cycle rejection (direct owner and enclosing ancestor scene instance)
     AssetSelectionContext self_cycle = joint_sel;
     self_cycle.owner_scene_path = "res://tools/hybrid_iso50.jscn";
     const auto bad_cycle = ProjectAssetIndex::EvaluateCompatibility(
             *snap.FindByResPath("res://tools/hybrid_iso50.jscn"), self_cycle);
     EXPECT_FALSE(bad_cycle.compatible);
     EXPECT_NE(bad_cycle.reason.find("cycle"), std::string::npos);
+
+    AssetSelectionContext ancestor_cycle = joint_sel;
+    ancestor_cycle.owner_scene_path.clear();
+    ancestor_cycle.enclosing_scene_paths = {"res://tools/hybrid_iso50.jscn"};
+    const auto bad_ancestor = ProjectAssetIndex::EvaluateCompatibility(
+            *snap.FindByResPath("res://tools/hybrid_iso50.jscn"), ancestor_cycle);
+    EXPECT_FALSE(bad_ancestor.compatible);
+    EXPECT_NE(bad_ancestor.reason.find("ancestor"), std::string::npos);
 
     // Contextual query returns ONLY compatible tool
     AssetIndexQuery compat_q;
@@ -505,6 +521,161 @@ TEST(TestAssetIndex, SyntheticTenThousandEntriesSearchFilterPerformanceBudget) {
               << " ms, P95=" << p95_ms << " ms (target <= 10 ms)" << std::endl;
     // Generous CI-safe upper sanity guard (10x budget) to catch accidental O(N^2) regressions only.
     EXPECT_LT(p95_ms, 100.0);
+}
+
+TEST(TestAssetIndex, DiffSnapshotsAndTransitiveReverseDependenciesHandleMultiHopDeleteRecreateAndCycles) {
+    TempProjectDir dir("gobot_s246_diff_transitive");
+
+    // 4-hop chain: Texture -> Material (.jres) -> Tool (.jscn) -> Robot (.jscn) -> Workstation (.jscn)
+    // Plus Mesh (.obj) -> Tool (.jscn), Mesh (.obj) -> URDF, and an unrelated prop scene.
+    const auto tex_path = dir.WriteFile("textures/paint.png", "PNG_V1");
+    const auto mesh_path = dir.WriteFile("meshes/jaw.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+    dir.WriteFile("materials/jaw_mat.jres", R"JSON({
+  "__VERSION__": 1,
+  "__META_TYPE__": "RESOURCE",
+  "__TYPE__": "PBRMaterial3D",
+  "__EXT_RESOURCES__": [
+    {"__ID__": "tex0", "__TYPE__": "Image", "__PATH__": "res://textures/paint.png"}
+  ],
+  "__RESOURCE__": {"resource_name": "JawMat"}
+})JSON");
+    dir.WriteFile("tools/jaw_tool.jscn", R"JSON({
+  "__VERSION__": 1,
+  "__META_TYPE__": "SCENE",
+  "__TYPE__": "PackedScene",
+  "__EXT_RESOURCES__": [
+    {"__ID__": "m0", "__TYPE__": "Mesh", "__PATH__": "res://meshes/jaw.obj"},
+    {"__ID__": "mat0", "__TYPE__": "PBRMaterial3D", "__PATH__": "res://materials/jaw_mat.jres"}
+  ],
+  "__NODES__": [
+    {"name": "JawTool", "type": "Robot3D", "parent": -1, "properties": {}},
+    {"name": "palm", "type": "Link3D", "parent": 0, "properties": {}}
+  ]
+})JSON");
+    dir.WriteFile("robots/arm.jscn", R"JSON({
+  "__VERSION__": 1,
+  "__META_TYPE__": "SCENE",
+  "__TYPE__": "PackedScene",
+  "__EXT_RESOURCES__": [
+    {"__ID__": "t0", "__TYPE__": "PackedScene", "__PATH__": "res://tools/jaw_tool.jscn"}
+  ],
+  "__NODES__": [
+    {"name": "Arm", "type": "Robot3D", "parent": -1, "properties": {}},
+    {"name": "tool_inst", "type": "Robot3D", "parent": 0, "instance": "ExtResource(t0)", "properties": {}}
+  ]
+})JSON");
+    dir.WriteFile("cells/workstation.jscn", R"JSON({
+  "__VERSION__": 1,
+  "__META_TYPE__": "SCENE",
+  "__TYPE__": "PackedScene",
+  "__EXT_RESOURCES__": [
+    {"__ID__": "r0", "__TYPE__": "PackedScene", "__PATH__": "res://robots/arm.jscn"}
+  ],
+  "__NODES__": [
+    {"name": "Workstation", "type": "Node3D", "parent": -1, "properties": {}},
+    {"name": "arm_inst", "type": "Robot3D", "parent": 0, "instance": "ExtResource(r0)", "properties": {}}
+  ]
+})JSON");
+    dir.WriteFile("models/jaw_arm.urdf", R"XML(<?xml version="1.0"?>
+<robot name="jaw_arm">
+  <link name="base"><visual><geometry><mesh filename="../meshes/jaw.obj"/></geometry></visual></link>
+</robot>
+)XML");
+    dir.WriteFile("props/unrelated_box.jscn", R"JSON({
+  "__VERSION__": 1,
+  "__META_TYPE__": "SCENE",
+  "__TYPE__": "PackedScene",
+  "__EXT_RESOURCES__": [],
+  "__NODES__": [
+    {"name": "UnrelatedBox", "type": "RigidBody3D", "parent": -1, "properties": {}}
+  ]
+})JSON");
+
+    const AssetIndexSnapshot snap1 = ProjectAssetIndex::ScanProjectSync(dir.root.string());
+    ASSERT_TRUE(snap1.ok);
+
+    // Direct and transitive reverse dependencies from leaf Mesh and leaf Texture.
+    EXPECT_EQ(snap1.GetReverseAssetReferences("res://meshes/jaw.obj"),
+              std::vector<std::string>({"res://models/jaw_arm.urdf", "res://tools/jaw_tool.jscn"}));
+    EXPECT_EQ(snap1.GetTransitiveReverseAssetReferences("res://meshes/jaw.obj"),
+              std::vector<std::string>({"res://cells/workstation.jscn",
+                                        "res://models/jaw_arm.urdf",
+                                        "res://robots/arm.jscn",
+                                        "res://tools/jaw_tool.jscn"}));
+    EXPECT_EQ(snap1.GetTransitiveReverseAssetReferences("res://textures/paint.png"),
+              std::vector<std::string>({"res://cells/workstation.jscn",
+                                        "res://materials/jaw_mat.jres",
+                                        "res://robots/arm.jscn",
+                                        "res://tools/jaw_tool.jscn"}));
+
+    // Identical rescan produces an empty diff.
+    const AssetIndexSnapshot snap_same = ProjectAssetIndex::ScanProjectSync(dir.root.string(), {}, &snap1);
+    ASSERT_TRUE(snap_same.ok);
+    EXPECT_TRUE(ProjectAssetIndex::DiffSnapshots(&snap1, &snap_same).Empty());
+
+    // 1. Modify leaf mesh -> Mesh, Tool, Robot, Workstation, and URDF are affected; unrelated_box is NOT.
+    dir.WriteFile("meshes/jaw.obj", "v 0 0 0\nv 2 0 0\nv 0 2 0\nf 1 2 3\n# edited\n");
+    std::filesystem::last_write_time(
+            mesh_path, std::filesystem::last_write_time(mesh_path) + std::chrono::seconds(2));
+    const AssetIndexSnapshot snap2 = ProjectAssetIndex::ScanProjectSync(dir.root.string(), {}, &snap1);
+    ASSERT_TRUE(snap2.ok);
+    const AssetIndexDiff diff_mod = ProjectAssetIndex::DiffSnapshots(&snap1, &snap2);
+    EXPECT_EQ(diff_mod.modified_paths, std::vector<std::string>({"res://meshes/jaw.obj"}));
+    EXPECT_TRUE(diff_mod.added_paths.empty());
+    EXPECT_TRUE(diff_mod.removed_paths.empty());
+    EXPECT_EQ(diff_mod.affected_paths,
+              std::vector<std::string>({"res://cells/workstation.jscn",
+                                        "res://meshes/jaw.obj",
+                                        "res://models/jaw_arm.urdf",
+                                        "res://robots/arm.jscn",
+                                        "res://tools/jaw_tool.jscn"}));
+
+    // 2. Delete leaf texture -> Texture, Material, Tool, Robot, Workstation all affected via prev graph.
+    ASSERT_TRUE(std::filesystem::remove(tex_path));
+    const AssetIndexSnapshot snap3 = ProjectAssetIndex::ScanProjectSync(dir.root.string(), {}, &snap2);
+    ASSERT_TRUE(snap3.ok);
+    const AssetIndexDiff diff_del = ProjectAssetIndex::DiffSnapshots(&snap2, &snap3);
+    EXPECT_EQ(diff_del.removed_paths, std::vector<std::string>({"res://textures/paint.png"}));
+    EXPECT_EQ(diff_del.affected_paths,
+              std::vector<std::string>({"res://cells/workstation.jscn",
+                                        "res://materials/jaw_mat.jres",
+                                        "res://robots/arm.jscn",
+                                        "res://textures/paint.png",
+                                        "res://tools/jaw_tool.jscn"}));
+
+    // 3. Recreate leaf texture -> Texture, Material, Tool, Robot, Workstation all affected via current graph.
+    dir.WriteFile("textures/paint.png", "PNG_V2_RECREATED");
+    const AssetIndexSnapshot snap4 = ProjectAssetIndex::ScanProjectSync(dir.root.string(), {}, &snap3);
+    ASSERT_TRUE(snap4.ok);
+    const AssetIndexDiff diff_recreate = ProjectAssetIndex::DiffSnapshots(&snap3, &snap4);
+    EXPECT_EQ(diff_recreate.added_paths, std::vector<std::string>({"res://textures/paint.png"}));
+    EXPECT_EQ(diff_recreate.affected_paths,
+              std::vector<std::string>({"res://cells/workstation.jscn",
+                                        "res://materials/jaw_mat.jres",
+                                        "res://robots/arm.jscn",
+                                        "res://textures/paint.png",
+                                        "res://tools/jaw_tool.jscn"}));
+
+    // 4. Cyclic scene references must terminate cleanly without infinite recursion.
+    AssetIndexSnapshot cyc_a;
+    cyc_a.ok = true;
+    AssetMetadataEntry ca;
+    ca.res_path = "res://a.jscn";
+    ca.referenced_scene_paths = {"res://b.jscn"};
+    ca.mtime_ns = 1;
+    AssetMetadataEntry cb;
+    cb.res_path = "res://b.jscn";
+    cb.referenced_scene_paths = {"res://a.jscn"};
+    cb.mtime_ns = 1;
+    cyc_a.entries.push_back(ProjectAssetIndex::BuildSyntheticEntryForTesting(ca));
+    cyc_a.entries.push_back(ProjectAssetIndex::BuildSyntheticEntryForTesting(cb));
+    cyc_a.RebuildDerivedTables();
+
+    AssetIndexSnapshot cyc_b = cyc_a;
+    cyc_b.entries[0].mtime_ns = 2;
+    cyc_b.RebuildDerivedTables();
+    const AssetIndexDiff cyc_diff = ProjectAssetIndex::DiffSnapshots(&cyc_a, &cyc_b);
+    EXPECT_EQ(cyc_diff.affected_paths, std::vector<std::string>({"res://a.jscn", "res://b.jscn"}));
 }
 
 } // namespace
