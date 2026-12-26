@@ -1332,4 +1332,113 @@ void GLRasterizerScene::PruneCaches() {
     }
 }
 
+bool GLRasterizerScene::PrewarmSceneSnapshot(const RenderSceneSnapshot& scene,
+                                             std::size_t* item_cursor,
+                                             double budget_ms,
+                                             std::size_t max_items_per_call) {
+    std::size_t local_cursor = 0;
+    std::size_t& cursor = (item_cursor != nullptr) ? *item_cursor : local_cursor;
+    const std::size_t total = scene.visual_meshes.size();
+    if (cursor >= total) {
+        return true;
+    }
+
+    // Keep earlier slices of a multi-frame prewarm alive across main-viewport frames.
+    for (std::size_t i = 0; i < cursor; ++i) {
+        const VisualMeshRenderItem& prev = scene.visual_meshes[i];
+        const MeshCacheKey mkey{prev.mesh_id.operator std::uint64_t(), prev.surface_index};
+        if (auto mit = mesh_cache_.find(mkey); mit != mesh_cache_.end()) {
+            mit->second.last_used_frame = frame_index_;
+        }
+        const std::array<const RenderTextureSnapshot*, 5> prev_textures = {
+                &prev.material.albedo_texture,
+                &prev.material.metallic_roughness_texture,
+                &prev.material.normal_texture,
+                &prev.material.occlusion_texture,
+                &prev.material.emissive_texture};
+        for (const RenderTextureSnapshot* tex : prev_textures) {
+            if (tex != nullptr && tex->IsValid()) {
+                const TextureCacheKey tkey{tex->texture_id.operator std::uint64_t()};
+                if (auto tit = texture_cache_.find(tkey); tit != texture_cache_.end()) {
+                    tit->second.last_used_frame = frame_index_;
+                }
+            }
+        }
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    std::size_t uploaded_items = 0;
+    while (cursor < total) {
+        const VisualMeshRenderItem& item = scene.visual_meshes[cursor];
+        (void)GetOrCreateMesh(item);
+        const std::array<const RenderTextureSnapshot*, 5> textures = {
+                &item.material.albedo_texture,
+                &item.material.metallic_roughness_texture,
+                &item.material.normal_texture,
+                &item.material.occlusion_texture,
+                &item.material.emissive_texture};
+        for (const RenderTextureSnapshot* tex : textures) {
+            if (tex != nullptr && tex->IsValid()) {
+                (void)GetOrCreateTexture(*tex);
+            }
+        }
+        ++cursor;
+        ++uploaded_items;
+
+        if (max_items_per_call > 0 && uploaded_items >= max_items_per_call) {
+            break;
+        }
+        if (budget_ms > 0.0) {
+            const double elapsed = std::chrono::duration<double, std::milli>(
+                                           std::chrono::steady_clock::now() - start)
+                                           .count();
+            if (elapsed >= budget_ms) {
+                break;
+            }
+        }
+    }
+    return cursor >= total;
+}
+
+std::size_t GLRasterizerScene::ReleaseSceneSnapshotResources(const RenderSceneSnapshot& scene) {
+    std::size_t released = 0;
+    if (scene.environment.environment_texture.IsValid()) {
+        const TextureCacheKey env_key{scene.environment.environment_texture.texture_id.operator std::uint64_t()};
+        if (auto tit = texture_cache_.find(env_key); tit != texture_cache_.end()) {
+            if (tit->second.texture != 0) {
+                glDeleteTextures(1, &tit->second.texture);
+            }
+            texture_cache_.erase(tit);
+            ++released;
+        }
+    }
+    for (const VisualMeshRenderItem& item : scene.visual_meshes) {
+        const MeshCacheKey mkey{item.mesh_id.operator std::uint64_t(), item.surface_index};
+        if (auto mit = mesh_cache_.find(mkey); mit != mesh_cache_.end()) {
+            DestroyMeshEntry(mit->second);
+            mesh_cache_.erase(mit);
+            ++released;
+        }
+        const std::array<const RenderTextureSnapshot*, 5> textures = {
+                &item.material.albedo_texture,
+                &item.material.metallic_roughness_texture,
+                &item.material.normal_texture,
+                &item.material.occlusion_texture,
+                &item.material.emissive_texture};
+        for (const RenderTextureSnapshot* tex : textures) {
+            if (tex != nullptr && tex->IsValid()) {
+                const TextureCacheKey tkey{tex->texture_id.operator std::uint64_t()};
+                if (auto tit = texture_cache_.find(tkey); tit != texture_cache_.end()) {
+                    if (tit->second.texture != 0) {
+                        glDeleteTextures(1, &tit->second.texture);
+                    }
+                    texture_cache_.erase(tit);
+                    ++released;
+                }
+            }
+        }
+    }
+    return released;
+}
+
 } // namespace gobot::opengl

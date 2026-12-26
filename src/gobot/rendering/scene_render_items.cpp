@@ -420,7 +420,10 @@ void CollectNodeRenderItems(const Node* node,
 #if GOB_LOG_ACTIVE_LEVEL <= GOB_LOG_LEVEL_TRACE
             if (!items.visual_meshes.empty()) {
                 const RenderMaterialSnapshot& render_material = items.visual_meshes.back().material;
-                static std::unordered_map<const MeshInstance3D*, std::string> logged_material_signatures;
+                thread_local std::unordered_map<const MeshInstance3D*, std::string> logged_material_signatures;
+                if (logged_material_signatures.size() > 4096u) {
+                    logged_material_signatures.clear();
+                }
                 const std::string signature = BuildMaterialDebugSignature(material_source,
                                                                           material,
                                                                           render_material.albedo,

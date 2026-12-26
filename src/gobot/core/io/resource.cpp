@@ -1054,6 +1054,11 @@ void Resource::SetPathTakeOver(const std::string &path) {
 }
 
 void Resource::SetPath(const std::string &path, bool take_over) {
+    if (ResourceCache::IsBypassedOnCurrentThread()) {
+        SetPathWithoutCache(path);
+        return;
+    }
+
     const std::string key = ResourceCache::ResolveKey(path);
     if (path_cache_ == path && resolved_cache_key_ == key && path_cache_registered_) {
         return;
@@ -1235,6 +1240,23 @@ void Resource::MarkChanged() noexcept {
 std::unordered_map<std::string, Resource*> ResourceCache::s_resources;
 std::recursive_mutex ResourceCache::s_lock;
 
+namespace {
+thread_local bool s_thread_bypass_resource_cache = false;
+} // namespace
+
+ResourceCache::ScopedBypass::ScopedBypass() noexcept
+        : previous_(s_thread_bypass_resource_cache) {
+    s_thread_bypass_resource_cache = true;
+}
+
+ResourceCache::ScopedBypass::~ScopedBypass() noexcept {
+    s_thread_bypass_resource_cache = previous_;
+}
+
+bool ResourceCache::IsBypassedOnCurrentThread() noexcept {
+    return s_thread_bypass_resource_cache;
+}
+
 std::string ResourceCache::ResolveKey(const std::string& path) {
     if (path.empty()) {
         return {};
@@ -1265,6 +1287,9 @@ bool ResourceCache::Has(const std::string &path) {
 }
 
 Ref<Resource> ResourceCache::GetRef(const std::string &path) {
+    if (s_thread_bypass_resource_cache) {
+        return {};
+    }
     const std::string key = ResolveKey(path);
     std::lock_guard lock(s_lock);
     auto it = s_resources.find(key);

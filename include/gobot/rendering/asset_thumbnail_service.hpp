@@ -6,17 +6,22 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <list>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "gobot/core/rid.hpp"
+#include "gobot/rendering/scene_render_items.hpp"
 #include "gobot/scene/asset_thumbnail_cache.hpp"
 #include "gobot_export.h"
 
@@ -34,6 +39,12 @@ struct GOBOT_EXPORT AssetThumbnailServiceOptions {
     // Bounded GPU texture cache (default 256 MiB, configurable) with LRU TextureFree eviction.
     std::size_t max_gpu_cache_bytes{256u * 1024u * 1024u};
     std::size_t max_gpu_cache_entries{2048u};
+
+    // Async background CPU scene/mesh/material preparation and incremental GPU pre-upload.
+    bool enable_async_scene_prep{true};
+    std::size_t max_in_flight_prep_results{4u};
+    // 0 = driven by main_thread_frame_budget_ms; > 0 = explicit upper cap of mesh items per prewarm slice.
+    std::size_t max_prewarm_items_per_tick{0u};
 };
 
 enum class AssetThumbnailState : std::uint8_t {
@@ -69,6 +80,33 @@ struct GOBOT_EXPORT AssetThumbnailServiceStats {
     std::size_t pending_render_queue_size{0};
     std::size_t pending_upload_queue_size{0};
     double last_tick_duration_ms{0.0};
+    double max_tick_duration_ms{0.0};
+
+    // S2.4.6f phase-split performance & async lifecycle counters.
+    std::uint64_t cpu_prep_completed{0};
+    std::uint64_t cpu_prep_cancelled{0};
+    std::uint64_t stale_prep_results_discarded{0};
+    std::uint64_t gpu_prewarm_slices{0};
+    std::uint64_t transient_gpu_snapshots_released{0};
+    std::size_t pending_prep_queue_size{0};
+    std::size_t pending_prepared_scenes_size{0};
+    std::size_t active_staged_gpu_snapshots{0};
+
+    double last_cpu_prep_ms{0.0};
+    double max_cpu_prep_ms{0.0};
+    double total_cpu_prep_ms{0.0};
+
+    double last_gpu_upload_ms{0.0};
+    double max_gpu_upload_ms{0.0};
+    double total_gpu_upload_ms{0.0};
+
+    double last_offscreen_render_ms{0.0};
+    double max_offscreen_render_ms{0.0};
+    double total_offscreen_render_ms{0.0};
+
+    double last_thumb_tex_upload_ms{0.0};
+    double max_thumb_tex_upload_ms{0.0};
+
     ThumbnailCacheWorkerStats worker_stats;
 };
 
@@ -137,15 +175,22 @@ public:
     // deterministically without requiring a real OpenGL context.
     void SetPixelRendererOverrideForTesting(PixelRendererOverride override_fn);
     void SetLookupStartHookForTesting(AssetThumbnailCacheWorker::LookupStartHook hook);
+    void SetPrepStartHookForTesting(std::function<void(const std::string&)> hook);
 
     bool WaitForWorkerIdleForTesting(std::chrono::milliseconds timeout = std::chrono::milliseconds(15000));
     [[nodiscard]] AssetThumbnailServiceStats GetStats() const;
     [[nodiscard]] ThumbnailDiskCacheStats GetDiskCacheStats() const;
 
-    // Releases GPU viewport & cached GPU textures explicitly (also invoked automatically in destructor).
+    // Releases GPU viewport, staged prewarm meshes/textures, and cached GPU textures explicitly.
     void ReleaseGpuResources();
 
+    // Stops and joins all background workers cleanly before releasing GPU resources.
+    // Invoked automatically in destructor; safe to call explicitly prior to engine shutdown.
+    void Shutdown();
+
 private:
+    class ScenePrepWorker;
+
     struct GpuCacheEntry {
         std::string cache_key;
         RID texture_rid;
@@ -158,6 +203,7 @@ private:
     struct PathRecord {
         AssetThumbnailState state{AssetThumbnailState::NotRequested};
         std::string active_cache_key;
+        std::uint64_t project_epoch{0};
         std::uint64_t last_requested_epoch{0};
         std::uint64_t asset_generation{0};
         std::uint64_t active_request_seq{0};
@@ -169,9 +215,11 @@ private:
         std::string res_path;
         std::string cache_key;
         ThumbnailPriority priority{ThumbnailPriority::Visible};
+        std::uint64_t project_epoch{0};
         std::uint64_t request_epoch{0};
         std::uint64_t asset_generation{0};
         std::uint64_t request_seq{0};
+        bool store_to_disk{false};
         ThumbnailPixelBuffer pixels;
     };
 
@@ -182,9 +230,26 @@ private:
         std::string cache_key;
         ThumbnailRenderConfig render_config;
         ThumbnailPriority priority{ThumbnailPriority::Visible};
+        std::uint64_t project_epoch{0};
         std::uint64_t request_epoch{0};
         std::uint64_t asset_generation{0};
         std::uint64_t request_seq{0};
+    };
+
+    struct PreparedSceneItem {
+        std::string res_path;
+        std::string cache_key;
+        ThumbnailRenderConfig render_config;
+        ThumbnailPriority priority{ThumbnailPriority::Visible};
+        std::uint64_t project_epoch{0};
+        std::uint64_t request_epoch{0};
+        std::uint64_t asset_generation{0};
+        std::uint64_t request_seq{0};
+        RenderSceneSnapshot scene_snapshot;
+        RenderViewSnapshot view_snapshot;
+        std::size_t prewarm_cursor{0};
+        bool prewarm_complete{false};
+        bool has_uploaded_gpu_resources{false};
     };
 
     bool EnsureOffscreenViewport(int resolution_px);
@@ -200,11 +265,19 @@ private:
             std::string* out_error);
     void EvictGpuCacheToBudget();
     void TouchGpuLru(const std::string& cache_key);
+    void ReleaseActiveStagedSceneGpuResources();
 
     AssetThumbnailServiceOptions options_;
+    std::unique_ptr<ScenePrepWorker> prep_worker_;
     AssetThumbnailCacheWorker cache_worker_;
     std::string project_root_;
+    std::uint64_t project_epoch_{1};
     std::uint64_t active_epoch_{1};
+
+    std::atomic<bool> has_real_gpu_viewport_cached_{false};
+    std::atomic<bool> use_async_prep_for_misses_{true};
+    mutable std::mutex resident_gpu_keys_mutex_;
+    std::unordered_set<std::string> resident_gpu_keys_;
 
     // Single reusable offscreen viewport RID owned on main thread.
     RID offscreen_viewport_;
@@ -221,13 +294,32 @@ private:
     std::uint64_t next_request_seq_{0};
     std::deque<PendingUploadItem> pending_uploads_;
     std::deque<PendingRenderItem> pending_renders_;
+    std::deque<PreparedSceneItem> pending_prepared_scenes_;
+    std::optional<PreparedSceneItem> active_staged_scene_;
 
     std::uint64_t gpu_cache_evictions_{0};
     std::uint64_t gpu_renders_completed_{0};
     std::uint64_t gpu_uploads_completed_{0};
     std::uint64_t fallback_badge_results_{0};
     std::uint64_t cancelled_main_thread_jobs_{0};
+    std::uint64_t cpu_prep_completed_{0};
+    std::uint64_t stale_prep_results_discarded_{0};
+    std::uint64_t gpu_prewarm_slices_{0};
+    std::uint64_t transient_gpu_snapshots_released_{0};
+
     double last_tick_duration_ms_{0.0};
+    double max_tick_duration_ms_{0.0};
+    double last_cpu_prep_ms_{0.0};
+    double max_cpu_prep_ms_{0.0};
+    double total_cpu_prep_ms_{0.0};
+    double last_gpu_upload_ms_{0.0};
+    double max_gpu_upload_ms_{0.0};
+    double total_gpu_upload_ms_{0.0};
+    double last_offscreen_render_ms_{0.0};
+    double max_offscreen_render_ms_{0.0};
+    double total_offscreen_render_ms_{0.0};
+    double last_thumb_tex_upload_ms_{0.0};
+    double max_thumb_tex_upload_ms_{0.0};
 
     PixelRendererOverride pixel_renderer_override_;
 };

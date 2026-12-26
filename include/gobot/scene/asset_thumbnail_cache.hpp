@@ -98,6 +98,7 @@ struct GOBOT_EXPORT ThumbnailLookupRequest {
     AssetFileKind file_kind{AssetFileKind::Unknown};
     ThumbnailRenderConfig render_config;
     ThumbnailPriority priority{ThumbnailPriority::Visible};
+    std::uint64_t project_epoch{0};
     std::uint64_t request_epoch{1};
     std::uint64_t asset_generation{0};
     std::uint64_t request_seq{0};
@@ -118,6 +119,7 @@ struct GOBOT_EXPORT ThumbnailCacheEvent {
     std::string cache_key;
     ThumbnailRenderConfig render_config;
     ThumbnailPriority priority{ThumbnailPriority::Visible};
+    std::uint64_t project_epoch{0};
     std::uint64_t request_epoch{0};
     std::uint64_t asset_generation{0};
     std::uint64_t request_seq{0};
@@ -263,6 +265,10 @@ private:
 class GOBOT_EXPORT AssetThumbnailCacheWorker {
 public:
     using LookupStartHook = std::function<void(const ThumbnailLookupRequest&)>;
+    // Optional callback invoked on the cache worker thread when a lookup misses disk cache.
+    // Returning true signals the miss was handed off (e.g., directly to an async scene prep worker)
+    // and suppresses queueing a redundant DiskCacheMiss event back to the main thread.
+    using DiskCacheMissHandler = std::function<bool(const ThumbnailCacheEvent&)>;
 
     explicit AssetThumbnailCacheWorker(ThumbnailDiskCacheOptions cache_options = {});
     ~AssetThumbnailCacheWorker();
@@ -278,11 +284,15 @@ public:
     void CancelRequest(const std::string& res_path);
     void InvalidateAsset(const std::string& res_path, std::uint64_t min_valid_generation);
     void CancelStaleRequests(std::uint64_t min_valid_epoch);
+    void CancelStaleProjectEpoch(std::uint64_t min_valid_project_epoch);
     void EnqueueDiskStore(std::string cache_key, ThumbnailPixelBuffer pixels);
+    void SetDiskCacheMissHandler(DiskCacheMissHandler handler);
+    void Stop();
 
     std::vector<ThumbnailCacheEvent> PollCompletedEvents(std::size_t max_events = 64);
     [[nodiscard]] ThumbnailCacheWorkerStats GetStats() const;
     [[nodiscard]] ThumbnailDiskCacheStats GetDiskCacheStats() const;
+    [[nodiscard]] bool IsIdle() const;
     void SetLookupStartHookForTesting(LookupStartHook hook);
     bool WaitForIdleForTesting(std::chrono::milliseconds timeout = std::chrono::milliseconds(15000));
 
@@ -294,6 +304,11 @@ private:
 
     [[nodiscard]] bool IsAssetGenerationStaleLocked(
             const std::string& res_path, std::uint64_t generation) const;
+    [[nodiscard]] bool IsRequestStaleLocked(
+            const std::string& res_path,
+            std::uint64_t project_epoch,
+            std::uint64_t request_epoch,
+            std::uint64_t asset_generation) const;
     void WorkerLoop();
 
     AssetThumbnailKeyEngine key_engine_;
@@ -305,8 +320,10 @@ private:
     bool stop_{false};
     bool worker_busy_{false};
     std::uint64_t min_valid_epoch_{0};
+    std::uint64_t min_valid_project_epoch_{0};
     std::unordered_map<std::string, std::uint64_t> min_asset_generations_;
     LookupStartHook lookup_start_hook_;
+    DiskCacheMissHandler disk_cache_miss_handler_;
     std::deque<ThumbnailLookupRequest> lookup_queue_;
     std::deque<PendingStoreJob> store_queue_;
     std::deque<ThumbnailCacheEvent> completed_events_;

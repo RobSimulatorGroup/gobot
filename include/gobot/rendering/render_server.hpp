@@ -152,6 +152,13 @@ public:
                                    const RenderSceneSnapshot& scene,
                                    const RenderViewSnapshot& view);
 
+    bool PrewarmSceneSnapshot(const RenderSceneSnapshot& scene,
+                              std::size_t* item_cursor,
+                              double budget_ms,
+                              std::size_t max_items_per_call = 0);
+
+    std::size_t ReleaseSceneSnapshotResources(const RenderSceneSnapshot& scene);
+
     void RenderOverlayMeshesToViewport(const RID& viewport,
                                        const Camera3D* camera,
                                        const std::vector<VisualMeshRenderItem>& items,

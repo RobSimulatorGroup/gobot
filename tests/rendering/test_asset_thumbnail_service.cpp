@@ -626,8 +626,11 @@ TEST(TestAssetThumbnailService, RealHeadlessEglRendersNonBlankStudioThumbnailsAn
             ++ticks;
         }
         ASSERT_TRUE(all_ready()) << "Not all EGL thumbnails became Ready within " << kMaxTicks << " ticks.";
-        EXPECT_EQ(total_processed, targets.size());
+        EXPECT_GE(total_processed, targets.size());
         EXPECT_EQ(service.GetStats().gpu_renders_completed, targets.size());
+        EXPECT_EQ(service.GetStats().active_staged_gpu_snapshots, 0u);
+        EXPECT_GE(service.GetStats().transient_gpu_snapshots_released, targets.size());
+        EXPECT_EQ(RenderServer::GetInstance()->GetSceneRendererStats().resources.mesh_entries, 0u);
         ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
 
         const auto scene_view = service.RequestOrGet("res://scenes/studio_box.jscn", AssetFileKind::SceneJscn);
@@ -697,6 +700,408 @@ TEST(TestAssetThumbnailService, RealHeadlessEglRendersNonBlankStudioThumbnailsAn
 
     // Zero files written into source project directory!
     EXPECT_EQ(dirs.ListFiles(dirs.project_root), project_files_before);
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+
+    ResourceLoader::RemoveResourceFormatLoader(scene_loader);
+    ResourceLoader::RemoveResourceFormatLoader(mesh_loader);
+    ResourceSaver::RemoveResourceFormatSaver(scene_saver);
+    egl_ctx.Shutdown();
+}
+
+std::string MakeOffsetTetraObj(double dx) {
+    return "v " + std::to_string(dx) + " 0 0\n"
+           "v " + std::to_string(dx + 0.2) + " 0 0\n"
+           "v " + std::to_string(dx + 0.1) + " 0.2 0\n"
+           "v " + std::to_string(dx + 0.1) + " 0.1 0.2\n"
+           "f 1 3 2\n"
+           "f 1 2 4\n"
+           "f 2 3 4\n"
+           "f 3 1 4\n";
+}
+
+bool SaveMultiMeshScene(const std::filesystem::path& project_root,
+                        const std::string& scene_res_path,
+                        const std::string& root_name,
+                        const std::vector<std::string>& mesh_res_paths) {
+    ProjectSettings local_ps(/*register_singleton=*/false);
+    if (!local_ps.SetProjectPath(project_root.string())) {
+        return false;
+    }
+    ProjectSettings::Scope ps_scope(&local_ps);
+    ResourceCache::ScopedBypass bypass_cache;
+
+    auto* root = Object::New<Node3D>();
+    root->SetName(root_name);
+    for (std::size_t i = 0; i < mesh_res_paths.size(); ++i) {
+        Ref<Resource> res = ResourceLoader::Load(
+                mesh_res_paths[i], "Mesh", ResourceFormatLoader::CacheMode::Ignore);
+        Ref<Mesh> mesh = dynamic_pointer_cast<Mesh>(res);
+        if (!mesh.IsValid()) {
+            Object::Delete(root);
+            return false;
+        }
+        mesh->SetPathWithoutCache(mesh_res_paths[i]);
+        auto* mi = Object::New<MeshInstance3D>();
+        mi->SetName("Part_" + std::to_string(i));
+        mi->SetMesh(mesh);
+        mi->SetPosition(Vector3(static_cast<RealType>(i) * static_cast<RealType>(0.25), 0.0, 0.0));
+        root->AddChild(mi);
+    }
+    Ref<PackedScene> packed = MakeRef<PackedScene>();
+    const bool ok = packed->Pack(root) && ResourceSaver::Save(packed, scene_res_path);
+    Object::Delete(root);
+    return ok;
+}
+
+TEST(TestAssetThumbnailService, ResourceCacheScopedBypassIsolatesOffThreadLoads) {
+    TempThumbProject dirs("gobot_s246f_scoped_bypass");
+    dirs.WriteFile("meshes/a.obj", MakeOffsetTetraObj(0.0));
+
+    auto mesh_loader = MakeRef<ResourceFormatLoaderMesh>();
+    ResourceLoader::AddResourceFormatLoader(mesh_loader, true);
+
+    ProjectSettings local_ps(/*register_singleton=*/false);
+    ASSERT_TRUE(local_ps.SetProjectPath(dirs.project_root.string()));
+    ProjectSettings::Scope ps_scope(&local_ps);
+
+    Ref<Resource> live = ResourceLoader::Load(
+            "res://meshes/a.obj", "Mesh", ResourceFormatLoader::CacheMode::Reuse);
+    ASSERT_TRUE(live.IsValid());
+    ASSERT_TRUE(ResourceCache::Has("res://meshes/a.obj"));
+
+    EXPECT_FALSE(ResourceCache::IsBypassedOnCurrentThread());
+    {
+        ResourceCache::ScopedBypass bypass;
+        EXPECT_TRUE(ResourceCache::IsBypassedOnCurrentThread());
+        EXPECT_FALSE(ResourceCache::Has("res://meshes/a.obj"));
+        EXPECT_FALSE(ResourceCache::GetRef("res://meshes/a.obj").IsValid());
+
+        Ref<Resource> isolated = ResourceLoader::Load(
+                "res://meshes/a.obj", "Mesh", ResourceFormatLoader::CacheMode::Reuse);
+        ASSERT_TRUE(isolated.IsValid());
+        EXPECT_NE(isolated.Get(), live.Get());
+        EXPECT_FALSE(isolated->IsCachedInResourceCache());
+    }
+    EXPECT_FALSE(ResourceCache::IsBypassedOnCurrentThread());
+    EXPECT_EQ(ResourceCache::GetRef("res://meshes/a.obj").Get(), live.Get());
+
+    live.Reset();
+    ResourceLoader::RemoveResourceFormatLoader(mesh_loader);
+}
+
+TEST(TestAssetThumbnailService,
+     AsyncPrepAndIncrementalPrewarmKeepMainThreadBoundedAndReleaseTransientGpuCache) {
+    if (std::getenv("GOBOT_RUN_RENDER_GPU_TEST") == nullptr) {
+        GTEST_SKIP() << "Set GOBOT_RUN_RENDER_GPU_TEST=1 on an EGL runner.";
+    }
+
+    HeadlessRenderContext egl_ctx;
+    ASSERT_TRUE(egl_ctx.Initialize()) << egl_ctx.GetLastError();
+
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    auto mesh_loader = MakeRef<ResourceFormatLoaderMesh>();
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    ResourceLoader::AddResourceFormatLoader(scene_loader, true);
+    ResourceLoader::AddResourceFormatLoader(mesh_loader, true);
+    ResourceSaver::AddResourceFormatSaver(scene_saver, true);
+
+    TempThumbProject dirs("gobot_s246f_async_prewarm_test");
+    std::vector<std::string> mesh_paths;
+    for (int i = 0; i < 8; ++i) {
+        const std::string rel = "meshes/part_" + std::to_string(i) + ".obj";
+        dirs.WriteFile(rel, MakeOffsetTetraObj(static_cast<double>(i) * 0.1));
+        mesh_paths.push_back("res://" + rel);
+    }
+    ASSERT_TRUE(SaveMultiMeshScene(dirs.project_root, "res://scenes/multi_mesh.jscn", "MultiMeshRoot", mesh_paths));
+
+    // Also write a real PNG texture to verify pure-CPU background ImageTexture resampling.
+    ThumbnailPixelBuffer src_tex;
+    src_tex.width = 64;
+    src_tex.height = 64;
+    src_tex.channels = 3;
+    src_tex.pixels.assign(64u * 64u * 3u, 0u);
+    for (int y = 0; y < 64; ++y) {
+        for (int x = 0; x < 64; ++x) {
+            const std::size_t idx = (static_cast<std::size_t>(y) * 64u + static_cast<std::size_t>(x)) * 3u;
+            src_tex.pixels[idx + 0u] = static_cast<std::uint8_t>((x * 4) & 0xFF);
+            src_tex.pixels[idx + 1u] = static_cast<std::uint8_t>((y * 4) & 0xFF);
+            src_tex.pixels[idx + 2u] = 200u;
+        }
+    }
+    std::vector<std::uint8_t> png_bytes;
+    ASSERT_TRUE(EncodeThumbnailPng(src_tex, &png_bytes));
+    {
+        const auto png_path = dirs.project_root / "textures" / "checker.png";
+        std::filesystem::create_directories(png_path.parent_path());
+        std::ofstream out(png_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(png_bytes.data()), static_cast<std::streamsize>(png_bytes.size()));
+    }
+
+    // Verify ResourceCache::ScopedBypass: load part_0.obj into ResourceCache on main thread before
+    // thumbnail prep so we confirm background prep never pollutes or reuses live ResourceCache entries.
+    ProjectSettings local_ps(/*register_singleton=*/false);
+    ASSERT_TRUE(local_ps.SetProjectPath(dirs.project_root.string()));
+    ProjectSettings::Scope ps_scope(&local_ps);
+    Ref<Resource> live_cached_mesh = ResourceLoader::Load(
+            "res://meshes/part_0.obj", "Mesh", ResourceFormatLoader::CacheMode::Reuse);
+    ASSERT_TRUE(live_cached_mesh.IsValid());
+    ASSERT_TRUE(ResourceCache::Has("res://meshes/part_0.obj"));
+
+    AssetThumbnailServiceOptions opts;
+    opts.disk_cache_options.cache_root_dir = dirs.cache_root.string();
+    opts.render_config.resolution_px = 128;
+    opts.main_thread_frame_budget_ms = 50.0;
+    opts.max_gpu_renders_per_tick = 1;
+    // Cap 2 mesh items per prewarm slice to deterministically exercise multi-frame incremental GPU upload.
+    opts.max_prewarm_items_per_tick = 2;
+
+    {
+        AssetThumbnailService service(opts);
+        service.SetProjectRoot(dirs.project_root.string());
+
+        EXPECT_EQ(service.RequestOrGet("res://scenes/multi_mesh.jscn", AssetFileKind::SceneJscn).state,
+                  AssetThumbnailState::Pending);
+        EXPECT_EQ(service.RequestOrGet("res://textures/checker.png", AssetFileKind::ImageTexture).state,
+                  AssetThumbnailState::Pending);
+        ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+
+        bool observed_mid_prewarm = false;
+        std::size_t ticks = 0;
+        while ((service.RequestOrGet("res://scenes/multi_mesh.jscn", AssetFileKind::SceneJscn).state !=
+                        AssetThumbnailState::Ready ||
+                service.RequestOrGet("res://textures/checker.png", AssetFileKind::ImageTexture).state !=
+                        AssetThumbnailState::Ready) &&
+               ticks < 24u) {
+            const std::size_t processed = service.TickMainThread();
+            EXPECT_GE(processed, 1u);
+            if (service.GetStats().active_staged_gpu_snapshots == 1u) {
+                observed_mid_prewarm = true;
+                EXPECT_GT(RenderServer::GetInstance()->GetSceneRendererStats().resources.mesh_entries, 0u);
+            }
+            ++ticks;
+        }
+
+        EXPECT_TRUE(observed_mid_prewarm) << "Expected multi-frame incremental GPU prewarm slicing";
+        const auto scene_view =
+                service.RequestOrGet("res://scenes/multi_mesh.jscn", AssetFileKind::SceneJscn);
+        const auto tex_view =
+                service.RequestOrGet("res://textures/checker.png", AssetFileKind::ImageTexture);
+        ASSERT_TRUE(scene_view.HasGpuTexture());
+        ASSERT_TRUE(tex_view.HasGpuTexture());
+
+        const auto st = service.GetStats();
+        EXPECT_EQ(st.cpu_prep_completed, 2u);
+        EXPECT_GT(st.total_cpu_prep_ms, 0.0);
+        EXPECT_GE(st.gpu_prewarm_slices, 4u);
+        EXPECT_GE(st.total_gpu_upload_ms, 0.0);
+        EXPECT_EQ(st.gpu_renders_completed, 1u);  // Scene used offscreen GPU render; PNG was pure-CPU resampled.
+        EXPECT_GE(st.total_offscreen_render_ms, 0.0);
+        EXPECT_EQ(st.active_staged_gpu_snapshots, 0u);
+        EXPECT_EQ(st.transient_gpu_snapshots_released, 1u);
+        // Transient thumbnail meshes MUST be released immediately from GLRasterizerScene!
+        EXPECT_EQ(RenderServer::GetInstance()->GetSceneRendererStats().resources.mesh_entries, 0u);
+        EXPECT_EQ(RenderServer::GetInstance()->GetSceneRendererStats().resources.texture_entries, 0u);
+
+        // Live ResourceCache entry remained untouched; background-only meshes were NOT added to ResourceCache.
+        EXPECT_EQ(ResourceCache::GetRef("res://meshes/part_0.obj").Get(), live_cached_mesh.Get());
+        EXPECT_FALSE(ResourceCache::Has("res://meshes/part_1.obj"));
+
+        ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+        // Verify resampled ImageTexture was persisted to disk cache too.
+        AssetThumbnailDiskCache verifier(opts.disk_cache_options);
+        ThumbnailPixelBuffer decoded_tex;
+        ASSERT_TRUE(verifier.TryLoad(tex_view.cache_key, &decoded_tex));
+        EXPECT_EQ(decoded_tex.width, 128);
+        EXPECT_EQ(decoded_tex.height, 128);
+
+        service.Shutdown();
+        EXPECT_EQ(service.GetStats().gpu_cache_entry_count, 0u);
+        EXPECT_EQ(service.GetStats().gpu_cache_bytes, 0u);
+    }
+
+    live_cached_mesh.Reset();
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+
+    ResourceLoader::RemoveResourceFormatLoader(scene_loader);
+    ResourceLoader::RemoveResourceFormatLoader(mesh_loader);
+    ResourceSaver::RemoveResourceFormatSaver(scene_saver);
+    egl_ctx.Shutdown();
+}
+
+TEST(TestAssetThumbnailService,
+     AsyncLifecycleProjectSwitchRefreshDeleteAndShutdownRejectStaleAndReleaseGpu) {
+    if (std::getenv("GOBOT_RUN_RENDER_GPU_TEST") == nullptr) {
+        GTEST_SKIP() << "Set GOBOT_RUN_RENDER_GPU_TEST=1 on an EGL runner.";
+    }
+
+    HeadlessRenderContext egl_ctx;
+    ASSERT_TRUE(egl_ctx.Initialize()) << egl_ctx.GetLastError();
+
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    auto mesh_loader = MakeRef<ResourceFormatLoaderMesh>();
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    ResourceLoader::AddResourceFormatLoader(scene_loader, true);
+    ResourceLoader::AddResourceFormatLoader(mesh_loader, true);
+    ResourceSaver::AddResourceFormatSaver(scene_saver, true);
+
+    TempThumbProject dirs_a("gobot_s246f_lifecycle_a");
+    TempThumbProject dirs_b("gobot_s246f_lifecycle_b");
+
+    std::vector<std::string> meshes_a;
+    std::vector<std::string> meshes_b;
+    for (int i = 0; i < 6; ++i) {
+        const std::string rel = "meshes/p_" + std::to_string(i) + ".obj";
+        dirs_a.WriteFile(rel, MakeOffsetTetraObj(static_cast<double>(i) * 0.12));
+        dirs_b.WriteFile(rel, MakeOffsetTetraObj(static_cast<double>(i) * 0.15 + 0.05));
+        meshes_a.push_back("res://" + rel);
+        meshes_b.push_back("res://" + rel);
+    }
+    ASSERT_TRUE(SaveMultiMeshScene(dirs_a.project_root, "res://scenes/proj_a.jscn", "ProjA", meshes_a));
+    ASSERT_TRUE(SaveMultiMeshScene(dirs_a.project_root, "res://scenes/refresh_target.jscn", "RefreshV1", {meshes_a[0]}));
+    ASSERT_TRUE(SaveMultiMeshScene(dirs_a.project_root, "res://scenes/ephemeral.jscn", "Ephemeral", {meshes_a[1]}));
+    ASSERT_TRUE(SaveMultiMeshScene(dirs_b.project_root, "res://scenes/proj_b.jscn", "ProjB", meshes_b));
+
+    AssetThumbnailServiceOptions opts;
+    opts.disk_cache_options.cache_root_dir = dirs_a.cache_root.string();
+    opts.render_config.resolution_px = 96;
+    opts.main_thread_frame_budget_ms = 50.0;
+    opts.max_gpu_renders_per_tick = 1;
+    opts.max_prewarm_items_per_tick = 2;
+
+    {
+        AssetThumbnailService service(opts);
+        service.SetProjectRoot(dirs_a.project_root.string());
+
+        // 1. Project switch while background CPU prep is in flight: stale Project A prep MUST NOT write back.
+        std::promise<void> entered_a;
+        std::promise<void> release_a;
+        std::shared_future<void> release_a_fut = release_a.get_future().share();
+        std::atomic<bool> hooked_a{false};
+        service.SetPrepStartHookForTesting([&](const std::string& path) {
+            if (path == "res://scenes/proj_a.jscn" && !hooked_a.exchange(true)) {
+                entered_a.set_value();
+                release_a_fut.wait_for(std::chrono::seconds(5));
+            }
+        });
+
+        EXPECT_EQ(service.RequestOrGet("res://scenes/proj_a.jscn", AssetFileKind::SceneJscn).state,
+                  AssetThumbnailState::Pending);
+        ASSERT_EQ(entered_a.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+        // Switch project while proj_a.jscn prep is blocked in flight!
+        service.SetProjectRoot(dirs_b.project_root.string());
+        EXPECT_EQ(service.RequestOrGet("res://scenes/proj_b.jscn", AssetFileKind::SceneJscn).state,
+                  AssetThumbnailState::Pending);
+        release_a.set_value();
+        ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+        service.SetPrepStartHookForTesting(nullptr);
+
+        // 2. Project switch mid-prewarm (partial GPU uploads active): staged GL meshes MUST be freed immediately!
+        ASSERT_GE(service.TickMainThread(), 1u);
+        ASSERT_EQ(service.GetStats().active_staged_gpu_snapshots, 1u);
+        ASSERT_GT(RenderServer::GetInstance()->GetSceneRendererStats().resources.mesh_entries, 0u);
+
+        service.SetProjectRoot(dirs_a.project_root.string());
+        EXPECT_EQ(service.GetStats().active_staged_gpu_snapshots, 0u);
+        EXPECT_EQ(RenderServer::GetInstance()->GetSceneRendererStats().resources.mesh_entries, 0u);
+        EXPECT_GE(service.GetStats().cpu_prep_cancelled + service.GetStats().stale_prep_results_discarded, 1u);
+        // Project A never received stale write-back from the first pre-switch request.
+        EXPECT_EQ(service.GetStats().gpu_cache_entry_count, 0u);
+
+        // 3. Rapid continuous refresh / invalidate burst mid-prep: only latest version writes back!
+        std::promise<void> entered_refresh;
+        std::promise<void> release_refresh;
+        std::shared_future<void> release_refresh_fut = release_refresh.get_future().share();
+        std::atomic<bool> hooked_refresh{false};
+        service.SetPrepStartHookForTesting([&](const std::string& path) {
+            if (path == "res://scenes/refresh_target.jscn" && !hooked_refresh.exchange(true)) {
+                entered_refresh.set_value();
+                release_refresh_fut.wait_for(std::chrono::seconds(5));
+            }
+        });
+
+        EXPECT_EQ(service.RequestOrGet("res://scenes/refresh_target.jscn", AssetFileKind::SceneJscn).state,
+                  AssetThumbnailState::Pending);
+        ASSERT_EQ(entered_refresh.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+        ASSERT_TRUE(SaveMultiMeshScene(
+                dirs_a.project_root, "res://scenes/refresh_target.jscn", "RefreshV2", {meshes_a[1]}));
+        service.InvalidateAsset("res://scenes/refresh_target.jscn");
+        service.RequestOrGet("res://scenes/refresh_target.jscn", AssetFileKind::SceneJscn);
+
+        ASSERT_TRUE(SaveMultiMeshScene(
+                dirs_a.project_root, "res://scenes/refresh_target.jscn", "RefreshV3_Final", {meshes_a[2]}));
+        service.InvalidateAsset("res://scenes/refresh_target.jscn");
+        service.RequestOrGet("res://scenes/refresh_target.jscn", AssetFileKind::SceneJscn);
+
+        AssetThumbnailKeyEngine key_checker;
+        std::string expected_v3_key;
+        ASSERT_TRUE(key_checker.ComputeCacheKey(
+                dirs_a.project_root.string(),
+                "res://scenes/refresh_target.jscn",
+                AssetFileKind::SceneJscn,
+                opts.render_config,
+                &expected_v3_key));
+
+        release_refresh.set_value();
+        ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+        service.SetPrepStartHookForTesting(nullptr);
+
+        for (int t = 0; t < 12; ++t) {
+            if (service.RequestOrGet("res://scenes/refresh_target.jscn", AssetFileKind::SceneJscn).state ==
+                AssetThumbnailState::Ready) {
+                break;
+            }
+            service.TickMainThread();
+        }
+        const auto v3_view =
+                service.RequestOrGet("res://scenes/refresh_target.jscn", AssetFileKind::SceneJscn);
+        ASSERT_TRUE(v3_view.HasGpuTexture());
+        EXPECT_EQ(v3_view.cache_key, expected_v3_key);
+        EXPECT_EQ(RenderServer::GetInstance()->GetSceneRendererStats().resources.mesh_entries, 0u);
+
+        // 4. Asset deleted from disk while prep is in flight: fails gracefully without crash or GPU leak!
+        std::promise<void> entered_del;
+        std::promise<void> release_del;
+        std::shared_future<void> release_del_fut = release_del.get_future().share();
+        std::atomic<bool> hooked_del{false};
+        service.SetPrepStartHookForTesting([&](const std::string& path) {
+            if (path == "res://scenes/ephemeral.jscn" && !hooked_del.exchange(true)) {
+                entered_del.set_value();
+                release_del_fut.wait_for(std::chrono::seconds(5));
+            }
+        });
+
+        service.RequestOrGet("res://scenes/ephemeral.jscn", AssetFileKind::SceneJscn);
+        ASSERT_EQ(entered_del.get_future().wait_for(std::chrono::seconds(5)), std::future_status::ready);
+        std::error_code rm_ec;
+        std::filesystem::remove(dirs_a.project_root / "scenes" / "ephemeral.jscn", rm_ec);
+        ASSERT_FALSE(rm_ec);
+        release_del.set_value();
+        ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+        service.SetPrepStartHookForTesting(nullptr);
+        service.TickMainThread();
+
+        const auto del_view = service.RequestOrGet("res://scenes/ephemeral.jscn", AssetFileKind::SceneJscn);
+        EXPECT_NE(del_view.state, AssetThumbnailState::Ready);
+        EXPECT_FALSE(del_view.HasGpuTexture());
+        EXPECT_EQ(RenderServer::GetInstance()->GetSceneRendererStats().resources.mesh_entries, 0u);
+
+        // 5. Editor close / Shutdown mid-prewarm: workers join cleanly and all GPU resources are freed!
+        service.RequestOrGet("res://scenes/proj_a.jscn", AssetFileKind::SceneJscn);
+        ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+        ASSERT_GE(service.TickMainThread(), 1u);
+        ASSERT_EQ(service.GetStats().active_staged_gpu_snapshots, 1u);
+
+        service.Shutdown();
+        const auto after_shutdown = service.GetStats();
+        EXPECT_EQ(after_shutdown.gpu_cache_entry_count, 0u);
+        EXPECT_EQ(after_shutdown.gpu_cache_bytes, 0u);
+        EXPECT_EQ(after_shutdown.active_staged_gpu_snapshots, 0u);
+        EXPECT_EQ(RenderServer::GetInstance()->GetSceneRendererStats().resources.mesh_entries, 0u);
+        EXPECT_EQ(RenderServer::GetInstance()->GetSceneRendererStats().resources.texture_entries, 0u);
+    }
+
     EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
 
     ResourceLoader::RemoveResourceFormatLoader(scene_loader);

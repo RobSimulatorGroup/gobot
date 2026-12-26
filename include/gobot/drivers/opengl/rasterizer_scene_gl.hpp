@@ -40,6 +40,13 @@ public:
                              const std::vector<VisualMeshRenderItem>& items,
                              const OverlayMeshPassOptions& options = {}) override;
 
+    bool PrewarmSceneSnapshot(const RenderSceneSnapshot& scene,
+                              std::size_t* item_cursor,
+                              double budget_ms,
+                              std::size_t max_items_per_call = 0) override;
+
+    std::size_t ReleaseSceneSnapshotResources(const RenderSceneSnapshot& scene) override;
+
     [[nodiscard]] SceneRendererCapabilities GetCapabilities() const override;
 
     [[nodiscard]] SceneRendererStats GetStats() const override;
