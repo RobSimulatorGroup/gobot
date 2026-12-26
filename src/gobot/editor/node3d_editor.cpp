@@ -28,6 +28,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <optional>
 
 namespace gobot {
 
@@ -61,6 +63,79 @@ bool ImGuiBlocksViewportInput() {
 
 bool IsFiniteVector(const Vector3& vector) {
     return std::isfinite(vector.x()) && std::isfinite(vector.y()) && std::isfinite(vector.z());
+}
+
+void CopyMatrix4ToFloatArray(const Matrix4& src, float (&dst)[16]) {
+    const RealType* data = src.data();
+    for (int i = 0; i < 16; ++i) {
+        dst[i] = static_cast<float>(data[i]);
+    }
+}
+
+Matrix4 FloatArrayToMatrix4(const float (&src)[16]) {
+    Matrix4 dst = Matrix4::Identity();
+    RealType* data = dst.data();
+    for (int i = 0; i < 16; ++i) {
+        data[i] = static_cast<RealType>(src[i]);
+    }
+    return dst;
+}
+
+bool FloatArraysApproxEqual(const float (&a)[16], const float (&b)[16], float eps) {
+    for (int i = 0; i < 16; ++i) {
+        if (std::abs(a[i] - b[i]) > eps) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ManipulateTransformPreservingPrecision(const Matrix4& view,
+                                            const Matrix4& projection,
+                                            ImGuizmo::OPERATION operation,
+                                            ImGuizmo::MODE mode,
+                                            const Matrix4& original_matrix,
+                                            const float* snap,
+                                            Matrix4* out_matrix) {
+    float view_f32[16];
+    float proj_f32[16];
+    float object_f32[16];
+    float object_before_f32[16];
+    float delta_f32[16];
+    CopyMatrix4ToFloatArray(view, view_f32);
+    CopyMatrix4ToFloatArray(projection, proj_f32);
+    CopyMatrix4ToFloatArray(original_matrix, object_f32);
+    std::memcpy(object_before_f32, object_f32, sizeof(object_f32));
+    CopyMatrix4ToFloatArray(Matrix4::Identity(), delta_f32);
+
+    static constexpr float kIdentityF32[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    const bool changed = ImGuizmo::Manipulate(
+            view_f32, proj_f32, operation, mode, object_f32, delta_f32, snap);
+    if (!changed) {
+        return false;
+    }
+    if (FloatArraysApproxEqual(object_f32, object_before_f32, 0.0f) &&
+        FloatArraysApproxEqual(delta_f32, kIdentityF32, 0.0f)) {
+        return false;
+    }
+    const Matrix4 updated = Node3DEditor::ApplyGizmoDeltaToTransform(
+            original_matrix,
+            object_before_f32,
+            object_f32,
+            delta_f32,
+            static_cast<uint32_t>(operation));
+    if (updated == original_matrix) {
+        return false;
+    }
+    if (out_matrix != nullptr) {
+        *out_matrix = updated;
+    }
+    return true;
 }
 
 }
@@ -452,16 +527,154 @@ void Node3DEditor::ApplyCameraViewMatrix(const Matrix4& view_matrix) {
     SetCameraOrbit(eye, at, up);
 }
 
-void Node3DEditor::DrawViewManipulator(const ImVec2& position, const ImVec2& size) {
-    Matrix4 view = camera3d_->GetViewMatrix();
-    Matrix4 projection = camera3d_->GetProjectionMatrix();
-    Matrix4 model = Matrix4::Identity();
-    const Matrix4 original_view = view;
+Matrix4 Node3DEditor::ApplyGizmoDeltaToTransform(const Matrix4& original_matrix,
+                                                 const float (&object_before_f32)[16],
+                                                 const float (&object_after_f32)[16],
+                                                 const float (&delta_matrix_f32)[16],
+                                                 uint32_t operation) {
+    static constexpr float kIdentityF32[16] = {
+            1.0f, 0.0f, 0.0f, 0.0f,
+            0.0f, 1.0f, 0.0f, 0.0f,
+            0.0f, 0.0f, 1.0f, 0.0f,
+            0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    if (FloatArraysApproxEqual(object_before_f32, object_after_f32, 0.0f) &&
+        FloatArraysApproxEqual(delta_matrix_f32, kIdentityF32, 0.0f)) {
+        return original_matrix;
+    }
 
-    ImGuizmo::ViewManipulate(view.data(), projection.data(), ImGuizmo::TRANSLATE, ImGuizmo::LOCAL,
-                             model.data(), distance_, position, size, 0x10101010);
-    if (!view.isApprox(original_view, CMP_EPSILON)) {
-        ApplyCameraViewMatrix(view);
+    const Matrix4 delta = FloatArrayToMatrix4(delta_matrix_f32);
+    if (!delta.allFinite()) {
+        return original_matrix;
+    }
+
+    const Matrix3 delta_linear = delta.block<3, 3>(0, 0);
+    const Vector3 delta_translation = delta.block<3, 1>(0, 3);
+
+    const uint32_t effective_op = (operation == InvalidGuizmoOperation())
+            ? static_cast<uint32_t>(ImGuizmo::UNIVERSAL)
+            : operation;
+    const bool allows_translate = (effective_op & static_cast<uint32_t>(ImGuizmo::TRANSLATE)) != 0u;
+    const bool allows_rotate = (effective_op & static_cast<uint32_t>(ImGuizmo::ROTATE)) != 0u;
+    const bool allows_scale =
+            (effective_op & static_cast<uint32_t>(ImGuizmo::SCALE | ImGuizmo::SCALEU)) != 0u;
+
+    auto apply_translation = [&]() -> Matrix4 {
+        if (delta_translation.squaredNorm() == static_cast<RealType>(0.0)) {
+            return original_matrix;
+        }
+        Matrix4 result = original_matrix;
+        result.block<3, 1>(0, 3) += delta_translation;
+        return result;
+    };
+
+    auto apply_scale = [&]() -> std::optional<Matrix4> {
+        const Vector3 diag = delta_linear.diagonal();
+        if (diag.x() <= static_cast<RealType>(0.0) ||
+            diag.y() <= static_cast<RealType>(0.0) ||
+            diag.z() <= static_cast<RealType>(0.0)) {
+            return std::nullopt;
+        }
+        Matrix4 result = original_matrix;
+        result.block<3, 3>(0, 0) = original_matrix.block<3, 3>(0, 0) * diag.asDiagonal();
+        return result;
+    };
+
+    auto apply_rotation = [&]() -> std::optional<Matrix4> {
+        const Matrix3 ortho_err = delta_linear.transpose() * delta_linear - Matrix3::Identity();
+        const RealType det = delta_linear.determinant();
+        if (ortho_err.cwiseAbs().maxCoeff() > static_cast<RealType>(1.0e-3) ||
+            det <= static_cast<RealType>(0.99) || det >= static_cast<RealType>(1.01)) {
+            return std::nullopt;
+        }
+        const Quaternion q_delta(delta_linear);
+        if (!q_delta.coeffs().allFinite() || q_delta.squaredNorm() <= static_cast<RealType>(0.0)) {
+            return std::nullopt;
+        }
+        const Matrix3 r_delta_so3 = q_delta.normalized().toRotationMatrix();
+        Matrix4 result = original_matrix;
+        result.block<3, 3>(0, 0) = r_delta_so3 * original_matrix.block<3, 3>(0, 0);
+        return result;
+    };
+
+    // Unambiguous dispatch when the active ImGuizmo operation selects a single transform family.
+    // Avoids any matrix-tolerance heuristic that could swallow tiny rotations (e.g. 1e-6 rad)
+    // or tiny scales (e.g. 1 + 1e-6).
+    if (allows_translate && !allows_rotate && !allows_scale) {
+        return apply_translation();
+    }
+    if (allows_scale && !allows_translate && !allows_rotate) {
+        if (auto scaled = apply_scale()) {
+            return *scaled;
+        }
+    }
+    if (allows_rotate && !allows_translate && !allows_scale) {
+        if (auto rotated = apply_rotation()) {
+            return *rotated;
+        }
+    }
+
+    // Combined operation mask (e.g. ImGuizmo::UNIVERSAL or auto-dispatch):
+    // ImGuizmo::HandleTranslation produces an exact identity 3x3 linear block and
+    // ImGuizmo::HandleScale produces exact zero off-diagonals and exact zero translation,
+    // so checking exact zeros preserves arbitrarily small non-zero rotation/scale deltas.
+    if (allows_translate) {
+        const bool exact_identity_linear =
+                (delta_linear - Matrix3::Identity()).cwiseAbs().maxCoeff() == static_cast<RealType>(0.0);
+        if (exact_identity_linear) {
+            return apply_translation();
+        }
+    }
+
+    if (allows_scale) {
+        Matrix3 off_diag = delta_linear;
+        off_diag.diagonal().setZero();
+        const bool exact_zero_off_diag = off_diag.cwiseAbs().maxCoeff() == static_cast<RealType>(0.0);
+        const bool exact_zero_trans = delta_translation.cwiseAbs().maxCoeff() == static_cast<RealType>(0.0);
+        if (exact_zero_off_diag && exact_zero_trans) {
+            if (auto scaled = apply_scale()) {
+                return *scaled;
+            }
+        }
+    }
+
+    if (allows_rotate) {
+        const bool pivot_unchanged_f32 =
+                std::abs(object_after_f32[12] - object_before_f32[12]) <= 1.0e-4f &&
+                std::abs(object_after_f32[13] - object_before_f32[13]) <= 1.0e-4f &&
+                std::abs(object_after_f32[14] - object_before_f32[14]) <= 1.0e-4f;
+        if (pivot_unchanged_f32) {
+            if (auto rotated = apply_rotation()) {
+                return *rotated;
+            }
+        }
+    }
+
+    // General fallback: choose left vs right delta composition matching ImGuizmo's f32 output.
+    const Matrix4 before_f32_mat = FloatArrayToMatrix4(object_before_f32);
+    const Matrix4 after_f32_mat = FloatArrayToMatrix4(object_after_f32);
+    const RealType left_err = (delta * before_f32_mat - after_f32_mat).cwiseAbs().maxCoeff();
+    const RealType right_err = (before_f32_mat * delta - after_f32_mat).cwiseAbs().maxCoeff();
+    return (left_err <= right_err) ? (delta * original_matrix) : (original_matrix * delta);
+}
+
+void Node3DEditor::DrawViewManipulator(const ImVec2& position, const ImVec2& size) {
+    const Matrix4 original_view = camera3d_->GetViewMatrix();
+    const Matrix4 projection = camera3d_->GetProjectionMatrix();
+    float view_f32[16];
+    float original_view_f32[16];
+    float projection_f32[16];
+    float model_f32[16];
+    CopyMatrix4ToFloatArray(original_view, view_f32);
+    std::memcpy(original_view_f32, view_f32, sizeof(view_f32));
+    CopyMatrix4ToFloatArray(projection, projection_f32);
+    CopyMatrix4ToFloatArray(Matrix4::Identity(), model_f32);
+
+    ImGuizmo::ViewManipulate(view_f32, projection_f32, ImGuizmo::TRANSLATE, ImGuizmo::LOCAL,
+                             model_f32, distance_, position, size, 0x10101010);
+    // Compare in float32 space so idle frames never quantize an f64 camera pose to float32.
+    if (!FloatArraysApproxEqual(view_f32, original_view_f32, 1.0e-5f)) {
+        ApplyCameraViewMatrix(FloatArrayToMatrix4(view_f32));
     }
 }
 
@@ -490,14 +703,14 @@ void Node3DEditor::OnImGuizmo() {
         }
         if(target && editor->IsRuntimeNode(target) && imguizmo_operation_!=InvalidGuizmoOperation()) {
             imguizmo_operation_=ImGuizmo::TRANSLATE;
-            Matrix4 matrix=context->GetRuntimePoseTarget(target->GetInstanceId()).value_or(target->GetGlobalTransform()).matrix();
-            float model[16];for(int i=0;i<16;++i) model[i]=float(matrix.data()[i]);
-            Matrix4 view=camera3d_->GetViewMatrix(),projection=camera3d_->GetProjectionMatrix();
+            const Matrix4 original_matrix=context->GetRuntimePoseTarget(target->GetInstanceId()).value_or(target->GetGlobalTransform()).matrix();
+            const Matrix4 view=camera3d_->GetViewMatrix(),projection=camera3d_->GetProjectionMatrix();
             float snap[3]={.0001f,.0001f,.0001f};
-            if(ImGuizmo::Manipulate(view.data(),projection.data(),ImGuizmo::TRANSLATE,ImGuizmo::LOCAL,
-                                   model,nullptr,snap_guizmo_?snap:nullptr)) {
-                for(int i=0;i<16;++i) matrix.data()[i]=RealType(model[i]);
-                context->SetRuntimePoseTarget(target->GetInstanceId(),Affine3(matrix));
+            Matrix4 updated_matrix = original_matrix;
+            if(ManipulateTransformPreservingPrecision(view, projection, ImGuizmo::TRANSLATE, ImGuizmo::LOCAL,
+                                                      original_matrix, snap_guizmo_ ? snap : nullptr,
+                                                      &updated_matrix)) {
+                context->SetRuntimePoseTarget(target->GetInstanceId(), Affine3(updated_matrix));
             }
             editing_=ImGuizmo::IsUsing();
         }
@@ -515,28 +728,21 @@ void Node3DEditor::OnImGuizmo() {
         if (imguizmo_operation_ == ImGuizmo::ROTATE || imguizmo_operation_ == ImGuizmo::UNIVERSAL) {
             ik_op = static_cast<ImGuizmo::OPERATION>(imguizmo_operation_);
         }
-        Matrix4 model_matrix = ik_session->GetTargetPose().matrix();
-        float object_matrix[16];
-        for (int i = 0; i < 16; ++i) {
-            object_matrix[i] = static_cast<float>(model_matrix.data()[i]);
-        }
-        Matrix4 view = camera3d_->GetViewMatrix();
-        Matrix4 projection = camera3d_->GetProjectionMatrix();
+        const Matrix4 original_matrix = ik_session->GetTargetPose().matrix();
+        const Matrix4 view = camera3d_->GetViewMatrix();
+        const Matrix4 projection = camera3d_->GetProjectionMatrix();
         float snap[3] = {0.01f, 0.01f, 0.01f};
         if (ik_op == ImGuizmo::ROTATE) {
             snap[0] = 5.0f;
             snap[1] = 5.0f;
             snap[2] = 5.0f;
         }
-        const bool changed = ImGuizmo::Manipulate(view.data(), projection.data(),
-                                                  ik_op, ImGuizmo::LOCAL, object_matrix, nullptr,
-                                                  snap_guizmo_ ? snap : nullptr);
-        if (changed) {
-            for (int i = 0; i < 16; ++i) {
-                model_matrix.data()[i] = static_cast<RealType>(object_matrix[i]);
-            }
+        Matrix4 updated_matrix = original_matrix;
+        if (ManipulateTransformPreservingPrecision(view, projection, ik_op, ImGuizmo::LOCAL,
+                                                   original_matrix, snap_guizmo_ ? snap : nullptr,
+                                                   &updated_matrix)) {
             // Only updates interactive preview goal; never mutates SceneTree or SceneCommandStack.
-            ik_session->SetTargetPose(Affine3(model_matrix));
+            ik_session->SetTargetPose(Affine3(updated_matrix));
         }
         editing_ = ImGuizmo::IsUsing();
         DrawViewManipulator(view_manipulate_position, view_manipulate_size);
@@ -563,14 +769,9 @@ void Node3DEditor::OnImGuizmo() {
             gizmo_drag_tx_.CancelOnEscape(context);
         }
 
-        Matrix4 model_matrix = selected_node_3d->GetGlobalTransform().matrix();
-        float object_matrix[16];
-        for (int i = 0; i < 16; ++i) {
-            object_matrix[i] = static_cast<float>(model_matrix.data()[i]);
-        }
-
-        Matrix4 view = camera3d_->GetViewMatrix();
-        Matrix4 projection = camera3d_->GetProjectionMatrix();
+        const Matrix4 original_matrix = selected_node_3d->GetGlobalTransform().matrix();
+        const Matrix4 view = camera3d_->GetViewMatrix();
+        const Matrix4 projection = camera3d_->GetProjectionMatrix();
         float snap[3] = {1.0f, 1.0f, 1.0f};
         if (imguizmo_operation_ == ImGuizmo::ROTATE) {
             snap[0] = 15.0f;
@@ -586,21 +787,23 @@ void Node3DEditor::OnImGuizmo() {
                 (imguizmo_operation_ == ImGuizmo::SCALE || gizmo_mode_ == GizmoMode::Local)
                         ? ImGuizmo::LOCAL
                         : ImGuizmo::WORLD;
-        bool changed = ImGuizmo::Manipulate(view.data(), projection.data(),
-                                            static_cast<ImGuizmo::OPERATION>(imguizmo_operation_),
-                                            active_mode, object_matrix, nullptr,
-                                            snap_guizmo_ ? snap : nullptr);
+        Matrix4 updated_matrix = original_matrix;
+        const bool changed = ManipulateTransformPreservingPrecision(
+                view,
+                projection,
+                static_cast<ImGuizmo::OPERATION>(imguizmo_operation_),
+                active_mode,
+                original_matrix,
+                snap_guizmo_ ? snap : nullptr,
+                &updated_matrix);
 
         if (changed && !gizmo_drag_tx_.IsGestureCancelled()) {
-            for (int i = 0; i < 16; ++i) {
-                model_matrix.data()[i] = static_cast<RealType>(object_matrix[i]);
-            }
             gizmo_drag_tx_.ExecuteMutation(
                     context,
                     "Transform Node",
                     std::make_unique<SetNode3DTransformCommand>(
                             selected_node_3d->GetInstanceId(),
-                            Affine3(model_matrix),
+                            Affine3(updated_matrix),
                             true));
         }
 
