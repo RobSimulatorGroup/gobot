@@ -12,6 +12,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "gobot/core/camera_types.hpp"
@@ -42,7 +43,18 @@ enum class ReadOnlySceneExportErrorCode : std::uint8_t {
     IoError = 11,
     UnsupportedJointType = 12,
     PathFallbackIdentityNotAllowed = 13,
+    Cancelled = 14,
 };
+
+struct SceneBundleProgressInfo {
+    std::string stage;
+    std::uint64_t completed{0};
+    std::uint64_t total{0};
+    std::string current_path;
+};
+
+using SceneBundleProgressCallback = std::function<void(const SceneBundleProgressInfo&)>;
+using SceneBundleCancelCheck = std::function<bool()>;
 
 GOBOT_EXPORT const char* ToString(ReadOnlySceneExportErrorCode code) noexcept;
 
@@ -510,6 +522,8 @@ class GOBOT_EXPORT ReadOnlySceneExtractor {
 public:
     [[nodiscard]] static bool IsDoublePrecisionBuild() noexcept;
     [[nodiscard]] static const char* GetBuildRealPrecision() noexcept;
+    [[nodiscard]] static bool IsMuJoCoArtifactSupported() noexcept;
+    [[nodiscard]] static std::string ComputeSha256Hex(std::string_view data);
 
     // Extracts an immutable strict-f64 descriptor from a loaded scene tree without stepping physics.
     static ReadOnlySceneExportResult Extract(
@@ -537,6 +551,16 @@ public:
             std::string* out_offending_path = nullptr,
             bool* out_offending_is_scene = nullptr);
 
+    static bool CollectSceneDependencyClosureWithProgress(
+            const std::string& scene_path,
+            SceneDependencyClosure* out_closure,
+            const SceneBundleProgressCallback& progress_callback,
+            const SceneBundleCancelCheck& is_cancelled,
+            ReadOnlySceneExportErrorCode* out_error_code = nullptr,
+            std::string* out_error = nullptr,
+            std::string* out_offending_path = nullptr,
+            bool* out_offending_is_scene = nullptr);
+
     // Populates descriptor.provenance.referenced_scenes and referenced_resources from an on-disk
     // scene path using CollectSceneDependencyClosure (shared by CLI, Python, and Editor).
     static bool PopulateOnDiskDependencyProvenance(
@@ -547,6 +571,13 @@ public:
     // directory (no symlinks, no untracked files/dirs, exact manifest.json + manifest.sha256 match).
     static bool VerifyBundleDirectoryIntegrity(
             const std::string& bundle_dir,
+            std::string* out_error = nullptr);
+
+    static bool VerifyBundleDirectoryIntegrityWithProgress(
+            const std::string& bundle_dir,
+            const SceneBundleProgressCallback& progress_callback,
+            const SceneBundleCancelCheck& is_cancelled,
+            bool* out_cancelled = nullptr,
             std::string* out_error = nullptr);
 
     // Converts a ReadOnlySceneDescriptor to canonical deterministic JSON.

@@ -273,11 +273,32 @@ struct ExistingBundleSnapshot {
 
 bool ValidateExistingGobotBundleDirectory(const std::filesystem::path& dir,
                                           ExistingBundleSnapshot* out_snapshot,
-                                          std::string* out_reason) {
+                                          std::string* out_reason,
+                                          const SceneBundleProgressCallback& progress_callback = {},
+                                          const SceneBundleCancelCheck& is_cancelled = {},
+                                          bool* out_cancelled = nullptr) {
+    if (out_cancelled != nullptr) {
+        *out_cancelled = false;
+    }
     auto fail = [&](std::string msg) -> bool {
         if (out_reason) *out_reason = std::move(msg);
         return false;
     };
+    auto check_cancel = [&]() -> bool {
+        if (is_cancelled && is_cancelled()) {
+            if (out_cancelled != nullptr) {
+                *out_cancelled = true;
+            }
+            if (out_reason != nullptr) {
+                *out_reason = "bundle verification cancelled";
+            }
+            return true;
+        }
+        return false;
+    };
+    if (check_cancel()) {
+        return false;
+    }
 
     const std::filesystem::path manifest_path = dir / "manifest.json";
     const std::filesystem::path sha_path = dir / "manifest.sha256";
@@ -404,6 +425,9 @@ bool ValidateExistingGobotBundleDirectory(const std::filesystem::path& dir,
     }
     const std::filesystem::recursive_directory_iterator end;
     for (; it != end; it.increment(ec)) {
+        if (check_cancel()) {
+            return false;
+        }
         if (ec) {
             return fail("failed scanning existing directory: " + ec.message());
         }
@@ -431,7 +455,12 @@ bool ValidateExistingGobotBundleDirectory(const std::filesystem::path& dir,
 
     // Verify every tracked file exists on disk and matches its manifest SHA-256 digest so locally edited
     // or truncated files inside a bundle directory are never silently deleted.
+    const std::uint64_t total_files = static_cast<std::uint64_t>(expected_sha_by_rel.size());
+    std::uint64_t verified_files = 0;
     for (const auto& [rel, expected_sha] : expected_sha_by_rel) {
+        if (check_cancel()) {
+            return false;
+        }
         if (seen_regular_files.find(rel) == seen_regular_files.end()) {
             return fail("existing bundle is missing tracked file '" + rel + "'");
         }
@@ -442,6 +471,10 @@ bool ValidateExistingGobotBundleDirectory(const std::filesystem::path& dir,
         }
         if (actual_sha != expected_sha) {
             return fail("existing tracked file '" + rel + "' has been modified (SHA-256 mismatch)");
+        }
+        ++verified_files;
+        if (progress_callback) {
+            progress_callback(SceneBundleProgressInfo{"verify_files", verified_files, total_files, rel});
         }
     }
     if (seen_regular_files.find("manifest.sha256") == seen_regular_files.end()) {
@@ -767,6 +800,9 @@ struct DependencyAuditState {
     std::map<std::string, ReferencedSceneProvenance> scenes_by_label;
     std::map<std::string, ReferencedResourceProvenance> resources_by_label;
     std::unordered_set<std::string> scanned_resource_keys;
+    SceneBundleProgressCallback progress_callback;
+    SceneBundleCancelCheck is_cancelled;
+    std::uint64_t hashed_items{0};
 };
 
 bool AuditSceneOrResourceRecursive(
@@ -789,6 +825,12 @@ bool RecordExternalResourceAndCompanions(
         std::string* out_error,
         std::string* out_offending_path,
         bool* out_offending_is_scene) {
+    if (state.is_cancelled && state.is_cancelled()) {
+        if (out_error_code) *out_error_code = ReadOnlySceneExportErrorCode::Cancelled;
+        if (out_error) *out_error = "Dependency audit cancelled.";
+        return false;
+    }
+
     std::error_code ec;
     const std::filesystem::path canon_path = std::filesystem::weakly_canonical(fs_path, ec);
     const std::string key = ec ? fs_path.lexically_normal().string() : canon_path.string();
@@ -816,6 +858,10 @@ bool RecordExternalResourceAndCompanions(
         if (out_offending_path) *out_offending_path = label;
         if (out_offending_is_scene) *out_offending_is_scene = false;
         return false;
+    }
+    ++state.hashed_items;
+    if (state.progress_callback) {
+        state.progress_callback(SceneBundleProgressInfo{"hash_dependencies", state.hashed_items, 0, label});
     }
     const std::uint64_t file_bytes = static_cast<std::uint64_t>(std::filesystem::file_size(fs_path, ec));
     if (ec) {
@@ -1009,6 +1055,11 @@ bool AuditSceneOrResourceRecursive(
         std::string* out_offending_path,
         bool* out_offending_is_scene) {
     (void)declared_type;
+    if (state.is_cancelled && state.is_cancelled()) {
+        if (out_error_code) *out_error_code = ReadOnlySceneExportErrorCode::Cancelled;
+        if (out_error) *out_error = "Dependency audit cancelled.";
+        return false;
+    }
     const std::filesystem::path fs_path = ResolveFilesystemPath(raw_path, referrer_dir);
     std::error_code ec;
     const std::filesystem::path canonical_key_path = std::filesystem::weakly_canonical(fs_path, ec);
@@ -1053,6 +1104,10 @@ bool AuditSceneOrResourceRecursive(
             if (out_offending_path) *out_offending_path = label;
             if (out_offending_is_scene) *out_offending_is_scene = true;
             return false;
+        }
+        ++state.hashed_items;
+        if (state.progress_callback) {
+            state.progress_callback(SceneBundleProgressInfo{"hash_dependencies", state.hashed_items, 0, label});
         }
     }
 
@@ -1163,8 +1218,9 @@ EntityIdentityDescriptor BuildIdentity(const Node* node,
                                        std::uint64_t fallback_stable_id) {
     EntityIdentityDescriptor id;
     id.name = scoped_name;
-    id.scene_path = canonical_path;
     if (node != nullptr) {
+        const std::string rooted_path = CanonicalScenePath(node, scene_root);
+        id.scene_path = !rooted_path.empty() ? rooted_path : canonical_path;
         const ResolvedStableIdentity resolved = ResolveNodeStableIdentity(node, scene_root);
         id.stable_id = resolved.stable_id;
         id.stable_key = resolved.stable_key;
@@ -1173,6 +1229,7 @@ EntityIdentityDescriptor BuildIdentity(const Node* node,
         id.persistent_groups = node->GetPersistentGroups();
         std::sort(id.persistent_groups.begin(), id.persistent_groups.end());
     } else {
+        id.scene_path = canonical_path;
         id.stable_id = fallback_stable_id != 0 ? fallback_stable_id : HashStableIdentityFnv1a64(canonical_path);
         id.stable_key = canonical_path;
         id.stable_id_source = StableIdentitySource::PathFallback;
@@ -1603,6 +1660,8 @@ const char* ToString(ReadOnlySceneExportErrorCode code) noexcept {
         case ReadOnlySceneExportErrorCode::UnsupportedJointType: return "unsupported_joint_type";
         case ReadOnlySceneExportErrorCode::PathFallbackIdentityNotAllowed:
             return "path_fallback_identity_not_allowed";
+        case ReadOnlySceneExportErrorCode::Cancelled:
+            return "cancelled";
     }
     return "unknown";
 }
@@ -1613,6 +1672,14 @@ bool ReadOnlySceneExtractor::IsDoublePrecisionBuild() noexcept {
 
 const char* ReadOnlySceneExtractor::GetBuildRealPrecision() noexcept {
     return IsDoublePrecisionBuild() ? "f64" : "f32";
+}
+
+bool ReadOnlySceneExtractor::IsMuJoCoArtifactSupported() noexcept {
+    return PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu);
+}
+
+std::string ReadOnlySceneExtractor::ComputeSha256Hex(std::string_view data) {
+    return Sha256Hex(data);
 }
 
 ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
@@ -1727,12 +1794,30 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
     desc.provenance.source_scene_path = NormalizeSourceSceneLabel(source_scene_path);
     desc.provenance.scene_instances = std::move(collected_instances);
     desc.diagnostics = compiled.diagnostics;
+    for (PhysicsSceneCompileDiagnostic& diag : desc.diagnostics) {
+        if (!diag.path.empty()) {
+            if (const auto d_it = path_to_node.find(diag.path); d_it != path_to_node.end()) {
+                const std::string rooted = CanonicalScenePath(d_it->second, scene_root);
+                if (!rooted.empty()) {
+                    diag.path = rooted;
+                }
+            }
+        }
+    }
 
     // Effective physics settings (complete S4.1 settings).
     {
         PhysicsSettingsDescriptor& ps = desc.physics_settings;
         ps.has_scene_authored_settings = compiled.snapshot.authored_world_settings.has_value();
         ps.source_scene_path = compiled.snapshot.authored_world_settings_path;
+        if (!ps.source_scene_path.empty()) {
+            if (const auto ps_it = path_to_node.find(ps.source_scene_path); ps_it != path_to_node.end()) {
+                const std::string rooted = CanonicalScenePath(ps_it->second, scene_root);
+                if (!rooted.empty()) {
+                    ps.source_scene_path = rooted;
+                }
+            }
+        }
         ps.gravity_mps2 = {
                 static_cast<double>(effective_settings.gravity.x()),
                 static_cast<double>(effective_settings.gravity.y()),
@@ -2407,6 +2492,26 @@ bool ReadOnlySceneExtractor::CollectSceneDependencyClosure(
         std::string* out_error,
         std::string* out_offending_path,
         bool* out_offending_is_scene) {
+    return CollectSceneDependencyClosureWithProgress(
+            scene_path,
+            out_closure,
+            {},
+            {},
+            out_error_code,
+            out_error,
+            out_offending_path,
+            out_offending_is_scene);
+}
+
+bool ReadOnlySceneExtractor::CollectSceneDependencyClosureWithProgress(
+        const std::string& scene_path,
+        SceneDependencyClosure* out_closure,
+        const SceneBundleProgressCallback& progress_callback,
+        const SceneBundleCancelCheck& is_cancelled,
+        ReadOnlySceneExportErrorCode* out_error_code,
+        std::string* out_error,
+        std::string* out_offending_path,
+        bool* out_offending_is_scene) {
     if (out_closure != nullptr) {
         out_closure->referenced_scenes.clear();
         out_closure->referenced_resources.clear();
@@ -2420,6 +2525,8 @@ bool ReadOnlySceneExtractor::CollectSceneDependencyClosure(
     const std::filesystem::path root_fs = ResolveFilesystemPath(scene_path);
     DependencyAuditState state;
     state.fallback_root_dir = root_fs.parent_path();
+    state.progress_callback = progress_callback;
+    state.is_cancelled = is_cancelled;
 
     if (!AuditSceneOrResourceRecursive(
                 scene_path,
@@ -2470,6 +2577,18 @@ bool ReadOnlySceneExtractor::PopulateOnDiskDependencyProvenance(
 bool ReadOnlySceneExtractor::VerifyBundleDirectoryIntegrity(
         const std::string& bundle_dir,
         std::string* out_error) {
+    return VerifyBundleDirectoryIntegrityWithProgress(bundle_dir, {}, {}, nullptr, out_error);
+}
+
+bool ReadOnlySceneExtractor::VerifyBundleDirectoryIntegrityWithProgress(
+        const std::string& bundle_dir,
+        const SceneBundleProgressCallback& progress_callback,
+        const SceneBundleCancelCheck& is_cancelled,
+        bool* out_cancelled,
+        std::string* out_error) {
+    if (out_cancelled != nullptr) {
+        *out_cancelled = false;
+    }
     if (bundle_dir.empty()) {
         if (out_error) *out_error = "Bundle directory path must not be empty.";
         return false;
@@ -2486,7 +2605,8 @@ bool ReadOnlySceneExtractor::VerifyBundleDirectoryIntegrity(
         return false;
     }
     ExistingBundleSnapshot snapshot;
-    return ValidateExistingGobotBundleDirectory(abs_dir, &snapshot, out_error);
+    return ValidateExistingGobotBundleDirectory(
+            abs_dir, &snapshot, out_error, progress_callback, is_cancelled, out_cancelled);
 }
 
 ReadOnlySceneExportResult ReadOnlySceneExtractor::LoadAndExtractFromPath(

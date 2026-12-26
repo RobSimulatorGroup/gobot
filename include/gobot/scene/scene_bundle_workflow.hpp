@@ -86,6 +86,9 @@ struct SceneBundleVerifyOptions {
     std::string against_project_dir;
     // Optional override for source scene path when checking against a project.
     std::string source_scene_override;
+    // Optional background progress & cancellation hooks (safe on worker threads).
+    SceneBundleProgressCallback progress_callback;
+    SceneBundleCancelCheck is_cancelled;
 };
 
 struct SceneBundleVerifyReport {
@@ -113,6 +116,38 @@ struct SceneBundleDiffOptions {
     double angle_tolerance_deg{1e-4};
     double mass_tolerance_kg{1e-6};
     double param_tolerance{1e-9};
+    SceneBundleProgressCallback progress_callback;
+    SceneBundleCancelCheck is_cancelled;
+};
+
+struct SceneBundleDescriptorSnapshot {
+    std::string label;
+    std::string descriptor_sha256;
+    Json descriptor_json;
+    std::string build_real_precision;
+    bool allow_f32_preview{false};
+    std::string source_scene_path;
+    bool has_compiled_mujoco_artifact{false};
+};
+
+// High-impact change summary extracted deterministically from SceneBundleDiffReport for
+// pre-overwrite review and audit dashboards.
+struct SceneBundleDiffHighlights {
+    std::vector<std::string> robot_instance_replacements;
+    std::vector<std::string> stable_id_changes;
+    std::vector<std::string> joint_and_actuator_changes;
+    std::vector<std::string> collision_geometry_changes;
+    std::vector<std::string> attachment_pad_overload_changes;
+    std::vector<std::string> physics_timestep_and_solver_changes;
+
+    [[nodiscard]] bool HasAny() const noexcept {
+        return !robot_instance_replacements.empty() ||
+               !stable_id_changes.empty() ||
+               !joint_and_actuator_changes.empty() ||
+               !collision_geometry_changes.empty() ||
+               !attachment_pad_overload_changes.empty() ||
+               !physics_timestep_and_solver_changes.empty();
+    }
 };
 
 struct SceneBundleFieldDelta {
@@ -253,6 +288,24 @@ public:
     static SceneBundleVerifyReport VerifySceneBundle(
             const std::string& bundle_dir,
             const SceneBundleVerifyOptions& options = {});
+
+    // Verifies an on-disk bundle directory and captures its canonical descriptor JSON & metadata
+    // in memory (used by both DiffSceneBundles and Editor pre-/post-overwrite diffing).
+    static bool CaptureVerifiedBundleSnapshot(
+            const std::string& bundle_dir,
+            const SceneBundleVerifyOptions& verify_options,
+            SceneBundleDescriptorSnapshot* out_snapshot,
+            SceneBundleVerifyReport* out_verify_report = nullptr);
+
+    // Core descriptor-to-descriptor semantic & physical diff engine shared by CLI DiffSceneBundles
+    // and Editor in-memory pre-overwrite preview / post-overwrite audit.
+    static SceneBundleDiffReport DiffSceneDescriptorSnapshots(
+            const SceneBundleDescriptorSnapshot& before_snapshot,
+            const SceneBundleDescriptorSnapshot& after_snapshot,
+            const SceneBundleDiffOptions& options = {});
+
+    // Summarizes high-impact physical & identity changes from a diff report into 6 audit buckets.
+    static SceneBundleDiffHighlights SummarizeDiffHighlights(const SceneBundleDiffReport& report);
 
     static SceneBundleDiffReport DiffSceneBundles(
             const std::string& before_bundle_dir,
