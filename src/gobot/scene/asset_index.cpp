@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -613,6 +614,26 @@ void ParseJresMetadata(const std::filesystem::path& abs_path, AssetMetadataEntry
             entry.root_name = res["resource_name"].get<std::string>();
         }
     }
+    std::vector<SceneDocumentExternalResourceEntry> ext_resources;
+    std::string ext_err;
+    if (ParseSceneDocumentExternalResources(doc, entry.res_path, &ext_resources, &ext_err)) {
+        std::set<std::string> scene_refs;
+        std::set<std::string> res_refs;
+        for (const auto& ext : ext_resources) {
+            const std::string resolved = ext.resolved_path.empty()
+                                                 ? ProjectAssetIndex::NormalizeResPath(ext.raw_path)
+                                                 : ProjectAssetIndex::NormalizeResPath(ext.resolved_path);
+            if (resolved.empty()) continue;
+            const std::string ext_lower = ToLowerAscii(std::filesystem::path(resolved).extension().string());
+            if (ext.type == "PackedScene" || ext_lower == ".jscn") {
+                scene_refs.insert(resolved);
+            } else {
+                res_refs.insert(resolved);
+            }
+        }
+        entry.referenced_scene_paths.assign(scene_refs.begin(), scene_refs.end());
+        entry.referenced_resource_paths.assign(res_refs.begin(), res_refs.end());
+    }
     const std::string lower_type = ToLowerAscii(entry.root_type);
     if (lower_type.find("material") != std::string::npos) {
         entry.category = RoboticsAssetCategory::Material;
@@ -626,8 +647,165 @@ void ParseJresMetadata(const std::filesystem::path& abs_path, AssetMetadataEntry
     }
 }
 
+std::string TryResolveLocalResPath(const std::filesystem::path& candidate_path,
+                                   const std::filesystem::path& project_root) {
+    if (candidate_path.empty() || project_root.empty()) {
+        return {};
+    }
+    const std::filesystem::path normalized = candidate_path.lexically_normal();
+    const std::filesystem::path rel = normalized.lexically_relative(project_root);
+    if (rel.empty()) {
+        return {};
+    }
+    const std::string rel_posix = rel.generic_string();
+    if (rel_posix.empty() || rel_posix == "." || StartsWithAscii(rel_posix, "..")) {
+        return {};
+    }
+    return ProjectAssetIndex::NormalizeResPath("res://" + rel_posix);
+}
+
+void ExtractXmlResourceDependencies(const std::string& text,
+                                    const std::filesystem::path& xml_abs_path,
+                                    const std::filesystem::path& project_root,
+                                    bool is_mjcf,
+                                    AssetMetadataEntry& entry) {
+    if (project_root.empty()) {
+        return;
+    }
+    std::filesystem::path mesh_base_dir = xml_abs_path.parent_path();
+    if (is_mjcf) {
+        const std::string meshdir = ExtractXmlAttributeValue(text, "<compiler", "meshdir");
+        if (!meshdir.empty()) {
+            mesh_base_dir = (xml_abs_path.parent_path() / meshdir).lexically_normal();
+        }
+    }
+
+    std::set<std::string> refs(entry.referenced_resource_paths.begin(),
+                               entry.referenced_resource_paths.end());
+    for (const std::string_view attr : {std::string_view("filename=\""), std::string_view("file=\"")}) {
+        std::size_t pos = 0;
+        while ((pos = text.find(attr, pos)) != std::string::npos) {
+            pos += attr.size();
+            const std::size_t close = text.find('"', pos);
+            if (close == std::string::npos) break;
+            std::string ref = TrimAscii(text.substr(pos, close - pos));
+            pos = close + 1;
+            if (ref.empty() || StartsWithAscii(ref, "package://")) continue;
+            if (StartsWithAscii(ref, "res://")) {
+                const std::string norm = ProjectAssetIndex::NormalizeResPath(ref);
+                if (!norm.empty()) refs.insert(norm);
+                continue;
+            }
+            if (StartsWithAscii(ref, "file://")) {
+                ref = ref.substr(7);
+            }
+            const std::filesystem::path raw_p(ref);
+            const std::filesystem::path direct_candidate =
+                    raw_p.is_absolute() ? raw_p : (xml_abs_path.parent_path() / raw_p);
+            std::filesystem::path chosen = direct_candidate;
+            if (is_mjcf && !raw_p.is_absolute() && mesh_base_dir != xml_abs_path.parent_path()) {
+                std::error_code ec;
+                const std::filesystem::path meshdir_candidate = mesh_base_dir / raw_p;
+                if (std::filesystem::is_regular_file(meshdir_candidate, ec) ||
+                    !std::filesystem::is_regular_file(direct_candidate, ec)) {
+                    chosen = meshdir_candidate;
+                }
+            }
+            const std::string localized = TryResolveLocalResPath(chosen, project_root);
+            if (!localized.empty() && localized != entry.res_path) {
+                refs.insert(localized);
+            }
+        }
+    }
+    entry.referenced_resource_paths.assign(refs.begin(), refs.end());
+}
+
+void ExtractCompanionMeshResourceDependencies(const std::filesystem::path& abs_path,
+                                              std::string_view ext_lower,
+                                              const std::filesystem::path& project_root,
+                                              AssetMetadataEntry& entry) {
+    if (project_root.empty()) {
+        return;
+    }
+    std::set<std::string> refs(entry.referenced_resource_paths.begin(),
+                               entry.referenced_resource_paths.end());
+    if (ext_lower == ".obj") {
+        std::string head;
+        if (!ReadTextFileLimited(abs_path, 65536u, &head, nullptr)) return;
+        std::istringstream iss(head);
+        std::string line;
+        while (std::getline(iss, line)) {
+            const std::string trimmed = TrimAscii(line);
+            if (trimmed.size() > 7u &&
+                (StartsWithAscii(ToLowerAscii(trimmed), "mtllib ") ||
+                 StartsWithAscii(ToLowerAscii(trimmed), "mtllib\t"))) {
+                const std::string rest = TrimAscii(trimmed.substr(7u));
+                if (rest.empty()) continue;
+                const std::filesystem::path single = abs_path.parent_path() / rest;
+                std::error_code ec;
+                if (std::filesystem::is_regular_file(single, ec)) {
+                    const std::string loc = TryResolveLocalResPath(single, project_root);
+                    if (!loc.empty() && loc != entry.res_path) refs.insert(loc);
+                } else {
+                    std::istringstream tok_ss(rest);
+                    std::string tok;
+                    while (tok_ss >> tok) {
+                        const std::string loc = TryResolveLocalResPath(abs_path.parent_path() / tok, project_root);
+                        if (!loc.empty() && loc != entry.res_path) refs.insert(loc);
+                    }
+                }
+            }
+        }
+    } else if (ext_lower == ".mtl") {
+        std::string text;
+        if (!ReadTextFileLimited(abs_path, 262144u, &text, nullptr)) return;
+        std::istringstream iss(text);
+        std::string line;
+        while (std::getline(iss, line)) {
+            const std::string trimmed = TrimAscii(line);
+            if (trimmed.empty() || trimmed[0] == '#') continue;
+            const std::string lower = ToLowerAscii(trimmed);
+            if (StartsWithAscii(lower, "map_") || StartsWithAscii(lower, "bump ") ||
+                StartsWithAscii(lower, "bump\t") || StartsWithAscii(lower, "norm ") ||
+                StartsWithAscii(lower, "norm\t") || StartsWithAscii(lower, "disp ") ||
+                StartsWithAscii(lower, "decal ") || StartsWithAscii(lower, "refl ")) {
+                const std::size_t ws = trimmed.find_last_of(" \t");
+                if (ws != std::string::npos && ws + 1u < trimmed.size()) {
+                    const std::string rel = trimmed.substr(ws + 1u);
+                    const std::string loc = TryResolveLocalResPath(abs_path.parent_path() / rel, project_root);
+                    if (!loc.empty() && loc != entry.res_path) refs.insert(loc);
+                }
+            }
+        }
+    } else if (ext_lower == ".gltf") {
+        std::string text;
+        if (!ReadTextFileLimited(abs_path, 4u * 1024u * 1024u, &text, nullptr)) return;
+        Json doc;
+        try {
+            doc = Json::parse(text);
+        } catch (...) {
+            return;
+        }
+        if (!doc.is_object()) return;
+        auto scan_uri_array = [&](const char* key) {
+            if (!doc.contains(key) || !doc[key].is_array()) return;
+            for (const auto& item : doc[key]) {
+                if (!item.is_object() || !item.contains("uri") || !item["uri"].is_string()) continue;
+                const std::string uri = TrimAscii(item["uri"].get<std::string>());
+                if (uri.empty() || StartsWithAscii(ToLowerAscii(uri), "data:")) continue;
+                const std::string loc = TryResolveLocalResPath(abs_path.parent_path() / uri, project_root);
+                if (!loc.empty() && loc != entry.res_path) refs.insert(loc);
+            }
+        };
+        scan_uri_array("buffers");
+        scan_uri_array("images");
+    }
+    entry.referenced_resource_paths.assign(refs.begin(), refs.end());
+}
+
 void ParseRobotXmlMetadata(const std::filesystem::path& abs_path,
                            std::string_view ext_lower,
+                           const std::filesystem::path& project_root,
                            AssetMetadataEntry& entry) {
     // Cap lightweight XML sniff at 4 MiB to stay fast on huge generated files while still scanning cleanly.
     std::string text;
@@ -654,6 +832,7 @@ void ParseRobotXmlMetadata(const std::filesystem::path& abs_path,
         entry.camera_count = CountXmlTagOccurrences(text, "camera");
         if (entry.camera_count > 0) entry.sensor_flags |= SensorCapability_MonoCamera;
         if (entry.camera_count >= 2) entry.sensor_flags |= SensorCapability_StereoCamera;
+        ExtractXmlResourceDependencies(text, abs_path, project_root, /*is_mjcf=*/true, entry);
         return;
     }
 
@@ -665,6 +844,7 @@ void ParseRobotXmlMetadata(const std::filesystem::path& abs_path,
         entry.root_name = ExtractXmlAttributeValue(text, "<robot", "name");
         entry.link_count = CountXmlTagOccurrences(text, "link");
         entry.joint_count = CountXmlTagOccurrences(text, "joint");
+        ExtractXmlResourceDependencies(text, abs_path, project_root, /*is_mjcf=*/false, entry);
         return;
     }
 
@@ -673,6 +853,7 @@ void ParseRobotXmlMetadata(const std::filesystem::path& abs_path,
 }
 
 AssetMetadataEntry IndexSingleFile(const std::filesystem::path& abs_path,
+                                   const std::filesystem::path& project_root,
                                    const std::string& relative_posix,
                                    bool is_hidden,
                                    bool is_internal_sidecar,
@@ -696,12 +877,20 @@ AssetMetadataEntry IndexSingleFile(const std::filesystem::path& abs_path,
     } else if (ext == ".jres" || ext == ".res") {
         ParseJresMetadata(abs_path, entry);
     } else if (ext == ".urdf" || ext == ".mjcf" || ext == ".xml") {
-        ParseRobotXmlMetadata(abs_path, ext, entry);
+        ParseRobotXmlMetadata(abs_path, ext, project_root, entry);
     } else if (IsMeshExtension(ext)) {
         entry.file_kind = AssetFileKind::Mesh;
         entry.category = RoboticsAssetCategory::Mesh;
         entry.default_drop_behavior = AssetDropBehavior::CreateMeshNode;
         entry.root_type = "Mesh";
+        if (ext == ".obj" || ext == ".gltf") {
+            ExtractCompanionMeshResourceDependencies(abs_path, ext, project_root, entry);
+        }
+    } else if (ext == ".mtl") {
+        entry.file_kind = AssetFileKind::Other;
+        entry.category = RoboticsAssetCategory::Material;
+        entry.root_type = "MaterialLibrary";
+        ExtractCompanionMeshResourceDependencies(abs_path, ext, project_root, entry);
     } else if (IsImageExtension(ext)) {
         entry.file_kind = AssetFileKind::ImageTexture;
         entry.category = RoboticsAssetCategory::Material;
@@ -721,6 +910,26 @@ AssetMetadataEntry IndexSingleFile(const std::filesystem::path& abs_path,
 
     FinalizeSearchHaystack(entry);
     return entry;
+}
+
+bool AssetEntryMetadataChanged(const AssetMetadataEntry& prev, const AssetMetadataEntry& cur) {
+    return prev.file_size_bytes != cur.file_size_bytes ||
+           prev.mtime_ns != cur.mtime_ns ||
+           prev.file_kind != cur.file_kind ||
+           prev.category != cur.category ||
+           prev.parse_ok != cur.parse_ok ||
+           prev.parse_error != cur.parse_error ||
+           prev.is_hidden != cur.is_hidden ||
+           prev.is_internal_sidecar != cur.is_internal_sidecar ||
+           prev.root_type != cur.root_type ||
+           prev.root_name != cur.root_name ||
+           prev.semantic_label != cur.semantic_label ||
+           prev.stable_id != cur.stable_id ||
+           prev.node_count != cur.node_count ||
+           prev.mesh_instance_count != cur.mesh_instance_count ||
+           prev.sub_scene_instance_count != cur.sub_scene_instance_count ||
+           prev.referenced_scene_paths != cur.referenced_scene_paths ||
+           prev.referenced_resource_paths != cur.referenced_resource_paths;
 }
 
 bool ContainsAllTokens(std::string_view haystack_lower,
@@ -990,6 +1199,113 @@ std::vector<std::string> AssetIndexSnapshot::GetReverseReferences(std::string_vi
     return it->second;
 }
 
+std::vector<std::string> AssetIndexSnapshot::GetReverseAssetReferences(std::string_view asset_res_path) const {
+    const std::string normalized = ProjectAssetIndex::NormalizeResPath(asset_res_path);
+    const auto it = reverse_asset_references.find(normalized);
+    if (it == reverse_asset_references.end()) {
+        return {};
+    }
+    return it->second;
+}
+
+std::vector<std::string> AssetIndexSnapshot::GetTransitiveReverseAssetReferences(
+        std::string_view asset_res_path) const {
+    const std::string root = ProjectAssetIndex::NormalizeResPath(asset_res_path);
+    if (root.empty()) {
+        return {};
+    }
+    std::set<std::string> visited;
+    visited.insert(root);
+    std::deque<std::string> queue;
+    queue.push_back(root);
+    std::set<std::string> dependents;
+
+    while (!queue.empty()) {
+        const std::string cur = std::move(queue.front());
+        queue.pop_front();
+        const auto it = reverse_asset_references.find(cur);
+        if (it == reverse_asset_references.end()) {
+            continue;
+        }
+        for (const std::string& parent : it->second) {
+            if (visited.insert(parent).second) {
+                dependents.insert(parent);
+                queue.push_back(parent);
+            }
+        }
+    }
+    return std::vector<std::string>(dependents.begin(), dependents.end());
+}
+
+AssetIndexDiff ProjectAssetIndex::DiffSnapshots(
+        const AssetIndexSnapshot* previous_snapshot,
+        const AssetIndexSnapshot* current_snapshot) {
+    AssetIndexDiff diff;
+    if (previous_snapshot == nullptr && current_snapshot == nullptr) {
+        return diff;
+    }
+
+    std::set<std::string> direct_seeds;
+    if (previous_snapshot == nullptr) {
+        diff.added_paths.reserve(current_snapshot->entries.size());
+        for (const auto& cur : current_snapshot->entries) {
+            diff.added_paths.push_back(cur.res_path);
+            direct_seeds.insert(cur.res_path);
+        }
+    } else if (current_snapshot == nullptr) {
+        diff.removed_paths.reserve(previous_snapshot->entries.size());
+        for (const auto& prev : previous_snapshot->entries) {
+            diff.removed_paths.push_back(prev.res_path);
+            direct_seeds.insert(prev.res_path);
+        }
+    } else {
+        for (const auto& cur : current_snapshot->entries) {
+            const AssetMetadataEntry* prev = previous_snapshot->FindByResPath(cur.res_path);
+            if (prev == nullptr) {
+                diff.added_paths.push_back(cur.res_path);
+                direct_seeds.insert(cur.res_path);
+            } else if (AssetEntryMetadataChanged(*prev, cur)) {
+                diff.modified_paths.push_back(cur.res_path);
+                direct_seeds.insert(cur.res_path);
+            }
+        }
+        for (const auto& prev : previous_snapshot->entries) {
+            if (current_snapshot->FindByResPath(prev.res_path) == nullptr) {
+                diff.removed_paths.push_back(prev.res_path);
+                direct_seeds.insert(prev.res_path);
+            }
+        }
+    }
+
+    std::sort(diff.added_paths.begin(), diff.added_paths.end());
+    std::sort(diff.removed_paths.begin(), diff.removed_paths.end());
+    std::sort(diff.modified_paths.begin(), diff.modified_paths.end());
+
+    // Propagate invalidation recursively across BOTH previous and current reverse-dependency graphs
+    // so multi-hop chains (Mesh -> Tool -> Robot -> Workstation), deletions, recreations, and
+    // rewired dependencies all invalidate reliably while remaining cycle-safe.
+    std::set<std::string> affected(direct_seeds.begin(), direct_seeds.end());
+    std::deque<std::string> bfs(direct_seeds.begin(), direct_seeds.end());
+    while (!bfs.empty()) {
+        const std::string cur = std::move(bfs.front());
+        bfs.pop_front();
+        auto enqueue_from = [&](const AssetIndexSnapshot* snap) {
+            if (snap == nullptr) return;
+            const auto it = snap->reverse_asset_references.find(cur);
+            if (it == snap->reverse_asset_references.end()) return;
+            for (const std::string& parent : it->second) {
+                if (affected.insert(parent).second) {
+                    bfs.push_back(parent);
+                }
+            }
+        };
+        enqueue_from(previous_snapshot);
+        enqueue_from(current_snapshot);
+    }
+    diff.affected_paths.assign(affected.begin(), affected.end());
+    return diff;
+}
+
 void AssetIndexSnapshot::RebuildDerivedTables() {
     std::sort(entries.begin(), entries.end(), [](const AssetMetadataEntry& a, const AssetMetadataEntry& b) {
         return a.res_path < b.res_path;
@@ -998,6 +1314,7 @@ void AssetIndexSnapshot::RebuildDerivedTables() {
     index_by_res_path.clear();
     index_by_res_path.reserve(entries.size());
     reverse_scene_references.clear();
+    reverse_asset_references.clear();
 
     std::unordered_map<std::string, std::size_t> dir_index_by_path;
     directories.clear();
@@ -1063,7 +1380,15 @@ void AssetIndexSnapshot::RebuildDerivedTables() {
         index_by_res_path[e.res_path] = i;
 
         for (const std::string& target : e.referenced_scene_paths) {
-            reverse_scene_references[target].push_back(e.res_path);
+            const std::string norm_target = ProjectAssetIndex::NormalizeResPath(target);
+            if (norm_target.empty()) continue;
+            reverse_scene_references[norm_target].push_back(e.res_path);
+            reverse_asset_references[norm_target].push_back(e.res_path);
+        }
+        for (const std::string& target : e.referenced_resource_paths) {
+            const std::string norm_target = ProjectAssetIndex::NormalizeResPath(target);
+            if (norm_target.empty()) continue;
+            reverse_asset_references[norm_target].push_back(e.res_path);
         }
 
         const std::size_t dir_idx = ensure_dir(e.directory_path, e.is_hidden, e.is_internal_sidecar);
@@ -1080,6 +1405,10 @@ void AssetIndexSnapshot::RebuildDerivedTables() {
     }
 
     for (auto& [target, refs] : reverse_scene_references) {
+        std::sort(refs.begin(), refs.end());
+        refs.erase(std::unique(refs.begin(), refs.end()), refs.end());
+    }
+    for (auto& [target, refs] : reverse_asset_references) {
         std::sort(refs.begin(), refs.end());
         refs.erase(std::unique(refs.begin(), refs.end()), refs.end());
     }
@@ -1220,6 +1549,7 @@ AssetIndexSnapshot ProjectAssetIndex::ScanProjectSync(
     AssetIndexSnapshot snapshot;
     snapshot.project_root = project_root;
     snapshot.generation = (previous_snapshot != nullptr) ? (previous_snapshot->generation + 1u) : 1u;
+    snapshot.forced_reparse = options.force_reparse;
 
     if (project_root.empty()) {
         snapshot.ok = false;
@@ -1355,7 +1685,7 @@ AssetIndexSnapshot ProjectAssetIndex::ScanProjectSync(
             ++snapshot.reused_from_cache_count;
         } else {
             snapshot.entries.push_back(IndexSingleFile(
-                    df.abs_path, df.relative_posix, df.is_hidden, df.is_internal_sidecar,
+                    df.abs_path, root_path, df.relative_posix, df.is_hidden, df.is_internal_sidecar,
                     df.file_size, df.mtime_ns));
             ++snapshot.reparsed_count;
         }

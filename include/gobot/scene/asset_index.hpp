@@ -216,25 +216,40 @@ struct GOBOT_EXPORT AssetIndexScanOptions {
     std::function<bool()> is_cancelled;
 };
 
+struct GOBOT_EXPORT AssetIndexDiff {
+    std::vector<std::string> added_paths;     // Present in current, absent in previous (includes recreated files)
+    std::vector<std::string> removed_paths;   // Present in previous, absent in current
+    std::vector<std::string> modified_paths;  // Present in both with metadata/content/dependency changes
+    std::vector<std::string> affected_paths;  // Direct changes + transitive reverse dependents across prev & current
+
+    [[nodiscard]] bool Empty() const noexcept {
+        return added_paths.empty() && removed_paths.empty() && modified_paths.empty();
+    }
+};
+
 struct GOBOT_EXPORT AssetIndexSnapshot {
     std::string project_root;
     std::uint64_t generation{0};
     bool ok{false};
     bool cancelled{false};
+    bool forced_reparse{false};
     std::string error;
     std::size_t reparsed_count{0};
     std::size_t reused_from_cache_count{0};
     std::vector<AssetMetadataEntry> entries;
     std::unordered_map<std::string, std::size_t> index_by_res_path;
     std::unordered_map<std::string, std::vector<std::string>> reverse_scene_references;
+    std::unordered_map<std::string, std::vector<std::string>> reverse_asset_references;
     std::vector<AssetDirectoryNode> directories;
 
     [[nodiscard]] const AssetMetadataEntry* FindByResPath(std::string_view res_path) const;
     [[nodiscard]] std::vector<std::string> GetReverseReferences(std::string_view scene_res_path) const;
+    [[nodiscard]] std::vector<std::string> GetReverseAssetReferences(std::string_view asset_res_path) const;
+    [[nodiscard]] std::vector<std::string> GetTransitiveReverseAssetReferences(std::string_view asset_res_path) const;
     [[nodiscard]] std::vector<std::size_t> Query(const AssetIndexQuery& query) const;
 
-    // Rebuilds index_by_res_path, reverse_scene_references, directories, and search_haystack_lower
-    // from entries (also useful for synthetic benchmark / unit-test snapshot construction).
+    // Rebuilds index_by_res_path, reverse_scene_references, reverse_asset_references, directories,
+    // and search_haystack_lower from entries (also useful for synthetic benchmark / unit-test construction).
     void RebuildDerivedTables();
 };
 
@@ -247,6 +262,10 @@ public:
     static AssetCompatibilityResult EvaluateCompatibility(
             const AssetMetadataEntry& entry,
             const AssetSelectionContext& selection);
+
+    static AssetIndexDiff DiffSnapshots(
+            const AssetIndexSnapshot* previous_snapshot,
+            const AssetIndexSnapshot* current_snapshot);
 
     static AssetMetadataEntry BuildSyntheticEntryForTesting(AssetMetadataEntry entry);
 

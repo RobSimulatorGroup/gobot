@@ -381,13 +381,16 @@ void AssetBrowserPanel::RefreshIndex(bool force_reparse) {
 
 void AssetBrowserPanel::NotifyAssetModified(const std::string& res_path) {
     const std::string norm = ProjectAssetIndex::NormalizeResPath(res_path);
-    if (thumbnail_service_ && !norm.empty()) {
-        thumbnail_service_->InvalidateAsset(norm);
-        // Also invalidate any parent scenes that reference this modified asset so their
-        // studio previews reflect updated sub-assemblies!
-        if (snapshot_) {
-            for (const std::string& rev : snapshot_->GetReverseReferences(norm)) {
-                thumbnail_service_->InvalidateAsset(rev);
+    if (!norm.empty()) {
+        SceneAuthoring::InvalidateAssetCache();
+        if (thumbnail_service_) {
+            thumbnail_service_->InvalidateAsset(norm);
+            // Recursively invalidate transitive reverse dependents (e.g. Mesh -> Tool -> Robot -> Workstation)
+            // so studio thumbnails reflect updated sub-assemblies at every nesting depth.
+            if (snapshot_) {
+                for (const std::string& rev : snapshot_->GetTransitiveReverseAssetReferences(norm)) {
+                    thumbnail_service_->InvalidateAsset(rev);
+                }
             }
         }
     }
@@ -513,10 +516,37 @@ bool AssetBrowserPanel::PollIndexSnapshot() {
     if (!completed.has_value()) {
         return false;
     }
+    const auto prev_snapshot = snapshot_;
     snapshot_ = std::move(*completed);
     cached_snapshot_generation_ = snapshot_ ? snapshot_->generation : 0;
     filter_dirty_ = true;
     force_epoch_refresh_ = true;
+
+    if (prev_snapshot && prev_snapshot->ok &&
+        snapshot_ && snapshot_->ok &&
+        prev_snapshot->project_root == snapshot_->project_root) {
+        const AssetIndexDiff diff =
+                ProjectAssetIndex::DiffSnapshots(prev_snapshot.get(), snapshot_.get());
+        if (!diff.affected_paths.empty() || snapshot_->forced_reparse) {
+            SceneAuthoring::InvalidateAssetCache();
+        }
+        if (thumbnail_service_) {
+            if (snapshot_->forced_reparse) {
+                std::unordered_set<std::string> to_invalidate(
+                        diff.affected_paths.begin(), diff.affected_paths.end());
+                for (const auto& entry : snapshot_->entries) {
+                    to_invalidate.insert(entry.res_path);
+                }
+                for (const std::string& path : to_invalidate) {
+                    thumbnail_service_->InvalidateAsset(path);
+                }
+            } else if (!diff.affected_paths.empty()) {
+                for (const std::string& path : diff.affected_paths) {
+                    thumbnail_service_->InvalidateAsset(path);
+                }
+            }
+        }
+    }
     return true;
 }
 
@@ -859,10 +889,10 @@ void AssetBrowserPanel::DrawToolbar() {
 
     ImGui::SameLine();
     if (ImGui::Button(ICON_MDI_REFRESH "##AssetRefreshBtn")) {
-        RefreshIndex(/*force_reparse=*/false);
+        RefreshIndex(/*force_reparse=*/ImGui::GetIO().KeyShift);
     }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Refresh project asset index");
+        ImGui::SetTooltip("Refresh project asset index & invalidate changed thumbnails\n(Shift+Click to force full reparse)");
     }
 
     ImGui::SameLine();
@@ -1575,7 +1605,7 @@ void AssetBrowserPanel::DrawDetailsDrawer(float pane_width) {
 
     const std::size_t total_deps =
             entry->referenced_scene_paths.size() + entry->referenced_resource_paths.size();
-    const std::vector<std::string> rev_refs = snapshot_->GetReverseReferences(entry->res_path);
+    const std::vector<std::string> rev_refs = snapshot_->GetReverseAssetReferences(entry->res_path);
     ImGui::Text("Dependencies: %zu  |  Used By: %zu", total_deps, rev_refs.size());
     if (entry->file_kind == AssetFileKind::SceneJscn && editor != nullptr) {
         ImGui::SameLine(0.0f, 6.0f);
@@ -1608,7 +1638,8 @@ void AssetBrowserPanel::DrawDetailsDrawer(float pane_width) {
         const std::string compact_ref =
                 TruncateLabelForWidth(rev_refs[i], std::max(60.0f, ImGui::GetContentRegionAvail().x - 30.0f));
         ImGui::BulletText("%s", compact_ref.c_str());
-        if (editor != nullptr) {
+        const AssetMetadataEntry* rev_entry = snapshot_->FindByResPath(rev_refs[i]);
+        if (editor != nullptr && rev_entry != nullptr && rev_entry->file_kind == AssetFileKind::SceneJscn) {
             ImGui::SameLine();
             if (ImGui::SmallButton(ICON_MDI_OPEN_IN_NEW "##OpenReferrer")) {
                 editor->RequestOpenSceneFromPath(rev_refs[i]);

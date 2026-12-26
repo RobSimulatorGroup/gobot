@@ -15,8 +15,10 @@
 #include <gobot/scene/collision_shape_3d.hpp>
 #include <gobot/scene/rigid_body_3d.hpp>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <set>
 #include <string>
 
@@ -798,6 +800,254 @@ TEST(TestEditorAssetBrowser, S246d_4_MeshMaterialAndInMemoryUrdfMjcfDragDropUndo
     f.editor->StopScenePlaySession();
 
     EXPECT_EQ(SnapshotProjectFiles(f.project_dir), project_before);
+}
+
+TEST(TestEditorAssetBrowser, S246d_5_ExternalModificationDeleteRecreateRefreshInvalidatesTransitiveThumbnails) {
+    AssetBrowserFixture f("gobot_s246d_5_refresh_invalidation");
+
+    // Author a 4-level real .jscn/.obj chain:
+    //   Mesh (jaw_part.obj) -> Tool (mesh_tool.jscn) -> Robot (chain_robot.jscn) -> Workstation (chain_workstation.jscn)
+    // plus an unrelated control asset (cargo_box.jscn).
+    const std::string jaw_mesh_res = "res://meshes/jaw_part.obj";
+    const std::string mesh_tool_res = "res://assets/mesh_tool.jscn";
+    const std::string chain_robot_res = "res://assets/chain_robot.jscn";
+    const std::string chain_ws_res = "res://assets/chain_workstation.jscn";
+    const std::filesystem::path jaw_mesh_fs = f.project_dir / "meshes/jaw_part.obj";
+
+    WriteTextFile(jaw_mesh_fs,
+                  "v 0.0 0.0 0.0\n"
+                  "v 0.2 0.0 0.0\n"
+                  "v 0.1 0.2 0.0\n"
+                  "f 1 2 3\n");
+
+    {
+        Ref<Mesh> jaw_mesh = dynamic_pointer_cast<Mesh>(
+                ResourceLoader::Load(jaw_mesh_res, "Mesh", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(jaw_mesh.IsValid());
+        jaw_mesh->SetPathWithoutCache(jaw_mesh_res);
+
+        auto* tool = Object::New<Robot3D>();
+        tool->SetName("MeshTool");
+        tool->SetMode(RobotMode::Assembly);
+        auto* palm = Object::New<Link3D>();
+        palm->SetName("palm");
+        palm->SetMass(static_cast<RealType>(0.4));
+        palm->SetInertiaDiagonal(Vector3(0.002, 0.002, 0.002));
+        auto* mi = Object::New<MeshInstance3D>();
+        mi->SetName("jaw_visual");
+        mi->SetMesh(jaw_mesh);
+        palm->AddChild(mi);
+        tool->AddChild(palm);
+        ASSERT_TRUE(SaveNodeAsJscn(tool, mesh_tool_res));
+    }
+    {
+        Ref<PackedScene> packed_tool = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(mesh_tool_res, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(packed_tool.IsValid());
+        packed_tool->SetPathWithoutCache(mesh_tool_res);
+
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("ChainRobot");
+        robot->SetMode(RobotMode::Assembly);
+        auto* base = Object::New<Link3D>();
+        base->SetName("base");
+        base->SetMass(static_cast<RealType>(4.0));
+        base->SetInertiaDiagonal(Vector3(0.05, 0.05, 0.05));
+        robot->AddChild(base);
+        auto* mount = Object::New<Joint3D>();
+        mount->SetName("tool_mount");
+        mount->SetJointType(JointType::Fixed);
+        base->AddChild(mount);
+        Node* tool_inst = packed_tool->Instantiate();
+        ASSERT_NE(tool_inst, nullptr);
+        tool_inst->SetSceneInstance(packed_tool);
+        mount->AddChild(tool_inst);
+        ASSERT_TRUE(SaveNodeAsJscn(robot, chain_robot_res));
+    }
+    {
+        Ref<PackedScene> packed_robot = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(chain_robot_res, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(packed_robot.IsValid());
+        packed_robot->SetPathWithoutCache(chain_robot_res);
+
+        auto* ws = Object::New<Node3D>();
+        ws->SetName("ChainWorkstation");
+        Node* robot_inst = packed_robot->Instantiate();
+        ASSERT_NE(robot_inst, nullptr);
+        robot_inst->SetSceneInstance(packed_robot);
+        ws->AddChild(robot_inst);
+        ASSERT_TRUE(SaveNodeAsJscn(ws, chain_ws_res));
+    }
+
+    // Reconfigure thumbnail service with deterministic pixel renderer counting exact GPU renders per asset.
+    AssetThumbnailServiceOptions thumb_opts;
+    thumb_opts.disk_cache_options.cache_root_dir = (f.base_dir / "refresh_thumb_cache").string();
+    thumb_opts.render_config.resolution_px = 32;
+    thumb_opts.main_thread_frame_budget_ms = 0.0;
+    thumb_opts.max_gpu_renders_per_tick = 8u;
+    f.Browser()->ReconfigureThumbnailService(thumb_opts);
+
+    std::map<std::string, int> render_counts;
+    f.Browser()->GetThumbnailService().SetPixelRendererOverrideForTesting(
+            [&](const std::string&,
+                const std::string& res_path,
+                AssetFileKind,
+                const ThumbnailRenderConfig& cfg,
+                ThumbnailPixelBuffer* out,
+                std::string*) -> bool {
+                const int n = ++render_counts[res_path];
+                const int px = static_cast<int>(cfg.ClampedResolutionPx());
+                out->width = px;
+                out->height = px;
+                out->channels = 3;
+                out->pixels.assign(
+                        static_cast<std::size_t>(px) * static_cast<std::size_t>(px) * 3u,
+                        static_cast<std::uint8_t>((n * 37) & 0xFF));
+                return true;
+            });
+
+    // Show all assets at compact tile size so the entire chain + control asset are visible in Grid view.
+    f.Browser()->SetCategoryFilter(RoboticsAssetCategory::All);
+    f.Browser()->SetTileSize(64.0f);
+    f.Browser()->RefreshIndex(/*force_reparse=*/false);
+    ASSERT_TRUE(f.Browser()->WaitForIndexIdleForTesting());
+
+    const auto snap0 = f.Browser()->GetSnapshot();
+    ASSERT_NE(snap0, nullptr);
+    EXPECT_EQ(snap0->GetTransitiveReverseAssetReferences(jaw_mesh_res),
+              std::vector<std::string>({chain_robot_res, chain_ws_res, mesh_tool_res}));
+
+    const std::vector<std::string> all_five = {
+            jaw_mesh_res, mesh_tool_res, chain_robot_res, chain_ws_res, f.box_path};
+    const std::vector<std::string> parents_and_ctrl = {
+            mesh_tool_res, chain_robot_res, chain_ws_res, f.box_path};
+
+    auto drain_ready = [&](const std::vector<std::string>& paths) {
+        auto all_ready = [&]() -> bool {
+            const auto snap = f.Browser()->GetSnapshot();
+            if (!snap) return false;
+            for (const std::string& p : paths) {
+                const auto* e = snap->FindByResPath(p);
+                if (e == nullptr) return false;
+                if (f.Browser()->GetThumbnailService().RequestOrGet(p, e->file_kind).state !=
+                    AssetThumbnailState::Ready) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        for (int iter = 0; iter < 24; ++iter) {
+            RenderEditorPanels(f);
+            ASSERT_TRUE(f.Browser()->WaitForThumbnailsIdleForTesting());
+            RenderEditorPanels(f);
+            if (all_ready()) {
+                return;
+            }
+        }
+        ADD_FAILURE() << "Timed out waiting for Asset Browser thumbnails to reach Ready.";
+    };
+
+    auto get_key = [&](const std::string& p) -> std::string {
+        const auto* e = f.Browser()->GetSnapshot()->FindByResPath(p);
+        if (e == nullptr) return {};
+        return f.Browser()->GetThumbnailService().RequestOrGet(p, e->file_kind).cache_key;
+    };
+
+    // Initial render: all 5 become Ready with 1 render each.
+    drain_ready(all_five);
+    std::map<std::string, std::string> keys_v1;
+    for (const std::string& p : all_five) {
+        float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        EXPECT_TRUE(f.Browser()->TryGetLastRenderedItemRect(p, &x0, &y0, &x1, &y1)) << p;
+        EXPECT_EQ(render_counts[p], 1) << p;
+        keys_v1[p] = get_key(p);
+        EXPECT_FALSE(keys_v1[p].empty()) << p;
+    }
+
+    // 1. External edit of leaf mesh (e.g. Blender) + manual RefreshIndex(false) without NotifyAssetModified():
+    //    Mesh -> Tool -> Robot -> Workstation MUST all invalidate and re-render; cargo_box MUST stay cached!
+    WriteTextFile(jaw_mesh_fs,
+                  "v 0.0 0.0 0.0\n"
+                  "v 0.5 0.0 0.0\n"
+                  "v 0.25 0.5 0.0\n"
+                  "f 1 2 3\n# blender v2\n");
+    std::filesystem::last_write_time(
+            jaw_mesh_fs, std::filesystem::last_write_time(jaw_mesh_fs) + std::chrono::seconds(2));
+
+    f.Browser()->RefreshIndex(/*force_reparse=*/false);
+    ASSERT_TRUE(f.Browser()->WaitForIndexIdleForTesting());
+    drain_ready(all_five);
+
+    std::map<std::string, std::string> keys_v2;
+    for (const std::string& p : {jaw_mesh_res, mesh_tool_res, chain_robot_res, chain_ws_res}) {
+        EXPECT_EQ(render_counts[p], 2) << "Expected transitive refresh re-render for " << p;
+        keys_v2[p] = get_key(p);
+        EXPECT_NE(keys_v2[p], keys_v1[p]) << "Expected updated cache key after external edit for " << p;
+    }
+    EXPECT_EQ(render_counts[f.box_path], 1) << "Unrelated asset must NOT be spuriously re-rendered!";
+    EXPECT_EQ(get_key(f.box_path), keys_v1[f.box_path]);
+
+    // 2. External deletion of leaf mesh + manual RefreshIndex(false):
+    //    Tool, Robot, and Workstation MUST invalidate and re-render with updated fallback closure keys.
+    ASSERT_TRUE(std::filesystem::remove(jaw_mesh_fs));
+    f.Browser()->RefreshIndex(/*force_reparse=*/false);
+    ASSERT_TRUE(f.Browser()->WaitForIndexIdleForTesting());
+    EXPECT_EQ(f.Browser()->GetSnapshot()->FindByResPath(jaw_mesh_res), nullptr);
+    drain_ready(parents_and_ctrl);
+
+    std::map<std::string, std::string> keys_del;
+    for (const std::string& p : {mesh_tool_res, chain_robot_res, chain_ws_res}) {
+        EXPECT_EQ(render_counts[p], 3) << "Expected transitive invalidation on leaf delete for " << p;
+        keys_del[p] = get_key(p);
+        EXPECT_NE(keys_del[p], keys_v2[p]) << p;
+    }
+    EXPECT_EQ(render_counts[f.box_path], 1);
+
+    // 3. External recreation of leaf mesh with v3 content + manual RefreshIndex(false):
+    //    Recreated Mesh + Tool + Robot + Workstation MUST all invalidate and render fresh v3 thumbnails!
+    WriteTextFile(jaw_mesh_fs,
+                  "v 0.0 0.0 0.0\n"
+                  "v 0.9 0.0 0.0\n"
+                  "v 0.45 0.9 0.0\n"
+                  "f 1 2 3\n# recreated v3 geometry\n");
+    f.Browser()->RefreshIndex(/*force_reparse=*/false);
+    ASSERT_TRUE(f.Browser()->WaitForIndexIdleForTesting());
+    ASSERT_NE(f.Browser()->GetSnapshot()->FindByResPath(jaw_mesh_res), nullptr);
+    drain_ready(all_five);
+
+    std::map<std::string, std::string> keys_v3;
+    EXPECT_EQ(render_counts[jaw_mesh_res], 3);
+    keys_v3[jaw_mesh_res] = get_key(jaw_mesh_res);
+    EXPECT_NE(keys_v3[jaw_mesh_res], keys_v2[jaw_mesh_res]);
+    for (const std::string& p : {mesh_tool_res, chain_robot_res, chain_ws_res}) {
+        EXPECT_EQ(render_counts[p], 4) << "Expected transitive invalidation on leaf recreate for " << p;
+        keys_v3[p] = get_key(p);
+        EXPECT_NE(keys_v3[p], keys_del[p]) << p;
+        EXPECT_NE(keys_v3[p], keys_v2[p]) << p;
+    }
+    EXPECT_EQ(render_counts[f.box_path], 1);
+
+    // 4. Same-size + same-mtime external edit caught by explicit force_reparse=true (Shift+Click Refresh),
+    //    while unrelated cargo_box hits content-addressed disk/GPU cache with ZERO extra GPU renders!
+    const auto saved_mtime = std::filesystem::last_write_time(jaw_mesh_fs);
+    WriteTextFile(jaw_mesh_fs,
+                  "v 0.0 0.0 0.0\n"
+                  "v 0.8 0.0 0.0\n"
+                  "v 0.45 0.9 0.0\n"
+                  "f 1 2 3\n# recreated v4 geometry\n");
+    std::filesystem::last_write_time(jaw_mesh_fs, saved_mtime);
+
+    f.Browser()->RefreshIndex(/*force_reparse=*/true);
+    ASSERT_TRUE(f.Browser()->WaitForIndexIdleForTesting());
+    drain_ready(all_five);
+
+    EXPECT_EQ(render_counts[jaw_mesh_res], 4);
+    EXPECT_NE(get_key(jaw_mesh_res), keys_v3[jaw_mesh_res]);
+    for (const std::string& p : {mesh_tool_res, chain_robot_res, chain_ws_res}) {
+        EXPECT_EQ(render_counts[p], 5) << p;
+        EXPECT_NE(get_key(p), keys_v3[p]) << p;
+    }
+    EXPECT_EQ(render_counts[f.box_path], 1) << "Unchanged asset must hit cache with zero re-renders on forced refresh!";
 }
 
 } // namespace
