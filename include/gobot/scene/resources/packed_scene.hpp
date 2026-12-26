@@ -82,6 +82,7 @@ public:
         Ref<PackedScene> instance;
         std::vector<PropertyData> properties;
         std::vector<PropertyOverride> overrides;
+        std::string expanded_stable_key; // Populated only by PackMode::ExpandInstances for InstanceScoped nodes.
     };
 
     std::size_t GetNodeCount() const;

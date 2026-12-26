@@ -340,6 +340,7 @@ EditorSceneBundleExportResult ExecuteSceneBundleDiskExportJob(
         result.export_report.ok = false;
         result.export_report.error_code = ReadOnlySceneExportErrorCode::IoError;
         result.export_report.error = write_err;
+        result.export_report.initial_self_contact_check = job.extracted.initial_self_contact_check;
         result.export_report.extracted = std::move(job.extracted);
         if (write_error_code == "target_changed_since_preflight") {
             result.blocked_by_target_changed_since_preflight = true;
@@ -371,6 +372,7 @@ EditorSceneBundleExportResult ExecuteSceneBundleDiskExportJob(
         result.export_report.referenced_scene_count = d.provenance.referenced_scenes.size();
         result.export_report.referenced_resource_count = d.provenance.referenced_resources.size();
         result.export_report.has_compiled_mujoco_artifact = d.compiled_physics_artifact.has_value();
+        result.export_report.initial_self_contact_check = job.extracted.initial_self_contact_check;
         result.export_report.extracted = std::move(job.extracted);
     }
 
