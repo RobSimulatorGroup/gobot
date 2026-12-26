@@ -61,23 +61,33 @@ TEST_F(EditorDockLayoutTest, BottomDockTabsConsoleAndPythonAndWidensSceneTree) {
     auto* console = Dock("###console");
     auto* python = Dock("###python");
     auto* scene_bundle = Dock("###scene_bundle");
+    auto* asset_browser = Dock("###asset_browser");
+    auto* resources = Dock("###resources");
     auto* scene_editor = Dock("###scene_editor");
     auto* viewport = Dock("###scene_view3d");
     auto* inspector = Dock("###inspector");
     ASSERT_NE(console, nullptr);
     ASSERT_NE(python, nullptr);
     ASSERT_NE(scene_bundle, nullptr);
+    ASSERT_NE(asset_browser, nullptr);
+    ASSERT_NE(resources, nullptr);
     ASSERT_NE(scene_editor, nullptr);
     ASSERT_NE(viewport, nullptr);
     ASSERT_NE(inspector, nullptr);
 
-    // Console, Python, and Scene Bundle share a single compact tabbed bottom dock with Console selected by default.
+    // Console, Python, Scene Bundle, and Asset Browser share the wide bottom dock (Console selected by default),
+    // while Resources stays intact in the left column below SceneTree.
     EXPECT_EQ(console, python);
     EXPECT_EQ(console, scene_bundle);
+    EXPECT_EQ(console, asset_browser);
+    EXPECT_NE(resources, console);
+    EXPECT_FLOAT_EQ(resources->Pos.x, scene_editor->Pos.x);
+    EXPECT_GT(resources->Pos.y, scene_editor->Pos.y);
     EXPECT_EQ(console->SelectedTabId, ImHashStr("###console"));
     EXPECT_EQ(ImGui::FindWindowSettingsByID(ImHashStr("###console"))->DockOrder, 0);
     EXPECT_EQ(ImGui::FindWindowSettingsByID(ImHashStr("###python"))->DockOrder, 1);
     EXPECT_EQ(ImGui::FindWindowSettingsByID(ImHashStr("###scene_bundle"))->DockOrder, 2);
+    EXPECT_EQ(ImGui::FindWindowSettingsByID(ImHashStr("###asset_browser"))->DockOrder, 3);
 
     // Wider SceneTree (19% of 1600 = 304px), generous Right Dock (>= 440px so Physics/Inspector never clip),
     // and taller 3D viewport (78% of 900 = 702px).

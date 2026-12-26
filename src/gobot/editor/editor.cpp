@@ -60,6 +60,7 @@
 #include "gobot/editor/imgui/scene_editor_panel.hpp"
 #include "gobot/editor/scene_authoring.hpp"
 #include "gobot/editor/imgui/inspector_panel.hpp"
+#include "gobot/editor/imgui/asset_browser_panel.hpp"
 #include "gobot/editor/imgui/physics_panel.hpp"
 #include "gobot/editor/imgui/tactile_panel.hpp"
 #include "gobot/editor/imgui/motion_planning_panel.hpp"
@@ -1139,6 +1140,8 @@ Editor::Editor(WindowInterface* host_window) {
     AddChild(python_panel_);
     scene_bundle_panel_ = Object::New<SceneBundlePanel>();
     AddChild(scene_bundle_panel_);
+    asset_browser_panel_ = Object::New<AssetBrowserPanel>();
+    AddChild(asset_browser_panel_);
     scene_editor_panel_ = Object::New<SceneEditorPanel>();
     AddChild(scene_editor_panel_);
     inspector_panel_ = Object::New<InspectorPanel>();
@@ -1623,6 +1626,9 @@ bool Editor::SaveCurrentScene() {
         RecordLoadedDependencyDiskState();
         if (scene_bundle_panel_ != nullptr) {
             scene_bundle_panel_->NotifySceneSavedOrChanged();
+        }
+        if (asset_browser_panel_ != nullptr) {
+            asset_browser_panel_->NotifyAssetModified(current_scene_path_);
         }
         LOG_INFO("Saved scene: {}", current_scene_path_);
         return true;
@@ -2351,6 +2357,12 @@ bool Editor::SaveBranchAsScene(Node* branch_root,
     if (scene_bundle_panel_ != nullptr) {
         scene_bundle_panel_->NotifySceneSavedOrChanged();
     }
+    if (asset_browser_panel_ != nullptr) {
+        asset_browser_panel_->NotifyAssetModified(preview.normalized_target_path);
+        if (!current_scene_path_.empty()) {
+            asset_browser_panel_->NotifyAssetModified(current_scene_path_);
+        }
+    }
 
     if (out_report != nullptr) {
         *out_report = std::move(local_report);
@@ -2883,6 +2895,9 @@ bool Editor::OpenProjectFromPath(const std::string& path) {
     if (resource_panel_ != nullptr) {
         resource_panel_->NotifyProjectOpened();
     }
+    if (asset_browser_panel_ != nullptr) {
+        asset_browser_panel_->NotifyProjectChanged(path);
+    }
     BeginCurrentProjectLoad();
     return true;
 }
@@ -3006,6 +3021,9 @@ void Editor::RefreshResourcePanel() {
     if (resource_panel_ != nullptr) {
         resource_panel_->Refresh();
     }
+    if (asset_browser_panel_ != nullptr) {
+        asset_browser_panel_->RefreshIndex();
+    }
 }
 
 bool Editor::OpenPythonScriptFromPath(const std::string& path) {
@@ -3088,12 +3106,14 @@ void Editor::FocusSceneViewerPanel() {
     request_scene_viewer_focus_ = true;
     request_python_panel_focus_ = false;
     request_scene_bundle_panel_focus_ = false;
+    request_asset_browser_panel_focus_ = false;
 }
 
 void Editor::FocusPythonPanel() {
     request_python_panel_focus_ = true;
     request_scene_viewer_focus_ = false;
     request_scene_bundle_panel_focus_ = false;
+    request_asset_browser_panel_focus_ = false;
     if (python_panel_ != nullptr) {
         python_panel_->RequestFocus();
     }
@@ -3103,9 +3123,21 @@ void Editor::FocusSceneBundlePanel() {
     request_scene_bundle_panel_focus_ = true;
     request_scene_viewer_focus_ = false;
     request_python_panel_focus_ = false;
+    request_asset_browser_panel_focus_ = false;
     if (scene_bundle_panel_ != nullptr) {
         scene_bundle_panel_->SetOpen(true);
         scene_bundle_panel_->RequestFocus();
+    }
+}
+
+void Editor::FocusAssetBrowserPanel() {
+    request_asset_browser_panel_focus_ = true;
+    request_scene_viewer_focus_ = false;
+    request_python_panel_focus_ = false;
+    request_scene_bundle_panel_focus_ = false;
+    if (asset_browser_panel_ != nullptr) {
+        asset_browser_panel_->SetOpen(true);
+        asset_browser_panel_->RequestFocus();
     }
 }
 
@@ -4723,6 +4755,7 @@ void Editor::NotificationCallBack(NotificationType notification) {
         scene_editor_panel_ = nullptr;
         inspector_panel_ = nullptr;
         resource_panel_ = nullptr;
+        asset_browser_panel_ = nullptr;
         python_panel_ = nullptr;
         scene_bundle_panel_ = nullptr;
         edited_scene_ = nullptr;
@@ -4761,6 +4794,9 @@ bool Editor::Begin() {
     } else if (request_scene_bundle_panel_focus_) {
         ImGui::SetWindowFocus("###scene_bundle");
         request_scene_bundle_panel_focus_ = false;
+    } else if (request_asset_browser_panel_focus_) {
+        ImGui::SetWindowFocus("###asset_browser");
+        request_asset_browser_panel_focus_ = false;
     }
 
     return true;
@@ -5596,6 +5632,9 @@ void Editor::HandleSceneFileDialogSelection() {
                 } else {
                     scene_bundle_panel_->NotifySceneSavedOrChanged();
                 }
+            }
+            if (asset_browser_panel_ != nullptr) {
+                asset_browser_panel_->NotifyAssetModified(current_scene_path_);
             }
             LOG_INFO("Saved scene: {}", current_scene_path_);
             if (pending_quit_request_) {
