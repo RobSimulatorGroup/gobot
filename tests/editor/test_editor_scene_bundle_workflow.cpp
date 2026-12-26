@@ -830,12 +830,25 @@ TEST(TestEditorSceneBundleWorkflow, S44d_6_SceneSwitchResetsOverwriteAndCrossSou
     EXPECT_FALSE(panel->HasLastDiffReport());
     EXPECT_FALSE(panel->HasLastVerifyReport());
 
-    // 5. Explicit opt-in cross-source overwrite succeeds when both Overwrite and Cross-Source Confirm
-    //    are deliberately checked, and automatically disarms Cross-Source Confirm afterward.
+    // 5. Explicit opt-in cross-source overwrite MUST require a valid Preview snapshot first, then
+    //    succeeds when confirmed and automatically disarms Cross-Source Confirm afterward.
     ASSERT_TRUE(f.editor->OpenSceneFromPath(scene_b));
     panel->SetOutputBundleDir(bundle_a.string());
     panel->SetOverwriteExisting(true);
+    // Attempting to confirm without a valid Preview snapshot MUST stay disarmed and block export!
     panel->SetConfirmCrossSourceOverwrite(true);
+    EXPECT_FALSE(panel->HasValidPreOverwritePreviewSnapshot());
+    EXPECT_FALSE(panel->IsConfirmCrossSourceOverwriteChecked());
+    EXPECT_FALSE(panel->TriggerExport(false));
+    EXPECT_EQ(panel->GetLastExportResult().error_code, "cross_source_scene_overwrite");
+    EXPECT_EQ(ReadWholeFile(bundle_a / "manifest.sha256"), bundle_a_manifest_sha);
+
+    // Run Preview -> locks bundle_a snapshot -> explicit confirmation succeeds and disarms afterward.
+    ASSERT_NE(panel->TriggerPreviewOverwriteDiffAsync(), 0u);
+    ASSERT_TRUE(panel->WaitForAsyncIdleForTesting());
+    ASSERT_TRUE(panel->HasValidPreOverwritePreviewSnapshot());
+    panel->SetConfirmCrossSourceOverwrite(true);
+    ASSERT_TRUE(panel->IsConfirmCrossSourceOverwriteChecked());
     ASSERT_TRUE(panel->TriggerExport(false)) << panel->GetLastExportResult().error;
     EXPECT_TRUE(panel->GetLastExportResult().bundle_written);
     EXPECT_EQ(panel->GetLastExportResult().outcome, EditorSceneBundleExportOutcome::SucceededVerified);
@@ -1333,6 +1346,153 @@ TEST(TestEditorSceneBundleWorkflow, S44d_9_ConcurrentTargetReplacementRejectedWi
         EXPECT_TRUE(ReadOnlySceneExtractor::VerifyBundleDirectoryIntegrity(target_preview_race.string()));
         EXPECT_EQ(count_leftover_temp_dirs(f.temp_dir), 0u);
     }
+}
+
+TEST(TestEditorSceneBundleWorkflow, S44d_10_CrossSourceConfirmationRequiresFreshPreviewAndDisarmsOnSceneChange) {
+    SceneBundleEditorFixture f("gobot_s44d_10_cross_source_preview_and_scene_edit_guard");
+    const std::string tool_path = "res://assets/tool_v1.jscn";
+    BuildModularWorkstationInEditor(f, tool_path, /*leave_prop_missing_stable_id=*/false);
+
+    const std::string scene_a = "res://scene_a.jscn";
+    const std::string scene_b = "res://scene_b.jscn";
+    const std::string scene_c = "res://scene_c.jscn";
+    ASSERT_TRUE(f.editor->SaveEditedScene(scene_a));
+
+    auto create_prop_scene = [&](const std::string& path,
+                                 const std::string& name,
+                                 const std::string& stable_id,
+                                 double mass) {
+        ASSERT_TRUE(f.editor->NewEditedScene());
+        auto* prop = Object::New<RigidBody3D>();
+        prop->SetName(name);
+        prop->SetStableId(stable_id);
+        prop->SetMass(mass);
+        prop->SetPosition(Vector3(0.0, 0.3, 0.25));
+        AddBoxCollision(prop, stable_id + "_col", Vector3(0.25, 0.25, 0.25), stable_id + "_col");
+        f.Root()->AddChild(prop);
+        ASSERT_TRUE(f.editor->SaveEditedScene(path));
+    };
+    create_prop_scene(scene_b, "SceneBProp", "scene_b_prop", 2.0);
+    create_prop_scene(scene_c, "SceneCProp", "scene_c_prop", 4.0);
+
+    const std::filesystem::path target_dir = f.temp_dir / "cross_source_target";
+    const std::filesystem::path seed_bundle_c = f.temp_dir / "seed_bundle_c";
+    ASSERT_TRUE(SceneBundleWorkflow::ExportSceneBundleFromPath(
+                        scene_b, target_dir.string(), MakeNativePrecisionExportOptions(), {})
+                        .ok);
+    ASSERT_TRUE(SceneBundleWorkflow::ExportSceneBundleFromPath(
+                        scene_c, seed_bundle_c.string(), MakeNativePrecisionExportOptions(), {})
+                        .ok);
+    const std::string bundle_b_manifest_sha = ReadWholeFile(target_dir / "manifest.sha256");
+    const std::string bundle_c_manifest_sha = ReadWholeFile(seed_bundle_c / "manifest.sha256");
+    const std::string bundle_c_desc_bytes = ReadWholeFile(seed_bundle_c / "scene_descriptor.v1.json");
+
+    ASSERT_TRUE(f.editor->OpenSceneFromPath(scene_a));
+    SceneBundlePanel* panel = f.Panel();
+    ASSERT_NE(panel, nullptr);
+    if (!ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
+        panel->SetAllowF32PreviewExport(true);
+        panel->SetInspectF32PreviewBundles(true);
+    }
+
+    // Negative Control 1: Unpreviewed direct Export blocked on Bundle B -> user tries to confirm
+    // without running Preview -> external task replaces Bundle B with Bundle C -> retry Export
+    // MUST stay blocked and preserve Bundle C untouched!
+    panel->SetOutputBundleDir(target_dir.string());
+    panel->SetOverwriteExisting(true);
+    EXPECT_FALSE(panel->TriggerExport(false));
+    EXPECT_TRUE(panel->GetLastExportResult().blocked_by_cross_source_scene_overwrite);
+    EXPECT_EQ(panel->GetLastExportResult().error_code, "cross_source_scene_overwrite");
+    EXPECT_FALSE(panel->HasValidPreOverwritePreviewSnapshot());
+
+    panel->SetConfirmCrossSourceOverwrite(true);
+    EXPECT_FALSE(panel->IsConfirmCrossSourceOverwriteChecked());
+
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(target_dir, ec);
+        std::filesystem::copy(seed_bundle_c, target_dir, std::filesystem::copy_options::recursive, ec);
+        ASSERT_FALSE(ec) << ec.message();
+    }
+
+    EXPECT_FALSE(panel->TriggerExport(false));
+    EXPECT_FALSE(panel->GetLastExportResult().bundle_written);
+    EXPECT_TRUE(panel->GetLastExportResult().blocked_by_cross_source_scene_overwrite);
+    EXPECT_EQ(panel->GetLastExportResult().error_code, "cross_source_scene_overwrite");
+    EXPECT_EQ(ReadWholeFile(target_dir / "manifest.sha256"), bundle_c_manifest_sha);
+    EXPECT_EQ(ReadWholeFile(target_dir / "scene_descriptor.v1.json"), bundle_c_desc_bytes);
+
+    // Backend defense-in-depth: even calling Editor::ExportEditedSceneBundle directly with
+    // allow_cross_source_scene_overwrite=true but NO expected_target_snapshot MUST refuse!
+    {
+        EditorSceneBundleExportOptions raw_opts;
+        raw_opts.output_dir = target_dir.string();
+        raw_opts.export_options = MakeNativePrecisionExportOptions();
+        raw_opts.write_options.overwrite_existing = true;
+        raw_opts.allow_cross_source_scene_overwrite = true;
+        const EditorSceneBundleExportResult raw_res = f.editor->ExportEditedSceneBundle(raw_opts);
+        EXPECT_FALSE(raw_res.ok);
+        EXPECT_FALSE(raw_res.bundle_written);
+        EXPECT_TRUE(raw_res.blocked_by_cross_source_scene_overwrite);
+        EXPECT_EQ(raw_res.error_code, "cross_source_scene_overwrite");
+        EXPECT_EQ(ReadWholeFile(target_dir / "manifest.sha256"), bundle_c_manifest_sha);
+    }
+
+    // Negative Control 2: Preview locks Bundle C -> user confirms -> scene is edited/saved ->
+    // NotifySceneSavedOrChanged() and SceneChangeVersion MUST immediately invalidate Preview AND
+    // disarm cross-source confirmation so Export is refused until a fresh Preview is run!
+    ASSERT_NE(panel->TriggerPreviewOverwriteDiffAsync(), 0u);
+    ASSERT_TRUE(panel->WaitForAsyncIdleForTesting());
+    ASSERT_TRUE(panel->HasValidPreOverwritePreviewSnapshot());
+    ASSERT_TRUE(panel->GetLastPreOverwritePreview().cross_source_scene_overwrite);
+    panel->SetConfirmCrossSourceOverwrite(true);
+    ASSERT_TRUE(panel->IsConfirmCrossSourceOverwriteChecked());
+
+    // Mutate scene via PhysicsSettings + SaveCurrentScene (triggers NotifySceneSavedOrChanged).
+    auto* ps = Object::PointerCastTo<PhysicsSettings>(
+            Editor::ResolveNodeByScenePath(f.Root(), "/Scene/PhysicsSettings"));
+    ASSERT_NE(ps, nullptr);
+    ps->SetIterations(75);
+    ASSERT_TRUE(f.editor->SaveCurrentScene());
+    EXPECT_FALSE(panel->HasValidPreOverwritePreviewSnapshot());
+    EXPECT_FALSE(panel->HasLastPreOverwritePreview());
+    EXPECT_FALSE(panel->IsConfirmCrossSourceOverwriteChecked());
+
+    EXPECT_FALSE(panel->TriggerExport(false));
+    EXPECT_FALSE(panel->GetLastExportResult().bundle_written);
+    EXPECT_TRUE(panel->GetLastExportResult().blocked_by_cross_source_scene_overwrite);
+    EXPECT_EQ(panel->GetLastExportResult().error_code, "cross_source_scene_overwrite");
+    EXPECT_EQ(ReadWholeFile(target_dir / "manifest.sha256"), bundle_c_manifest_sha);
+
+    // Negative Control 2b: In-memory scene change (without saving) via SceneCommand also immediately
+    // invalidates Preview & confirmation even before SaveCurrentScene is invoked!
+    ASSERT_NE(panel->TriggerPreviewOverwriteDiffAsync(), 0u);
+    ASSERT_TRUE(panel->WaitForAsyncIdleForTesting());
+    ASSERT_TRUE(panel->HasValidPreOverwritePreviewSnapshot());
+    panel->SetConfirmCrossSourceOverwrite(true);
+    ASSERT_TRUE(panel->IsConfirmCrossSourceOverwriteChecked());
+
+    const std::uint64_t ver_before = f.editor->GetSceneChangeVersion();
+    auto cmd = std::make_unique<SetNodePropertyCommand>(
+            ps->GetInstanceId(), "iterations", Variant(80));
+    ASSERT_TRUE(f.Context()->ExecuteSceneCommand(std::move(cmd)));
+    ASSERT_NE(f.editor->GetSceneChangeVersion(), ver_before);
+    EXPECT_FALSE(panel->HasValidPreOverwritePreviewSnapshot());
+    EXPECT_FALSE(panel->IsConfirmCrossSourceOverwriteChecked());
+
+    // Saving & running a fresh Preview -> Confirm -> Export now succeeds cleanly!
+    ASSERT_TRUE(f.editor->SaveCurrentScene());
+    ASSERT_NE(panel->TriggerPreviewOverwriteDiffAsync(), 0u);
+    ASSERT_TRUE(panel->WaitForAsyncIdleForTesting());
+    ASSERT_TRUE(panel->HasValidPreOverwritePreviewSnapshot());
+    panel->SetConfirmCrossSourceOverwrite(true);
+    ASSERT_TRUE(panel->IsConfirmCrossSourceOverwriteChecked());
+    ASSERT_TRUE(panel->TriggerExport(false)) << panel->GetLastExportResult().error;
+    EXPECT_TRUE(panel->GetLastExportResult().bundle_written);
+    EXPECT_EQ(panel->GetLastExportResult().outcome, EditorSceneBundleExportOutcome::SucceededVerified);
+    EXPECT_EQ(panel->GetLastExportResult().export_report.source_scene_path, scene_a);
+    EXPECT_NE(ReadWholeFile(target_dir / "manifest.sha256"), bundle_c_manifest_sha);
+    EXPECT_NE(ReadWholeFile(target_dir / "manifest.sha256"), bundle_b_manifest_sha);
 }
 
 } // namespace

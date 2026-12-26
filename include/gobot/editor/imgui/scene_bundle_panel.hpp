@@ -52,16 +52,15 @@ public:
     void SetIncludeCompiledMuJoCoArtifact(bool enable) noexcept { include_compiled_mujoco_artifact_ = enable; }
     void SetRequireAuthoredStableIds(bool enable) noexcept { require_authored_stable_ids_ = enable; }
     void SetFailOnCompileWarnings(bool enable) noexcept { fail_on_compile_warnings_ = enable; }
-    void SetOverwriteExisting(bool enable) noexcept { overwrite_existing_ = enable; }
-    void SetConfirmCrossSourceOverwrite(bool enable) noexcept { confirm_cross_source_overwrite_ = enable; }
+    void SetOverwriteExisting(bool enable) noexcept;
+    void SetConfirmCrossSourceOverwrite(bool enable);
     void SetAllowF32PreviewExport(bool enable) noexcept { allow_f32_preview_export_ = enable; }
     void SetInspectF32PreviewBundles(bool enable) noexcept { inspect_f32_preview_bundles_ = enable; }
 
     [[nodiscard]] bool IsAllowF32PreviewExportChecked() const noexcept { return allow_f32_preview_export_; }
     [[nodiscard]] bool IsOverwriteExistingChecked() const noexcept { return overwrite_existing_; }
-    [[nodiscard]] bool IsConfirmCrossSourceOverwriteChecked() const noexcept {
-        return confirm_cross_source_overwrite_;
-    }
+    [[nodiscard]] bool IsConfirmCrossSourceOverwriteChecked() const;
+    [[nodiscard]] bool HasValidPreOverwritePreviewSnapshot() const;
 
     // Programmatic actions (UI buttons invoke TriggerExportAsync / Trigger*Async directly without blocking).
     bool TriggerValidate(SceneBundleValidationSource source = SceneBundleValidationSource::LiveScene);
@@ -125,6 +124,8 @@ private:
                                const char* id_prefix);
     void JumpToScenePath(const std::string& scene_path, bool focus_camera);
     void ApplyCompletedExportResult(EditorSceneBundleExportResult result);
+    void InvalidatePreOverwritePreviewAndCrossSourceConfirmation();
+    void SyncSceneVersionInvalidation();
 
     ReadOnlySceneExportOptions BuildExportOptions(bool for_validation) const;
 
@@ -155,6 +156,10 @@ private:
     EditorSceneBundleExportResult last_export_;
     bool has_pre_overwrite_preview_{false};
     EditorPreOverwriteDiffResult last_pre_overwrite_preview_;
+    std::uint64_t preview_scene_change_version_{0};
+    std::string preview_source_scene_path_;
+    std::uint64_t pending_preview_scene_change_version_{0};
+    std::string pending_preview_source_scene_path_;
     bool has_verify_report_{false};
     SceneBundleVerifyReport last_verify_report_;
     bool has_diff_report_{false};

@@ -245,14 +245,18 @@ EditorSceneBundleExportResult ExecuteSceneBundleDiskExportJob(
                     if (SourceSceneDiffers(existing_src, target_src)) {
                         result.existing_bundle_source_scene_path = existing_src;
                         result.target_source_scene_path = target_src;
-                        if (!job.allow_cross_source_scene_overwrite) {
+                        if (!job.allow_cross_source_scene_overwrite || !caller_expected_snapshot.has_value()) {
                             result.blocked_by_cross_source_scene_overwrite = true;
+                            const std::string guidance =
+                                    job.allow_cross_source_scene_overwrite
+                                            ? "Cross-source overwrite confirmation requires a bound Pre-Overwrite Diff snapshot (expected_target_snapshot) so the target cannot change before publication."
+                                            : "Run Pre-Overwrite Diff preview and explicitly confirm cross-source overwrite if intended.";
                             return fail("cross_source_scene_overwrite",
                                         "Refusing to overwrite bundle exported from '" +
                                                 (existing_src.empty() ? std::string("[unsaved]") : existing_src) +
                                                 "' with a different source scene '" +
                                                 (target_src.empty() ? std::string("[unsaved]") : target_src) +
-                                                "'. Inspect Pre-Overwrite Diff and explicitly confirm cross-source overwrite if intended.");
+                                                "'. " + guidance);
                         }
                     }
                 }

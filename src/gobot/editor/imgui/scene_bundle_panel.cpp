@@ -115,13 +115,71 @@ void SceneBundlePanel::SelectTab(Tab tab) {
     pending_select_tab_ = tab;
 }
 
+void SceneBundlePanel::InvalidatePreOverwritePreviewAndCrossSourceConfirmation() {
+    has_pre_overwrite_preview_ = false;
+    last_pre_overwrite_preview_ = {};
+    preview_scene_change_version_ = 0;
+    preview_source_scene_path_.clear();
+    confirm_cross_source_overwrite_ = false;
+    detected_cross_source_existing_scene_.clear();
+    detected_cross_source_current_scene_.clear();
+}
+
+void SceneBundlePanel::SyncSceneVersionInvalidation() {
+    if (!has_pre_overwrite_preview_ && !confirm_cross_source_overwrite_) {
+        return;
+    }
+    Editor* editor = Editor::GetInstanceOrNull();
+    if (editor == nullptr) {
+        return;
+    }
+    if (editor->GetSceneChangeVersion() != preview_scene_change_version_ ||
+        editor->GetCurrentScenePath() != preview_source_scene_path_) {
+        InvalidatePreOverwritePreviewAndCrossSourceConfirmation();
+    }
+}
+
+bool SceneBundlePanel::HasValidPreOverwritePreviewSnapshot() const {
+    if (!has_pre_overwrite_preview_ || !last_pre_overwrite_preview_.ok ||
+        !last_pre_overwrite_preview_.target_is_verified_bundle ||
+        !last_pre_overwrite_preview_.target_preflight_snapshot.has_value() ||
+        last_pre_overwrite_preview_.target_bundle_dir != output_bundle_dir_) {
+        return false;
+    }
+    if (Editor* editor = Editor::GetInstanceOrNull(); editor != nullptr) {
+        if (editor->GetSceneChangeVersion() != preview_scene_change_version_ ||
+            editor->GetCurrentScenePath() != preview_source_scene_path_) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void SceneBundlePanel::SetOverwriteExisting(bool enable) noexcept {
+    overwrite_existing_ = enable;
+    if (!overwrite_existing_) {
+        confirm_cross_source_overwrite_ = false;
+    }
+}
+
+void SceneBundlePanel::SetConfirmCrossSourceOverwrite(bool enable) {
+    if (!enable) {
+        confirm_cross_source_overwrite_ = false;
+        return;
+    }
+    SyncSceneVersionInvalidation();
+    // Cross-source overwrite confirmation MUST be bound to a fresh, verified Preview snapshot.
+    confirm_cross_source_overwrite_ = HasValidPreOverwritePreviewSnapshot();
+}
+
+bool SceneBundlePanel::IsConfirmCrossSourceOverwriteChecked() const {
+    return confirm_cross_source_overwrite_ && HasValidPreOverwritePreviewSnapshot();
+}
+
 void SceneBundlePanel::SetOutputBundleDir(std::string dir) {
     if (output_bundle_dir_ != dir) {
         output_bundle_dir_ = std::move(dir);
-        has_pre_overwrite_preview_ = false;
-        confirm_cross_source_overwrite_ = false;
-        detected_cross_source_existing_scene_.clear();
-        detected_cross_source_current_scene_.clear();
+        InvalidatePreOverwritePreviewAndCrossSourceConfirmation();
     }
 }
 
@@ -188,6 +246,7 @@ void SceneBundlePanel::ApplyCompletedExportResult(EditorSceneBundleExportResult 
     has_export_result_ = true;
 
     if (last_export_.blocked_by_cross_source_scene_overwrite) {
+        confirm_cross_source_overwrite_ = false;
         detected_cross_source_existing_scene_ = last_export_.existing_bundle_source_scene_path;
         detected_cross_source_current_scene_ = last_export_.target_source_scene_path;
         last_status_is_error_ = true;
@@ -200,10 +259,7 @@ void SceneBundlePanel::ApplyCompletedExportResult(EditorSceneBundleExportResult 
         last_export_.error_code == "target_changed_since_preflight") {
         // Target directory changed after preflight/preview: invalidate cached preview and disarm any
         // prior cross-source confirmation so the user must re-preview and re-confirm the new target.
-        has_pre_overwrite_preview_ = false;
-        confirm_cross_source_overwrite_ = false;
-        detected_cross_source_existing_scene_.clear();
-        detected_cross_source_current_scene_.clear();
+        InvalidatePreOverwritePreviewAndCrossSourceConfirmation();
         last_status_is_error_ = true;
         last_status_is_warning_ = false;
         last_status_banner_ = last_export_.error.empty()
@@ -235,10 +291,7 @@ void SceneBundlePanel::ApplyCompletedExportResult(EditorSceneBundleExportResult 
     verify_bundle_dir_ = last_export_.export_report.output_dir;
     diff_target_dir_ = last_export_.export_report.output_dir;
     pending_reverify_after_save_ = false;
-    has_pre_overwrite_preview_ = false;
-    confirm_cross_source_overwrite_ = false;
-    detected_cross_source_existing_scene_.clear();
-    detected_cross_source_current_scene_.clear();
+    InvalidatePreOverwritePreviewAndCrossSourceConfirmation();
 
     if (last_export_.has_verify_report) {
         last_verify_report_ = last_export_.verify_report;
@@ -287,17 +340,21 @@ std::uint64_t SceneBundlePanel::TriggerExportAsync(bool save_dirty_dependencies_
         return 0;
     }
 
+    SyncSceneVersionInvalidation();
+    const bool has_valid_preview = HasValidPreOverwritePreviewSnapshot();
+    if (confirm_cross_source_overwrite_ && !has_valid_preview) {
+        confirm_cross_source_overwrite_ = false;
+    }
+
     EditorSceneBundleExportOptions opts;
     opts.output_dir = output_bundle_dir_;
     opts.export_options = BuildExportOptions(/*for_validation=*/false);
     opts.write_options.overwrite_existing = overwrite_existing_;
-    if (has_pre_overwrite_preview_ && last_pre_overwrite_preview_.ok &&
-        last_pre_overwrite_preview_.target_preflight_snapshot.has_value() &&
-        last_pre_overwrite_preview_.target_bundle_dir == output_bundle_dir_) {
+    if (has_valid_preview) {
         opts.write_options.expected_target_snapshot = last_pre_overwrite_preview_.target_preflight_snapshot;
     }
     opts.save_dirty_dependencies_before_export = save_dirty_dependencies_first;
-    opts.allow_cross_source_scene_overwrite = confirm_cross_source_overwrite_;
+    opts.allow_cross_source_scene_overwrite = confirm_cross_source_overwrite_ && has_valid_preview;
     opts.verify_after_export = true;
     opts.diff_previous_bundle_on_overwrite = true;
 
@@ -362,6 +419,11 @@ std::uint64_t SceneBundlePanel::TriggerPreviewOverwriteDiffAsync() {
         last_pre_overwrite_preview_.error = "Cannot build candidate snapshot for preview: " + extract_err;
         return 0;
     }
+
+    // Starting a new preview always requires explicit re-confirmation after inspecting the fresh diff.
+    confirm_cross_source_overwrite_ = false;
+    pending_preview_scene_change_version_ = editor->GetSceneChangeVersion();
+    pending_preview_source_scene_path_ = editor->GetCurrentScenePath();
 
     const bool require_f64 = ReadOnlySceneExtractor::IsDoublePrecisionBuild() && !inspect_f32_preview_bundles_;
     SceneBundleVerifyOptions verify_opts;
@@ -466,8 +528,26 @@ bool SceneBundlePanel::PollAsyncResults() {
                                          " breaking change(s).")
                                       : last_diff_report_.error;
     } else if (completed->kind == SceneBundleAsyncJobKind::PreviewOverwriteDiff) {
+        confirm_cross_source_overwrite_ = false;
+        Editor* editor = Editor::GetInstanceOrNull();
+        const bool scene_mutated_during_preview =
+                (editor != nullptr) &&
+                (editor->GetSceneChangeVersion() != pending_preview_scene_change_version_ ||
+                 editor->GetCurrentScenePath() != pending_preview_source_scene_path_);
+        if (scene_mutated_during_preview ||
+            completed->preview_diff_result.target_bundle_dir != output_bundle_dir_) {
+            InvalidatePreOverwritePreviewAndCrossSourceConfirmation();
+            last_status_is_error_ = false;
+            last_status_is_warning_ = true;
+            last_status_banner_ =
+                    "Pre-overwrite preview invalidated because the scene or target path changed; run Preview again.";
+            return true;
+        }
+
         last_pre_overwrite_preview_ = std::move(completed->preview_diff_result);
         has_pre_overwrite_preview_ = true;
+        preview_scene_change_version_ = pending_preview_scene_change_version_;
+        preview_source_scene_path_ = pending_preview_source_scene_path_;
         last_status_is_error_ = !last_pre_overwrite_preview_.ok;
         last_status_is_warning_ = last_pre_overwrite_preview_.ok &&
                                   last_pre_overwrite_preview_.cross_source_scene_overwrite;
@@ -495,6 +575,8 @@ bool SceneBundlePanel::PollAsyncResults() {
                                       " breaking change(s).";
             }
         } else {
+            detected_cross_source_existing_scene_.clear();
+            detected_cross_source_current_scene_.clear();
             last_status_banner_ = last_pre_overwrite_preview_.error;
         }
     }
@@ -502,7 +584,7 @@ bool SceneBundlePanel::PollAsyncResults() {
 }
 
 void SceneBundlePanel::NotifySceneSavedOrChanged() {
-    has_pre_overwrite_preview_ = false;
+    InvalidatePreOverwritePreviewAndCrossSourceConfirmation();
     if (!verify_bundle_dir_.empty()) {
         pending_reverify_after_save_ = true;
     }
@@ -519,9 +601,7 @@ void SceneBundlePanel::NotifySceneSwitched(const std::string& new_scene_path) {
     diff_baseline_dir_.clear();
     diff_target_dir_.clear();
     overwrite_existing_ = false;
-    confirm_cross_source_overwrite_ = false;
-    detected_cross_source_existing_scene_.clear();
-    detected_cross_source_current_scene_.clear();
+    InvalidatePreOverwritePreviewAndCrossSourceConfirmation();
 
     has_validation_result_ = false;
     last_validation_ = {};
@@ -930,6 +1010,7 @@ void SceneBundlePanel::DrawExportTab() {
         ImGui::TextDisabled("Editor instance unavailable.");
         return;
     }
+    SyncSceneVersionInvalidation();
 
     const bool is_f64 = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
     const bool play_active = editor->IsPlayActiveOrResetPending();
@@ -997,10 +1078,7 @@ void SceneBundlePanel::DrawExportTab() {
     // Row 2: Output directory + Browse + compact checkboxes on a single row when space permits.
     ImGui::SetNextItemWidth(std::max(260.0f, ImGui::GetContentRegionAvail().x * 0.44f));
     if (ImGui::InputTextWithHint("##OutputBundleDir", "Output Scene Bundle directory...", &output_bundle_dir_)) {
-        has_pre_overwrite_preview_ = false;
-        confirm_cross_source_overwrite_ = false;
-        detected_cross_source_existing_scene_.clear();
-        detected_cross_source_current_scene_.clear();
+        InvalidatePreOverwritePreviewAndCrossSourceConfirmation();
     }
     ImGui::SameLine();
     if (ImGui::Button("Browse...##BrowseExportDir")) {
@@ -1033,8 +1111,9 @@ void SceneBundlePanel::DrawExportTab() {
         ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
                            "Scene Play is active. Stop simulation before exporting.");
     }
+    const bool has_valid_preview_snapshot = HasValidPreOverwritePreviewSnapshot();
     const bool has_cross_source_alert =
-            (has_pre_overwrite_preview_ && last_pre_overwrite_preview_.cross_source_scene_overwrite) ||
+            (has_valid_preview_snapshot && last_pre_overwrite_preview_.cross_source_scene_overwrite) ||
             !detected_cross_source_existing_scene_.empty() || !detected_cross_source_current_scene_.empty();
     if (has_cross_source_alert) {
         const std::string& prev_src = !detected_cross_source_existing_scene_.empty()
@@ -1048,7 +1127,20 @@ void SceneBundlePanel::DrawExportTab() {
                            prev_src.empty() ? "[unsaved]" : prev_src.c_str(),
                            curr_src.empty() ? "[unsaved]" : curr_src.c_str());
         ImGui::SameLine();
-        ImGui::Checkbox("Confirm cross-source overwrite##ExpCrossSource", &confirm_cross_source_overwrite_);
+        if (has_valid_preview_snapshot) {
+            ImGui::Checkbox("Confirm cross-source overwrite##ExpCrossSource", &confirm_cross_source_overwrite_);
+        } else {
+            confirm_cross_source_overwrite_ = false;
+            if (export_running) ImGui::BeginDisabled();
+            if (ImGui::Button("Preview Overwrite Diff to Confirm##BtnCrossSourcePreview")) {
+                TriggerPreviewOverwriteDiffAsync();
+            }
+            if (export_running) ImGui::EndDisabled();
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip(
+                        "Cross-source overwrite requires a valid Pre-Overwrite Diff preview snapshot so the target bundle cannot change before export.");
+            }
+        }
     }
 
     ImGui::Separator();
