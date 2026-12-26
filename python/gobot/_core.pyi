@@ -1162,6 +1162,9 @@ def validate_readonly_scene(
     fail_on_unresolved_overrides: bool = ...,
     fail_on_compile_warnings: bool = ...,
     require_authored_stable_ids: bool = ...,
+    check_initial_self_contacts: bool = ...,
+    initial_self_contact_penetration_threshold_m: float = ...,
+    fail_on_initial_self_contact: bool = ...,
 ) -> dict[str, Any]: ...
 def export_readonly_scene_bundle(
     scene_path: str,
@@ -1172,6 +1175,9 @@ def export_readonly_scene_bundle(
     fail_on_compile_warnings: bool = ...,
     overwrite: bool = ...,
     require_authored_stable_ids: bool = ...,
+    check_initial_self_contacts: bool = ...,
+    initial_self_contact_penetration_threshold_m: float = ...,
+    fail_on_initial_self_contact: bool = ...,
 ) -> dict[str, Any]: ...
 def verify_readonly_scene_bundle(
     bundle_dir: str,
@@ -1187,6 +1193,7 @@ def run_scene_catalog_batch(
     allow_f32_override: bool = ...,
     fail_on_warnings_override: bool = ...,
     require_authored_stable_ids_override: bool = ...,
+    fail_on_initial_self_contact_override: bool = ...,
 ) -> dict[str, Any]: ...
 def diff_readonly_scene_bundles(
     before_bundle_dir: str,

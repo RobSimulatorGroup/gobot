@@ -48,6 +48,7 @@ struct SceneValidationReport {
     std::vector<std::string> path_fallback_entity_paths;
     bool has_compiled_mujoco_artifact{false};
     std::vector<PhysicsSceneCompileDiagnostic> diagnostics;
+    InitialSelfContactCheckReport initial_self_contact_check;
 };
 
 struct SceneBundleExportReport {
@@ -66,6 +67,7 @@ struct SceneBundleExportReport {
     std::uint64_t referenced_scene_count{0};
     std::uint64_t referenced_resource_count{0};
     bool has_compiled_mujoco_artifact{false};
+    InitialSelfContactCheckReport initial_self_contact_check;
     ReadOnlySceneExportResult extracted;
 };
 
@@ -230,6 +232,7 @@ struct SceneCatalogBatchOptions {
     bool allow_f32_override{false};
     bool fail_on_warnings_override{false};
     bool require_authored_stable_ids_override{false};
+    bool fail_on_initial_self_contact_override{false};
 };
 
 struct SceneCatalogBatchEntryReport {
@@ -243,6 +246,8 @@ struct SceneCatalogBatchEntryReport {
     std::string error;
     std::string descriptor_sha256;
     std::uint64_t warning_count{0};
+    std::string initial_self_contact_status;
+    std::uint64_t initial_self_contact_pair_count{0};
     std::vector<StaleDependencyEntry> stale_dependencies;
 };
 

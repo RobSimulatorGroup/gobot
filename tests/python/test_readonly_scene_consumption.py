@@ -276,6 +276,100 @@ class TestReadOnlySceneConsumption(unittest.TestCase):
             self.assertTrue((project_dir / "batch_out" / "base" / "manifest.json").is_file())
             self.assertTrue((project_dir / "batch_out" / "phys" / "manifest.json").is_file())
 
+    def test_python_s45b_initial_self_contact_preflight(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gobot_py_s45b_") as tmp:
+            project_dir = Path(tmp) / "project"
+            project_dir.mkdir(parents=True, exist_ok=True)
+            gobot.set_project_path(str(project_dir))
+            ctx = gobot.app.create_context()
+            ctx.set_project_path(str(project_dir))
+            req_f64 = gobot.get_build_real_precision() == "f64"
+
+            def save_dual_jaw(filename: str, init_q: float) -> str:
+                root = gobot.create_node("Node3D", "World")
+                bot = gobot.create_node("Robot3D", "jaw_bot")
+                bot.stable_id = "jaw_bot"
+                root.add_child(bot)
+
+                base = gobot.create_node("Link3D", "base_link")
+                base.stable_id = "base_link"
+                base.has_inertial = True
+                base.mass = 2.0
+                base.inertia_diagonal = (0.02, 0.02, 0.02)
+                bot.add_child(base)
+
+                for side, sign in (("left", -1.0), ("right", 1.0)):
+                    j = gobot.create_node("Joint3D", f"{side}_jaw_joint")
+                    j.stable_id = f"{side}_jaw_joint"
+                    j.joint_type = gobot.JointType.Revolute
+                    j.parent_link = "base_link"
+                    j.child_link = f"{side}_jaw_link"
+                    j.position = (sign * 0.05, 0.0, 0.40)
+                    j.axis = (0.0, -sign, 0.0)
+                    j.lower_limit = 0.0
+                    j.upper_limit = 2.0
+                    j.joint_reference_position = 0.0
+                    j.initial_position = init_q
+                    base.add_child(j)
+
+                    lnk = gobot.create_node("Link3D", f"{side}_jaw_link")
+                    lnk.stable_id = f"{side}_jaw_link"
+                    lnk.has_inertial = True
+                    lnk.mass = 0.2
+                    lnk.inertia_diagonal = (0.001, 0.001, 0.001)
+                    j.add_child(lnk)
+
+                    col = gobot.create_box_collision(
+                        f"{side}_jaw_col", (0.06, 0.04, 0.04), (-sign * 0.025, 0.0, -0.05)
+                    )
+                    col.stable_id = f"{side}_jaw_col"
+                    lnk.add_child(col)
+
+                gobot.save_scene(root, str(project_dir / filename))
+                return f"res://{filename}"
+
+            s_overlap = save_dual_jaw("overlap.jscn", 0.0)
+            s_clear = save_dual_jaw("clear.jscn", 0.5)
+
+            mujoco_avail = any(
+                b["name"] == "MuJoCo CPU" and b["available"] for b in gobot.backend_infos()
+            )
+            rep_warn = gobot.validate_readonly_scene(
+                s_overlap, require_double_precision=req_f64
+            )
+            self.assertTrue(rep_warn["ok"])
+            isc = rep_warn["initial_self_contact_check"]
+            if mujoco_avail:
+                self.assertTrue(isc["executed"])
+                self.assertEqual(isc["status"], "warning")
+                self.assertEqual(isc["pair_count"], 1)
+                self.assertGreater(isc["max_penetration_m"], 0.008)
+                self.assertEqual(
+                    {j["joint_name"] for j in isc["pairs"][0]["relevant_joints"]},
+                    {"left_jaw_joint", "right_jaw_joint"},
+                )
+
+                rep_fail = gobot.validate_readonly_scene(
+                    s_overlap,
+                    require_double_precision=req_f64,
+                    fail_on_initial_self_contact=True,
+                )
+                self.assertFalse(rep_fail["ok"])
+                self.assertEqual(rep_fail["error_code"], "initial_self_contact_detected")
+
+                rep_clear = gobot.validate_readonly_scene(
+                    s_clear,
+                    require_double_precision=req_f64,
+                    initial_self_contact_penetration_threshold_m=0.0,
+                    fail_on_initial_self_contact=True,
+                )
+                self.assertTrue(rep_clear["ok"])
+                self.assertEqual(rep_clear["initial_self_contact_check"]["status"], "passed")
+                self.assertEqual(rep_clear["initial_self_contact_check"]["pair_count"], 0)
+            else:
+                self.assertFalse(isc["executed"])
+                self.assertEqual(isc["status"], "skipped_backend_unavailable")
+
 
 if __name__ == "__main__":
     unittest.main()
