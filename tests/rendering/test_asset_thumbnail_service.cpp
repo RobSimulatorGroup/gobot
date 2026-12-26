@@ -6,7 +6,9 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -14,6 +16,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <glad/glad.h>
@@ -199,6 +202,117 @@ TEST(TestAssetThumbnailService, EnforcesFrameBudgetGpuLruByteCapAndDiskHitReload
     service.SetGpuCacheBudgetBytes(kThumbBytes);
     EXPECT_EQ(service.GetStats().gpu_cache_entry_count, 1u);
     EXPECT_LE(service.GetStats().gpu_cache_bytes, kThumbBytes);
+}
+
+TEST(TestAssetThumbnailService, EnforcesSingleTickCountAndTimeBudgetLimitsIndependently) {
+    TempThumbProject dirs("gobot_s246b2_single_tick_limits");
+    const std::array<std::string, 5> paths = {
+            "res://scenes/a.jscn",
+            "res://scenes/b.jscn",
+            "res://scenes/c.jscn",
+            "res://scenes/d.jscn",
+            "res://scenes/e.jscn",
+    };
+    dirs.WriteFile("scenes/a.jscn", MakeSimpleSceneJson("A"));
+    dirs.WriteFile("scenes/b.jscn", MakeSimpleSceneJson("B"));
+    dirs.WriteFile("scenes/c.jscn", MakeSimpleSceneJson("C"));
+    dirs.WriteFile("scenes/d.jscn", MakeSimpleSceneJson("D"));
+    dirs.WriteFile("scenes/e.jscn", MakeSimpleSceneJson("E"));
+
+    RenderServer render_server;
+
+    // Part 1: Deterministic per-tick task count cap (time budget disabled -> zero wall-clock dependency).
+    {
+        AssetThumbnailServiceOptions opts;
+        opts.disk_cache_options.cache_root_dir = (dirs.cache_root / "count_cap").string();
+        opts.render_config.resolution_px = 32;
+        opts.main_thread_frame_budget_ms = 0.0;
+        opts.max_gpu_renders_per_tick = 2u;
+
+        AssetThumbnailService service(opts);
+        service.SetProjectRoot(dirs.project_root.string());
+        service.SetPixelRendererOverrideForTesting(
+                [](const std::string&, const std::string&, AssetFileKind,
+                   const ThumbnailRenderConfig& cfg, ThumbnailPixelBuffer* out, std::string*) {
+                    const int px = static_cast<int>(cfg.ClampedResolutionPx());
+                    out->width = px;
+                    out->height = px;
+                    out->channels = 3;
+                    out->pixels.assign(static_cast<std::size_t>(px) * static_cast<std::size_t>(px) * 3u, 64u);
+                    return true;
+                });
+
+        for (const std::string& p : paths) {
+            EXPECT_EQ(service.RequestOrGet(p, AssetFileKind::SceneJscn).state,
+                      AssetThumbnailState::Pending);
+        }
+        ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+
+        EXPECT_EQ(service.TickMainThread(), 2u);
+        EXPECT_EQ(service.GetStats().gpu_renders_completed, 2u);
+        EXPECT_EQ(service.GetStats().pending_render_queue_size, 3u);
+
+        EXPECT_EQ(service.TickMainThread(), 2u);
+        EXPECT_EQ(service.GetStats().gpu_renders_completed, 4u);
+        EXPECT_EQ(service.GetStats().pending_render_queue_size, 1u);
+
+        EXPECT_EQ(service.TickMainThread(), 1u);
+        EXPECT_EQ(service.GetStats().gpu_renders_completed, 5u);
+        EXPECT_EQ(service.GetStats().pending_render_queue_size, 0u);
+
+        for (const std::string& p : paths) {
+            EXPECT_EQ(service.RequestOrGet(p, AssetFileKind::SceneJscn).state,
+                      AssetThumbnailState::Ready);
+        }
+        ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+    }
+
+    // Part 2: Wall-clock frame budget cutoff + forward-progress guarantee when a single render
+    // exceeds main_thread_frame_budget_ms while max_gpu_renders_per_tick > 1.
+    {
+        AssetThumbnailServiceOptions opts;
+        opts.disk_cache_options.cache_root_dir = (dirs.cache_root / "time_budget").string();
+        opts.render_config.resolution_px = 32;
+        opts.main_thread_frame_budget_ms = 0.5;
+        opts.max_gpu_renders_per_tick = 4u;
+
+        AssetThumbnailService service(opts);
+        service.SetProjectRoot(dirs.project_root.string());
+        service.SetPixelRendererOverrideForTesting(
+                [](const std::string&, const std::string&, AssetFileKind,
+                   const ThumbnailRenderConfig& cfg, ThumbnailPixelBuffer* out, std::string*) {
+                    const auto start = std::chrono::steady_clock::now();
+                    while (std::chrono::steady_clock::now() - start < std::chrono::milliseconds(2)) {
+                        // Controlled deterministic work exceeding the 0.5 ms tick budget.
+                    }
+                    const int px = static_cast<int>(cfg.ClampedResolutionPx());
+                    out->width = px;
+                    out->height = px;
+                    out->channels = 3;
+                    out->pixels.assign(static_cast<std::size_t>(px) * static_cast<std::size_t>(px) * 3u, 96u);
+                    return true;
+                });
+
+        for (std::size_t i = 0; i < 3u; ++i) {
+            EXPECT_EQ(service.RequestOrGet(paths[i], AssetFileKind::SceneJscn).state,
+                      AssetThumbnailState::Pending);
+        }
+        ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+
+        // Each tick must make forward progress (1 render) and then yield due to the 0.5 ms budget.
+        EXPECT_EQ(service.TickMainThread(), 1u);
+        EXPECT_EQ(service.GetStats().pending_render_queue_size, 2u);
+        EXPECT_EQ(service.TickMainThread(), 1u);
+        EXPECT_EQ(service.GetStats().pending_render_queue_size, 1u);
+        EXPECT_EQ(service.TickMainThread(), 1u);
+        EXPECT_EQ(service.GetStats().pending_render_queue_size, 0u);
+
+        for (std::size_t i = 0; i < 3u; ++i) {
+            EXPECT_EQ(service.RequestOrGet(paths[i], AssetFileKind::SceneJscn).state,
+                      AssetThumbnailState::Ready);
+        }
+        ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+    }
 }
 
 TEST(TestAssetThumbnailService, CancelsOffscreenRequestsAndRebuildsOnRenderConfigChange) {
@@ -472,19 +586,48 @@ TEST(TestAssetThumbnailService, RealHeadlessEglRendersNonBlankStudioThumbnailsAn
     AssetThumbnailServiceOptions opts;
     opts.disk_cache_options.cache_root_dir = dirs.cache_root.string();
     opts.render_config.resolution_px = 128;
-    opts.main_thread_frame_budget_ms = 200.0;  // Generous in headless software llvmpipe
+    // Keep the realistic default frame budget (2.0 ms) and drain via a bounded tick loop so software
+    // rasterizers like Mesa llvmpipe never fail on cold shader compilation wall-clock latency.
+    opts.main_thread_frame_budget_ms = 2.0;
     opts.max_gpu_renders_per_tick = 4;
+
+    const std::array<std::pair<std::string, AssetFileKind>, 3> targets = {{
+            {"res://scenes/studio_box.jscn", AssetFileKind::SceneJscn},
+            {"res://meshes/tetra.obj", AssetFileKind::Mesh},
+            {"res://materials/orange_paint.jres", AssetFileKind::ResourceJres},
+    }};
+    constexpr std::size_t kMaxTicks = 16u;
 
     std::string scene_cache_key;
     {
         AssetThumbnailService service(opts);
         service.SetProjectRoot(dirs.project_root.string());
 
-        service.RequestOrGet("res://scenes/studio_box.jscn", AssetFileKind::SceneJscn);
-        service.RequestOrGet("res://meshes/tetra.obj", AssetFileKind::Mesh);
-        service.RequestOrGet("res://materials/orange_paint.jres", AssetFileKind::ResourceJres);
+        for (const auto& [path, kind] : targets) {
+            service.RequestOrGet(path, kind);
+        }
         ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
-        ASSERT_EQ(service.TickMainThread(), 3u);
+
+        auto all_ready = [&]() -> bool {
+            for (const auto& [path, kind] : targets) {
+                if (service.RequestOrGet(path, kind).state != AssetThumbnailState::Ready) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        std::size_t total_processed = 0;
+        std::size_t ticks = 0;
+        while (!all_ready() && ticks < kMaxTicks) {
+            const std::size_t processed = service.TickMainThread();
+            EXPECT_GE(processed, 1u) << "Expected forward progress on EGL tick " << ticks;
+            total_processed += processed;
+            ++ticks;
+        }
+        ASSERT_TRUE(all_ready()) << "Not all EGL thumbnails became Ready within " << kMaxTicks << " ticks.";
+        EXPECT_EQ(total_processed, targets.size());
+        EXPECT_EQ(service.GetStats().gpu_renders_completed, targets.size());
         ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
 
         const auto scene_view = service.RequestOrGet("res://scenes/studio_box.jscn", AssetFileKind::SceneJscn);
@@ -519,6 +662,11 @@ TEST(TestAssetThumbnailService, RealHeadlessEglRendersNonBlankStudioThumbnailsAn
             EXPECT_GT(distinct_from_corner, 500u)
                     << "Rendered studio thumbnail appears blank/uniform for cache_key=" << key;
         }
+
+        // Verify explicit GPU resource release clears cached textures and bytes cleanly.
+        service.ReleaseGpuResources();
+        EXPECT_EQ(service.GetStats().gpu_cache_entry_count, 0u);
+        EXPECT_EQ(service.GetStats().gpu_cache_bytes, 0u);
     }
 
     // Second cold service instance MUST hit disk cache without performing any GPU offscreen render!
@@ -527,7 +675,13 @@ TEST(TestAssetThumbnailService, RealHeadlessEglRendersNonBlankStudioThumbnailsAn
         cold_service.SetProjectRoot(dirs.project_root.string());
         cold_service.RequestOrGet("res://scenes/studio_box.jscn", AssetFileKind::SceneJscn);
         ASSERT_TRUE(cold_service.WaitForWorkerIdleForTesting());
-        ASSERT_EQ(cold_service.TickMainThread(), 1u);
+        std::size_t cold_ticks = 0;
+        while (cold_service.RequestOrGet("res://scenes/studio_box.jscn", AssetFileKind::SceneJscn).state !=
+                       AssetThumbnailState::Ready &&
+               cold_ticks < kMaxTicks) {
+            EXPECT_GE(cold_service.TickMainThread(), 1u);
+            ++cold_ticks;
+        }
 
         const auto cached_view =
                 cold_service.RequestOrGet("res://scenes/studio_box.jscn", AssetFileKind::SceneJscn);
@@ -535,6 +689,10 @@ TEST(TestAssetThumbnailService, RealHeadlessEglRendersNonBlankStudioThumbnailsAn
         EXPECT_EQ(cached_view.cache_key, scene_cache_key);
         EXPECT_EQ(cold_service.GetStats().gpu_renders_completed, 0u);
         EXPECT_EQ(cold_service.GetStats().worker_stats.cache_hits, 1u);
+
+        cold_service.ReleaseGpuResources();
+        EXPECT_EQ(cold_service.GetStats().gpu_cache_entry_count, 0u);
+        EXPECT_EQ(cold_service.GetStats().gpu_cache_bytes, 0u);
     }
 
     // Zero files written into source project directory!
