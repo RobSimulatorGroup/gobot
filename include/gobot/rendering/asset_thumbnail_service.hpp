@@ -91,6 +91,8 @@ struct GOBOT_EXPORT AssetThumbnailServiceStats {
     std::size_t pending_prep_queue_size{0};
     std::size_t pending_prepared_scenes_size{0};
     std::size_t active_staged_gpu_snapshots{0};
+    std::size_t current_in_flight_prepared_scenes{0};
+    std::size_t peak_in_flight_prepared_scenes{0};
 
     double last_cpu_prep_ms{0.0};
     double max_cpu_prep_ms{0.0};
@@ -266,6 +268,10 @@ private:
     void EvictGpuCacheToBudget();
     void TouchGpuLru(const std::string& cache_key);
     void ReleaseActiveStagedSceneGpuResources();
+    void SyncPrepWorkerBackpressure();
+    [[nodiscard]] std::size_t MainThreadHeldPreparedSceneCount() const noexcept {
+        return pending_prepared_scenes_.size() + (active_staged_scene_.has_value() ? 1u : 0u);
+    }
 
     AssetThumbnailServiceOptions options_;
     std::unique_ptr<ScenePrepWorker> prep_worker_;

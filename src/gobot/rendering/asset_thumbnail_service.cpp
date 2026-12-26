@@ -395,6 +395,7 @@ public:
             stop_ = true;
             queue_.clear();
             completed_.clear();
+            downstream_held_scenes_ = 0;
             prep_start_hook_ = nullptr;
         }
         cv_.notify_all();
@@ -538,18 +539,55 @@ public:
         }
     }
 
-    std::vector<Result> PollCompleted(std::size_t max_results = 16) {
-        std::vector<Result> out;
+    void SetDownstreamHeldSceneCount(std::size_t count) {
+        bool should_notify = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            const std::size_t count = std::min(max_results, completed_.size());
-            out.reserve(count);
-            for (std::size_t i = 0; i < count; ++i) {
-                out.push_back(std::move(completed_.front()));
-                completed_.pop_front();
-            }
+            downstream_held_scenes_ = count;
+            UpdatePeakLocked();
+            should_notify = !stop_ && !queue_.empty() &&
+                            TotalInFlightLocked() < max_in_flight_results_;
         }
-        if (!out.empty()) {
+        if (should_notify) {
+            cv_.notify_one();
+        }
+    }
+
+    std::vector<Result> PollCompleted(
+            std::size_t max_results,
+            std::size_t max_scene_results,
+            std::size_t current_downstream_held) {
+        std::vector<Result> out;
+        bool should_notify = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            downstream_held_scenes_ = current_downstream_held;
+            std::size_t scenes_popped = 0;
+            for (auto it = completed_.begin();
+                 it != completed_.end() && out.size() < max_results;) {
+                if (IsStaleLocked(it->res_path, it->project_epoch, it->request_epoch, it->asset_generation)) {
+                    it = completed_.erase(it);
+                    ++cancelled_count_;
+                    continue;
+                }
+                if (it->ok && it->has_scene) {
+                    if (scenes_popped >= max_scene_results) {
+                        ++it;
+                        continue;
+                    }
+                    ++scenes_popped;
+                    // Atomically transfer ownership of this prepared scene to the main thread so
+                    // WorkerLoop never observes an artificial dip in TotalInFlightLocked().
+                    ++downstream_held_scenes_;
+                }
+                out.push_back(std::move(*it));
+                it = completed_.erase(it);
+            }
+            UpdatePeakLocked();
+            should_notify = !stop_ && !queue_.empty() &&
+                            TotalInFlightLocked() < max_in_flight_results_;
+        }
+        if (should_notify) {
             cv_.notify_one();
         }
         return out;
@@ -568,7 +606,7 @@ public:
     [[nodiscard]] bool IsIdleOrBackpressured() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return (!busy_ && queue_.empty()) ||
-               (!busy_ && completed_.size() >= max_in_flight_results_) ||
+               (!busy_ && TotalInFlightLocked() >= max_in_flight_results_) ||
                stop_;
     }
 
@@ -576,7 +614,7 @@ public:
         std::unique_lock<std::mutex> lock(mutex_);
         return idle_cv_.wait_for(lock, timeout, [this]() {
             return (!busy_ && queue_.empty()) ||
-                   (!busy_ && completed_.size() >= max_in_flight_results_) ||
+                   (!busy_ && TotalInFlightLocked() >= max_in_flight_results_) ||
                    stop_;
         });
     }
@@ -586,12 +624,33 @@ public:
         return queue_.size();
     }
 
+    [[nodiscard]] std::size_t CurrentInFlightPreparedScenes() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return TotalInFlightLocked();
+    }
+
+    [[nodiscard]] std::size_t PeakInFlightPreparedScenes() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return peak_in_flight_prepared_scenes_;
+    }
+
     [[nodiscard]] std::uint64_t CancelledCount() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return cancelled_count_;
     }
 
 private:
+    [[nodiscard]] std::size_t TotalInFlightLocked() const noexcept {
+        return completed_.size() + downstream_held_scenes_;
+    }
+
+    void UpdatePeakLocked() noexcept {
+        const std::size_t current = TotalInFlightLocked();
+        if (current > peak_in_flight_prepared_scenes_) {
+            peak_in_flight_prepared_scenes_ = current;
+        }
+    }
+
     [[nodiscard]] bool IsStaleLocked(
             const std::string& res_path,
             std::uint64_t project_epoch,
@@ -611,7 +670,7 @@ private:
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 cv_.wait(lock, [this]() {
-                    return stop_ || (!queue_.empty() && completed_.size() < max_in_flight_results_);
+                    return stop_ || (!queue_.empty() && TotalInFlightLocked() < max_in_flight_results_);
                 });
                 if (stop_) {
                     return;
@@ -683,6 +742,7 @@ private:
                     ++cancelled_count_;
                 } else {
                     InsertByPriority(completed_, std::move(res));
+                    UpdatePeakLocked();
                 }
                 busy_ = false;
             }
@@ -696,6 +756,8 @@ private:
     std::condition_variable idle_cv_;
     bool stop_{false};
     bool busy_{false};
+    std::size_t downstream_held_scenes_{0};
+    std::size_t peak_in_flight_prepared_scenes_{0};
     std::uint64_t min_valid_epoch_{0};
     std::uint64_t min_valid_project_epoch_{0};
     std::unordered_map<std::string, std::uint64_t> min_asset_generations_;
@@ -768,6 +830,12 @@ void AssetThumbnailService::ReleaseActiveStagedSceneGpuResources() {
     active_staged_scene_.reset();
 }
 
+void AssetThumbnailService::SyncPrepWorkerBackpressure() {
+    if (prep_worker_) {
+        prep_worker_->SetDownstreamHeldSceneCount(MainThreadHeldPreparedSceneCount());
+    }
+}
+
 void AssetThumbnailService::ReleaseGpuResources() {
     ++project_epoch_;
     ++active_epoch_;
@@ -781,6 +849,7 @@ void AssetThumbnailService::ReleaseGpuResources() {
     pending_renders_.clear();
     pending_prepared_scenes_.clear();
     path_records_.clear();
+    SyncPrepWorkerBackpressure();
 
     if (offscreen_viewport_.IsValid() && RenderServer::HasInstance()) {
         RenderServer::GetInstance()->Free(offscreen_viewport_);
@@ -823,6 +892,7 @@ void AssetThumbnailService::SetProjectRoot(std::string project_root) {
     pending_renders_.clear();
     pending_prepared_scenes_.clear();
     path_records_.clear();
+    SyncPrepWorkerBackpressure();
 }
 
 void AssetThumbnailService::SetRenderConfig(ThumbnailRenderConfig config) {
@@ -843,6 +913,7 @@ void AssetThumbnailService::SetRenderConfig(ThumbnailRenderConfig config) {
     pending_renders_.clear();
     pending_prepared_scenes_.clear();
     path_records_.clear();
+    SyncPrepWorkerBackpressure();
 }
 
 void AssetThumbnailService::SetGpuCacheBudgetBytes(std::size_t max_bytes) {
@@ -891,6 +962,7 @@ void AssetThumbnailService::InvalidateAsset(const std::string& res_path) {
             ++it;
         }
     }
+    SyncPrepWorkerBackpressure();
 }
 
 void AssetThumbnailService::CancelOffscreenRequests(std::uint64_t min_valid_epoch) {
@@ -956,6 +1028,7 @@ void AssetThumbnailService::CancelOffscreenRequests(std::uint64_t min_valid_epoc
             rec.state = AssetThumbnailState::NotRequested;
         }
     }
+    SyncPrepWorkerBackpressure();
 }
 
 void AssetThumbnailService::TouchGpuLru(const std::string& cache_key) {
@@ -1362,9 +1435,13 @@ std::size_t AssetThumbnailService::TickMainThread(double override_budget_ms) {
         }
     }
 
-    // Step 2: Drain completed off-thread CPU scene/image preparations.
+    // Step 2: Drain completed off-thread CPU scene/image preparations under unified pipeline backpressure
+    // covering worker completed queue + main-thread pending_prepared_scenes_ + active_staged_scene_.
     if (prep_worker_) {
-        const auto prepared_results = prep_worker_->PollCompleted(16);
+        const std::size_t max_in_flight = std::max<std::size_t>(1u, options_.max_in_flight_prep_results);
+        const std::size_t held_scenes = MainThreadHeldPreparedSceneCount();
+        const std::size_t scene_room = (held_scenes < max_in_flight) ? (max_in_flight - held_scenes) : 0u;
+        const auto prepared_results = prep_worker_->PollCompleted(16u, scene_room, held_scenes);
         for (auto& res : prepared_results) {
             std::unordered_map<std::string, PathRecord>::iterator rec_it;
             if (!matches_pending_record(
@@ -1413,6 +1490,8 @@ std::size_t AssetThumbnailService::TickMainThread(double override_budget_ms) {
                 rec_it->second.error = std::move(res.error);
             }
         }
+        // Reconcile downstream count in case any polled scene was discarded as stale.
+        SyncPrepWorkerBackpressure();
     }
 
     auto elapsed_ms = [&]() -> double {
@@ -1611,6 +1690,10 @@ std::size_t AssetThumbnailService::TickMainThread(double override_budget_ms) {
         ++processed;
     }
 
+    // Reconcile unified backpressure after Step 4 so any freed prepared-scene slot immediately
+    // wakes ScenePrepWorker to prepare the next queued asset.
+    SyncPrepWorkerBackpressure();
+
     // Step 5: Legacy synchronous main-thread render queue (used when PixelRendererOverride is set
     // or when options_.enable_async_scene_prep is explicitly disabled).
     while (!pending_renders_.empty() && renders_done < options_.max_gpu_renders_per_tick) {
@@ -1742,6 +1825,10 @@ AssetThumbnailServiceStats AssetThumbnailService::GetStats() const {
     st.pending_prep_queue_size = prep_worker_ ? prep_worker_->PendingQueueSize() : 0u;
     st.pending_prepared_scenes_size = pending_prepared_scenes_.size();
     st.active_staged_gpu_snapshots = active_staged_scene_.has_value() ? 1u : 0u;
+    st.current_in_flight_prepared_scenes =
+            prep_worker_ ? prep_worker_->CurrentInFlightPreparedScenes() : MainThreadHeldPreparedSceneCount();
+    st.peak_in_flight_prepared_scenes =
+            prep_worker_ ? prep_worker_->PeakInFlightPreparedScenes() : MainThreadHeldPreparedSceneCount();
 
     st.last_cpu_prep_ms = last_cpu_prep_ms_;
     st.max_cpu_prep_ms = max_cpu_prep_ms_;

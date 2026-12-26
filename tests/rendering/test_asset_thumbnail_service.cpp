@@ -1110,4 +1110,179 @@ TEST(TestAssetThumbnailService,
     egl_ctx.Shutdown();
 }
 
+TEST(TestAssetThumbnailService,
+     UnifiedPipelineBackpressureBoundsInFlightPreparedScenesUnderSlowGpuAndScrollUnblocks) {
+    if (std::getenv("GOBOT_RUN_RENDER_GPU_TEST") == nullptr) {
+        GTEST_SKIP() << "Set GOBOT_RUN_RENDER_GPU_TEST=1 on an EGL runner.";
+    }
+
+    HeadlessRenderContext egl_ctx;
+    ASSERT_TRUE(egl_ctx.Initialize()) << egl_ctx.GetLastError();
+
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    auto mesh_loader = MakeRef<ResourceFormatLoaderMesh>();
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    ResourceLoader::AddResourceFormatLoader(scene_loader, true);
+    ResourceLoader::AddResourceFormatLoader(mesh_loader, true);
+    ResourceSaver::AddResourceFormatSaver(scene_saver, true);
+
+    TempThumbProject dirs("gobot_s246f_unified_backpressure");
+    std::vector<std::string> base_meshes;
+    for (int i = 0; i < 4; ++i) {
+        const std::string rel = "meshes/bp_mesh_" + std::to_string(i) + ".obj";
+        dirs.WriteFile(rel, MakeOffsetTetraObj(static_cast<double>(i) * 0.14));
+        base_meshes.push_back("res://" + rel);
+    }
+
+    constexpr std::size_t kSceneCount = 10u;
+    constexpr std::size_t kCap = 2u;
+    std::vector<std::string> scene_paths;
+    scene_paths.reserve(kSceneCount);
+    for (std::size_t s = 0; s < kSceneCount; ++s) {
+        const std::string res_path = "res://scenes/bp_" + std::to_string(s) + ".jscn";
+        ASSERT_TRUE(SaveMultiMeshScene(
+                dirs.project_root, res_path, "BackpressureScene_" + std::to_string(s), base_meshes));
+        scene_paths.push_back(res_path);
+    }
+
+    std::vector<std::string> scroll_old_paths;
+    for (std::size_t s = 0; s < 6u; ++s) {
+        const std::string res_path = "res://scenes/scroll_old_" + std::to_string(s) + ".jscn";
+        ASSERT_TRUE(SaveMultiMeshScene(
+                dirs.project_root, res_path, "ScrollOld_" + std::to_string(s), base_meshes));
+        scroll_old_paths.push_back(res_path);
+    }
+    std::vector<std::string> scroll_new_paths;
+    for (std::size_t s = 0; s < 2u; ++s) {
+        const std::string res_path = "res://scenes/scroll_new_" + std::to_string(s) + ".jscn";
+        ASSERT_TRUE(SaveMultiMeshScene(
+                dirs.project_root, res_path, "ScrollNew_" + std::to_string(s), base_meshes));
+        scroll_new_paths.push_back(res_path);
+    }
+
+    AssetThumbnailServiceOptions opts;
+    opts.disk_cache_options.cache_root_dir = dirs.cache_root.string();
+    opts.render_config.resolution_px = 96;
+    opts.main_thread_frame_budget_ms = 50.0;
+    opts.max_gpu_renders_per_tick = 1;
+    // Simulate slow GPU upload (1 mesh per tick -> 4 ticks per scene) with strict unified cap = 2.
+    opts.max_in_flight_prep_results = kCap;
+    opts.max_prewarm_items_per_tick = 1;
+
+    {
+        AssetThumbnailService service(opts);
+        service.SetProjectRoot(dirs.project_root.string());
+
+        // Part 1: Burst 10 heavy scenes while GPU prewarm consumes only 1 mesh per frame.
+        for (const std::string& path : scene_paths) {
+            EXPECT_EQ(service.RequestOrGet(path, AssetFileKind::SceneJscn).state,
+                      AssetThumbnailState::Pending);
+        }
+
+        // Wait until cache lookups finish and prep worker hits backpressure cap (2 in-flight, 8 queued).
+        ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+        {
+            const auto st0 = service.GetStats();
+            EXPECT_LE(st0.current_in_flight_prepared_scenes, kCap);
+            EXPECT_LE(st0.peak_in_flight_prepared_scenes, kCap);
+            EXPECT_GT(st0.pending_prep_queue_size, 0u)
+                    << "Expected prep worker to pause remaining scenes once unified cap is reached";
+        }
+
+        auto all_ready = [&]() -> bool {
+            for (const std::string& path : scene_paths) {
+                if (service.RequestOrGet(path, AssetFileKind::SceneJscn).state != AssetThumbnailState::Ready) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        std::size_t ticks = 0;
+        while (!all_ready() && ticks < 200u) {
+            service.TickMainThread();
+            // Let background prep worker race ahead after every main-thread tick to stress backpressure!
+            ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+            const auto st = service.GetStats();
+            ASSERT_LE(st.current_in_flight_prepared_scenes, kCap)
+                    << "Unified in-flight prepared scenes exceeded cap on tick " << ticks;
+            ASSERT_LE(st.peak_in_flight_prepared_scenes, kCap)
+                    << "Peak in-flight prepared scenes exceeded cap on tick " << ticks;
+            ASSERT_LE(st.pending_prepared_scenes_size + st.active_staged_gpu_snapshots, kCap)
+                    << "Main-thread held prepared scenes exceeded cap on tick " << ticks;
+            ++ticks;
+        }
+
+        ASSERT_TRUE(all_ready()) << "Not all 10 scenes completed under unified backpressure within 200 ticks";
+        const auto done_st = service.GetStats();
+        EXPECT_EQ(done_st.gpu_renders_completed, kSceneCount);
+        EXPECT_EQ(done_st.cpu_prep_completed, kSceneCount);
+        EXPECT_EQ(done_st.transient_gpu_snapshots_released, kSceneCount);
+        EXPECT_EQ(done_st.current_in_flight_prepared_scenes, 0u);
+        EXPECT_EQ(done_st.pending_prepared_scenes_size, 0u);
+        EXPECT_EQ(done_st.active_staged_gpu_snapshots, 0u);
+        EXPECT_EQ(done_st.peak_in_flight_prepared_scenes, kCap);
+        EXPECT_EQ(RenderServer::GetInstance()->GetSceneRendererStats().resources.mesh_entries, 0u);
+        EXPECT_EQ(RenderServer::GetInstance()->GetSceneRendererStats().resources.texture_entries, 0u);
+
+        // Part 2: Saturate unified backpressure in epoch E, then scroll (CancelOffscreenRequests(E+1))
+        // and verify immediate release + unblocking of newly visible assets in epoch E+1!
+        const std::uint64_t old_epoch = service.GetActiveEpoch();
+        for (const std::string& path : scroll_old_paths) {
+            service.RequestOrGet(path, AssetFileKind::SceneJscn);
+        }
+        ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+        // Tick once so 1 scene is actively mid-prewarm on GPU and 1 sits in pending_prepared_scenes_.
+        ASSERT_GE(service.TickMainThread(), 1u);
+        ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+        const auto sat_st = service.GetStats();
+        EXPECT_EQ(sat_st.active_staged_gpu_snapshots, 1u);
+        EXPECT_EQ(sat_st.pending_prepared_scenes_size, 1u);
+        EXPECT_EQ(sat_st.current_in_flight_prepared_scenes, kCap);
+        EXPECT_GT(sat_st.pending_prep_queue_size, 0u);
+
+        // Simulate rapid scroll away to new epoch.
+        service.SetActiveEpoch(old_epoch + 1u);
+        service.CancelOffscreenRequests(old_epoch + 1u);
+        const auto after_cancel = service.GetStats();
+        EXPECT_EQ(after_cancel.active_staged_gpu_snapshots, 0u);
+        EXPECT_EQ(after_cancel.pending_prepared_scenes_size, 0u);
+        EXPECT_EQ(after_cancel.current_in_flight_prepared_scenes, 0u);
+        EXPECT_EQ(RenderServer::GetInstance()->GetSceneRendererStats().resources.mesh_entries, 0u);
+
+        // Newly visible assets MUST immediately make progress without backpressure deadlock.
+        for (const std::string& path : scroll_new_paths) {
+            EXPECT_EQ(service.RequestOrGet(path, AssetFileKind::SceneJscn).state,
+                      AssetThumbnailState::Pending);
+        }
+        ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+        std::size_t new_ticks = 0;
+        while ((service.RequestOrGet(scroll_new_paths[0], AssetFileKind::SceneJscn).state !=
+                        AssetThumbnailState::Ready ||
+                service.RequestOrGet(scroll_new_paths[1], AssetFileKind::SceneJscn).state !=
+                        AssetThumbnailState::Ready) &&
+               new_ticks < 40u) {
+            service.TickMainThread();
+            ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+            EXPECT_LE(service.GetStats().peak_in_flight_prepared_scenes, kCap);
+            ++new_ticks;
+        }
+        EXPECT_TRUE(service.RequestOrGet(scroll_new_paths[0], AssetFileKind::SceneJscn).HasGpuTexture());
+        EXPECT_TRUE(service.RequestOrGet(scroll_new_paths[1], AssetFileKind::SceneJscn).HasGpuTexture());
+        EXPECT_LE(service.GetStats().peak_in_flight_prepared_scenes, kCap);
+        EXPECT_EQ(RenderServer::GetInstance()->GetSceneRendererStats().resources.mesh_entries, 0u);
+
+        service.Shutdown();
+        EXPECT_EQ(service.GetStats().gpu_cache_entry_count, 0u);
+        EXPECT_EQ(service.GetStats().current_in_flight_prepared_scenes, 0u);
+    }
+
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+
+    ResourceLoader::RemoveResourceFormatLoader(scene_loader);
+    ResourceLoader::RemoveResourceFormatLoader(mesh_loader);
+    ResourceSaver::RemoveResourceFormatSaver(scene_saver);
+    egl_ctx.Shutdown();
+}
+
 } // namespace
