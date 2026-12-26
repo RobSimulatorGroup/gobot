@@ -383,6 +383,7 @@ SceneValidationReport BuildValidationReportFromExtract(const ReadOnlySceneExport
     report.build_real_precision = ReadOnlySceneExtractor::GetBuildRealPrecision();
     report.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
     report.diagnostics = extracted.diagnostics;
+    report.initial_self_contact_check = extracted.initial_self_contact_check;
 
     for (const auto& diag : extracted.diagnostics) {
         if (diag.severity == PhysicsSceneCompileSeverity::Error) {
@@ -461,6 +462,7 @@ SceneBundleExportReport FinalizeExportReport(ReadOnlySceneExportResult extracted
     report.build_real_precision = ReadOnlySceneExtractor::GetBuildRealPrecision();
     report.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
     report.output_dir = output_dir;
+    report.initial_self_contact_check = extracted.initial_self_contact_check;
 
     if (!extracted.ok) {
         report.ok = false;
@@ -2506,6 +2508,10 @@ SceneCatalogBatchReport SceneBundleWorkflow::RunSceneCatalogBatch(
         default_opts.fail_on_compile_warnings = d.value("fail_on_warnings", false);
         default_opts.fail_on_unresolved_overrides = d.value("fail_on_unresolved_overrides", true);
         default_opts.require_authored_stable_ids = d.value("require_authored_stable_ids", false);
+        default_opts.check_initial_self_contacts = d.value("check_initial_self_contacts", true);
+        default_opts.initial_self_contact_penetration_threshold_m =
+                d.value("initial_self_contact_penetration_threshold_m", 0.001);
+        default_opts.fail_on_initial_self_contact = d.value("fail_on_initial_self_contact", false);
     }
 
     struct ParsedCatalogEntry {
@@ -2578,6 +2584,17 @@ SceneCatalogBatchReport SceneBundleWorkflow::RunSceneCatalogBatch(
         if (item.contains("require_authored_stable_ids") && item["require_authored_stable_ids"].is_boolean()) {
             entry.export_opts.require_authored_stable_ids = item["require_authored_stable_ids"].get<bool>();
         }
+        if (item.contains("check_initial_self_contacts") && item["check_initial_self_contacts"].is_boolean()) {
+            entry.export_opts.check_initial_self_contacts = item["check_initial_self_contacts"].get<bool>();
+        }
+        if (item.contains("initial_self_contact_penetration_threshold_m") &&
+            item["initial_self_contact_penetration_threshold_m"].is_number()) {
+            entry.export_opts.initial_self_contact_penetration_threshold_m =
+                    item["initial_self_contact_penetration_threshold_m"].get<double>();
+        }
+        if (item.contains("fail_on_initial_self_contact") && item["fail_on_initial_self_contact"].is_boolean()) {
+            entry.export_opts.fail_on_initial_self_contact = item["fail_on_initial_self_contact"].get<bool>();
+        }
         if (options.allow_f32_override) {
             entry.export_opts.require_double_precision = false;
         }
@@ -2586,6 +2603,9 @@ SceneCatalogBatchReport SceneBundleWorkflow::RunSceneCatalogBatch(
         }
         if (options.require_authored_stable_ids_override) {
             entry.export_opts.require_authored_stable_ids = true;
+        }
+        if (options.fail_on_initial_self_contact_override) {
+            entry.export_opts.fail_on_initial_self_contact = true;
         }
         entries.push_back(std::move(entry));
     }
@@ -2625,6 +2645,8 @@ SceneCatalogBatchReport SceneBundleWorkflow::RunSceneCatalogBatch(
                 er.error = vr.error;
                 er.descriptor_sha256 = vr.descriptor_sha256;
                 er.warning_count = vr.warning_count;
+                er.initial_self_contact_status = vr.initial_self_contact_check.status;
+                er.initial_self_contact_pair_count = vr.initial_self_contact_check.pairs.size();
             } else if (options.mode == SceneCatalogBatchMode::Export) {
                 ReadOnlySceneBundleWriteOptions wopts;
                 wopts.overwrite_existing = options.overwrite_existing;
@@ -2635,6 +2657,8 @@ SceneCatalogBatchReport SceneBundleWorkflow::RunSceneCatalogBatch(
                 er.error_code = ToString(xr.error_code);
                 er.error = xr.error;
                 er.descriptor_sha256 = xr.descriptor_sha256;
+                er.initial_self_contact_status = xr.initial_self_contact_check.status;
+                er.initial_self_contact_pair_count = xr.initial_self_contact_check.pairs.size();
             } else {
                 SceneBundleVerifyOptions vopts;
                 vopts.require_double_precision = entry.export_opts.require_double_precision;
@@ -2701,6 +2725,7 @@ Json SceneBundleWorkflow::ToJson(const SceneValidationReport& r) {
             {"error_code", ToString(r.error_code)},
             {"error_count", r.error_count},
             {"has_compiled_mujoco_artifact", r.has_compiled_mujoco_artifact},
+            {"initial_self_contact_check", ReadOnlySceneExtractor::ToJson(r.initial_self_contact_check)},
             {"joint_count", r.joint_count},
             {"link_count", r.link_count},
             {"loose_collision_shape_count", r.loose_collision_shape_count},
@@ -2726,6 +2751,7 @@ Json SceneBundleWorkflow::ToJson(const SceneBundleExportReport& r) {
             {"error", r.error},
             {"error_code", ToString(r.error_code)},
             {"has_compiled_mujoco_artifact", r.has_compiled_mujoco_artifact},
+            {"initial_self_contact_check", ReadOnlySceneExtractor::ToJson(r.initial_self_contact_check)},
             {"loose_collision_shape_count", r.loose_collision_shape_count},
             {"ok", r.ok},
             {"output_dir", r.output_dir},
@@ -2853,6 +2879,8 @@ Json SceneBundleWorkflow::ToJson(const SceneCatalogBatchReport& r) {
                 {"error", e.error},
                 {"error_code", e.error_code},
                 {"id", e.id},
+                {"initial_self_contact_pair_count", e.initial_self_contact_pair_count},
+                {"initial_self_contact_status", e.initial_self_contact_status},
                 {"ok", e.ok},
                 {"scene", e.scene},
                 {"stale", e.stale},

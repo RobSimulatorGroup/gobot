@@ -14,6 +14,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -1705,6 +1706,364 @@ bool WriteTextFileStrict(const std::filesystem::path& path,
     return true;
 }
 
+const CollisionShapeDescriptor* FindCollisionShapeInLink(const LinkDescriptor* link,
+                                                         const std::string& shape_name,
+                                                         const std::string& shape_path,
+                                                         std::uint64_t shape_stable_id) {
+    if (link == nullptr) {
+        return nullptr;
+    }
+    if (shape_stable_id != 0) {
+        for (const CollisionShapeDescriptor& s : link->collision_shapes) {
+            if (s.identity.stable_id == shape_stable_id) {
+                return &s;
+            }
+        }
+    }
+    if (!shape_path.empty()) {
+        for (const CollisionShapeDescriptor& s : link->collision_shapes) {
+            if (s.identity.scene_path == shape_path) {
+                return &s;
+            }
+        }
+        // Fallback suffix match when PhysicsSceneCompiler recorded a full scene-tree path
+        // while the descriptor normalized relative to scene_root.
+        for (const CollisionShapeDescriptor& s : link->collision_shapes) {
+            if (!s.identity.scene_path.empty() &&
+                shape_path.size() >= s.identity.scene_path.size() &&
+                shape_path.compare(shape_path.size() - s.identity.scene_path.size(),
+                                   s.identity.scene_path.size(),
+                                   s.identity.scene_path) == 0 &&
+                (shape_path.size() == s.identity.scene_path.size() ||
+                 shape_path[shape_path.size() - s.identity.scene_path.size() - 1] == '/')) {
+                return &s;
+            }
+        }
+    }
+    if (!shape_name.empty()) {
+        for (const CollisionShapeDescriptor& s : link->collision_shapes) {
+            if (s.identity.name == shape_name) {
+                return &s;
+            }
+        }
+    }
+    return nullptr;
+}
+
+std::vector<InitialSelfContactJointInfo> CollectRelevantJointsForLinkPair(
+        const RobotDescriptor& robot,
+        const std::string& link_a,
+        const std::string& link_b) {
+    std::unordered_map<std::string, std::vector<const JointDescriptor*>> parent_joints_by_child;
+    for (const JointDescriptor& j : robot.joints) {
+        if (!j.child_link.empty()) {
+            parent_joints_by_child[j.child_link].push_back(&j);
+        }
+    }
+
+    auto collect_chain_to_root = [&](const std::string& start_link) {
+        std::vector<std::pair<std::string, std::vector<const JointDescriptor*>>> chain;
+        std::unordered_set<std::string> visited;
+        std::string cursor = start_link;
+        while (!cursor.empty() && visited.insert(cursor).second) {
+            const auto it = parent_joints_by_child.find(cursor);
+            if (it == parent_joints_by_child.end() || it->second.empty()) {
+                chain.push_back({cursor, {}});
+                break;
+            }
+            chain.push_back({cursor, it->second});
+            const std::string next_parent = it->second.front()->parent_link;
+            if (next_parent.empty() || next_parent == cursor) {
+                break;
+            }
+            cursor = next_parent;
+        }
+        return chain;
+    };
+
+    const auto chain_a = collect_chain_to_root(link_a);
+    const auto chain_b = collect_chain_to_root(link_b);
+
+    std::unordered_map<std::string, std::size_t> index_in_a;
+    for (std::size_t i = 0; i < chain_a.size(); ++i) {
+        index_in_a.emplace(chain_a[i].first, i);
+    }
+
+    std::size_t lca_a = chain_a.size();
+    std::size_t lca_b = chain_b.size();
+    for (std::size_t j = 0; j < chain_b.size(); ++j) {
+        if (const auto it = index_in_a.find(chain_b[j].first); it != index_in_a.end()) {
+            lca_a = it->second;
+            lca_b = j;
+            break;
+        }
+    }
+
+    std::vector<InitialSelfContactJointInfo> relevant;
+    std::unordered_set<std::string> seen_joints;
+    auto push_joints = [&](const std::vector<const JointDescriptor*>& joints) {
+        for (const JointDescriptor* j : joints) {
+            if (j == nullptr || j->joint_type == "fixed") {
+                continue;
+            }
+            if (!seen_joints.insert(j->identity.name).second) {
+                continue;
+            }
+            InitialSelfContactJointInfo info;
+            info.joint_name = j->identity.name;
+            info.stable_id = j->identity.stable_id;
+            info.stable_key = j->identity.stable_key;
+            info.scene_path = j->identity.scene_path;
+            info.joint_type = j->joint_type;
+            info.initial_position = j->state_separation.initial_position;
+            info.reference_position = j->state_separation.reference_position;
+            relevant.push_back(std::move(info));
+        }
+    };
+
+    for (std::size_t i = 0; i < lca_a; ++i) {
+        push_joints(chain_a[i].second);
+    }
+    for (std::size_t j = lca_b; j > 0; --j) {
+        push_joints(chain_b[j - 1].second);
+    }
+    return relevant;
+}
+
+std::string FormatInitialSelfContactDiagnosticMessage(const InitialSelfContactPair& pair,
+                                                      double threshold_m) {
+    std::ostringstream oss;
+    oss << std::fixed;
+    oss << "Initial self-contact in robot '" << pair.robot_name << "': "
+        << pair.link_a_name << "/" << pair.shape_a_name << " <-> "
+        << pair.link_b_name << "/" << pair.shape_b_name
+        << " (max penetration " << std::setprecision(2) << (pair.max_penetration_m * 1000.0)
+        << " mm > " << std::setprecision(2) << (threshold_m * 1000.0) << " mm, "
+        << pair.contact_point_count << " contact point(s) at ["
+        << std::setprecision(4) << pair.contact_position_m[0] << ", "
+        << pair.contact_position_m[1] << ", " << pair.contact_position_m[2] << "] m)";
+    if (!pair.relevant_joints.empty()) {
+        oss << "; relevant initial joints: ";
+        for (std::size_t i = 0; i < pair.relevant_joints.size(); ++i) {
+            if (i > 0) oss << ", ";
+            oss << pair.relevant_joints[i].joint_name << "="
+                << std::setprecision(4) << pair.relevant_joints[i].initial_position;
+        }
+    }
+    return oss.str();
+}
+
+void RunInitialSelfContactPreflight(const PhysicsSceneSnapshot& snapshot,
+                                    const PhysicsWorldSettings& effective_settings,
+                                    const ReadOnlySceneDescriptor& desc,
+                                    const ReadOnlySceneExportOptions& options,
+                                    InitialSelfContactCheckReport* out_report,
+                                    std::vector<PhysicsSceneCompileDiagnostic>* out_diagnostics) {
+    InitialSelfContactCheckReport report;
+    report.enabled = options.check_initial_self_contacts;
+    report.penetration_threshold_m = options.initial_self_contact_penetration_threshold_m;
+
+    if (!options.check_initial_self_contacts) {
+        report.executed = false;
+        report.status = "disabled";
+        report.reason = "Initial self-contact preflight disabled by options.";
+        *out_report = std::move(report);
+        return;
+    }
+
+    report.backend = "mujoco_cpu";
+    const PhysicsBackendInfo backend_info = PhysicsServer::GetBackendInfo(PhysicsBackendType::MuJoCoCpu);
+    if (!backend_info.available) {
+        report.executed = false;
+        report.status = "skipped_backend_unavailable";
+        report.reason = backend_info.status.empty()
+                                ? "MuJoCo CPU backend is unavailable in this build."
+                                : backend_info.status;
+        *out_report = std::move(report);
+        return;
+    }
+
+    std::unordered_map<std::string, const RobotDescriptor*> articulated_robots_by_name;
+    for (const RobotDescriptor& r : desc.robots) {
+        if (!r.standalone_rigid_body) {
+            articulated_robots_by_name.emplace(r.identity.name, &r);
+        }
+    }
+    report.checked_robot_count = articulated_robots_by_name.size();
+
+    if (articulated_robots_by_name.empty()) {
+        report.executed = true;
+        report.status = "passed";
+        report.reason = "Scene contains no articulated Robot3D instances.";
+        *out_report = std::move(report);
+        return;
+    }
+
+    // Evaluate t=0 forward kinematics + collision contacts with complete authored initial state
+    // (MuJoCoPhysicsWorld::Build runs SyncStateToMuJoCo -> mj_forward without stepping time).
+    // Preserve effective_settings.dynamic_attachment_pool (already validated against scene-declared
+    // AttachmentPad3D nodes) while disabling sleep so MuJoCoBatch executes cleanly.
+    PhysicsWorldSettings preflight_settings = effective_settings;
+    preflight_settings.mujoco_solver.enable_sleep = false;
+
+    Ref<PhysicsWorld> world = PhysicsServer::CreateWorld(PhysicsBackendType::MuJoCoCpu, preflight_settings);
+    if (!world.IsValid() || !world->Build(snapshot)) {
+        report.executed = false;
+        report.status = "error";
+        report.reason = world.IsValid() && !world->GetLastError().empty()
+                                ? world->GetLastError()
+                                : "Failed to initialize MuJoCo CPU physics world for t=0 preflight.";
+        if (out_diagnostics != nullptr) {
+            out_diagnostics->push_back({
+                    options.fail_on_initial_self_contact ? PhysicsSceneCompileSeverity::Error
+                                                         : PhysicsSceneCompileSeverity::Warning,
+                    {},
+                    "Initial self-contact preflight could not execute: " + report.reason});
+        }
+        *out_report = std::move(report);
+        return;
+    }
+
+    report.executed = true;
+
+    // Build per-robot link lookup tables for resolving stable IDs and canonical scene paths.
+    std::unordered_map<std::string, std::unordered_map<std::string, const LinkDescriptor*>> links_by_robot;
+    for (const auto& [rname, rdesc] : articulated_robots_by_name) {
+        auto& lmap = links_by_robot[rname];
+        for (const LinkDescriptor& l : rdesc->links) {
+            lmap.emplace(l.identity.name, &l);
+        }
+    }
+
+    using PairKey = std::tuple<std::string, std::string, std::string>;
+    std::map<PairKey, InitialSelfContactPair> aggregated_pairs;
+
+    const PhysicsSceneState& scene_state = world->GetSceneState();
+    for (const PhysicsContactState& c : scene_state.contacts) {
+        // Strictly robot internal self-contacts only: ignore environment, terrain, loose shapes,
+        // carton-table support contacts, standalone RigidBody3D contacts, and cross-robot contacts.
+        if (c.robot_name.empty() || c.robot_name != c.other_robot_name) {
+            continue;
+        }
+        const auto r_it = articulated_robots_by_name.find(c.robot_name);
+        if (r_it == articulated_robots_by_name.end()) {
+            continue;
+        }
+        const RobotDescriptor* robot_desc = r_it->second;
+        const double penetration_m = -static_cast<double>(c.distance);
+        if (!std::isfinite(penetration_m) || penetration_m <= options.initial_self_contact_penetration_threshold_m) {
+            continue;
+        }
+
+        const auto& lmap = links_by_robot[c.robot_name];
+        const auto la_it = lmap.find(c.link_name);
+        const auto lb_it = lmap.find(c.other_link_name);
+        const LinkDescriptor* link_a = la_it != lmap.end() ? la_it->second : nullptr;
+        const LinkDescriptor* link_b = lb_it != lmap.end() ? lb_it->second : nullptr;
+        const CollisionShapeDescriptor* shape_a =
+                FindCollisionShapeInLink(link_a, c.shape_name, c.shape_path, c.shape_stable_id);
+        const CollisionShapeDescriptor* shape_b =
+                FindCollisionShapeInLink(link_b, c.other_shape_name, c.other_shape_path, c.other_shape_stable_id);
+
+        const std::string key_a = shape_a != nullptr
+                                          ? (c.link_name + "|" + shape_a->identity.stable_key)
+                                          : (c.link_name + "|" + c.shape_path + "|" + c.shape_name + "|" +
+                                             std::to_string(c.shape_stable_id));
+        const std::string key_b = shape_b != nullptr
+                                          ? (c.other_link_name + "|" + shape_b->identity.stable_key)
+                                          : (c.other_link_name + "|" + c.other_shape_path + "|" + c.other_shape_name + "|" +
+                                             std::to_string(c.other_shape_stable_id));
+        // SyncContactsFromMuJoCo emits both (A, B) and (B, A) views for every internal robot mjContact;
+        // retain strictly key_a < key_b so contact_point_count matches the exact MuJoCo contact count.
+        if (!(key_a < key_b)) {
+            continue;
+        }
+
+        const PairKey pair_key{c.robot_name, key_a, key_b};
+        auto [pair_it, inserted] = aggregated_pairs.try_emplace(pair_key);
+        InitialSelfContactPair& pair = pair_it->second;
+        if (inserted) {
+            pair.robot_name = robot_desc->identity.name;
+            pair.robot_stable_id = robot_desc->identity.stable_id;
+            pair.robot_stable_key = robot_desc->identity.stable_key;
+            pair.robot_scene_path = robot_desc->identity.scene_path;
+
+            pair.link_a_name = c.link_name;
+            if (link_a != nullptr) {
+                pair.link_a_stable_id = link_a->identity.stable_id;
+                pair.link_a_stable_key = link_a->identity.stable_key;
+                pair.link_a_scene_path = link_a->identity.scene_path;
+            }
+            pair.shape_a_name = shape_a != nullptr ? shape_a->identity.name : c.shape_name;
+            pair.shape_a_stable_id = shape_a != nullptr ? shape_a->identity.stable_id : c.shape_stable_id;
+            pair.shape_a_stable_key = shape_a != nullptr ? shape_a->identity.stable_key : std::string{};
+            pair.shape_a_scene_path = shape_a != nullptr ? shape_a->identity.scene_path : c.shape_path;
+
+            pair.link_b_name = c.other_link_name;
+            if (link_b != nullptr) {
+                pair.link_b_stable_id = link_b->identity.stable_id;
+                pair.link_b_stable_key = link_b->identity.stable_key;
+                pair.link_b_scene_path = link_b->identity.scene_path;
+            }
+            pair.shape_b_name = shape_b != nullptr ? shape_b->identity.name : c.other_shape_name;
+            pair.shape_b_stable_id = shape_b != nullptr ? shape_b->identity.stable_id : c.other_shape_stable_id;
+            pair.shape_b_stable_key = shape_b != nullptr ? shape_b->identity.stable_key : std::string{};
+            pair.shape_b_scene_path = shape_b != nullptr ? shape_b->identity.scene_path : c.other_shape_path;
+            pair.max_penetration_m = -1.0;
+        }
+
+        ++pair.contact_point_count;
+        ++report.total_self_contact_points;
+        if (penetration_m > pair.max_penetration_m) {
+            pair.max_penetration_m = penetration_m;
+            pair.contact_position_m = {
+                    static_cast<double>(c.position.x()),
+                    static_cast<double>(c.position.y()),
+                    static_cast<double>(c.position.z())};
+        }
+        if (penetration_m > report.max_penetration_m) {
+            report.max_penetration_m = penetration_m;
+        }
+    }
+
+    report.pairs.reserve(aggregated_pairs.size());
+    for (auto& [_, pair] : aggregated_pairs) {
+        const RobotDescriptor* robot_desc = articulated_robots_by_name[pair.robot_name];
+        pair.relevant_joints = CollectRelevantJointsForLinkPair(*robot_desc, pair.link_a_name, pair.link_b_name);
+        report.pairs.push_back(std::move(pair));
+    }
+
+    std::sort(report.pairs.begin(), report.pairs.end(),
+              [](const InitialSelfContactPair& a, const InitialSelfContactPair& b) {
+                  if (std::abs(a.max_penetration_m - b.max_penetration_m) > 1e-12) {
+                      return a.max_penetration_m > b.max_penetration_m;
+                  }
+                  return std::tie(a.robot_name, a.link_a_name, a.shape_a_name, a.link_b_name, a.shape_b_name) <
+                         std::tie(b.robot_name, b.link_a_name, b.shape_a_name, b.link_b_name, b.shape_b_name);
+              });
+
+    if (report.pairs.empty()) {
+        report.status = "passed";
+    } else {
+        report.status = options.fail_on_initial_self_contact ? "failed" : "warning";
+        if (out_diagnostics != nullptr) {
+            const PhysicsSceneCompileSeverity sev = options.fail_on_initial_self_contact
+                                                            ? PhysicsSceneCompileSeverity::Error
+                                                            : PhysicsSceneCompileSeverity::Warning;
+            for (const InitialSelfContactPair& pair : report.pairs) {
+                const std::string diag_path =
+                        !pair.shape_a_scene_path.empty() ? pair.shape_a_scene_path : pair.robot_scene_path;
+                out_diagnostics->push_back({
+                        sev,
+                        diag_path,
+                        FormatInitialSelfContactDiagnosticMessage(pair, report.penetration_threshold_m)});
+            }
+        }
+    }
+
+    *out_report = std::move(report);
+}
+
 } // namespace
 
 const char* ToString(ReadOnlySceneExportErrorCode code) noexcept {
@@ -1726,6 +2085,8 @@ const char* ToString(ReadOnlySceneExportErrorCode code) noexcept {
             return "path_fallback_identity_not_allowed";
         case ReadOnlySceneExportErrorCode::Cancelled:
             return "cancelled";
+        case ReadOnlySceneExportErrorCode::InitialSelfContactDetected:
+            return "initial_self_contact_detected";
     }
     return "unknown";
 }
@@ -1761,6 +2122,12 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
     if (scene_root == nullptr || scene_root->IsDeletedInUndo()) {
         return fail(ReadOnlySceneExportErrorCode::InvalidArgument,
                     "Cannot extract read-only scene descriptor from null or deleted scene root.");
+    }
+
+    if (!std::isfinite(options.initial_self_contact_penetration_threshold_m) ||
+        options.initial_self_contact_penetration_threshold_m < 0.0) {
+        return fail(ReadOnlySceneExportErrorCode::InvalidArgument,
+                    "initial_self_contact_penetration_threshold_m must be finite and non-negative.");
     }
 
     if (options.require_double_precision && !IsDoublePrecisionBuild()) {
@@ -2543,6 +2910,38 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
                 {relpath, Sha256Hex(payload), static_cast<std::uint64_t>(payload.size())});
     }
 
+    // Run t=0 robot internal self-contact preflight (without modifying descriptor schema v1).
+    RunInitialSelfContactPreflight(
+            compiled.snapshot,
+            effective_settings,
+            desc,
+            options,
+            &result.initial_self_contact_check,
+            &result.diagnostics);
+
+    if (options.fail_on_initial_self_contact) {
+        if (!result.initial_self_contact_check.executed) {
+            const ReadOnlySceneExportErrorCode err_code =
+                    result.initial_self_contact_check.status == "skipped_backend_unavailable"
+                            ? ReadOnlySceneExportErrorCode::ArtifactCompileFailed
+                            : (result.initial_self_contact_check.status == "disabled"
+                                       ? ReadOnlySceneExportErrorCode::InvalidArgument
+                                       : ReadOnlySceneExportErrorCode::PhysicsCompileFailed);
+            return fail(err_code,
+                        "fail_on_initial_self_contact requires executing the initial self-contact preflight, "
+                        "but status was '" + result.initial_self_contact_check.status + "': " +
+                        result.initial_self_contact_check.reason);
+        }
+        if (!result.initial_self_contact_check.pairs.empty()) {
+            const InitialSelfContactPair& worst = result.initial_self_contact_check.pairs.front();
+            return fail(ReadOnlySceneExportErrorCode::InitialSelfContactDetected,
+                        "Detected " + std::to_string(result.initial_self_contact_check.pairs.size()) +
+                        " initial robot self-contact geom pair(s) exceeding threshold: " +
+                        FormatInitialSelfContactDiagnosticMessage(
+                                worst, result.initial_self_contact_check.penetration_threshold_m));
+        }
+    }
+
     result.ok = true;
     result.error_code = ReadOnlySceneExportErrorCode::Ok;
     result.error.clear();
@@ -3188,6 +3587,63 @@ Json ReadOnlySceneExtractor::ToJson(const ReadOnlySceneDescriptor& d) {
             {"robots", std::move(robots_json)},
             {"schema_version", d.schema_version},
             {"terrains", std::move(terrains_json)},
+    };
+}
+
+Json ReadOnlySceneExtractor::ToJson(const InitialSelfContactCheckReport& report) {
+    Json pairs_json = Json::array();
+    for (const InitialSelfContactPair& p : report.pairs) {
+        Json joints_json = Json::array();
+        for (const InitialSelfContactJointInfo& j : p.relevant_joints) {
+            joints_json.push_back(Json{
+                    {"initial_position", j.initial_position},
+                    {"joint_name", j.joint_name},
+                    {"joint_type", j.joint_type},
+                    {"reference_position", j.reference_position},
+                    {"scene_path", j.scene_path},
+                    {"stable_id", j.stable_id},
+                    {"stable_key", j.stable_key},
+            });
+        }
+        pairs_json.push_back(Json{
+                {"contact_point_count", p.contact_point_count},
+                {"contact_position_m", p.contact_position_m},
+                {"link_a_name", p.link_a_name},
+                {"link_a_scene_path", p.link_a_scene_path},
+                {"link_a_stable_id", p.link_a_stable_id},
+                {"link_a_stable_key", p.link_a_stable_key},
+                {"link_b_name", p.link_b_name},
+                {"link_b_scene_path", p.link_b_scene_path},
+                {"link_b_stable_id", p.link_b_stable_id},
+                {"link_b_stable_key", p.link_b_stable_key},
+                {"max_penetration_m", p.max_penetration_m},
+                {"relevant_joints", std::move(joints_json)},
+                {"robot_name", p.robot_name},
+                {"robot_scene_path", p.robot_scene_path},
+                {"robot_stable_id", p.robot_stable_id},
+                {"robot_stable_key", p.robot_stable_key},
+                {"shape_a_name", p.shape_a_name},
+                {"shape_a_scene_path", p.shape_a_scene_path},
+                {"shape_a_stable_id", p.shape_a_stable_id},
+                {"shape_a_stable_key", p.shape_a_stable_key},
+                {"shape_b_name", p.shape_b_name},
+                {"shape_b_scene_path", p.shape_b_scene_path},
+                {"shape_b_stable_id", p.shape_b_stable_id},
+                {"shape_b_stable_key", p.shape_b_stable_key},
+        });
+    }
+    return Json{
+            {"backend", report.backend},
+            {"checked_robot_count", report.checked_robot_count},
+            {"enabled", report.enabled},
+            {"executed", report.executed},
+            {"max_penetration_m", report.max_penetration_m},
+            {"pair_count", report.pairs.size()},
+            {"pairs", std::move(pairs_json)},
+            {"penetration_threshold_m", report.penetration_threshold_m},
+            {"reason", report.reason},
+            {"status", report.status},
+            {"total_self_contact_points", report.total_self_contact_points},
     };
 }
 

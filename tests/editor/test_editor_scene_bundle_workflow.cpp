@@ -1495,4 +1495,119 @@ TEST(TestEditorSceneBundleWorkflow, S44d_10_CrossSourceConfirmationRequiresFresh
     EXPECT_NE(ReadWholeFile(target_dir / "manifest.sha256"), bundle_b_manifest_sha);
 }
 
+TEST(TestEditorSceneBundleWorkflow, S45b_InitialSelfContactPreflightPanelControlsAndDiagnostics) {
+    SceneBundleEditorFixture f("s45b_self_contact_panel");
+    SceneBundlePanel* panel = f.Panel();
+    ASSERT_NE(panel, nullptr);
+
+    // Author a live robot with two opposing jaw boxes overlapping by ~10 mm at initial_position=0.
+    auto* root = Object::New<Node3D>();
+    root->SetName("SelfContactScene");
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("jaw_bot");
+    robot->SetStableId("jaw_bot");
+    root->AddChild(robot);
+
+    auto* base = Object::New<Link3D>();
+    base->SetName("base");
+    base->SetStableId("base");
+    base->SetHasInertial(true);
+    base->SetMass(static_cast<RealType>(2.0));
+    base->SetInertiaDiagonal(Vector3(0.02, 0.02, 0.02));
+    robot->AddChild(base);
+
+    for (const auto& [side, sign_x] : std::vector<std::pair<std::string, double>>{{"a", -1.0}, {"b", 1.0}}) {
+        auto* j = Object::New<Joint3D>();
+        j->SetName("jaw_" + side + "_joint");
+        j->SetStableId("jaw_" + side + "_joint");
+        j->SetJointType(JointType::Revolute);
+        j->SetParentLink("base");
+        j->SetChildLink("jaw_" + side + "_link");
+        j->SetPosition(Vector3(sign_x * 0.05, 0.0, 0.40));
+        j->SetAxis(Vector3(0.0, -sign_x, 0.0));
+        j->SetLowerLimit(static_cast<RealType>(0.0));
+        j->SetUpperLimit(static_cast<RealType>(2.0));
+        j->SetInitialPosition(static_cast<RealType>(0.0));
+        base->AddChild(j);
+
+        auto* link = Object::New<Link3D>();
+        link->SetName("jaw_" + side + "_link");
+        link->SetStableId("jaw_" + side + "_link");
+        link->SetHasInertial(true);
+        link->SetMass(static_cast<RealType>(0.2));
+        link->SetInertiaDiagonal(Vector3(0.001, 0.001, 0.001));
+        j->AddChild(link);
+
+        auto* col = Object::New<CollisionShape3D>();
+        col->SetName("jaw_" + side + "_col");
+        col->SetStableId("jaw_" + side + "_col");
+        col->SetPosition(Vector3(-sign_x * 0.025, 0.0, -0.05));
+        auto box = MakeRef<BoxShape3D>();
+        box->SetSize(Vector3(0.06, 0.04, 0.04));
+        col->SetShape(box);
+        link->AddChild(col);
+    }
+
+    const std::string scene_res = "res://s45b_self_contact.jscn";
+    Ref<PackedScene> packed = MakeRef<PackedScene>();
+    ASSERT_TRUE(packed->Pack(root));
+    ASSERT_TRUE(ResourceSaver::Save(packed, scene_res, ResourceSaverFlags::None));
+    Object::Delete(root);
+    ASSERT_TRUE(f.editor->OpenSceneFromPath(scene_res));
+
+    // Default Validate Live Scene: warning-only, surfaces structured pair & renders panel without ImGui errors.
+    panel->SetCheckInitialSelfContacts(true);
+    panel->SetInitialSelfContactThresholdMm(1.0);
+    panel->SetFailOnInitialSelfContact(false);
+    ASSERT_TRUE(panel->TriggerValidate(SceneBundleValidationSource::LiveScene));
+
+    const auto& res_warn = panel->GetLastValidationResult().report;
+#ifdef GOBOT_HAS_MUJOCO
+    EXPECT_TRUE(res_warn.initial_self_contact_check.executed);
+    EXPECT_EQ(res_warn.initial_self_contact_check.status, "warning");
+    ASSERT_EQ(res_warn.initial_self_contact_check.pairs.size(), 1u);
+    EXPECT_EQ(res_warn.initial_self_contact_check.pairs.front().relevant_joints.size(), 2u);
+    EXPECT_TRUE(panel->IsLastStatusWarning());
+#else
+    EXPECT_FALSE(res_warn.initial_self_contact_check.executed);
+    EXPECT_EQ(res_warn.initial_self_contact_check.status, "skipped_backend_unavailable");
+#endif
+
+    // Render Validate tab in headless ImGui to verify controls & InitialSelfContacts tree layout.
+    ImGuiIO& io = ImGui::GetIO();
+    const bool prev_conflict = io.ConfigDebugHighlightIdConflicts;
+    io.ConfigDebugHighlightIdConflicts = true;
+    io.DisplaySize = ImVec2(1280.0f, 720.0f);
+    io.DeltaTime = 1.0f / 60.0f;
+    if (!io.Fonts->IsBuilt()) {
+        unsigned char* pixels = nullptr;
+        int w = 0;
+        int h = 0;
+        io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
+    }
+    panel->OpenAndFocusTab(SceneBundlePanel::Tab::Validate, false);
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(10.0f, 10.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(900.0f, 480.0f), ImGuiCond_Always);
+    if (ImGui::Begin("SceneBundleHeadlessHostS45b")) {
+        panel->OnImGuiContent();
+    }
+    ImGui::End();
+    ImGui::Render();
+    io.ConfigDebugHighlightIdConflicts = prev_conflict;
+
+#ifdef GOBOT_HAS_MUJOCO
+    // Tightening strict mode fails validation; raising threshold above 10 mm clears it cleanly.
+    panel->SetFailOnInitialSelfContact(true);
+    EXPECT_FALSE(panel->TriggerValidate(SceneBundleValidationSource::LiveScene));
+    EXPECT_EQ(panel->GetLastValidationResult().report.error_code,
+              ReadOnlySceneExportErrorCode::InitialSelfContactDetected);
+
+    panel->SetInitialSelfContactThresholdMm(25.0);
+    ASSERT_TRUE(panel->TriggerValidate(SceneBundleValidationSource::LiveScene));
+    EXPECT_EQ(panel->GetLastValidationResult().report.initial_self_contact_check.status, "passed");
+    EXPECT_TRUE(panel->GetLastValidationResult().report.initial_self_contact_check.pairs.empty());
+#endif
+}
+
 } // namespace

@@ -3778,17 +3778,21 @@ bool Editor::ExtractCandidateDescriptorSnapshot(
         actual = SceneBundleValidationSource::LiveScene;
     }
 
+    ReadOnlySceneExportOptions preview_options = options;
+    preview_options.check_initial_self_contacts = false;
+    preview_options.fail_on_initial_self_contact = false;
+
     ReadOnlySceneExportResult extracted;
     std::string label;
     if (actual == SceneBundleValidationSource::SavedScene) {
-        extracted = ReadOnlySceneExtractor::LoadAndExtractFromPath(current_scene_path_, options);
+        extracted = ReadOnlySceneExtractor::LoadAndExtractFromPath(current_scene_path_, preview_options);
         label = "Saved Scene (" + current_scene_path_ + ")";
     } else {
         Node* root = GetEditedSceneRoot();
         if (root == nullptr) {
             return fail("Edited scene root is null.");
         }
-        extracted = ReadOnlySceneExtractor::Extract(root, current_scene_path_, options);
+        extracted = ReadOnlySceneExtractor::Extract(root, current_scene_path_, preview_options);
         if (extracted.ok && HasCurrentScenePath()) {
             const std::filesystem::path fs_path = ResolveAbsoluteResourcePath(current_scene_path_);
             std::error_code ec;

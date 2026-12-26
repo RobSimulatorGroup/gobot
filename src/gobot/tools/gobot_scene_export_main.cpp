@@ -95,6 +95,12 @@ int RunExportCommand(int argc, char** argv) {
              cxxopts::value<bool>()->default_value("false"))
             ("require-authored-stable-ids", "Fail closed if any exported entity falls back to PathFallback identity",
              cxxopts::value<bool>()->default_value("false"))
+            ("no-initial-self-contact-check", "Skip t=0 robot internal self-contact forward-kinematics preflight",
+             cxxopts::value<bool>()->default_value("false"))
+            ("initial-self-contact-threshold-m", "Robot internal self-contact penetration warning threshold in meters",
+             cxxopts::value<double>()->default_value("0.001"))
+            ("fail-on-initial-self-contact", "Fail closed if initial robot self-contact exceeds threshold",
+             cxxopts::value<bool>()->default_value("false"))
             ("print-json", "Print extracted scene_descriptor.v1.json to stdout instead of summary",
              cxxopts::value<bool>()->default_value("false"))
             ("h,help", "Print usage");
@@ -142,6 +148,10 @@ int RunExportCommand(int argc, char** argv) {
     options.include_compiled_mujoco_artifact = args["with-mujoco-artifact"].as<bool>();
     options.fail_on_compile_warnings = args["fail-on-warnings"].as<bool>();
     options.require_authored_stable_ids = args["require-authored-stable-ids"].as<bool>();
+    options.check_initial_self_contacts = !args["no-initial-self-contact-check"].as<bool>();
+    options.initial_self_contact_penetration_threshold_m =
+            args["initial-self-contact-threshold-m"].as<double>();
+    options.fail_on_initial_self_contact = args["fail-on-initial-self-contact"].as<bool>();
 
     gobot::ReadOnlySceneBundleWriteOptions write_options;
     write_options.overwrite_existing = args["overwrite"].as<bool>();
@@ -181,6 +191,12 @@ int RunValidateCommand(int argc, char** argv) {
              cxxopts::value<bool>()->default_value("false"))
             ("require-authored-stable-ids", "Fail closed if any exported entity falls back to PathFallback identity",
              cxxopts::value<bool>()->default_value("false"))
+            ("no-initial-self-contact-check", "Skip t=0 robot internal self-contact forward-kinematics preflight",
+             cxxopts::value<bool>()->default_value("false"))
+            ("initial-self-contact-threshold-m", "Robot internal self-contact penetration warning threshold in meters",
+             cxxopts::value<double>()->default_value("0.001"))
+            ("fail-on-initial-self-contact", "Fail closed if initial robot self-contact exceeds threshold",
+             cxxopts::value<bool>()->default_value("false"))
             ("h,help", "Print usage");
 
     cxxopts::ParseResult args;
@@ -218,6 +234,10 @@ int RunValidateCommand(int argc, char** argv) {
     options.include_compiled_mujoco_artifact = args["with-mujoco-artifact"].as<bool>();
     options.fail_on_compile_warnings = args["fail-on-warnings"].as<bool>();
     options.require_authored_stable_ids = args["require-authored-stable-ids"].as<bool>();
+    options.check_initial_self_contacts = !args["no-initial-self-contact-check"].as<bool>();
+    options.initial_self_contact_penetration_threshold_m =
+            args["initial-self-contact-threshold-m"].as<double>();
+    options.fail_on_initial_self_contact = args["fail-on-initial-self-contact"].as<bool>();
 
     const gobot::SceneValidationReport report =
             gobot::SceneBundleWorkflow::ValidateSceneFromPath(scene_path, options);
@@ -301,6 +321,8 @@ int RunBatchCommand(int argc, char** argv) {
              cxxopts::value<bool>()->default_value("false"))
             ("require-authored-stable-ids", "Require authored/instance-scoped stable_id on all catalog scenes",
              cxxopts::value<bool>()->default_value("false"))
+            ("fail-on-initial-self-contact", "Fail closed if initial robot self-contact exceeds threshold across catalog scenes",
+             cxxopts::value<bool>()->default_value("false"))
             ("h,help", "Print usage");
 
     cxxopts::ParseResult args;
@@ -337,6 +359,7 @@ int RunBatchCommand(int argc, char** argv) {
     options.allow_f32_override = args["allow-f32"].as<bool>();
     options.fail_on_warnings_override = args["fail-on-warnings"].as<bool>();
     options.require_authored_stable_ids_override = args["require-authored-stable-ids"].as<bool>();
+    options.fail_on_initial_self_contact_override = args["fail-on-initial-self-contact"].as<bool>();
 
     SceneRuntimeGuard runtime_guard;
 

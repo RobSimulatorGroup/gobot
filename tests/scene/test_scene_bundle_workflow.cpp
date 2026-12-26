@@ -1033,4 +1033,266 @@ TEST(TestSceneBundleWorkflow, cli_subcommands_exit_codes_and_pure_json_stdout) {
 }
 #endif
 
+TEST(TestSceneBundleWorkflow, initial_self_contact_preflight_aggregates_respects_initial_state_and_ignores_support) {
+    WorkflowTempProject project("initial_self_contact");
+
+    // Build a generic dual-jaw articulated robot whose opposing jaw collision boxes overlap
+    // by ~10 mm at initial_position=0.0 (producing multiple box-box contact points on one geom pair),
+    // and separate cleanly at initial_position=0.5 rad. Also place a dynamic RigidBody3D cargo box
+    // resting with ~3 mm overlap on a static support table so environment support contacts exist at t=0.
+    auto build_scene = [&](double jaw_initial_pos, const std::string& filename) -> std::string {
+        auto* root = Object::New<Node3D>();
+        root->SetName("Workstation");
+
+        auto* ps = Object::New<PhysicsSettings>();
+        ps->SetName("PhysicsSettings");
+        ps->SetFixedTimeStep(static_cast<RealType>(0.002));
+        root->AddChild(ps);
+
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("dual_jaw_bot");
+        robot->SetStableId("dual_jaw_bot");
+        root->AddChild(robot);
+
+        auto* base_link = Object::New<Link3D>();
+        base_link->SetName("base_link");
+        base_link->SetStableId("base_link");
+        base_link->SetHasInertial(true);
+        base_link->SetMass(static_cast<RealType>(5.0));
+        base_link->SetInertiaDiagonal(Vector3(0.05, 0.05, 0.05));
+        robot->AddChild(base_link);
+
+        // Include a declared AttachmentPad3D on the robot to verify t=0 preflight preserves
+        // scene-declared dynamic attachment pool capacity.
+        auto* pad = Object::New<AttachmentPad3D>();
+        pad->SetName("tool_pad");
+        pad->SetStableId("tool_pad");
+        pad->SetConstraintType(AttachmentPadConstraintType::Weld);
+        base_link->AddChild(pad);
+
+        auto add_jaw = [&](const std::string& side, double sign_x, double init_pos) {
+            auto* j = Object::New<Joint3D>();
+            j->SetName(side + "_jaw_joint");
+            j->SetStableId(side + "_jaw_joint");
+            j->SetJointType(JointType::Revolute);
+            j->SetParentLink("base_link");
+            j->SetChildLink(side + "_jaw_link");
+            j->SetPosition(Vector3(sign_x * 0.05, 0.0, 0.50));
+            j->SetAxis(Vector3(0.0, -sign_x, 0.0));
+            j->SetLowerLimit(static_cast<RealType>(0.0));
+            j->SetUpperLimit(static_cast<RealType>(2.0));
+            j->SetJointReferencePosition(static_cast<RealType>(0.0));
+            j->SetInitialPosition(static_cast<RealType>(init_pos));
+            j->SetDriveMode(JointDriveMode::Position);
+            j->SetDriveStiffness(static_cast<RealType>(20.0));
+            j->SetDriveDamping(static_cast<RealType>(1.0));
+            base_link->AddChild(j);
+
+            auto* link = Object::New<Link3D>();
+            link->SetName(side + "_jaw_link");
+            link->SetStableId(side + "_jaw_link");
+            link->SetHasInertial(true);
+            link->SetMass(static_cast<RealType>(0.25));
+            link->SetInertiaDiagonal(Vector3(0.001, 0.001, 0.001));
+            j->AddChild(link);
+
+            // At q=0, jaw_a spans x in [-0.005, 0.055] and jaw_b spans x in [-0.055, 0.005] -> 10 mm overlap!
+            // Rotating outward by +0.5 rad separates the distal tips cleanly beyond contact.
+            auto* col = Object::New<CollisionShape3D>();
+            col->SetName(side + "_jaw_pad");
+            col->SetStableId(side + "_jaw_pad");
+            col->SetPosition(Vector3(-sign_x * 0.025, 0.0, -0.06));
+            auto box = MakeRef<BoxShape3D>();
+            box->SetSize(Vector3(0.06, 0.04, 0.04));
+            col->SetShape(box);
+            link->AddChild(col);
+        };
+        add_jaw("left", -1.0, jaw_initial_pos);
+        add_jaw("right", 1.0, jaw_initial_pos);
+
+        // Static support table + resting dynamic cargo RigidBody3D (3 mm support overlap — must NEVER be
+        // misclassified as robot internal self-contact!).
+        auto* table_col = Object::New<CollisionShape3D>();
+        table_col->SetName("support_table");
+        table_col->SetStableId("support_table");
+        table_col->SetPosition(Vector3(1.0, 0.0, 0.40));
+        auto table_box = MakeRef<BoxShape3D>();
+        table_box->SetSize(Vector3(0.80, 0.80, 0.08));
+        table_col->SetShape(table_box);
+        root->AddChild(table_col);
+
+        auto* cargo = Object::New<RigidBody3D>();
+        cargo->SetName("cargo_box");
+        cargo->SetStableId("cargo_box");
+        cargo->SetPosition(Vector3(1.0, 0.0, 0.537)); // top of table=0.44, bottom of 0.20m cargo=0.437 -> 3 mm overlap
+        cargo->SetHasInertial(true);
+        cargo->SetMass(static_cast<RealType>(1.0));
+        cargo->SetInertiaDiagonal(Vector3(0.01, 0.01, 0.01));
+        auto* cargo_col = Object::New<CollisionShape3D>();
+        cargo_col->SetName("cargo_collision");
+        cargo_col->SetStableId("cargo_collision");
+        auto cargo_box = MakeRef<BoxShape3D>();
+        cargo_box->SetSize(Vector3(0.20, 0.20, 0.20));
+        cargo_col->SetShape(cargo_box);
+        cargo->AddChild(cargo_col);
+        root->AddChild(cargo);
+
+        SaveSceneTree(root, project.dir / filename);
+        Object::Delete(root);
+        return "res://" + filename;
+    };
+
+    const std::string overlapping_scene = build_scene(0.0, "overlapping_jaws.jscn");
+    const std::string clean_scene = build_scene(0.5, "clean_jaws.jscn");
+
+    ReadOnlySceneExportOptions opts;
+    opts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    opts.check_initial_self_contacts = true;
+    opts.initial_self_contact_penetration_threshold_m = 0.001;
+    opts.fail_on_initial_self_contact = false;
+
+    // 1. Overlapping initial state (0.0 rad): Warning in v1 (does NOT block validate or export).
+    const SceneValidationReport vr = SceneBundleWorkflow::ValidateSceneFromPath(overlapping_scene, opts);
+    ASSERT_TRUE(vr.ok) << vr.error;
+    const Json vr_json = SceneBundleWorkflow::ToJson(vr);
+    ASSERT_TRUE(vr_json.contains("initial_self_contact_check"));
+
+#ifdef GOBOT_HAS_MUJOCO
+    EXPECT_TRUE(vr.initial_self_contact_check.executed);
+    EXPECT_EQ(vr.initial_self_contact_check.status, "warning");
+    EXPECT_EQ(vr.initial_self_contact_check.checked_robot_count, 1u);
+    // Multi-point box-box contact aggregated to 1 geom pair; cargo-table support contact ignored!
+    ASSERT_EQ(vr.initial_self_contact_check.pairs.size(), 1u);
+    const InitialSelfContactPair& pair = vr.initial_self_contact_check.pairs.front();
+    EXPECT_EQ(pair.robot_name, "dual_jaw_bot");
+    EXPECT_NE(pair.robot_stable_id, 0u);
+    EXPECT_FALSE(pair.robot_scene_path.empty());
+    EXPECT_NE(pair.link_a_stable_id, 0u);
+    EXPECT_NE(pair.link_b_stable_id, 0u);
+    EXPECT_NE(pair.shape_a_stable_id, 0u);
+    EXPECT_NE(pair.shape_b_stable_id, 0u);
+    EXPECT_FALSE(pair.shape_a_scene_path.empty());
+    EXPECT_FALSE(pair.shape_b_scene_path.empty());
+    EXPECT_GE(pair.contact_point_count, 1u);
+    EXPECT_EQ(vr.initial_self_contact_check.total_self_contact_points, pair.contact_point_count);
+    EXPECT_NEAR(pair.max_penetration_m, 0.010, 0.002);
+    EXPECT_NEAR(pair.contact_position_m[0], 0.0, 0.02);
+    EXPECT_GT(vr.warning_count, 0u);
+
+    // Relevant joints must identify BOTH opposing jaw joints with their initial positions (0.0).
+    std::set<std::string> rel_joint_names;
+    for (const auto& rj : pair.relevant_joints) {
+        rel_joint_names.insert(rj.joint_name);
+        EXPECT_NE(rj.stable_id, 0u);
+        EXPECT_FALSE(rj.scene_path.empty());
+        EXPECT_NEAR(rj.initial_position, 0.0, 1e-9);
+        EXPECT_NEAR(rj.reference_position, 0.0, 1e-9);
+    }
+    EXPECT_EQ(rel_joint_names, (std::set<std::string>{"left_jaw_joint", "right_jaw_joint"}));
+
+    // Default export must NOT be globally blocked by initial self-contact warnings, and descriptor
+    // JSON diagnostics must stay compiler-only (deterministic across MuJoCo-ON/OFF builds).
+    const std::filesystem::path warn_bundle = project.dir / "warn_bundle";
+    const SceneBundleExportReport exp_warn =
+            SceneBundleWorkflow::ExportSceneBundleFromPath(overlapping_scene, warn_bundle.string(), opts);
+    ASSERT_TRUE(exp_warn.ok) << exp_warn.error;
+    EXPECT_EQ(exp_warn.initial_self_contact_check.status, "warning");
+    const Json exported_desc = Json::parse(ReadFileBytes(warn_bundle / "scene_descriptor.v1.json"));
+    EXPECT_TRUE(exported_desc.at("diagnostics").empty());
+
+    // 2. Configurable threshold above actual penetration (~10 mm < 25 mm) -> clean pass!
+    ReadOnlySceneExportOptions loose_opts = opts;
+    loose_opts.initial_self_contact_penetration_threshold_m = 0.025;
+    const SceneValidationReport vr_loose =
+            SceneBundleWorkflow::ValidateSceneFromPath(overlapping_scene, loose_opts);
+    ASSERT_TRUE(vr_loose.ok);
+    EXPECT_EQ(vr_loose.initial_self_contact_check.status, "passed");
+    EXPECT_TRUE(vr_loose.initial_self_contact_check.pairs.empty());
+    EXPECT_EQ(vr_loose.warning_count, 0u);
+
+    // 3. Strict production gate (fail_on_initial_self_contact=true) -> fails closed on validate & export!
+    ReadOnlySceneExportOptions strict_opts = opts;
+    strict_opts.fail_on_initial_self_contact = true;
+    const SceneValidationReport vr_strict =
+            SceneBundleWorkflow::ValidateSceneFromPath(overlapping_scene, strict_opts);
+    EXPECT_FALSE(vr_strict.ok);
+    EXPECT_EQ(vr_strict.error_code, ReadOnlySceneExportErrorCode::InitialSelfContactDetected);
+    EXPECT_EQ(vr_strict.initial_self_contact_check.status, "failed");
+    ASSERT_EQ(vr_strict.initial_self_contact_check.pairs.size(), 1u);
+
+    const std::filesystem::path blocked_bundle = project.dir / "blocked_bundle";
+    const SceneBundleExportReport exp_blocked =
+            SceneBundleWorkflow::ExportSceneBundleFromPath(overlapping_scene, blocked_bundle.string(), strict_opts);
+    EXPECT_FALSE(exp_blocked.ok);
+    EXPECT_EQ(exp_blocked.error_code, ReadOnlySceneExportErrorCode::InitialSelfContactDetected);
+    EXPECT_FALSE(std::filesystem::exists(blocked_bundle));
+
+    // 4. Clean authored initial state (0.5 rad while reference_position=0.0): proves mj_forward
+    //    evaluates authored initial_state (not qpos0), and ignores cargo-table support overlap!
+    strict_opts.initial_self_contact_penetration_threshold_m = 0.0;
+    const SceneValidationReport vr_clean =
+            SceneBundleWorkflow::ValidateSceneFromPath(clean_scene, strict_opts);
+    ASSERT_TRUE(vr_clean.ok) << vr_clean.error;
+    EXPECT_TRUE(vr_clean.initial_self_contact_check.executed);
+    EXPECT_EQ(vr_clean.initial_self_contact_check.status, "passed");
+    EXPECT_TRUE(vr_clean.initial_self_contact_check.pairs.empty());
+    EXPECT_EQ(vr_clean.warning_count, 0u);
+#else
+    EXPECT_FALSE(vr.initial_self_contact_check.executed);
+    EXPECT_EQ(vr.initial_self_contact_check.status, "skipped_backend_unavailable");
+    EXPECT_FALSE(vr.initial_self_contact_check.reason.empty());
+
+    // Strict gate fails closed honestly when MuJoCo backend is unavailable.
+    ReadOnlySceneExportOptions strict_opts = opts;
+    strict_opts.fail_on_initial_self_contact = true;
+    const SceneValidationReport vr_strict =
+            SceneBundleWorkflow::ValidateSceneFromPath(overlapping_scene, strict_opts);
+    EXPECT_FALSE(vr_strict.ok);
+    EXPECT_EQ(vr_strict.error_code, ReadOnlySceneExportErrorCode::ArtifactCompileFailed);
+#endif
+
+    // 5. Disabled check & negative threshold validation (applies on both MuJoCo-ON and MuJoCo-OFF).
+    ReadOnlySceneExportOptions disabled_opts = opts;
+    disabled_opts.check_initial_self_contacts = false;
+    const SceneValidationReport vr_disabled =
+            SceneBundleWorkflow::ValidateSceneFromPath(overlapping_scene, disabled_opts);
+    ASSERT_TRUE(vr_disabled.ok);
+    EXPECT_FALSE(vr_disabled.initial_self_contact_check.executed);
+    EXPECT_EQ(vr_disabled.initial_self_contact_check.status, "disabled");
+
+    ReadOnlySceneExportOptions bad_opts = opts;
+    bad_opts.initial_self_contact_penetration_threshold_m = -0.001;
+    const SceneValidationReport vr_bad =
+            SceneBundleWorkflow::ValidateSceneFromPath(overlapping_scene, bad_opts);
+    EXPECT_FALSE(vr_bad.ok);
+    EXPECT_EQ(vr_bad.error_code, ReadOnlySceneExportErrorCode::InvalidArgument);
+
+#if defined(GOBOT_SCENE_EXPORT_BIN) && defined(GOBOT_HAS_MUJOCO)
+    // 6. Headless CLI validate reports structured initial_self_contact_check JSON & enforces strict exit code.
+    const std::string f32_flag = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? "" : " --allow-f32";
+    auto run_cli_validate = [&](const std::string& extra) -> std::pair<int, Json> {
+        const std::filesystem::path out_file = project.dir / "cli_isc_out.json";
+        const std::string cmd = std::string("\"") + GOBOT_SCENE_EXPORT_BIN + "\" validate --project \"" +
+                                project.dir.string() + "\" --scene \"" + overlapping_scene + "\"" +
+                                f32_flag + " " + extra + " > \"" + out_file.string() + "\" 2>/dev/null";
+        const int rc = ExtractExitCode(std::system(cmd.c_str()));
+        return {rc, Json::parse(ReadFileBytes(out_file))};
+    };
+    {
+        auto [rc, doc] = run_cli_validate("");
+        EXPECT_EQ(rc, 0);
+        EXPECT_TRUE(doc.at("ok").get<bool>());
+        EXPECT_EQ(doc.at("initial_self_contact_check").at("status").get<std::string>(), "warning");
+        EXPECT_EQ(doc.at("initial_self_contact_check").at("pair_count").get<std::uint64_t>(), 1u);
+    }
+    {
+        auto [rc, doc] = run_cli_validate("--fail-on-initial-self-contact");
+        EXPECT_EQ(rc, 1);
+        EXPECT_FALSE(doc.at("ok").get<bool>());
+        EXPECT_EQ(doc.at("error_code").get<std::string>(), "initial_self_contact_detected");
+        EXPECT_EQ(doc.at("initial_self_contact_check").at("status").get<std::string>(), "failed");
+    }
+#endif
+}
+
 } // namespace

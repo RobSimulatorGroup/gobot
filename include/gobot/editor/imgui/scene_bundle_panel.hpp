@@ -52,11 +52,19 @@ public:
     void SetIncludeCompiledMuJoCoArtifact(bool enable) noexcept { include_compiled_mujoco_artifact_ = enable; }
     void SetRequireAuthoredStableIds(bool enable) noexcept { require_authored_stable_ids_ = enable; }
     void SetFailOnCompileWarnings(bool enable) noexcept { fail_on_compile_warnings_ = enable; }
+    void SetCheckInitialSelfContacts(bool enable) noexcept { check_initial_self_contacts_ = enable; }
+    void SetInitialSelfContactThresholdMm(double threshold_mm) noexcept {
+        initial_self_contact_threshold_mm_ = threshold_mm >= 0.0 ? threshold_mm : 0.0;
+    }
+    void SetFailOnInitialSelfContact(bool enable) noexcept { fail_on_initial_self_contact_ = enable; }
     void SetOverwriteExisting(bool enable) noexcept;
     void SetConfirmCrossSourceOverwrite(bool enable);
     void SetAllowF32PreviewExport(bool enable) noexcept { allow_f32_preview_export_ = enable; }
     void SetInspectF32PreviewBundles(bool enable) noexcept { inspect_f32_preview_bundles_ = enable; }
 
+    [[nodiscard]] bool IsCheckInitialSelfContactsChecked() const noexcept { return check_initial_self_contacts_; }
+    [[nodiscard]] double GetInitialSelfContactThresholdMm() const noexcept { return initial_self_contact_threshold_mm_; }
+    [[nodiscard]] bool IsFailOnInitialSelfContactChecked() const noexcept { return fail_on_initial_self_contact_; }
     [[nodiscard]] bool IsAllowF32PreviewExportChecked() const noexcept { return allow_f32_preview_export_; }
     [[nodiscard]] bool IsOverwriteExistingChecked() const noexcept { return overwrite_existing_; }
     [[nodiscard]] bool IsConfirmCrossSourceOverwriteChecked() const;
@@ -142,6 +150,9 @@ private:
     bool include_compiled_mujoco_artifact_{false};
     bool require_authored_stable_ids_{false};
     bool fail_on_compile_warnings_{false};
+    bool check_initial_self_contacts_{true};
+    double initial_self_contact_threshold_mm_{1.0};
+    bool fail_on_initial_self_contact_{false};
     bool overwrite_existing_{false};
     bool confirm_cross_source_overwrite_{false};
     bool allow_f32_preview_export_{false};
