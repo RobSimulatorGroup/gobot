@@ -1607,7 +1607,173 @@ TEST(TestEditorSceneBundleWorkflow, S45b_InitialSelfContactPreflightPanelControl
     ASSERT_TRUE(panel->TriggerValidate(SceneBundleValidationSource::LiveScene));
     EXPECT_EQ(panel->GetLastValidationResult().report.initial_self_contact_check.status, "passed");
     EXPECT_TRUE(panel->GetLastValidationResult().report.initial_self_contact_check.pairs.empty());
+
+    // Async export must also propagate initial_self_contact_check into export_report.
+    const std::filesystem::path async_out = f.temp_dir / "s45b_async_export_bundle";
+    panel->SetOutputBundleDir(async_out.string());
+    panel->SetOverwriteExisting(false);
+    panel->SetAllowF32PreviewExport(!ReadOnlySceneExtractor::IsDoublePrecisionBuild());
+    ASSERT_NE(panel->TriggerExportAsync(false), 0u);
+    ASSERT_TRUE(panel->WaitForAsyncIdleForTesting());
+    ASSERT_TRUE(panel->HasLastExportResult());
+    ASSERT_TRUE(panel->GetLastExportResult().ok) << panel->GetLastExportResult().error;
+    EXPECT_TRUE(panel->GetLastExportResult().export_report.initial_self_contact_check.executed);
+    EXPECT_EQ(panel->GetLastExportResult().export_report.initial_self_contact_check.status, "passed");
+    EXPECT_TRUE(panel->GetLastExportResult().export_report.initial_self_contact_check.pairs.empty());
 #endif
+}
+
+TEST(TestEditorSceneBundleWorkflow, S45d_SharedMountedToolPreservesScopedStableIdInExpandInstancesAndPlayMode) {
+    SceneBundleEditorFixture f("s45d_shared_tool_play_identity");
+
+    // 1. Author a reusable tool scene with explicit authored stable_ids on link, shape, and AttachmentPad3D.
+    const std::string tool_res = "res://shared_play_tool.jscn";
+    {
+        auto* tool = Object::New<Robot3D>();
+        tool->SetName("SharedTool");
+        tool->SetMode(RobotMode::Assembly);
+
+        auto* palm = Object::New<Link3D>();
+        palm->SetName("palm");
+        palm->SetStableId("palm");
+        palm->SetHasInertial(true);
+        palm->SetMass(static_cast<RealType>(0.4));
+        palm->SetInertiaDiagonal(Vector3(0.002, 0.002, 0.002));
+        AddBoxCollision(palm, "palm_col", Vector3(0.06, 0.06, 0.04), "palm_col");
+        tool->AddChild(palm);
+
+        auto* pad = Object::New<AttachmentPad3D>();
+        pad->SetName("suction_pad");
+        pad->SetStableId("suction_pad");
+        pad->SetPosition(Vector3(0.0, 0.0, -0.025));
+        palm->AddChild(pad);
+
+        Ref<PackedScene> packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(tool));
+        ASSERT_TRUE(ResourceSaver::Save(packed, tool_res, ResourceSaverFlags::None));
+        Object::Delete(tool);
+    }
+
+    // 2. Build a dual-arm robot mounting the SAME tool asset onto both left and right mounts.
+    auto* root = Object::New<Node3D>();
+    root->SetName("DualArmWorkstation");
+    auto* bot = Object::New<Robot3D>();
+    bot->SetName("dual_bot");
+    bot->SetStableId("dual_bot");
+    root->AddChild(bot);
+
+    auto* base = Object::New<Link3D>();
+    base->SetName("base_link");
+    base->SetStableId("base_link");
+    base->SetHasInertial(true);
+    base->SetMass(static_cast<RealType>(5.0));
+    base->SetInertiaDiagonal(Vector3(0.08, 0.08, 0.08));
+    bot->AddChild(base);
+
+    Ref<PackedScene> loaded_tool = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(tool_res, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(loaded_tool.IsValid());
+
+    auto mount_tool = [&](const std::string& side, RealType y_offset) -> Node* {
+        auto* mount = Object::New<Joint3D>();
+        mount->SetName(side + "_mount");
+        mount->SetStableId(side + "_mount");
+        mount->SetJointType(JointType::Fixed);
+        mount->SetPosition(Vector3(0.25, y_offset, 0.50));
+        base->AddChild(mount);
+
+        Node* inst = loaded_tool->Instantiate();
+        EXPECT_NE(inst, nullptr);
+        inst->SetName("SharedTool");
+        inst->SetSceneInstance(loaded_tool);
+        inst->SetStableId(side + "_tool");
+        EXPECT_TRUE(inst->SetPropertyOverride(NodePath("."), "stable_id", Variant(side + "_tool")));
+        mount->AddChild(inst);
+        return inst;
+    };
+    Node* left_tool = mount_tool("left", static_cast<RealType>(0.25));
+    Node* right_tool = mount_tool("right", static_cast<RealType>(-0.25));
+    ASSERT_NE(left_tool, nullptr);
+    ASSERT_NE(right_tool, nullptr);
+
+    const std::string ws_res = "res://dual_shared_tool_play.jscn";
+    {
+        Ref<PackedScene> packed_ws = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed_ws->Pack(root));
+        ASSERT_TRUE(ResourceSaver::Save(packed_ws, ws_res, ResourceSaverFlags::None));
+        Object::Delete(root);
+    }
+
+    ASSERT_TRUE(f.editor->OpenSceneFromPath(ws_res));
+    Node3D* edited_root = f.editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+
+    Node* ed_left_pad = edited_root->GetNodeOrNull(NodePath("dual_bot/base_link/left_mount/SharedTool/palm/suction_pad"));
+    Node* ed_right_pad = edited_root->GetNodeOrNull(NodePath("dual_bot/base_link/right_mount/SharedTool/palm/suction_pad"));
+    ASSERT_NE(ed_left_pad, nullptr);
+    ASSERT_NE(ed_right_pad, nullptr);
+    const ResolvedStableIdentity ed_l_id = ResolveNodeStableIdentity(ed_left_pad, edited_root);
+    const ResolvedStableIdentity ed_r_id = ResolveNodeStableIdentity(ed_right_pad, edited_root);
+    EXPECT_EQ(ed_l_id.source, StableIdentitySource::InstanceScoped);
+    EXPECT_EQ(ed_r_id.source, StableIdentitySource::InstanceScoped);
+    EXPECT_EQ(ed_l_id.stable_key, "left_tool::suction_pad");
+    EXPECT_EQ(ed_r_id.stable_key, "right_tool::suction_pad");
+    EXPECT_NE(ed_l_id.stable_id, ed_r_id.stable_id);
+
+    // 3. ExpandInstances (the exact clone path used by ScenePlaySession) must preserve bit-for-bit
+    //    identical InstanceScoped stable_key & stable_id on both arms with zero duplicate collision!
+    {
+        Ref<PackedScene> expanded = MakeRef<PackedScene>();
+        ASSERT_TRUE(expanded->Pack(edited_root, PackedScene::PackMode::ExpandInstances));
+        Node* flat_root = expanded->Instantiate();
+        ASSERT_NE(flat_root, nullptr);
+
+        Node* flat_left_pad = flat_root->GetNodeOrNull(NodePath("dual_bot/base_link/left_mount/SharedTool/palm/suction_pad"));
+        Node* flat_right_pad = flat_root->GetNodeOrNull(NodePath("dual_bot/base_link/right_mount/SharedTool/palm/suction_pad"));
+        ASSERT_NE(flat_left_pad, nullptr);
+        ASSERT_NE(flat_right_pad, nullptr);
+        const ResolvedStableIdentity fl_id = ResolveNodeStableIdentity(flat_left_pad, flat_root);
+        const ResolvedStableIdentity fr_id = ResolveNodeStableIdentity(flat_right_pad, flat_root);
+        EXPECT_EQ(fl_id.source, StableIdentitySource::InstanceScoped);
+        EXPECT_EQ(fr_id.source, StableIdentitySource::InstanceScoped);
+        EXPECT_EQ(fl_id.stable_key, ed_l_id.stable_key);
+        EXPECT_EQ(fr_id.stable_key, ed_r_id.stable_key);
+        EXPECT_EQ(fl_id.stable_id, ed_l_id.stable_id);
+        EXPECT_EQ(fr_id.stable_id, ed_r_id.stable_id);
+
+        CompiledPhysicsScene compiled;
+        std::string compile_err;
+        EXPECT_TRUE(PhysicsSceneCompiler::Compile(flat_root, &compiled, &compile_err)) << compile_err;
+
+        // Explicit SetStableId on an expanded node cleanly overrides the baked expanded key.
+        flat_left_pad->SetStableId("override_pad");
+        const ResolvedStableIdentity ov_id = ResolveNodeStableIdentity(flat_left_pad, flat_root);
+        EXPECT_EQ(ov_id.source, StableIdentitySource::Authored);
+        EXPECT_EQ(ov_id.stable_key, "override_pad");
+
+        Object::Delete(flat_root);
+    }
+
+    // 4. Real Editor::PlayScene() must start cleanly without Duplicate physics stable id!
+    ASSERT_TRUE(f.editor->PlayScene()) << f.simulation_server.GetLastError();
+    Node* play_root = f.editor->GetActiveSceneRoot();
+    ASSERT_NE(play_root, nullptr);
+    Node* play_left_pad = play_root->GetNodeOrNull(NodePath("dual_bot/base_link/left_mount/SharedTool/palm/suction_pad"));
+    Node* play_right_pad = play_root->GetNodeOrNull(NodePath("dual_bot/base_link/right_mount/SharedTool/palm/suction_pad"));
+    ASSERT_NE(play_left_pad, nullptr);
+    ASSERT_NE(play_right_pad, nullptr);
+    EXPECT_EQ(ResolveNodeStableIdentity(play_left_pad, play_root).stable_id, ed_l_id.stable_id);
+    EXPECT_EQ(ResolveNodeStableIdentity(play_right_pad, play_root).stable_id, ed_r_id.stable_id);
+    ASSERT_TRUE(f.editor->StopScene());
+
+    // 5. Negative control: duplicate instance stable_id must still fail closed in PlayScene!
+    Node* ed_right_tool = edited_root->GetNodeOrNull(NodePath("dual_bot/base_link/right_mount/SharedTool"));
+    ASSERT_NE(ed_right_tool, nullptr);
+    ASSERT_TRUE(ed_right_tool->SetPropertyOverride(NodePath("."), "stable_id", Variant(std::string("left_tool"))));
+    ed_right_tool->SetStableId("left_tool");
+    EXPECT_FALSE(f.editor->PlayScene());
+    EXPECT_NE(f.simulation_server.GetLastError().find("Duplicate physics stable id"), std::string::npos)
+            << f.simulation_server.GetLastError();
 }
 
 } // namespace

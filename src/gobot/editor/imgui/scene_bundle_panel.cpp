@@ -980,35 +980,37 @@ void SceneBundlePanel::DrawValidateTab() {
                     r.path_fallback_entity_paths.size());
 
         const InitialSelfContactCheckReport& isc = r.initial_self_contact_check;
+        ImGui::PushTextWrapPos(0.0f);
         if (isc.status == "passed") {
             ImGui::TextColored(ImVec4(0.35f, 0.85f, 0.50f, 1.0f),
-                               "Initial Self-Contact Preflight: PASSED (0 pairs > %.2f mm across %llu robot(s))",
+                               "Self-Contact Preflight: PASSED (0 pairs > %.2f mm, %llu robot(s))",
                                isc.penetration_threshold_m * 1000.0,
                                static_cast<unsigned long long>(isc.checked_robot_count));
         } else if (isc.status == "warning") {
             ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.30f, 1.0f),
-                               "Initial Self-Contact Preflight: WARNING (%zu pair(s), max %.2f mm > %.2f mm)",
+                               "Self-Contact Preflight: WARNING (%zu pair(s), max %.2f mm > %.2f mm)",
                                isc.pairs.size(),
                                isc.max_penetration_m * 1000.0,
                                isc.penetration_threshold_m * 1000.0);
         } else if (isc.status == "failed") {
             ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
-                               "Initial Self-Contact Preflight: FAILED (%zu pair(s), max %.2f mm > %.2f mm)",
+                               "Self-Contact Preflight: FAILED (%zu pair(s), max %.2f mm > %.2f mm)",
                                isc.pairs.size(),
                                isc.max_penetration_m * 1000.0,
                                isc.penetration_threshold_m * 1000.0);
         } else if (isc.status == "skipped_backend_unavailable") {
             ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.35f, 1.0f),
-                               "Initial Self-Contact Preflight: NOT EXECUTED (%s)",
+                               "Self-Contact Preflight: NOT EXECUTED (%s)",
                                isc.reason.c_str());
         } else if (isc.status == "disabled") {
-            ImGui::TextDisabled("Initial Self-Contact Preflight: DISABLED");
+            ImGui::TextDisabled("Self-Contact Preflight: DISABLED");
         } else if (!isc.status.empty()) {
             ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.30f, 1.0f),
-                               "Initial Self-Contact Preflight: %s (%s)",
+                               "Self-Contact Preflight: %s (%s)",
                                isc.status.c_str(),
                                isc.reason.c_str());
         }
+        ImGui::PopTextWrapPos();
 
         ImGui::TableSetColumnIndex(1);
         if (r.diagnostics.empty() && r.path_fallback_entity_paths.empty() && isc.pairs.empty()) {

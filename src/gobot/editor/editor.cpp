@@ -3968,6 +3968,7 @@ bool Editor::PrepareSceneBundleDiskExportJob(
         result.export_report.error_code = extracted.error_code;
         result.export_report.error = extracted.error;
         result.export_report.output_dir = options.output_dir;
+        result.export_report.initial_self_contact_check = extracted.initial_self_contact_check;
         result.export_report.extracted = extracted;
         return fail(ToString(extracted.error_code),
                     extracted.error.empty() ? "Scene Bundle extraction failed." : extracted.error);

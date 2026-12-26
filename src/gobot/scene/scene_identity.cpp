@@ -144,6 +144,13 @@ ResolvedStableIdentity ResolveNodeStableIdentity(const Node* node, const Node* s
         return out;
     }
 
+    if (!node->GetResolvedStableKeyOverride().empty()) {
+        out.stable_key = node->GetResolvedStableKeyOverride();
+        out.source = StableIdentitySource::InstanceScoped;
+        out.stable_id = HashStableIdentityFnv1a64("uid:" + out.stable_key);
+        return out;
+    }
+
     const std::string& local_authored = node->GetStableId();
 
     // Case 1: Explicit "stable_id" override authored on an enclosing scene instance.
