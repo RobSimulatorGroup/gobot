@@ -1648,6 +1648,28 @@ TEST(TestEditorSceneBundleWorkflow, S45d_SharedMountedToolPreservesScopedStableI
         pad->SetPosition(Vector3(0.0, 0.0, -0.025));
         palm->AddChild(pad);
 
+        auto* jaw_j = Object::New<Joint3D>();
+        jaw_j->SetName("jaw_joint");
+        jaw_j->SetStableId("jaw_joint");
+        jaw_j->SetJointType(JointType::Revolute);
+        jaw_j->SetParentLink("palm");
+        jaw_j->SetChildLink("jaw_link");
+        jaw_j->SetPosition(Vector3(0.0, 0.03, 0.0));
+        jaw_j->SetAxis(Vector3(1.0, 0.0, 0.0));
+        jaw_j->SetLowerLimit(static_cast<RealType>(0.0));
+        jaw_j->SetUpperLimit(static_cast<RealType>(2.0));
+        jaw_j->SetJointReferencePosition(static_cast<RealType>(0.0));
+        jaw_j->SetInitialPosition(static_cast<RealType>(0.75));
+        palm->AddChild(jaw_j);
+
+        auto* jaw_l = Object::New<Link3D>();
+        jaw_l->SetName("jaw_link");
+        jaw_l->SetStableId("jaw_link");
+        jaw_l->SetHasInertial(true);
+        jaw_l->SetMass(static_cast<RealType>(0.1));
+        jaw_l->SetInertiaDiagonal(Vector3(0.0005, 0.0005, 0.0005));
+        jaw_j->AddChild(jaw_l);
+
         Ref<PackedScene> packed = MakeRef<PackedScene>();
         ASSERT_TRUE(packed->Pack(tool));
         ASSERT_TRUE(ResourceSaver::Save(packed, tool_res, ResourceSaverFlags::None));
@@ -1754,10 +1776,30 @@ TEST(TestEditorSceneBundleWorkflow, S45d_SharedMountedToolPreservesScopedStableI
         Object::Delete(flat_root);
     }
 
-    // 4. Real Editor::PlayScene() must start cleanly without Duplicate physics stable id!
+    // 4. Real Editor::PlayScene() must start cleanly without Duplicate physics stable id,
+    //    switch the throwaway runtime Robot3D clone to Motion mode so authored initial_position
+    //    syncs visually in the 3D viewport, and leave the authored edited Robot3D in Assembly mode!
+    auto* ed_bot = Object::PointerCastTo<Robot3D>(edited_root->GetNodeOrNull(NodePath("dual_bot")));
+    ASSERT_NE(ed_bot, nullptr);
+    EXPECT_EQ(ed_bot->GetMode(), RobotMode::Assembly);
+
     ASSERT_TRUE(f.editor->PlayScene()) << f.simulation_server.GetLastError();
     Node* play_root = f.editor->GetActiveSceneRoot();
     ASSERT_NE(play_root, nullptr);
+    auto* play_bot = Object::PointerCastTo<Robot3D>(play_root->GetNodeOrNull(NodePath("dual_bot")));
+    ASSERT_NE(play_bot, nullptr);
+    EXPECT_EQ(play_bot->GetMode(), RobotMode::Motion);
+    EXPECT_EQ(ed_bot->GetMode(), RobotMode::Assembly);
+    auto* play_left_jaw = Object::PointerCastTo<Joint3D>(
+            play_root->GetNodeOrNull(NodePath("dual_bot/base_link/left_mount/SharedTool/palm/jaw_joint")));
+    auto* play_right_jaw = Object::PointerCastTo<Joint3D>(
+            play_root->GetNodeOrNull(NodePath("dual_bot/base_link/right_mount/SharedTool/palm/jaw_joint")));
+    ASSERT_NE(play_left_jaw, nullptr);
+    ASSERT_NE(play_right_jaw, nullptr);
+#ifdef GOBOT_HAS_MUJOCO
+    EXPECT_NEAR(static_cast<double>(play_left_jaw->GetJointPosition()), 0.75, 1e-5);
+    EXPECT_NEAR(static_cast<double>(play_right_jaw->GetJointPosition()), 0.75, 1e-5);
+#endif
     Node* play_left_pad = play_root->GetNodeOrNull(NodePath("dual_bot/base_link/left_mount/SharedTool/palm/suction_pad"));
     Node* play_right_pad = play_root->GetNodeOrNull(NodePath("dual_bot/base_link/right_mount/SharedTool/palm/suction_pad"));
     ASSERT_NE(play_left_pad, nullptr);
@@ -1765,6 +1807,7 @@ TEST(TestEditorSceneBundleWorkflow, S45d_SharedMountedToolPreservesScopedStableI
     EXPECT_EQ(ResolveNodeStableIdentity(play_left_pad, play_root).stable_id, ed_l_id.stable_id);
     EXPECT_EQ(ResolveNodeStableIdentity(play_right_pad, play_root).stable_id, ed_r_id.stable_id);
     ASSERT_TRUE(f.editor->StopScene());
+    EXPECT_EQ(ed_bot->GetMode(), RobotMode::Assembly);
 
     // 5. Negative control: duplicate instance stable_id must still fail closed in PlayScene!
     Node* ed_right_tool = edited_root->GetNodeOrNull(NodePath("dual_bot/base_link/right_mount/SharedTool"));
