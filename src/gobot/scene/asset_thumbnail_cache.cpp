@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -48,10 +49,63 @@ std::string TrimAscii(std::string_view input) {
     return std::string(input.substr(start, end - start));
 }
 
-bool IsValidHexKey(std::string_view key) {
-    if (key.size() < 4u || key.size() > 128u) return false;
-    for (unsigned char c : key) {
-        if (!std::isxdigit(c)) return false;
+bool IsLowerHexChar(char c) noexcept {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+}
+
+bool IsValidShardDirName(std::string_view shard) noexcept {
+    return shard.size() == 2u && IsLowerHexChar(shard[0]) && IsLowerHexChar(shard[1]);
+}
+
+bool IsCanonicalLowerSha256Hex(std::string_view key) noexcept {
+    if (key.size() != 64u) return false;
+    for (char c : key) {
+        if (!IsLowerHexChar(c)) return false;
+    }
+    return true;
+}
+
+bool ParseOwnedCacheRelativePath(
+        const std::filesystem::path& rel_path,
+        std::string* out_shard,
+        std::string* out_cache_key) {
+    if (rel_path.empty() || rel_path.is_absolute()) {
+        return false;
+    }
+    std::vector<std::string> parts;
+    for (const auto& comp : rel_path) {
+        parts.push_back(comp.string());
+        if (parts.size() > 2u) {
+            return false;
+        }
+    }
+    if (parts.size() != 2u) {
+        return false;
+    }
+    const std::string& shard = parts[0];
+    const std::string& filename = parts[1];
+    if (!IsValidShardDirName(shard)) {
+        return false;
+    }
+    if (filename.size() != 68u) {
+        return false;
+    }
+    const std::string_view name_sv(filename);
+    if (name_sv.substr(64u) != ".png") {
+        return false;
+    }
+    const std::string_view digest = name_sv.substr(0u, 64u);
+    if (!IsCanonicalLowerSha256Hex(digest)) {
+        return false;
+    }
+    if (digest[0] != shard[0] || digest[1] != shard[1]) {
+        return false;
+    }
+    if (out_shard != nullptr) {
+        *out_shard = shard;
+    }
+    if (out_cache_key != nullptr) {
+        *out_cache_key = std::string(digest);
     }
     return true;
 }
@@ -483,14 +537,238 @@ AssetThumbnailDiskCache::AssetThumbnailDiskCache(ThumbnailDiskCacheOptions optio
     if (!ec && !norm.empty()) {
         cache_root_dir_ = norm.string();
     }
+    cache_root_path_ = std::filesystem::path(cache_root_dir_);
+}
+
+bool AssetThumbnailDiskCache::IsValidCacheKey(std::string_view cache_key) noexcept {
+    return IsCanonicalLowerSha256Hex(cache_key);
+}
+
+bool AssetThumbnailDiskCache::IsOwnedCacheEntryPath(
+        const std::filesystem::path& file_path,
+        std::string* out_cache_key) const {
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    return IsOwnedCacheEntryPathLocked(file_path, out_cache_key);
+}
+
+bool AssetThumbnailDiskCache::IsOwnedCacheEntryPathLocked(
+        const std::filesystem::path& file_path,
+        std::string* out_cache_key) const {
+    if (cache_root_path_.empty() || file_path.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    const std::filesystem::path abs_path =
+            file_path.is_absolute()
+                    ? file_path.lexically_normal()
+                    : std::filesystem::absolute(file_path, ec).lexically_normal();
+    if (ec || abs_path.empty()) {
+        return false;
+    }
+    const std::filesystem::path rel = abs_path.lexically_relative(cache_root_path_);
+    std::string shard;
+    std::string cache_key;
+    if (!ParseOwnedCacheRelativePath(rel, &shard, &cache_key)) {
+        return false;
+    }
+
+    const std::filesystem::path shard_dir = cache_root_path_ / shard;
+    const auto shard_st = std::filesystem::symlink_status(shard_dir, ec);
+    if (ec || shard_st.type() != std::filesystem::file_type::directory) {
+        return false;
+    }
+    const std::filesystem::path canonical_file = shard_dir / (cache_key + ".png");
+    const auto file_st = std::filesystem::symlink_status(canonical_file, ec);
+    if (ec || file_st.type() != std::filesystem::file_type::regular) {
+        return false;
+    }
+    if (out_cache_key != nullptr) {
+        *out_cache_key = std::move(cache_key);
+    }
+    return true;
+}
+
+std::vector<AssetThumbnailDiskCache::DiskIndexEntry>
+AssetThumbnailDiskCache::EnumerateOwnedDiskEntriesLocked() const {
+    std::vector<DiskIndexEntry> entries;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(cache_root_path_, ec)) {
+        return entries;
+    }
+    // Strict non-recursive 2-level enumeration: <cache_root>/<2-hex>/<64-hex>.png.
+    // Never traverses symlinks, never enters deeper directories, and shares IsOwnedCacheEntryPathLocked.
+    for (const auto& shard_entry : std::filesystem::directory_iterator(
+                 cache_root_path_, std::filesystem::directory_options::skip_permission_denied, ec)) {
+        if (ec) break;
+        std::error_code st_ec;
+        const auto shard_st = shard_entry.symlink_status(st_ec);
+        if (st_ec || shard_st.type() != std::filesystem::file_type::directory) {
+            continue;
+        }
+        const std::string shard_name = shard_entry.path().filename().string();
+        if (!IsValidShardDirName(shard_name)) {
+            continue;
+        }
+        std::error_code inner_ec;
+        for (const auto& file_entry : std::filesystem::directory_iterator(
+                     shard_entry.path(),
+                     std::filesystem::directory_options::skip_permission_denied,
+                     inner_ec)) {
+            if (inner_ec) break;
+            std::string cache_key;
+            if (!IsOwnedCacheEntryPathLocked(file_entry.path(), &cache_key)) {
+                continue;
+            }
+            std::error_code meta_ec;
+            const std::uint64_t sz = file_entry.file_size(meta_ec);
+            if (meta_ec) continue;
+            const auto ft = file_entry.last_write_time(meta_ec);
+            if (meta_ec) continue;
+            entries.push_back(DiskIndexEntry{
+                    std::move(cache_key),
+                    file_entry.path().lexically_normal(),
+                    sz,
+                    FileTimeToUnixNs(ft),
+            });
+        }
+    }
+    return entries;
+}
+
+void AssetThumbnailDiskCache::RebuildIndexFromDiskLocked() {
+    auto disk_entries = EnumerateOwnedDiskEntriesLocked();
+    // Sort newest first so front = MRU, back = LRU.
+    std::sort(disk_entries.begin(), disk_entries.end(),
+              [](const DiskIndexEntry& a, const DiskIndexEntry& b) {
+                  if (a.mtime_ns != b.mtime_ns) return a.mtime_ns > b.mtime_ns;
+                  return a.cache_key < b.cache_key;
+              });
+    lru_list_.clear();
+    lru_map_.clear();
+    indexed_bytes_ = 0;
+    for (auto& entry : disk_entries) {
+        indexed_bytes_ += entry.size_bytes;
+        const std::string key = entry.cache_key;
+        lru_list_.push_back(std::move(entry));
+        lru_map_[key] = std::prev(lru_list_.end());
+    }
+    index_initialized_ = true;
+    writes_since_reconcile_ = 0;
+    last_reconcile_time_ = std::chrono::steady_clock::now();
+    ++stats_.full_scans;
+}
+
+void AssetThumbnailDiskCache::EnsureIndexInitializedLocked() {
+    if (!index_initialized_) {
+        RebuildIndexFromDiskLocked();
+    }
+}
+
+void AssetThumbnailDiskCache::MaybePeriodicReconcileLocked() {
+    if (!index_initialized_) {
+        RebuildIndexFromDiskLocked();
+        return;
+    }
+    const bool due_by_writes =
+            options_.reconcile_write_interval > 0 &&
+            writes_since_reconcile_ >= options_.reconcile_write_interval;
+    bool due_by_time = false;
+    if (options_.reconcile_interval_ms > 0) {
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - last_reconcile_time_)
+                                        .count();
+        due_by_time = elapsed_ms >= static_cast<std::int64_t>(options_.reconcile_interval_ms);
+    }
+    if (due_by_writes || due_by_time) {
+        RebuildIndexFromDiskLocked();
+    }
+}
+
+void AssetThumbnailDiskCache::UpsertIndexEntryLocked(
+        const std::string& cache_key,
+        const std::filesystem::path& file_path,
+        std::uint64_t size_bytes,
+        std::int64_t mtime_ns) {
+    const auto it = lru_map_.find(cache_key);
+    if (it != lru_map_.end()) {
+        indexed_bytes_ = (indexed_bytes_ >= it->second->size_bytes)
+                                 ? (indexed_bytes_ - it->second->size_bytes)
+                                 : 0;
+        it->second->file_path = file_path;
+        it->second->size_bytes = size_bytes;
+        it->second->mtime_ns = mtime_ns;
+        indexed_bytes_ += size_bytes;
+        if (it->second != lru_list_.begin()) {
+            lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
+        }
+        return;
+    }
+    lru_list_.push_front(DiskIndexEntry{cache_key, file_path, size_bytes, mtime_ns});
+    lru_map_[cache_key] = lru_list_.begin();
+    indexed_bytes_ += size_bytes;
+}
+
+void AssetThumbnailDiskCache::EraseIndexEntryLocked(const std::string& cache_key) {
+    const auto it = lru_map_.find(cache_key);
+    if (it == lru_map_.end()) {
+        return;
+    }
+    indexed_bytes_ = (indexed_bytes_ >= it->second->size_bytes)
+                             ? (indexed_bytes_ - it->second->size_bytes)
+                             : 0;
+    lru_list_.erase(it->second);
+    lru_map_.erase(it);
+}
+
+std::size_t AssetThumbnailDiskCache::EvictToLimitsLocked(
+        std::size_t target_bytes,
+        std::size_t target_entries,
+        const std::string& protected_key) {
+    std::size_t evicted = 0;
+    auto is_within_limits = [&]() -> bool {
+        const bool bytes_ok = (target_bytes == 0 || indexed_bytes_ <= target_bytes);
+        const bool count_ok = (target_entries == 0 || lru_list_.size() <= target_entries);
+        return bytes_ok && count_ok;
+    };
+
+    if (is_within_limits()) {
+        return 0;
+    }
+
+    // Walk from oldest (back) to newest (front), skipping protected_key.
+    auto it = lru_list_.end();
+    while (it != lru_list_.begin() && !is_within_limits()) {
+        --it;
+        if (!protected_key.empty() && it->cache_key == protected_key) {
+            continue;
+        }
+        const auto victim_it = it;
+        const std::string victim_key = victim_it->cache_key;
+        const std::filesystem::path victim_path = victim_it->file_path;
+        const std::uint64_t victim_size = victim_it->size_bytes;
+
+        // Re-verify strict cache-file ownership immediately prior to unlinking.
+        if (IsOwnedCacheEntryPathLocked(victim_path)) {
+            std::error_code rm_ec;
+            if (std::filesystem::remove(victim_path, rm_ec) && !rm_ec) {
+                ++evicted;
+                ++stats_.evictions;
+            }
+        }
+        // Remove from index whether deleted by us or already absent externally.
+        indexed_bytes_ = (indexed_bytes_ >= victim_size) ? (indexed_bytes_ - victim_size) : 0;
+        lru_map_.erase(victim_key);
+        it = lru_list_.erase(victim_it);
+    }
+    return evicted;
 }
 
 std::string AssetThumbnailDiskCache::GetEntryFilePath(std::string_view cache_key) const {
-    if (!IsValidHexKey(cache_key)) {
+    if (!IsValidCacheKey(cache_key)) {
         return {};
     }
     const std::string shard(cache_key.substr(0, 2));
-    return (std::filesystem::path(cache_root_dir_) / shard / (std::string(cache_key) + ".png")).string();
+    return (cache_root_path_ / shard / (std::string(cache_key) + ".png")).string();
 }
 
 bool AssetThumbnailDiskCache::TryLoad(
@@ -508,28 +786,45 @@ bool AssetThumbnailDiskCache::TryLoad(
     }
 
     std::lock_guard<std::mutex> lock(io_mutex_);
-    std::error_code ec;
     const std::filesystem::path p(file_path);
-    const auto st = std::filesystem::symlink_status(p, ec);
-    if (ec || st.type() != std::filesystem::file_type::regular) {
+    if (!IsOwnedCacheEntryPathLocked(p)) {
+        ++stats_.misses;
         return false;
     }
 
     std::string raw_png;
     if (!ReadWholeBinaryFile(p, &raw_png, out_error)) {
+        ++stats_.misses;
         return false;
     }
 
     const std::span<const std::uint8_t> bytes(
             reinterpret_cast<const std::uint8_t*>(raw_png.data()), raw_png.size());
     if (!DecodeThumbnailPng(bytes, out_buffer, out_error)) {
-        // Corrupt cache entry: unlink safely so it regenerates cleanly next time.
-        std::filesystem::remove(p, ec);
+        // Corrupt owned cache entry: unlink safely so it regenerates cleanly next time.
+        if (IsOwnedCacheEntryPathLocked(p)) {
+            std::error_code rm_ec;
+            std::filesystem::remove(p, rm_ec);
+        }
+        if (index_initialized_) {
+            EraseIndexEntryLocked(std::string(cache_key));
+        }
+        ++stats_.misses;
         return false;
     }
 
     // Touch mtime for LRU recency (best-effort; never fail cache load if touch fails).
-    std::filesystem::last_write_time(p, std::filesystem::file_time_type::clock::now(), ec);
+    const auto now_ft = std::filesystem::file_time_type::clock::now();
+    std::error_code touch_ec;
+    std::filesystem::last_write_time(p, now_ft, touch_ec);
+    if (index_initialized_) {
+        UpsertIndexEntryLocked(
+                std::string(cache_key),
+                p.lexically_normal(),
+                static_cast<std::uint64_t>(raw_png.size()),
+                FileTimeToUnixNs(now_ft));
+    }
+    ++stats_.hits;
     return true;
 }
 
@@ -548,20 +843,52 @@ bool AssetThumbnailDiskCache::StoreAtomic(
     }
 
     std::lock_guard<std::mutex> lock(io_mutex_);
-    const std::filesystem::path target_path(target_str);
+    const std::filesystem::path target_path = std::filesystem::path(target_str).lexically_normal();
+    const std::filesystem::path shard_dir = target_path.parent_path();
     std::error_code ec;
-    std::filesystem::create_directories(target_path.parent_path(), ec);
-    if (ec) {
+
+    // Reject symlink shard directories and symlink target files before writing.
+    const auto shard_st = std::filesystem::symlink_status(shard_dir, ec);
+    if (!ec && shard_st.type() != std::filesystem::file_type::not_found) {
+        if (shard_st.type() != std::filesystem::file_type::directory) {
+            if (out_error) {
+                *out_error = "Refusing to write thumbnail through non-directory or symlink shard '" +
+                             shard_dir.string() + "'.";
+            }
+            return false;
+        }
+    } else {
+        ec.clear();
+        std::filesystem::create_directories(shard_dir, ec);
+        if (ec) {
+            if (out_error) {
+                *out_error = "Failed to create thumbnail cache directory '" +
+                             shard_dir.string() + "': " + ec.message();
+            }
+            return false;
+        }
+        const auto post_shard_st = std::filesystem::symlink_status(shard_dir, ec);
+        if (ec || post_shard_st.type() != std::filesystem::file_type::directory) {
+            if (out_error) {
+                *out_error = "Thumbnail shard directory verification failed for '" +
+                             shard_dir.string() + "'.";
+            }
+            return false;
+        }
+    }
+
+    const auto existing_target_st = std::filesystem::symlink_status(target_path, ec);
+    if (!ec && existing_target_st.type() != std::filesystem::file_type::not_found &&
+        existing_target_st.type() != std::filesystem::file_type::regular) {
         if (out_error) {
-            *out_error = "Failed to create thumbnail cache directory '" +
-                         target_path.parent_path().string() + "': " + ec.message();
+            *out_error = "Refusing to overwrite non-regular or symlink thumbnail target '" +
+                         target_str + "'.";
         }
         return false;
     }
 
     const std::filesystem::path tmp_path =
-            target_path.parent_path() /
-            (".tmp_" + std::string(cache_key) + "_" + MakeTempSuffix() + ".png");
+            shard_dir / (".tmp_" + std::string(cache_key) + "_" + MakeTempSuffix() + ".png");
     {
         std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
         if (!ofs.is_open()) {
@@ -590,53 +917,51 @@ bool AssetThumbnailDiskCache::StoreAtomic(
         return false;
     }
 
-    // Enforce bounded disk LRU budget strictly inside cache_root_dir_.
-    if (options_.max_disk_bytes > 0 || options_.max_disk_entries > 0) {
-        struct CacheEntryFile {
-            std::filesystem::path path;
-            std::uint64_t size{0};
-            std::int64_t mtime_ns{0};
-        };
-        std::vector<CacheEntryFile> files;
-        std::uint64_t total_bytes = 0;
-        std::error_code walk_ec;
-        for (const auto& entry : std::filesystem::recursive_directory_iterator(
-                     cache_root_dir_, std::filesystem::directory_options::none, walk_ec)) {
-            if (walk_ec) break;
-            std::error_code st_ec;
-            const auto st = entry.symlink_status(st_ec);
-            if (st_ec || st.type() != std::filesystem::file_type::regular) continue;
-            const std::string fname = entry.path().filename().string();
-            if (fname.empty() || fname[0] == '.' || ToLowerAscii(entry.path().extension().string()) != ".png") {
-                continue;
-            }
-            const std::uint64_t sz = entry.file_size(st_ec);
-            if (st_ec) continue;
-            const auto ft = entry.last_write_time(st_ec);
-            if (st_ec) continue;
-            total_bytes += sz;
-            files.push_back(CacheEntryFile{entry.path(), sz, FileTimeToUnixNs(ft)});
-        }
+    ++stats_.writes;
 
-        const bool over_bytes = (options_.max_disk_bytes > 0 && total_bytes > options_.max_disk_bytes);
-        const bool over_count = (options_.max_disk_entries > 0 && files.size() > options_.max_disk_entries);
-        if (over_bytes || over_count) {
-            std::sort(files.begin(), files.end(), [](const CacheEntryFile& a, const CacheEntryFile& b) {
-                if (a.mtime_ns != b.mtime_ns) return a.mtime_ns < b.mtime_ns;
-                return a.path.string() < b.path.string();
-            });
-            std::size_t remaining = files.size();
-            for (const auto& f : files) {
-                if ((options_.max_disk_bytes == 0 || total_bytes <= options_.max_disk_bytes) &&
-                    (options_.max_disk_entries == 0 || remaining <= options_.max_disk_entries)) {
-                    break;
+    // Maintain incremental disk LRU index (O(1) per write) and run batch eviction only when
+    // capacity limits are exceeded, with periodic reconciliation for external/multi-process changes.
+    const bool has_budget = (options_.max_disk_bytes > 0 || options_.max_disk_entries > 0);
+    if (has_budget || index_initialized_) {
+        EnsureIndexInitializedLocked();
+        const auto now_ft = std::filesystem::file_time_type::clock::now();
+        UpsertIndexEntryLocked(
+                std::string(cache_key),
+                target_path,
+                static_cast<std::uint64_t>(png_bytes.size()),
+                FileTimeToUnixNs(now_ft));
+        ++writes_since_reconcile_;
+        MaybePeriodicReconcileLocked();
+
+        if (has_budget) {
+            const bool over_bytes =
+                    (options_.max_disk_bytes > 0 && indexed_bytes_ > options_.max_disk_bytes);
+            const bool over_count =
+                    (options_.max_disk_entries > 0 && lru_list_.size() > options_.max_disk_entries);
+            if (over_bytes || over_count) {
+                const double ratio = std::clamp(options_.eviction_target_ratio, 0.1, 1.0);
+                std::size_t target_bytes = 0;
+                if (options_.max_disk_bytes > 0) {
+                    target_bytes = std::max<std::size_t>(
+                            1u,
+                            static_cast<std::size_t>(
+                                    std::floor(static_cast<double>(options_.max_disk_bytes) * ratio)));
+                    if (png_bytes.size() > target_bytes) {
+                        target_bytes = std::min(options_.max_disk_bytes, png_bytes.size());
+                    }
                 }
-                if (f.path == target_path) continue;
-                std::error_code rm_ec;
-                if (std::filesystem::remove(f.path, rm_ec) && !rm_ec) {
-                    total_bytes = (total_bytes >= f.size) ? (total_bytes - f.size) : 0;
-                    if (remaining > 0) --remaining;
+                std::size_t target_entries = 0;
+                if (options_.max_disk_entries > 0) {
+                    if (options_.max_disk_entries <= 4u) {
+                        target_entries = options_.max_disk_entries;
+                    } else {
+                        target_entries = std::max<std::size_t>(
+                                1u,
+                                static_cast<std::size_t>(std::floor(
+                                        static_cast<double>(options_.max_disk_entries) * ratio)));
+                    }
                 }
+                EvictToLimitsLocked(target_bytes, target_entries, std::string(cache_key));
             }
         }
     }
@@ -650,73 +975,42 @@ std::size_t AssetThumbnailDiskCache::EnforceBudget() {
         return 0;
     }
     std::error_code exists_ec;
-    if (!std::filesystem::is_directory(cache_root_dir_, exists_ec)) {
+    if (!std::filesystem::is_directory(cache_root_path_, exists_ec)) {
         return 0;
     }
+    // Manual cleanup reconciles first so external / multi-process owned entries are accounted for.
+    RebuildIndexFromDiskLocked();
+    return EvictToLimitsLocked(options_.max_disk_bytes, options_.max_disk_entries, {});
+}
 
-    struct CacheEntryFile {
-        std::filesystem::path path;
-        std::uint64_t size{0};
-        std::int64_t mtime_ns{0};
-    };
-    std::vector<CacheEntryFile> files;
-    std::uint64_t total_bytes = 0;
-    std::error_code walk_ec;
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(
-                 cache_root_dir_, std::filesystem::directory_options::none, walk_ec)) {
-        if (walk_ec) break;
-        std::error_code st_ec;
-        const auto st = entry.symlink_status(st_ec);
-        if (st_ec || st.type() != std::filesystem::file_type::regular) continue;
-        const std::string fname = entry.path().filename().string();
-        if (fname.empty() || fname[0] == '.' || ToLowerAscii(entry.path().extension().string()) != ".png") {
-            continue;
-        }
-        const std::uint64_t sz = entry.file_size(st_ec);
-        if (st_ec) continue;
-        const auto ft = entry.last_write_time(st_ec);
-        if (st_ec) continue;
-        total_bytes += sz;
-        files.push_back(CacheEntryFile{entry.path(), sz, FileTimeToUnixNs(ft)});
-    }
-
-    std::sort(files.begin(), files.end(), [](const CacheEntryFile& a, const CacheEntryFile& b) {
-        if (a.mtime_ns != b.mtime_ns) return a.mtime_ns < b.mtime_ns;
-        return a.path.string() < b.path.string();
-    });
-
-    std::size_t evicted = 0;
-    std::size_t remaining = files.size();
-    for (const auto& f : files) {
-        if ((options_.max_disk_bytes == 0 || total_bytes <= options_.max_disk_bytes) &&
-            (options_.max_disk_entries == 0 || remaining <= options_.max_disk_entries)) {
-            break;
-        }
-        std::error_code rm_ec;
-        if (std::filesystem::remove(f.path, rm_ec) && !rm_ec) {
-            total_bytes = (total_bytes >= f.size) ? (total_bytes - f.size) : 0;
-            if (remaining > 0) --remaining;
-            ++evicted;
-        }
-    }
-    return evicted;
+void AssetThumbnailDiskCache::ReconcileIndex() {
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    RebuildIndexFromDiskLocked();
 }
 
 void AssetThumbnailDiskCache::ClearAll() {
     std::lock_guard<std::mutex> lock(io_mutex_);
-    std::error_code ec;
-    if (!std::filesystem::is_directory(cache_root_dir_, ec)) {
-        return;
-    }
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(
-                 cache_root_dir_, std::filesystem::directory_options::none, ec)) {
-        if (ec) break;
-        std::error_code st_ec;
-        if (entry.is_regular_file(st_ec) &&
-            ToLowerAscii(entry.path().extension().string()) == ".png") {
-            std::filesystem::remove(entry.path(), st_ec);
+    const auto owned_entries = EnumerateOwnedDiskEntriesLocked();
+    for (const auto& entry : owned_entries) {
+        if (IsOwnedCacheEntryPathLocked(entry.file_path)) {
+            std::error_code rm_ec;
+            std::filesystem::remove(entry.file_path, rm_ec);
         }
     }
+    lru_list_.clear();
+    lru_map_.clear();
+    indexed_bytes_ = 0;
+    index_initialized_ = true;
+    writes_since_reconcile_ = 0;
+    last_reconcile_time_ = std::chrono::steady_clock::now();
+}
+
+ThumbnailDiskCacheStats AssetThumbnailDiskCache::GetStats() const {
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    ThumbnailDiskCacheStats st = stats_;
+    st.indexed_entries = lru_list_.size();
+    st.indexed_bytes = indexed_bytes_;
+    return st;
 }
 
 AssetThumbnailCacheWorker::AssetThumbnailCacheWorker(ThumbnailDiskCacheOptions cache_options)
@@ -737,18 +1031,31 @@ AssetThumbnailCacheWorker::~AssetThumbnailCacheWorker() {
     }
 }
 
+bool AssetThumbnailCacheWorker::IsAssetGenerationStaleLocked(
+        const std::string& res_path, std::uint64_t generation) const {
+    const auto it = min_asset_generations_.find(res_path);
+    return it != min_asset_generations_.end() && generation < it->second;
+}
+
 void AssetThumbnailCacheWorker::RequestLookup(ThumbnailLookupRequest request) {
     request.res_path = ProjectAssetIndex::NormalizeResPath(request.res_path);
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (request.request_epoch < min_valid_epoch_) {
+        if (request.request_epoch < min_valid_epoch_ ||
+            IsAssetGenerationStaleLocked(request.res_path, request.asset_generation)) {
             ++stats_.cancelled_requests;
             return;
         }
-        // Deduplicate queued lookups for the same asset; promote priority/epoch if newer.
+        // Deduplicate queued lookups for the same asset; promote newer generation/seq/epoch or Visible priority.
         for (auto it = lookup_queue_.begin(); it != lookup_queue_.end(); ++it) {
             if (it->res_path == request.res_path && it->project_root == request.project_root) {
-                if (request.request_epoch >= it->request_epoch) {
+                const bool newer_or_equal =
+                        (request.asset_generation > it->asset_generation) ||
+                        (request.asset_generation == it->asset_generation &&
+                         (request.request_seq > it->request_seq ||
+                          (request.request_seq == it->request_seq &&
+                           request.request_epoch >= it->request_epoch)));
+                if (newer_or_equal) {
                     const bool promote = (request.priority == ThumbnailPriority::Visible &&
                                           it->priority != ThumbnailPriority::Visible);
                     *it = std::move(request);
@@ -757,6 +1064,8 @@ void AssetThumbnailCacheWorker::RequestLookup(ThumbnailLookupRequest request) {
                         lookup_queue_.erase(it);
                         lookup_queue_.push_front(std::move(moved));
                     }
+                } else {
+                    ++stats_.cancelled_requests;
                 }
                 return;
             }
@@ -782,6 +1091,34 @@ void AssetThumbnailCacheWorker::CancelRequest(const std::string& res_path) {
     for (auto it = lookup_queue_.begin(); it != lookup_queue_.end();) {
         if (it->res_path == norm) {
             it = lookup_queue_.erase(it);
+            ++stats_.cancelled_requests;
+        } else {
+            ++it;
+        }
+    }
+}
+
+void AssetThumbnailCacheWorker::InvalidateAsset(
+        const std::string& res_path, std::uint64_t min_valid_generation) {
+    const std::string norm = ProjectAssetIndex::NormalizeResPath(res_path);
+    key_engine_.ClearMemoizationCache();
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& min_gen = min_asset_generations_[norm];
+    if (min_valid_generation > min_gen) {
+        min_gen = min_valid_generation;
+    }
+    for (auto it = lookup_queue_.begin(); it != lookup_queue_.end();) {
+        if (it->res_path == norm && it->asset_generation < min_gen) {
+            it = lookup_queue_.erase(it);
+            ++stats_.cancelled_requests;
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = completed_events_.begin(); it != completed_events_.end();) {
+        if (it->kind != ThumbnailCacheEventKind::DiskStoreCompleted &&
+            it->res_path == norm && it->asset_generation < min_gen) {
+            it = completed_events_.erase(it);
             ++stats_.cancelled_requests;
         } else {
             ++it;
@@ -841,6 +1178,15 @@ ThumbnailCacheWorkerStats AssetThumbnailCacheWorker::GetStats() const {
     return s;
 }
 
+ThumbnailDiskCacheStats AssetThumbnailCacheWorker::GetDiskCacheStats() const {
+    return disk_cache_.GetStats();
+}
+
+void AssetThumbnailCacheWorker::SetLookupStartHookForTesting(LookupStartHook hook) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    lookup_start_hook_ = std::move(hook);
+}
+
 bool AssetThumbnailCacheWorker::WaitForIdleForTesting(std::chrono::milliseconds timeout) {
     std::unique_lock<std::mutex> lock(mutex_);
     return idle_cv_.wait_for(lock, timeout, [this]() {
@@ -894,14 +1240,21 @@ void AssetThumbnailCacheWorker::WorkerLoop() {
         }
 
         if (lookup_job.has_value()) {
+            LookupStartHook hook;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                if (lookup_job->request_epoch < min_valid_epoch_) {
+                if (lookup_job->request_epoch < min_valid_epoch_ ||
+                    IsAssetGenerationStaleLocked(lookup_job->res_path, lookup_job->asset_generation)) {
                     ++stats_.cancelled_requests;
                     worker_busy_ = false;
                     idle_cv_.notify_all();
                     continue;
                 }
+                hook = lookup_start_hook_;
+            }
+
+            if (hook) {
+                hook(*lookup_job);
             }
 
             std::string cache_key;
@@ -914,6 +1267,8 @@ void AssetThumbnailCacheWorker::WorkerLoop() {
             ev.render_config = lookup_job->render_config;
             ev.priority = lookup_job->priority;
             ev.request_epoch = lookup_job->request_epoch;
+            ev.asset_generation = lookup_job->asset_generation;
+            ev.request_seq = lookup_job->request_seq;
 
             if (!key_engine_.ComputeCacheKey(
                         lookup_job->project_root,
@@ -942,7 +1297,8 @@ void AssetThumbnailCacheWorker::WorkerLoop() {
 
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                if (lookup_job->request_epoch < min_valid_epoch_) {
+                if (lookup_job->request_epoch < min_valid_epoch_ ||
+                    IsAssetGenerationStaleLocked(lookup_job->res_path, lookup_job->asset_generation)) {
                     ++stats_.cancelled_requests;
                 } else {
                     if (ev.kind == ThumbnailCacheEventKind::DiskCacheHit) {

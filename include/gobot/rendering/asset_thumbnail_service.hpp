@@ -106,9 +106,14 @@ public:
         return cache_worker_.GetCacheRootDir();
     }
 
-    // Advances the active scheduling epoch (typically per viewport scroll/filter frame) so
-    // scrolled-away requests can be cancelled via CancelOffscreenRequests().
-    void SetActiveEpoch(std::uint64_t epoch) noexcept { active_epoch_ = epoch; }
+    // Advances the active scheduling epoch monotonically (typically per viewport scroll/filter frame) so
+    // scrolled-away requests can be cancelled via CancelOffscreenRequests() without ever rewinding below
+    // previously cancelled epochs.
+    void SetActiveEpoch(std::uint64_t epoch) noexcept {
+        if (epoch > active_epoch_) {
+            active_epoch_ = epoch;
+        }
+    }
     [[nodiscard]] std::uint64_t GetActiveEpoch() const noexcept { return active_epoch_; }
 
     // On-demand request for a visible or prefetched asset. Returns current view immediately without
@@ -131,9 +136,11 @@ public:
     // Test-only override to exercise scheduling, frame budget, disk persistence, and GPU LRU
     // deterministically without requiring a real OpenGL context.
     void SetPixelRendererOverrideForTesting(PixelRendererOverride override_fn);
+    void SetLookupStartHookForTesting(AssetThumbnailCacheWorker::LookupStartHook hook);
 
     bool WaitForWorkerIdleForTesting(std::chrono::milliseconds timeout = std::chrono::milliseconds(15000));
     [[nodiscard]] AssetThumbnailServiceStats GetStats() const;
+    [[nodiscard]] ThumbnailDiskCacheStats GetDiskCacheStats() const;
 
     // Releases GPU viewport & cached GPU textures explicitly (also invoked automatically in destructor).
     void ReleaseGpuResources();
@@ -152,6 +159,8 @@ private:
         AssetThumbnailState state{AssetThumbnailState::NotRequested};
         std::string active_cache_key;
         std::uint64_t last_requested_epoch{0};
+        std::uint64_t asset_generation{0};
+        std::uint64_t active_request_seq{0};
         ThumbnailPriority last_priority{ThumbnailPriority::Prefetch};
         std::string error;
     };
@@ -161,6 +170,8 @@ private:
         std::string cache_key;
         ThumbnailPriority priority{ThumbnailPriority::Visible};
         std::uint64_t request_epoch{0};
+        std::uint64_t asset_generation{0};
+        std::uint64_t request_seq{0};
         ThumbnailPixelBuffer pixels;
     };
 
@@ -172,6 +183,8 @@ private:
         ThumbnailRenderConfig render_config;
         ThumbnailPriority priority{ThumbnailPriority::Visible};
         std::uint64_t request_epoch{0};
+        std::uint64_t asset_generation{0};
+        std::uint64_t request_seq{0};
     };
 
     bool EnsureOffscreenViewport(int resolution_px);
@@ -204,6 +217,8 @@ private:
     std::size_t gpu_cache_bytes_{0};
 
     std::unordered_map<std::string, PathRecord> path_records_;
+    std::unordered_map<std::string, std::uint64_t> asset_generations_;
+    std::uint64_t next_request_seq_{0};
     std::deque<PendingUploadItem> pending_uploads_;
     std::deque<PendingRenderItem> pending_renders_;
 

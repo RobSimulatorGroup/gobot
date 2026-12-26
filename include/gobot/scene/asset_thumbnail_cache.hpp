@@ -12,6 +12,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
+#include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -65,6 +68,23 @@ struct GOBOT_EXPORT ThumbnailDiskCacheOptions {
     std::string cache_root_dir;
     std::size_t max_disk_bytes{256u * 1024u * 1024u};
     std::size_t max_disk_entries{4096u};
+
+    // Target watermark ratio when batch-evicting after crossing budget limits (clamped to (0.1, 1.0]).
+    double eviction_target_ratio{0.9};
+
+    // Periodic disk-index reconciliation cadence to absorb external deletions / multi-process writes.
+    std::size_t reconcile_write_interval{2048u};
+    std::uint64_t reconcile_interval_ms{30000u};
+};
+
+struct GOBOT_EXPORT ThumbnailDiskCacheStats {
+    std::size_t indexed_entries{0};
+    std::uint64_t indexed_bytes{0};
+    std::uint64_t full_scans{0};
+    std::uint64_t evictions{0};
+    std::uint64_t writes{0};
+    std::uint64_t hits{0};
+    std::uint64_t misses{0};
 };
 
 enum class ThumbnailPriority : std::uint8_t {
@@ -79,6 +99,8 @@ struct GOBOT_EXPORT ThumbnailLookupRequest {
     ThumbnailRenderConfig render_config;
     ThumbnailPriority priority{ThumbnailPriority::Visible};
     std::uint64_t request_epoch{1};
+    std::uint64_t asset_generation{0};
+    std::uint64_t request_seq{0};
 };
 
 enum class ThumbnailCacheEventKind : std::uint8_t {
@@ -97,6 +119,8 @@ struct GOBOT_EXPORT ThumbnailCacheEvent {
     ThumbnailRenderConfig render_config;
     ThumbnailPriority priority{ThumbnailPriority::Visible};
     std::uint64_t request_epoch{0};
+    std::uint64_t asset_generation{0};
+    std::uint64_t request_seq{0};
     std::size_t dependency_count{0};
     ThumbnailPixelBuffer pixels;  // Populated on DiskCacheHit
     bool ok{false};
@@ -154,14 +178,25 @@ private:
     std::unordered_map<std::string, FileHashMemo> file_hash_memo_;
 };
 
-// Regenerable content-addressed PNG disk cache with atomic writes (tmp + rename) and bounded LRU
-// eviction. Operates strictly inside cache_root_dir and never writes to source asset directories.
+// Regenerable content-addressed PNG disk cache with atomic writes (tmp + rename), strict cache-file
+// ownership (<root>/<2-hex>/<64-hex>.png, no symlinks), incremental LRU index, watermark batch eviction,
+// and periodic reconciliation. Operates strictly inside cache_root_dir and never writes to source assets.
 class GOBOT_EXPORT AssetThumbnailDiskCache {
 public:
     explicit AssetThumbnailDiskCache(ThumbnailDiskCacheOptions options = {});
 
     [[nodiscard]] const std::string& GetCacheRootDir() const noexcept { return cache_root_dir_; }
     [[nodiscard]] const ThumbnailDiskCacheOptions& GetOptions() const noexcept { return options_; }
+
+    // Canonical 64-character lowercase hexadecimal SHA-256 cache key check.
+    [[nodiscard]] static bool IsValidCacheKey(std::string_view cache_key) noexcept;
+
+    // Single source-of-truth ownership check shared by ClearAll(), automatic LRU, and EnforceBudget():
+    // verifies exact <cache_root>/<2-hex>/<64-hex>.png layout, shard prefix match, non-symlink shard dir,
+    // and non-symlink regular file.
+    [[nodiscard]] bool IsOwnedCacheEntryPath(
+            const std::filesystem::path& file_path,
+            std::string* out_cache_key = nullptr) const;
 
     [[nodiscard]] std::string GetEntryFilePath(std::string_view cache_key) const;
 
@@ -175,18 +210,60 @@ public:
 
     std::size_t EnforceBudget();
 
+    void ReconcileIndex();
+
     void ClearAll();
 
+    [[nodiscard]] ThumbnailDiskCacheStats GetStats() const;
+
 private:
+    struct DiskIndexEntry {
+        std::string cache_key;
+        std::filesystem::path file_path;
+        std::uint64_t size_bytes{0};
+        std::int64_t mtime_ns{0};
+    };
+
+    bool IsOwnedCacheEntryPathLocked(
+            const std::filesystem::path& file_path,
+            std::string* out_cache_key = nullptr) const;
+    std::vector<DiskIndexEntry> EnumerateOwnedDiskEntriesLocked() const;
+    void RebuildIndexFromDiskLocked();
+    void EnsureIndexInitializedLocked();
+    void MaybePeriodicReconcileLocked();
+    void UpsertIndexEntryLocked(
+            const std::string& cache_key,
+            const std::filesystem::path& file_path,
+            std::uint64_t size_bytes,
+            std::int64_t mtime_ns);
+    void EraseIndexEntryLocked(const std::string& cache_key);
+    std::size_t EvictToLimitsLocked(
+            std::size_t target_bytes,
+            std::size_t target_entries,
+            const std::string& protected_key);
+
     ThumbnailDiskCacheOptions options_;
     std::string cache_root_dir_;
+    std::filesystem::path cache_root_path_;
     mutable std::mutex io_mutex_;
+
+    // Most recently used at front, least recently used at back.
+    std::list<DiskIndexEntry> lru_list_;
+    std::unordered_map<std::string, std::list<DiskIndexEntry>::iterator> lru_map_;
+    std::uint64_t indexed_bytes_{0};
+    bool index_initialized_{false};
+    std::uint64_t writes_since_reconcile_{0};
+    std::chrono::steady_clock::time_point last_reconcile_time_{};
+    ThumbnailDiskCacheStats stats_;
 };
 
 // Background pure-CPU worker that schedules thumbnail cache-key computation, disk PNG lookups,
-// atomic PNG persistence, priority ordering (Visible before Prefetch), and stale-epoch cancellation.
+// atomic PNG persistence, priority ordering (Visible before Prefetch), stale-epoch cancellation,
+// and per-asset generation invalidation.
 class GOBOT_EXPORT AssetThumbnailCacheWorker {
 public:
+    using LookupStartHook = std::function<void(const ThumbnailLookupRequest&)>;
+
     explicit AssetThumbnailCacheWorker(ThumbnailDiskCacheOptions cache_options = {});
     ~AssetThumbnailCacheWorker();
 
@@ -199,11 +276,14 @@ public:
 
     void RequestLookup(ThumbnailLookupRequest request);
     void CancelRequest(const std::string& res_path);
+    void InvalidateAsset(const std::string& res_path, std::uint64_t min_valid_generation);
     void CancelStaleRequests(std::uint64_t min_valid_epoch);
     void EnqueueDiskStore(std::string cache_key, ThumbnailPixelBuffer pixels);
 
     std::vector<ThumbnailCacheEvent> PollCompletedEvents(std::size_t max_events = 64);
     [[nodiscard]] ThumbnailCacheWorkerStats GetStats() const;
+    [[nodiscard]] ThumbnailDiskCacheStats GetDiskCacheStats() const;
+    void SetLookupStartHookForTesting(LookupStartHook hook);
     bool WaitForIdleForTesting(std::chrono::milliseconds timeout = std::chrono::milliseconds(15000));
 
 private:
@@ -212,6 +292,8 @@ private:
         ThumbnailPixelBuffer pixels;
     };
 
+    [[nodiscard]] bool IsAssetGenerationStaleLocked(
+            const std::string& res_path, std::uint64_t generation) const;
     void WorkerLoop();
 
     AssetThumbnailKeyEngine key_engine_;
@@ -223,6 +305,8 @@ private:
     bool stop_{false};
     bool worker_busy_{false};
     std::uint64_t min_valid_epoch_{0};
+    std::unordered_map<std::string, std::uint64_t> min_asset_generations_;
+    LookupStartHook lookup_start_hook_;
     std::deque<ThumbnailLookupRequest> lookup_queue_;
     std::deque<PendingStoreJob> store_queue_;
     std::deque<ThumbnailCacheEvent> completed_events_;

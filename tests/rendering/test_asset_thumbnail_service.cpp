@@ -6,9 +6,11 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <set>
 #include <string>
@@ -223,23 +225,23 @@ TEST(TestAssetThumbnailService, CancelsOffscreenRequestsAndRebuildsOnRenderConfi
             });
 
     // Path A: Cancel while completed miss sits in worker queue -> cancelled in worker before main thread!
-    service.SetActiveEpoch(1);
+    const std::uint64_t e0 = service.GetActiveEpoch();
     service.RequestOrGet("res://scenes/a.jscn", AssetFileKind::SceneJscn);
     ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
-    service.CancelOffscreenRequests(2);
+    service.CancelOffscreenRequests(e0 + 1);
     service.TickMainThread();
     EXPECT_EQ(service.GetStats().gpu_renders_completed, 0u);
     EXPECT_GE(service.GetStats().worker_stats.cancelled_requests, 1u);
 
     // Path B: Cancel while queued in main-thread pending_renders_ (max_gpu_renders_per_tick=1) ->
     // 1st renders, 2nd stays in pending_renders_ and is dropped when epoch advances!
-    service.SetActiveEpoch(2);
+    service.SetActiveEpoch(e0 + 1);
     service.RequestOrGet("res://scenes/b.jscn", AssetFileKind::SceneJscn);
     service.RequestOrGet("res://scenes/a.jscn", AssetFileKind::SceneJscn);
     ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
     ASSERT_EQ(service.TickMainThread(), 1u);
     EXPECT_EQ(service.GetStats().pending_render_queue_size, 1u);
-    service.CancelOffscreenRequests(3);
+    service.CancelOffscreenRequests(e0 + 2);
     EXPECT_GE(service.GetStats().cancelled_main_thread_jobs, 1u);
     EXPECT_EQ(service.GetStats().pending_render_queue_size, 0u);
     ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
@@ -259,6 +261,162 @@ TEST(TestAssetThumbnailService, CancelsOffscreenRequestsAndRebuildsOnRenderConfi
     ASSERT_EQ(b_v2.state, AssetThumbnailState::Ready);
     EXPECT_NE(b_v2.cache_key, b_v1.cache_key);
     EXPECT_EQ(service.GetStats().gpu_renders_completed, 2u);
+}
+
+TEST(TestAssetThumbnailService, SameEpochInvalidateAndRerequestDiscardsStaleInFlightAndMidRenderResults) {
+    TempThumbProject dirs("gobot_s246b2_generation_invalidation");
+    dirs.WriteFile("scenes/a.jscn", MakeSimpleSceneJson("VersionOne"));
+
+    RenderServer render_server;
+    AssetThumbnailServiceOptions opts;
+    opts.disk_cache_options.cache_root_dir = dirs.cache_root.string();
+    opts.render_config.resolution_px = 32;
+    opts.max_gpu_renders_per_tick = 1;
+
+    AssetThumbnailService service(opts);
+    service.SetProjectRoot(dirs.project_root.string());
+    const std::uint64_t pinned_epoch = service.GetActiveEpoch();
+
+    // Compute ground-truth content-addressed keys for VersionOne, VersionTwo, VersionThree, VersionFour.
+    AssetThumbnailKeyEngine key_checker;
+    std::string key_v1;
+    ASSERT_TRUE(key_checker.ComputeCacheKey(
+            dirs.project_root.string(), "res://scenes/a.jscn",
+            AssetFileKind::SceneJscn, opts.render_config, &key_v1));
+
+    // Scenario 1: Old lookup is actively running in worker when InvalidateAsset(A) + RequestOrGet(A)
+    // occur within the SAME epoch!
+    std::promise<void> old_lookup_entered;
+    std::promise<void> release_old_lookup;
+    auto old_entered_future = old_lookup_entered.get_future();
+    std::shared_future<void> release_future = release_old_lookup.get_future().share();
+    std::atomic<int> hook_calls{0};
+
+    service.SetLookupStartHookForTesting([&](const ThumbnailLookupRequest& req) {
+        if (req.res_path == "res://scenes/a.jscn" && hook_calls.fetch_add(1) == 0) {
+            old_lookup_entered.set_value();
+            release_future.wait();
+        }
+    });
+
+    std::atomic<int> render_invocations{0};
+    service.SetPixelRendererOverrideForTesting(
+            [&](const std::string&, const std::string&, AssetFileKind,
+                const ThumbnailRenderConfig& cfg, ThumbnailPixelBuffer* out, std::string*) {
+                ++render_invocations;
+                const int px = static_cast<int>(cfg.ClampedResolutionPx());
+                out->width = px;
+                out->height = px;
+                out->channels = 3;
+                out->pixels.assign(static_cast<std::size_t>(px) * static_cast<std::size_t>(px) * 3u, 77u);
+                return true;
+            });
+
+    ASSERT_EQ(service.RequestOrGet("res://scenes/a.jscn", AssetFileKind::SceneJscn).state,
+              AssetThumbnailState::Pending);
+    ASSERT_EQ(old_entered_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+    // Mutate asset on disk, invalidate, and re-request in the EXACT SAME epoch!
+    EXPECT_EQ(service.GetActiveEpoch(), pinned_epoch);
+    dirs.WriteFile("scenes/a.jscn", MakeSimpleSceneJson("VersionTwo_Modified"));
+    key_checker.ClearMemoizationCache();
+    std::string key_v2;
+    ASSERT_TRUE(key_checker.ComputeCacheKey(
+            dirs.project_root.string(), "res://scenes/a.jscn",
+            AssetFileKind::SceneJscn, opts.render_config, &key_v2));
+    ASSERT_NE(key_v2, key_v1);
+
+    service.InvalidateAsset("res://scenes/a.jscn");
+    ASSERT_EQ(service.RequestOrGet("res://scenes/a.jscn", AssetFileKind::SceneJscn).state,
+              AssetThumbnailState::Pending);
+
+    // Allow the stale gen-1 lookup to finish; worker MUST discard gen-1 and emit only gen-2!
+    release_old_lookup.set_value();
+    ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+    service.SetLookupStartHookForTesting(nullptr);
+
+    ASSERT_EQ(service.TickMainThread(), 1u);
+    const auto view_v2 = service.RequestOrGet("res://scenes/a.jscn", AssetFileKind::SceneJscn);
+    ASSERT_EQ(view_v2.state, AssetThumbnailState::Ready);
+    EXPECT_EQ(view_v2.cache_key, key_v2) << "Stale gen-1 lookup leaked into gen-2 request!";
+    EXPECT_EQ(render_invocations.load(), 1);
+    EXPECT_GE(service.GetStats().worker_stats.cancelled_requests, 1u);
+
+    // Scenario 2: InvalidateAsset(A) + re-request in same epoch while old miss sits in pending_renders_!
+    dirs.WriteFile("scenes/b.jscn", MakeSimpleSceneJson("FillerB"));
+    dirs.WriteFile("scenes/a.jscn", MakeSimpleSceneJson("VersionThree_Queued"));
+    key_checker.ClearMemoizationCache();
+    std::string key_v3;
+    ASSERT_TRUE(key_checker.ComputeCacheKey(
+            dirs.project_root.string(), "res://scenes/a.jscn",
+            AssetFileKind::SceneJscn, opts.render_config, &key_v3));
+
+    service.InvalidateAsset("res://scenes/a.jscn");
+    service.RequestOrGet("res://scenes/b.jscn", AssetFileKind::SceneJscn);
+    service.RequestOrGet("res://scenes/a.jscn", AssetFileKind::SceneJscn);
+    ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+    // First tick renders b.jscn; a.jscn (v3) remains queued in pending_renders_.
+    ASSERT_EQ(service.TickMainThread(), 1u);
+    ASSERT_EQ(service.GetStats().pending_render_queue_size, 1u);
+
+    dirs.WriteFile("scenes/a.jscn", MakeSimpleSceneJson("VersionFour_ReplacesQueued"));
+    key_checker.ClearMemoizationCache();
+    std::string key_v4;
+    ASSERT_TRUE(key_checker.ComputeCacheKey(
+            dirs.project_root.string(), "res://scenes/a.jscn",
+            AssetFileKind::SceneJscn, opts.render_config, &key_v4));
+    ASSERT_NE(key_v4, key_v3);
+
+    service.InvalidateAsset("res://scenes/a.jscn");
+    EXPECT_EQ(service.GetStats().pending_render_queue_size, 0u);
+    service.RequestOrGet("res://scenes/a.jscn", AssetFileKind::SceneJscn);
+    ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+    ASSERT_EQ(service.TickMainThread(), 1u);
+    const auto view_v4 = service.RequestOrGet("res://scenes/a.jscn", AssetFileKind::SceneJscn);
+    ASSERT_EQ(view_v4.state, AssetThumbnailState::Ready);
+    EXPECT_EQ(view_v4.cache_key, key_v4);
+
+    // Scenario 3: InvalidateAsset(A) + re-request in same epoch occurs mid-render (re-entrant)!
+    dirs.WriteFile("scenes/a.jscn", MakeSimpleSceneJson("VersionFive_BeforeMidRender"));
+    service.InvalidateAsset("res://scenes/a.jscn");
+    service.RequestOrGet("res://scenes/a.jscn", AssetFileKind::SceneJscn);
+    ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+
+    bool invalidated_mid_render = false;
+    std::string key_v6;
+    service.SetPixelRendererOverrideForTesting(
+            [&](const std::string&, const std::string&, AssetFileKind,
+                const ThumbnailRenderConfig& cfg, ThumbnailPixelBuffer* out, std::string*) {
+                const int px = static_cast<int>(cfg.ClampedResolutionPx());
+                out->width = px;
+                out->height = px;
+                out->channels = 3;
+                out->pixels.assign(static_cast<std::size_t>(px) * static_cast<std::size_t>(px) * 3u, 99u);
+                if (!invalidated_mid_render) {
+                    invalidated_mid_render = true;
+                    dirs.WriteFile("scenes/a.jscn", MakeSimpleSceneJson("VersionSix_AfterMidRender"));
+                    key_checker.ClearMemoizationCache();
+                    EXPECT_TRUE(key_checker.ComputeCacheKey(
+                            dirs.project_root.string(), "res://scenes/a.jscn",
+                            AssetFileKind::SceneJscn, opts.render_config, &key_v6));
+                    service.InvalidateAsset("res://scenes/a.jscn");
+                    service.RequestOrGet("res://scenes/a.jscn", AssetFileKind::SceneJscn);
+                }
+                return true;
+            });
+
+    // Old render returns true, but MUST be discarded because generation bumped mid-render!
+    service.TickMainThread();
+    EXPECT_TRUE(invalidated_mid_render);
+    EXPECT_EQ(service.RequestOrGet("res://scenes/a.jscn", AssetFileKind::SceneJscn).state,
+              AssetThumbnailState::Pending);
+
+    // Now the gen-v6 request completes and becomes Ready with key_v6!
+    ASSERT_TRUE(service.WaitForWorkerIdleForTesting());
+    service.TickMainThread();
+    const auto view_v6 = service.RequestOrGet("res://scenes/a.jscn", AssetFileKind::SceneJscn);
+    ASSERT_EQ(view_v6.state, AssetThumbnailState::Ready);
+    EXPECT_EQ(view_v6.cache_key, key_v6);
 }
 
 TEST(TestAssetThumbnailService, RealHeadlessEglRendersNonBlankStudioThumbnailsAndReloadsFromDisk) {

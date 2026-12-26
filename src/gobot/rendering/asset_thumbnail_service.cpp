@@ -264,11 +264,14 @@ void AssetThumbnailService::SetMainThreadFrameBudgetMs(double budget_ms) {
 
 void AssetThumbnailService::InvalidateAsset(const std::string& res_path) {
     const std::string norm = ProjectAssetIndex::NormalizeResPath(res_path);
+    std::uint64_t& gen = asset_generations_[norm];
+    gen = std::max<std::uint64_t>(gen, 1u) + 1u;
     path_records_.erase(norm);
-    cache_worker_.CancelRequest(norm);
+    cache_worker_.InvalidateAsset(norm, gen);
     for (auto it = pending_uploads_.begin(); it != pending_uploads_.end();) {
         if (it->res_path == norm) {
             it = pending_uploads_.erase(it);
+            ++cancelled_main_thread_jobs_;
         } else {
             ++it;
         }
@@ -276,6 +279,7 @@ void AssetThumbnailService::InvalidateAsset(const std::string& res_path) {
     for (auto it = pending_renders_.begin(); it != pending_renders_.end();) {
         if (it->res_path == norm) {
             it = pending_renders_.erase(it);
+            ++cancelled_main_thread_jobs_;
         } else {
             ++it;
         }
@@ -385,14 +389,24 @@ AssetThumbnailView AssetThumbnailService::RequestOrGet(
             req.render_config = options_.render_config;
             req.priority = priority;
             req.request_epoch = active_epoch_;
+            req.asset_generation = rec.asset_generation;
+            req.request_seq = rec.active_request_seq;
             cache_worker_.RequestLookup(std::move(req));
         }
         view.state = AssetThumbnailState::Pending;
         return view;
     }
 
+    std::uint64_t& current_gen = asset_generations_[norm];
+    if (current_gen == 0) {
+        current_gen = 1u;
+    }
+    const std::uint64_t req_seq = ++next_request_seq_;
+
     rec.state = AssetThumbnailState::Pending;
     rec.last_requested_epoch = active_epoch_;
+    rec.asset_generation = current_gen;
+    rec.active_request_seq = req_seq;
     rec.last_priority = priority;
     rec.error.clear();
 
@@ -403,6 +417,8 @@ AssetThumbnailView AssetThumbnailService::RequestOrGet(
     req.render_config = options_.render_config;
     req.priority = priority;
     req.request_epoch = active_epoch_;
+    req.asset_generation = current_gen;
+    req.request_seq = req_seq;
     cache_worker_.RequestLookup(std::move(req));
 
     view.state = AssetThumbnailState::Pending;
@@ -647,16 +663,38 @@ std::size_t AssetThumbnailService::TickMainThread(double override_budget_ms) {
             (override_budget_ms >= 0.0) ? override_budget_ms : options_.main_thread_frame_budget_ms;
 
     // Step 1: Drain completed pure-CPU worker lookups into prioritized main-thread queues.
+    auto matches_pending_record = [&](const std::string& path,
+                                      std::uint64_t epoch,
+                                      std::uint64_t generation,
+                                      std::uint64_t seq,
+                                      std::unordered_map<std::string, PathRecord>::iterator* out_it) -> bool {
+        if (epoch < active_epoch_) {
+            return false;
+        }
+        auto it = path_records_.find(path);
+        if (it == path_records_.end()) {
+            return false;
+        }
+        if (it->second.state != AssetThumbnailState::Pending ||
+            it->second.asset_generation != generation ||
+            it->second.active_request_seq != seq) {
+            return false;
+        }
+        if (out_it != nullptr) {
+            *out_it = it;
+        }
+        return true;
+    };
+
     const auto events = cache_worker_.PollCompletedEvents(128);
     for (auto& ev : events) {
         if (ev.kind == ThumbnailCacheEventKind::DiskStoreCompleted) {
             continue;
         }
-        const auto rec_it = path_records_.find(ev.res_path);
-        if (rec_it == path_records_.end() || ev.request_epoch < active_epoch_) {
-            if (ev.request_epoch < active_epoch_) {
-                ++cancelled_main_thread_jobs_;
-            }
+        std::unordered_map<std::string, PathRecord>::iterator rec_it;
+        if (!matches_pending_record(
+                    ev.res_path, ev.request_epoch, ev.asset_generation, ev.request_seq, &rec_it)) {
+            ++cancelled_main_thread_jobs_;
             continue;
         }
         if (ev.kind == ThumbnailCacheEventKind::DiskCacheHit) {
@@ -665,6 +703,8 @@ std::size_t AssetThumbnailService::TickMainThread(double override_budget_ms) {
             u.cache_key = std::move(ev.cache_key);
             u.priority = ev.priority;
             u.request_epoch = ev.request_epoch;
+            u.asset_generation = ev.asset_generation;
+            u.request_seq = ev.request_seq;
             u.pixels = std::move(ev.pixels);
             InsertByPriority(pending_uploads_, std::move(u));
         } else if (ev.kind == ThumbnailCacheEventKind::DiskCacheMiss) {
@@ -683,6 +723,8 @@ std::size_t AssetThumbnailService::TickMainThread(double override_budget_ms) {
             r.render_config = std::move(ev.render_config);
             r.priority = ev.priority;
             r.request_epoch = ev.request_epoch;
+            r.asset_generation = ev.asset_generation;
+            r.request_seq = ev.request_seq;
             InsertByPriority(pending_renders_, std::move(r));
         } else {
             rec_it->second.state = AssetThumbnailState::Failed;
@@ -706,12 +748,12 @@ std::size_t AssetThumbnailService::TickMainThread(double override_budget_ms) {
         }
         PendingUploadItem u = std::move(pending_uploads_.front());
         pending_uploads_.pop_front();
-        if (u.request_epoch < active_epoch_) {
+        std::unordered_map<std::string, PathRecord>::iterator rec_it;
+        if (!matches_pending_record(
+                    u.res_path, u.request_epoch, u.asset_generation, u.request_seq, &rec_it)) {
             ++cancelled_main_thread_jobs_;
             continue;
         }
-        auto rec_it = path_records_.find(u.res_path);
-        if (rec_it == path_records_.end()) continue;
 
         std::string upload_err;
         if (UploadPixelsToGpuCache(u.cache_key, u.pixels, &upload_err)) {
@@ -735,17 +777,28 @@ std::size_t AssetThumbnailService::TickMainThread(double override_budget_ms) {
         }
         PendingRenderItem r = std::move(pending_renders_.front());
         pending_renders_.pop_front();
-        if (r.request_epoch < active_epoch_) {
+        std::unordered_map<std::string, PathRecord>::iterator rec_it;
+        if (!matches_pending_record(
+                    r.res_path, r.request_epoch, r.asset_generation, r.request_seq, &rec_it)) {
             ++cancelled_main_thread_jobs_;
             continue;
         }
-        auto rec_it = path_records_.find(r.res_path);
-        if (rec_it == path_records_.end()) continue;
 
         ThumbnailPixelBuffer rendered;
         bool use_fallback = false;
         std::string render_err;
-        if (RenderAssetOffscreenGpu(r, &rendered, &use_fallback, &render_err)) {
+        const bool rendered_ok = RenderAssetOffscreenGpu(r, &rendered, &use_fallback, &render_err);
+
+        // Re-validate generation/sequence after render in case InvalidateAsset() was invoked re-entrantly.
+        if (!matches_pending_record(
+                    r.res_path, r.request_epoch, r.asset_generation, r.request_seq, &rec_it)) {
+            ++cancelled_main_thread_jobs_;
+            ++renders_done;
+            ++processed;
+            continue;
+        }
+
+        if (rendered_ok) {
             ++gpu_renders_completed_;
             std::string upload_err;
             if (UploadPixelsToGpuCache(r.cache_key, rendered, &upload_err)) {
@@ -779,8 +832,17 @@ void AssetThumbnailService::SetPixelRendererOverrideForTesting(PixelRendererOver
     pixel_renderer_override_ = std::move(override_fn);
 }
 
+void AssetThumbnailService::SetLookupStartHookForTesting(
+        AssetThumbnailCacheWorker::LookupStartHook hook) {
+    cache_worker_.SetLookupStartHookForTesting(std::move(hook));
+}
+
 bool AssetThumbnailService::WaitForWorkerIdleForTesting(std::chrono::milliseconds timeout) {
     return cache_worker_.WaitForIdleForTesting(timeout);
+}
+
+ThumbnailDiskCacheStats AssetThumbnailService::GetDiskCacheStats() const {
+    return cache_worker_.GetDiskCacheStats();
 }
 
 AssetThumbnailServiceStats AssetThumbnailService::GetStats() const {

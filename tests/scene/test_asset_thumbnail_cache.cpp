@@ -9,7 +9,9 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -307,6 +309,193 @@ TEST(TestAssetThumbnailCache, AsyncWorkerVisiblePriorityStaleEpochCancellationAn
     EXPECT_EQ(stats.cache_hits, 1u);
     EXPECT_EQ(stats.disk_stores, 1u);
     EXPECT_GE(stats.cancelled_requests, 1u);
+}
+
+TEST(TestAssetThumbnailCache, StrictOwnershipPreservesNonOwnedPngsWrongShardsNestedDirsAndSymlinks) {
+    TempDirPair dirs("gobot_s246b1_strict_ownership_guard");
+    const std::filesystem::path external_dir = dirs.project_root.parent_path() / "external_user_images";
+    std::filesystem::create_directories(external_dir);
+
+    auto write_raw = [](const std::filesystem::path& p, const std::string& content) {
+        std::filesystem::create_directories(p.parent_path());
+        std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(ofs.is_open()) << "Failed to write " << p;
+        ofs << content;
+        ofs.flush();
+    };
+
+    const std::string key_a(64, 'a');
+    const std::string key_b(64, 'b');
+    const std::string key_c(64, 'c');
+    const std::string key_d(64, 'd');
+    const std::string key_e(64, 'e');
+
+    // Non-owned files placed inside cache_root_dir (simulating user-configured directory with existing PNGs):
+    const auto root_user_png = dirs.cache_root / "vacation_photo.png";
+    const auto shard_user_png = dirs.cache_root / "aa" / "diagram.png";
+    const auto nested_png = dirs.cache_root / "aa" / "nested" / (key_a + ".png");
+    const auto wrong_shard_png = dirs.cache_root / "aa" / (key_b + ".png");
+    const auto uppercase_png = dirs.cache_root / "aa" / (std::string(64, 'A') + ".png");
+    const auto short_hex_png = dirs.cache_root / "aa" / "aabbcc.png";
+    const auto ext_dir_target_png = external_dir / (key_d + ".png");
+    const auto ext_file_target_png = external_dir / "precious_user.png";
+
+    write_raw(root_user_png, "user-root-png");
+    write_raw(shard_user_png, "user-shard-png");
+    write_raw(nested_png, "user-nested-png");
+    write_raw(wrong_shard_png, "user-wrong-shard-png");
+    write_raw(uppercase_png, "user-upper-png");
+    write_raw(short_hex_png, "user-short-png");
+    write_raw(ext_dir_target_png, "user-symlink-dir-target");
+    write_raw(ext_file_target_png, "user-symlink-file-target");
+
+    // Symlink shard directory (dd -> external_dir) and symlink file inside real shard (ee/<key_e>.png -> external file).
+    std::error_code sym_ec;
+    const auto symlink_shard_dir = dirs.cache_root / "dd";
+    std::filesystem::create_directory_symlink(external_dir, symlink_shard_dir, sym_ec);
+    const bool dir_symlink_supported = !sym_ec;
+
+    std::filesystem::create_directories(dirs.cache_root / "ee");
+    const auto symlink_entry_file = dirs.cache_root / "ee" / (key_e + ".png");
+    std::filesystem::create_symlink(ext_file_target_png, symlink_entry_file, sym_ec);
+    const bool file_symlink_supported = !sym_ec;
+
+    ThumbnailDiskCacheOptions opts;
+    opts.cache_root_dir = dirs.cache_root.string();
+    opts.max_disk_entries = 1u;  // Aggressive LRU eviction on every StoreAtomic
+    opts.max_disk_bytes = 1024u * 1024u;
+    AssetThumbnailDiskCache cache(opts);
+
+    // Ownership predicate must reject every non-owned layout and accept only canonical owned entries.
+    EXPECT_FALSE(cache.IsOwnedCacheEntryPath(root_user_png));
+    EXPECT_FALSE(cache.IsOwnedCacheEntryPath(shard_user_png));
+    EXPECT_FALSE(cache.IsOwnedCacheEntryPath(nested_png));
+    EXPECT_FALSE(cache.IsOwnedCacheEntryPath(wrong_shard_png));
+    EXPECT_FALSE(cache.IsOwnedCacheEntryPath(uppercase_png));
+    EXPECT_FALSE(cache.IsOwnedCacheEntryPath(short_hex_png));
+    if (dir_symlink_supported) {
+        EXPECT_FALSE(cache.IsOwnedCacheEntryPath(symlink_shard_dir / (key_d + ".png")));
+    }
+    if (file_symlink_supported) {
+        EXPECT_FALSE(cache.IsOwnedCacheEntryPath(symlink_entry_file));
+    }
+
+    // Store owned thumbnails -> triggers automatic LRU eviction; also run manual EnforceBudget() & ClearAll().
+    const auto buf_a = MakeSolidRgbBuffer(16, 16, 200, 10, 10);
+    const auto buf_b = MakeSolidRgbBuffer(16, 16, 10, 200, 10);
+    const auto buf_c = MakeSolidRgbBuffer(16, 16, 10, 10, 200);
+    std::string err;
+    ASSERT_TRUE(cache.StoreAtomic(key_a, buf_a, &err)) << err;
+    EXPECT_TRUE(cache.IsOwnedCacheEntryPath(cache.GetEntryFilePath(key_a)));
+    ASSERT_TRUE(cache.StoreAtomic(key_b, buf_b, &err)) << err;
+    ASSERT_TRUE(cache.StoreAtomic(key_c, buf_c, &err)) << err;
+
+    // Symlink shard & symlink entry must be rejected by StoreAtomic and TryLoad without touching targets.
+    if (dir_symlink_supported) {
+        EXPECT_FALSE(cache.StoreAtomic(key_d, buf_a, &err));
+        ThumbnailPixelBuffer dummy;
+        EXPECT_FALSE(cache.TryLoad(key_d, &dummy));
+    }
+    if (file_symlink_supported) {
+        EXPECT_FALSE(cache.StoreAtomic(key_e, buf_a, &err));
+        ThumbnailPixelBuffer dummy;
+        EXPECT_FALSE(cache.TryLoad(key_e, &dummy));
+    }
+
+    // Manual budget enforcement and ClearAll() must only remove owned cache entries.
+    cache.EnforceBudget();
+    cache.ClearAll();
+
+    EXPECT_FALSE(std::filesystem::exists(cache.GetEntryFilePath(key_a)));
+    EXPECT_FALSE(std::filesystem::exists(cache.GetEntryFilePath(key_b)));
+    EXPECT_FALSE(std::filesystem::exists(cache.GetEntryFilePath(key_c)));
+
+    // Every single non-owned PNG and symlink target MUST survive untouched!
+    EXPECT_TRUE(std::filesystem::exists(root_user_png));
+    EXPECT_TRUE(std::filesystem::exists(shard_user_png));
+    EXPECT_TRUE(std::filesystem::exists(nested_png));
+    EXPECT_TRUE(std::filesystem::exists(wrong_shard_png));
+    EXPECT_TRUE(std::filesystem::exists(uppercase_png));
+    EXPECT_TRUE(std::filesystem::exists(short_hex_png));
+    EXPECT_TRUE(std::filesystem::exists(ext_dir_target_png));
+    EXPECT_TRUE(std::filesystem::exists(ext_file_target_png));
+    if (dir_symlink_supported) {
+        EXPECT_TRUE(std::filesystem::is_symlink(symlink_shard_dir));
+    }
+    if (file_symlink_supported) {
+        EXPECT_TRUE(std::filesystem::is_symlink(symlink_entry_file));
+    }
+}
+
+TEST(TestAssetThumbnailCache, IncrementalIndexAvoidsPerWriteScansSupportsBatchEvictionAndReconciles) {
+    TempDirPair dirs("gobot_s246b1_incremental_index_scaling");
+    auto make_key = [](std::size_t idx) {
+        std::ostringstream oss;
+        oss << std::hex << std::setfill('0') << std::setw(64) << idx;
+        return oss.str();
+    };
+    const auto tiny_buf = MakeSolidRgbBuffer(8, 8, 90, 120, 150);
+
+    // Phase 1: Batch generation under capacity must NOT trigger O(N^2) full directory scans!
+    {
+        ThumbnailDiskCacheOptions opts;
+        opts.cache_root_dir = (dirs.cache_root / "scale").string();
+        opts.max_disk_entries = 1000u;
+        opts.max_disk_bytes = 64u * 1024u * 1024u;
+        opts.eviction_target_ratio = 0.85;
+        opts.reconcile_write_interval = 4096u;
+        opts.reconcile_interval_ms = 600000u;
+        AssetThumbnailDiskCache cache(opts);
+
+        for (std::size_t i = 1; i <= 400; ++i) {
+            ASSERT_TRUE(cache.StoreAtomic(make_key(i), tiny_buf));
+        }
+        const auto st1 = cache.GetStats();
+        EXPECT_EQ(st1.full_scans, 1u) << "Expected single startup scan, not per-write rescans.";
+        EXPECT_EQ(st1.indexed_entries, 400u);
+        EXPECT_EQ(st1.evictions, 0u);
+        EXPECT_GT(st1.indexed_bytes, 0u);
+
+        // Phase 2: Exceeding cap triggers watermark batch eviction (evicting down to ~85% headroom in one pass).
+        for (std::size_t i = 401; i <= 1005; ++i) {
+            ASSERT_TRUE(cache.StoreAtomic(make_key(i), tiny_buf));
+        }
+        const auto st2 = cache.GetStats();
+        EXPECT_EQ(st2.full_scans, 1u);
+        EXPECT_LE(st2.indexed_entries, 1000u);
+        EXPECT_GE(st2.evictions, 100u);  // Batch eviction cleared ~150 entries at once!
+    }
+
+    // Phase 3: Periodic reconciliation detects external deletions without manual intervention.
+    {
+        ThumbnailDiskCacheOptions opts;
+        opts.cache_root_dir = (dirs.cache_root / "reconcile").string();
+        opts.max_disk_entries = 100u;
+        opts.max_disk_bytes = 16u * 1024u * 1024u;
+        opts.reconcile_write_interval = 4u;
+        opts.reconcile_interval_ms = 600000u;
+        AssetThumbnailDiskCache cache(opts);
+
+        for (std::size_t i = 1; i <= 6; ++i) {
+            ASSERT_TRUE(cache.StoreAtomic(make_key(i), tiny_buf));
+        }
+        const std::uint64_t scans_before = cache.GetStats().full_scans;
+        ASSERT_EQ(cache.GetStats().indexed_entries, 6u);
+
+        // Externally delete 3 owned cache files behind the cache's back.
+        for (std::size_t i = 1; i <= 3; ++i) {
+            std::error_code ec;
+            ASSERT_TRUE(std::filesystem::remove(cache.GetEntryFilePath(make_key(i)), ec));
+        }
+
+        // Writing reconcile_write_interval more entries triggers periodic reconciliation!
+        for (std::size_t i = 7; i <= 10; ++i) {
+            ASSERT_TRUE(cache.StoreAtomic(make_key(i), tiny_buf));
+        }
+        const auto st_after = cache.GetStats();
+        EXPECT_GT(st_after.full_scans, scans_before);
+        EXPECT_EQ(st_after.indexed_entries, 7u);  // 10 written - 3 externally deleted
+    }
 }
 
 } // namespace
