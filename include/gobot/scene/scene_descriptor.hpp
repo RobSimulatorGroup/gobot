@@ -11,7 +11,9 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "gobot/core/camera_types.hpp"
@@ -42,7 +44,18 @@ enum class ReadOnlySceneExportErrorCode : std::uint8_t {
     IoError = 11,
     UnsupportedJointType = 12,
     PathFallbackIdentityNotAllowed = 13,
+    Cancelled = 14,
 };
+
+struct SceneBundleProgressInfo {
+    std::string stage;
+    std::uint64_t completed{0};
+    std::uint64_t total{0};
+    std::string current_path;
+};
+
+using SceneBundleProgressCallback = std::function<void(const SceneBundleProgressInfo&)>;
+using SceneBundleCancelCheck = std::function<bool()>;
 
 GOBOT_EXPORT const char* ToString(ReadOnlySceneExportErrorCode code) noexcept;
 
@@ -486,6 +499,35 @@ struct ReadOnlySceneExportOptions {
     bool require_authored_stable_ids{false};
 };
 
+enum class SceneBundleTargetStateKind : std::uint8_t {
+    NotFound = 0,
+    ExistingEmptyDir = 1,
+    ExistingVerifiedBundle = 2,
+};
+
+struct SceneBundleTargetPreflightSnapshot {
+    SceneBundleTargetStateKind kind{SceneBundleTargetStateKind::NotFound};
+    // Populated only when kind == ExistingVerifiedBundle:
+    std::string source_scene_path;
+    std::string descriptor_sha256;
+    std::string manifest_sha256_file_hash;
+    std::map<std::string, std::string> file_sha256;
+    std::set<std::string> allowed_dirs;
+
+    bool operator==(const SceneBundleTargetPreflightSnapshot& other) const {
+        return kind == other.kind &&
+               source_scene_path == other.source_scene_path &&
+               descriptor_sha256 == other.descriptor_sha256 &&
+               manifest_sha256_file_hash == other.manifest_sha256_file_hash &&
+               file_sha256 == other.file_sha256 &&
+               allowed_dirs == other.allowed_dirs;
+    }
+
+    bool operator!=(const SceneBundleTargetPreflightSnapshot& other) const {
+        return !(*this == other);
+    }
+};
+
 struct ReadOnlySceneBundleWriteOptions {
     // By default, WriteBundle refuses to write into any non-empty output directory to prevent
     // accidentally clobbering user assets. When explicitly enabled, WriteBundle still permits
@@ -493,6 +535,19 @@ struct ReadOnlySceneBundleWriteOptions {
     // (with no untracked files), staging into a sibling temporary directory, verifying SHA-256
     // integrity on disk, and swapping safely with rollback.
     bool overwrite_existing{false};
+    // Optional preflight target snapshot bound to this export transaction. When present,
+    // WriteBundle enforces that output_dir still matches this exact state (NotFound,
+    // ExistingEmptyDir, or the exact ExistingVerifiedBundle manifest/file digest and source
+    // scene identity) both before staging AND during atomic target publication; any discrepancy
+    // fails closed with out_error_code="target_changed_since_preflight" without mutating output_dir.
+    std::optional<SceneBundleTargetPreflightSnapshot> expected_target_snapshot;
+    // Optional background progress, cancellation, and atomic publish critical-section hooks.
+    // Cancellation is honored during pre-stage verification, staging writes, and staged SHA-256
+    // verification, and is deferred once atomic target publication begins so an existing bundle
+    // directory is never left half-replaced.
+    SceneBundleProgressCallback progress_callback;
+    SceneBundleCancelCheck is_cancelled;
+    std::function<void(bool)> on_publish_phase_changed;
 };
 
 struct ReadOnlySceneExportResult {
@@ -510,6 +565,8 @@ class GOBOT_EXPORT ReadOnlySceneExtractor {
 public:
     [[nodiscard]] static bool IsDoublePrecisionBuild() noexcept;
     [[nodiscard]] static const char* GetBuildRealPrecision() noexcept;
+    [[nodiscard]] static bool IsMuJoCoArtifactSupported() noexcept;
+    [[nodiscard]] static std::string ComputeSha256Hex(std::string_view data);
 
     // Extracts an immutable strict-f64 descriptor from a loaded scene tree without stepping physics.
     static ReadOnlySceneExportResult Extract(
@@ -520,6 +577,13 @@ public:
     // Loads a .jscn file in read-only mode, verifies its recursive dependency closure and acyclicity,
     // instantiates it without mutating source files, and extracts the strict-f64 descriptor.
     static ReadOnlySceneExportResult LoadAndExtractFromPath(
+            const std::string& scene_path,
+            const ReadOnlySceneExportOptions& options = {});
+
+    // Main-thread scene loading and descriptor extraction WITHOUT hashing transitive external
+    // dependencies (allows off-UI-thread workers to execute CollectSceneDependencyClosureWithProgress
+    // separately with live progress and cancellation).
+    static ReadOnlySceneExportResult LoadAndExtractFromPathCore(
             const std::string& scene_path,
             const ReadOnlySceneExportOptions& options = {});
 
@@ -537,6 +601,16 @@ public:
             std::string* out_offending_path = nullptr,
             bool* out_offending_is_scene = nullptr);
 
+    static bool CollectSceneDependencyClosureWithProgress(
+            const std::string& scene_path,
+            SceneDependencyClosure* out_closure,
+            const SceneBundleProgressCallback& progress_callback,
+            const SceneBundleCancelCheck& is_cancelled,
+            ReadOnlySceneExportErrorCode* out_error_code = nullptr,
+            std::string* out_error = nullptr,
+            std::string* out_offending_path = nullptr,
+            bool* out_offending_is_scene = nullptr);
+
     // Populates descriptor.provenance.referenced_scenes and referenced_resources from an on-disk
     // scene path using CollectSceneDependencyClosure (shared by CLI, Python, and Editor).
     static bool PopulateOnDiskDependencyProvenance(
@@ -548,6 +622,24 @@ public:
     static bool VerifyBundleDirectoryIntegrity(
             const std::string& bundle_dir,
             std::string* out_error = nullptr);
+
+    static bool VerifyBundleDirectoryIntegrityWithProgress(
+            const std::string& bundle_dir,
+            const SceneBundleProgressCallback& progress_callback,
+            const SceneBundleCancelCheck& is_cancelled,
+            bool* out_cancelled = nullptr,
+            std::string* out_error = nullptr);
+
+    // Captures the preflight target directory state (NotFound, ExistingEmptyDir, or a verified
+    // Gobot bundle snapshot with full cryptographic file digests and source_scene_path) so callers
+    // can bind preflight cross-source and overwrite decisions directly into WriteBundle().
+    static bool CaptureTargetPreflightSnapshot(
+            const std::string& output_dir,
+            SceneBundleTargetPreflightSnapshot* out_snapshot,
+            std::string* out_error = nullptr,
+            const SceneBundleProgressCallback& progress_callback = {},
+            const SceneBundleCancelCheck& is_cancelled = {},
+            bool* out_cancelled = nullptr);
 
     // Converts a ReadOnlySceneDescriptor to canonical deterministic JSON.
     static Json ToJson(const ReadOnlySceneDescriptor& descriptor);
@@ -564,13 +656,20 @@ public:
             const ReadOnlySceneExportResult& extracted,
             const std::string& output_dir,
             std::string* out_error = nullptr,
-            const ReadOnlySceneBundleWriteOptions& write_options = {});
+            const ReadOnlySceneBundleWriteOptions& write_options = {},
+            bool* out_cancelled = nullptr,
+            std::string* out_error_code = nullptr);
 
-    // Internal test-only thread-local hook invoked after staging verification succeeds and
+    // Internal test-only mutex-protected hook invoked after staging verification succeeds and
     // immediately before publishing/swapping into output_dir (for deterministic TOCTOU tests).
     using WriteBundleStageHook =
             std::function<void(const std::string& stage_dir, const std::string& target_dir)>;
     static void SetWriteBundlePrePublishHookForTesting(WriteBundleStageHook hook);
+
+    // Internal test-only mutex-protected hook invoked strictly inside the non-cancellable atomic
+    // publish critical section (for deterministic async publish-stage protection tests).
+    using WriteBundleInPublishHook = std::function<void(const std::string& target_dir)>;
+    static void SetWriteBundleInPublishHookForTesting(WriteBundleInPublishHook hook);
 };
 
 } // namespace gobot

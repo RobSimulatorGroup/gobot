@@ -1570,7 +1570,9 @@ bool HasLinkOrRigidBodyAncestor(const Node* node, const Node* stop_at_root) {
     return false;
 }
 
-bool IsEligibleAutoStableIdEntity(const Node* node, const Node* edited_scene_root) {
+bool IsEligibleAutoStableIdEntity(const Node* node,
+                                  const Node* edited_scene_root,
+                                  bool include_attached_collision_shapes) {
     if (node == nullptr) {
         return false;
     }
@@ -1589,7 +1591,7 @@ bool IsEligibleAutoStableIdEntity(const Node* node, const Node* edited_scene_roo
         return true;
     }
     if (Object::PointerCastTo<CollisionShape3D>(node) != nullptr) {
-        return !HasLinkOrRigidBodyAncestor(node, edited_scene_root);
+        return include_attached_collision_shapes || !HasLinkOrRigidBodyAncestor(node, edited_scene_root);
     }
     return false;
 }
@@ -1642,7 +1644,8 @@ std::string SanitizeStableIdSlug(std::string_view name) {
 AssignStableIdsPlan SceneAuthoring::PlanAssignMissingStableIds(
         const Node* scope_root,
         const Node* edited_scene_root,
-        bool include_inherited_descendants) {
+        bool include_inherited_descendants,
+        bool include_attached_collision_shapes) {
     AssignStableIdsPlan plan;
     if (scope_root == nullptr || edited_scene_root == nullptr) {
         return plan;
@@ -1677,7 +1680,7 @@ AssignStableIdsPlan SceneAuthoring::PlanAssignMissingStableIds(
             return;
         }
         const bool is_inherited = Node::IsInheritedSceneInstanceNode(node, edited_scene_root);
-        if (IsEligibleAutoStableIdEntity(node, edited_scene_root)) {
+        if (IsEligibleAutoStableIdEntity(node, edited_scene_root, include_attached_collision_shapes)) {
             if (!node->GetStableId().empty()) {
                 ++plan.skipped_already_authored;
             } else if (is_inherited && !include_inherited_descendants) {

@@ -653,6 +653,7 @@ void EditorInspector::OnImGuiContent() {
     DrawGroupsSection();
     DrawIdentitySection();
     DrawSemanticLabelSection();
+    ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().FramePadding.y * 2.0f));
 }
 
 std::vector<ActiveOverrideEntry> EditorInspector::CollectActiveOverrides(
@@ -3703,6 +3704,7 @@ void EditorInspector::DrawSemanticLabelSection() {
         ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "%s", semantic_label_error_notice_.c_str());
     }
 
+    ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().ItemSpacing.y * 0.5f));
     ImGui::Separator();
     ImGui::PopID();
 }

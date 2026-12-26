@@ -472,9 +472,12 @@ SceneBundleExportReport FinalizeExportReport(ReadOnlySceneExportResult extracted
 
     if (!output_dir.empty()) {
         std::string write_err;
-        if (!ReadOnlySceneExtractor::WriteBundle(extracted, output_dir, &write_err, write_options)) {
+        bool write_cancelled = false;
+        if (!ReadOnlySceneExtractor::WriteBundle(
+                    extracted, output_dir, &write_err, write_options, &write_cancelled)) {
             report.ok = false;
-            report.error_code = ReadOnlySceneExportErrorCode::IoError;
+            report.error_code = write_cancelled ? ReadOnlySceneExportErrorCode::Cancelled
+                                                : ReadOnlySceneExportErrorCode::IoError;
             report.error = std::move(write_err);
             report.extracted = std::move(extracted);
             return report;
@@ -1221,8 +1224,19 @@ void CompareMatchedEntity(const FlattenedEntity& before,
     bool physics_changed = false;
     bool instance_replaced = false;
     bool metadata_changed = false;
+    bool stable_id_changed = false;
     std::vector<SceneBundleFieldDelta> deltas;
 
+    if (before.stable_id != after.stable_id) {
+        stable_id_changed = true;
+        metadata_changed = true;
+        deltas.push_back(SceneBundleFieldDelta{"stable_id", before.stable_id, after.stable_id, std::nullopt});
+    }
+    if (before.stable_id_source != after.stable_id_source) {
+        metadata_changed = true;
+        deltas.push_back(SceneBundleFieldDelta{
+                "stable_id_source", before.stable_id_source, after.stable_id_source, std::nullopt});
+    }
     if (before.name != after.name || before.scene_path != after.scene_path) {
         renamed = true;
     }
@@ -1613,7 +1627,7 @@ void CompareMatchedEntity(const FlattenedEntity& before,
     if (physics_changed) diff.categories.push_back("physics_changed");
     if (instance_replaced) diff.categories.push_back("instance_replaced");
     if (metadata_changed) diff.categories.push_back("metadata_changed");
-    diff.breaking = (moved || physics_changed || instance_replaced);
+    diff.breaking = (moved || physics_changed || instance_replaced || stable_id_changed);
     diff.field_deltas = std::move(deltas);
     out_diffs->push_back(std::move(diff));
 }
@@ -1655,17 +1669,32 @@ const char* ToString(SceneCatalogBatchMode mode) noexcept {
 SceneValidationReport SceneBundleWorkflow::ValidateSceneFromPath(
         const std::string& scene_path,
         const ReadOnlySceneExportOptions& options) {
+    // Relax require_authored_stable_ids during extraction so validation collects the complete list
+    // of all PathFallback entity paths and scene counts, then enforces the strict gate below.
+    ReadOnlySceneExportOptions extract_opts = options;
+    extract_opts.require_authored_stable_ids = false;
     const ReadOnlySceneExportResult extracted =
-            ReadOnlySceneExtractor::LoadAndExtractFromPath(scene_path, options);
-    return BuildValidationReportFromExtract(extracted);
+            ReadOnlySceneExtractor::LoadAndExtractFromPath(scene_path, extract_opts);
+    SceneValidationReport report = BuildValidationReportFromExtract(extracted);
+    if (report.ok && options.require_authored_stable_ids && !report.path_fallback_entity_paths.empty()) {
+        report.ok = false;
+        report.error_code = ReadOnlySceneExportErrorCode::PathFallbackIdentityNotAllowed;
+        report.error = "Scene contains " + std::to_string(report.path_fallback_entity_paths.size()) +
+                       " entity(s) using PathFallback identity (e.g. '" +
+                       report.path_fallback_entity_paths.front() +
+                       "') when require_authored_stable_ids is enabled.";
+    }
+    return report;
 }
 
 SceneValidationReport SceneBundleWorkflow::ValidateSceneFromNode(
         const Node* scene_root,
         const std::string& source_scene_path,
         const ReadOnlySceneExportOptions& options) {
+    ReadOnlySceneExportOptions extract_opts = options;
+    extract_opts.require_authored_stable_ids = false;
     ReadOnlySceneExportResult extracted =
-            ReadOnlySceneExtractor::Extract(scene_root, source_scene_path, options);
+            ReadOnlySceneExtractor::Extract(scene_root, source_scene_path, extract_opts);
     if (extracted.ok && !source_scene_path.empty()) {
         std::filesystem::path fs_path;
         if (source_scene_path.rfind("res://", 0) == 0 && ProjectSettings::HasInstance()) {
@@ -1678,7 +1707,16 @@ SceneValidationReport SceneBundleWorkflow::ValidateSceneFromNode(
             ReadOnlySceneExtractor::PopulateOnDiskDependencyProvenance(source_scene_path, &extracted);
         }
     }
-    return BuildValidationReportFromExtract(extracted);
+    SceneValidationReport report = BuildValidationReportFromExtract(extracted);
+    if (report.ok && options.require_authored_stable_ids && !report.path_fallback_entity_paths.empty()) {
+        report.ok = false;
+        report.error_code = ReadOnlySceneExportErrorCode::PathFallbackIdentityNotAllowed;
+        report.error = "Scene contains " + std::to_string(report.path_fallback_entity_paths.size()) +
+                       " entity(s) using PathFallback identity (e.g. '" +
+                       report.path_fallback_entity_paths.front() +
+                       "') when require_authored_stable_ids is enabled.";
+    }
+    return report;
 }
 
 SceneBundleExportReport SceneBundleWorkflow::ExportSceneBundleFromPath(
@@ -1737,11 +1775,17 @@ SceneBundleVerifyReport SceneBundleWorkflow::VerifySceneBundle(
         return fail("missing_file", "Bundle directory '" + bundle_dir + "' does not exist or is not a directory.");
     }
 
+    if (options.is_cancelled && options.is_cancelled()) {
+        return fail("cancelled", "Bundle verification cancelled.");
+    }
+
     // 1. Cryptographic directory & inventory check (no untracked files, no symlinks, exact SHA-256).
     if (options.verify_sha256) {
+        bool cancelled = false;
         std::string integrity_err;
-        if (!ReadOnlySceneExtractor::VerifyBundleDirectoryIntegrity(bundle_dir, &integrity_err)) {
-            return fail("integrity_mismatch", integrity_err);
+        if (!ReadOnlySceneExtractor::VerifyBundleDirectoryIntegrityWithProgress(
+                    bundle_dir, options.progress_callback, options.is_cancelled, &cancelled, &integrity_err)) {
+            return fail(cancelled ? "cancelled" : "integrity_mismatch", integrity_err);
         }
     }
 
@@ -1857,7 +1901,7 @@ SceneBundleVerifyReport SceneBundleWorkflow::VerifySceneBundle(
                         "Bundle has empty source_scene_path; pass --scene to verify against project.");
         }
 
-        ProjectSettings project_settings;
+        ProjectSettings project_settings(/*register_singleton=*/false);
         ProjectSettings::Scope project_scope(&project_settings);
         if (!project_settings.SetProjectPath(options.against_project_dir)) {
             return fail("invalid_argument",
@@ -1888,13 +1932,26 @@ SceneBundleVerifyReport SceneBundleWorkflow::VerifySceneBundle(
             }
         }
 
+        if (options.is_cancelled && options.is_cancelled()) {
+            return fail("cancelled", "Bundle verification cancelled.");
+        }
         SceneDependencyClosure live_closure;
         ReadOnlySceneExportErrorCode audit_code = ReadOnlySceneExportErrorCode::Ok;
         std::string audit_err;
         std::string offending_path;
         bool offending_is_scene = false;
-        if (!ReadOnlySceneExtractor::CollectSceneDependencyClosure(
-                    scene_to_check, &live_closure, &audit_code, &audit_err, &offending_path, &offending_is_scene)) {
+        if (!ReadOnlySceneExtractor::CollectSceneDependencyClosureWithProgress(
+                    scene_to_check,
+                    &live_closure,
+                    options.progress_callback,
+                    options.is_cancelled,
+                    &audit_code,
+                    &audit_err,
+                    &offending_path,
+                    &offending_is_scene)) {
+            if (audit_code == ReadOnlySceneExportErrorCode::Cancelled) {
+                return fail("cancelled", "Bundle verification cancelled.");
+            }
             if (audit_code == ReadOnlySceneExportErrorCode::MissingDependency) {
                 report.stale = true;
                 report.stale_dependencies.push_back(StaleDependencyEntry{
@@ -1991,13 +2048,66 @@ SceneBundleVerifyReport SceneBundleWorkflow::VerifySceneBundle(
     return report;
 }
 
-SceneBundleDiffReport SceneBundleWorkflow::DiffSceneBundles(
-        const std::string& before_bundle_dir,
-        const std::string& after_bundle_dir,
+bool SceneBundleWorkflow::CaptureVerifiedBundleSnapshot(
+        const std::string& bundle_dir,
+        const SceneBundleVerifyOptions& verify_options,
+        SceneBundleDescriptorSnapshot* out_snapshot,
+        SceneBundleVerifyReport* out_verify_report) {
+    const SceneBundleVerifyReport verify = VerifySceneBundle(bundle_dir, verify_options);
+    if (out_verify_report != nullptr) {
+        *out_verify_report = verify;
+    }
+    if (!verify.ok) {
+        return false;
+    }
+
+    Json desc;
+    std::string desc_raw;
+    std::string err;
+    if (!ParseJsonFileStrict(std::filesystem::path(bundle_dir) / "scene_descriptor.v1.json",
+                             &desc, &desc_raw, &err)) {
+        if (out_verify_report != nullptr) {
+            out_verify_report->ok = false;
+            out_verify_report->error_code = "json_parse_error";
+            out_verify_report->error = err;
+        }
+        return false;
+    }
+    if (verify_options.verify_sha256 && Sha256Hex(desc_raw) != verify.descriptor_sha256) {
+        if (out_verify_report != nullptr) {
+            out_verify_report->ok = false;
+            out_verify_report->error_code = "integrity_mismatch";
+            out_verify_report->error = "scene_descriptor.v1.json changed while capturing verified bundle snapshot.";
+        }
+        return false;
+    }
+
+    if (out_snapshot != nullptr) {
+        out_snapshot->label = bundle_dir;
+        out_snapshot->descriptor_sha256 = verify.descriptor_sha256;
+        out_snapshot->descriptor_json = std::move(desc);
+        out_snapshot->build_real_precision = verify.build_real_precision;
+        out_snapshot->allow_f32_preview = verify.allow_f32_preview;
+        out_snapshot->source_scene_path = verify.source_scene_path;
+        out_snapshot->has_compiled_mujoco_artifact = verify.has_compiled_mujoco_artifact;
+    }
+    return true;
+}
+
+SceneBundleDiffReport SceneBundleWorkflow::DiffSceneDescriptorSnapshots(
+        const SceneBundleDescriptorSnapshot& before_snapshot,
+        const SceneBundleDescriptorSnapshot& after_snapshot,
         const SceneBundleDiffOptions& options) {
     SceneBundleDiffReport report;
-    report.before_bundle_dir = before_bundle_dir;
-    report.after_bundle_dir = after_bundle_dir;
+    report.before_bundle_dir = before_snapshot.label;
+    report.after_bundle_dir = after_snapshot.label;
+    report.before_source_scene_path = before_snapshot.source_scene_path;
+    report.after_source_scene_path = after_snapshot.source_scene_path;
+    report.source_scene_changed =
+            (before_snapshot.source_scene_path != after_snapshot.source_scene_path) &&
+            !(before_snapshot.source_scene_path.empty() && after_snapshot.source_scene_path.empty());
+    report.before_descriptor_sha256 = before_snapshot.descriptor_sha256;
+    report.after_descriptor_sha256 = after_snapshot.descriptor_sha256;
     auto fail = [&](std::string code, std::string msg) -> SceneBundleDiffReport {
         report.ok = false;
         report.error_code = std::move(code);
@@ -2005,37 +2115,42 @@ SceneBundleDiffReport SceneBundleWorkflow::DiffSceneBundles(
         return report;
     };
 
-    SceneBundleVerifyOptions verify_opts;
-    verify_opts.require_double_precision = options.require_double_precision;
-    verify_opts.verify_sha256 = true;
+    if (options.is_cancelled && options.is_cancelled()) {
+        return fail("cancelled", "Scene bundle diff cancelled.");
+    }
+    if (!before_snapshot.descriptor_json.is_object() || !after_snapshot.descriptor_json.is_object()) {
+        return fail("invalid_argument", "Both before and after descriptor snapshots must be valid JSON objects.");
+    }
+    if (options.require_double_precision) {
+        if (before_snapshot.build_real_precision != "f64" || before_snapshot.allow_f32_preview) {
+            return fail("precision_mismatch",
+                        "Before snapshot was exported with precision '" + before_snapshot.build_real_precision +
+                        "'; f64 snapshot is required.");
+        }
+        if (after_snapshot.build_real_precision != "f64" || after_snapshot.allow_f32_preview) {
+            return fail("precision_mismatch",
+                        "After snapshot was exported with precision '" + after_snapshot.build_real_precision +
+                        "'; f64 snapshot is required.");
+        }
+    }
 
-    const SceneBundleVerifyReport before_verify = VerifySceneBundle(before_bundle_dir, verify_opts);
-    if (!before_verify.ok) {
-        return fail(before_verify.error_code, "Before bundle failed verification: " + before_verify.error);
-    }
-    const SceneBundleVerifyReport after_verify = VerifySceneBundle(after_bundle_dir, verify_opts);
-    if (!after_verify.ok) {
-        return fail(after_verify.error_code, "After bundle failed verification: " + after_verify.error);
+    if (options.progress_callback) {
+        options.progress_callback(SceneBundleProgressInfo{"diff_descriptors", 0, 3, before_snapshot.label});
     }
 
-    report.before_descriptor_sha256 = before_verify.descriptor_sha256;
-    report.after_descriptor_sha256 = after_verify.descriptor_sha256;
-
-    Json before_desc;
-    Json after_desc;
-    std::string err;
-    if (!ParseJsonFileStrict(std::filesystem::path(before_bundle_dir) / "scene_descriptor.v1.json",
-                             &before_desc, nullptr, &err)) {
-        return fail("json_parse_error", err);
-    }
-    if (!ParseJsonFileStrict(std::filesystem::path(after_bundle_dir) / "scene_descriptor.v1.json",
-                             &after_desc, nullptr, &err)) {
-        return fail("json_parse_error", err);
-    }
+    const Json& before_desc = before_snapshot.descriptor_json;
+    const Json& after_desc = after_snapshot.descriptor_json;
 
     // 1. Detect modular instance replacements (both top-level Robot3D and mounted sub-scenes).
     report.instance_replacements = DetectInstanceReplacements(before_desc, after_desc);
     report.instance_replaced_count = report.instance_replacements.size();
+
+    if (options.is_cancelled && options.is_cancelled()) {
+        return fail("cancelled", "Scene bundle diff cancelled.");
+    }
+    if (options.progress_callback) {
+        options.progress_callback(SceneBundleProgressInfo{"diff_descriptors", 1, 3, after_snapshot.label});
+    }
 
     // 2. Compare global PhysicsSettings, InitialState, CompiledPhysicsArtifact, and Provenance deps.
     DiffPhysicsSettings(before_desc.value("physics_settings", Json::object()),
@@ -2060,6 +2175,13 @@ SceneBundleDiffReport SceneBundleWorkflow::DiffSceneBundles(
     DiffProvenanceDependencies(before_desc.value("provenance", Json::object()),
                                after_desc.value("provenance", Json::object()),
                                &report.provenance_changes);
+
+    if (options.is_cancelled && options.is_cancelled()) {
+        return fail("cancelled", "Scene bundle diff cancelled.");
+    }
+    if (options.progress_callback) {
+        options.progress_callback(SceneBundleProgressInfo{"diff_descriptors", 2, 3, after_snapshot.label});
+    }
 
     // 3. Match all entities primarily by (entity_kind, instance-scoped stable_key).
     const DescriptorNameResolver before_resolver = DescriptorNameResolver::Build(before_desc);
@@ -2138,7 +2260,6 @@ SceneBundleDiffReport SceneBundleWorkflow::DiffSceneBundles(
     if (report.physics_settings_changed) ++report.breaking_change_count;
     if (report.initial_state_changed) ++report.breaking_change_count;
     if (report.instance_replacements.size() > 0) {
-        // Count instance replacements that didn't already surface as a robot entity_diff.
         std::set<std::string> entity_replaced_keys;
         for (const auto& diff : report.entity_diffs) {
             if (std::find(diff.categories.begin(), diff.categories.end(), "instance_replaced") != diff.categories.end()) {
@@ -2169,7 +2290,156 @@ SceneBundleDiffReport SceneBundleWorkflow::DiffSceneBundles(
     report.ok = true;
     report.error_code = "ok";
     report.error.clear();
+    if (options.progress_callback) {
+        options.progress_callback(SceneBundleProgressInfo{"diff_descriptors", 3, 3, after_snapshot.label});
+    }
     return report;
+}
+
+SceneBundleDiffHighlights SceneBundleWorkflow::SummarizeDiffHighlights(const SceneBundleDiffReport& report) {
+    SceneBundleDiffHighlights out;
+    auto has_cat = [](const SceneBundleEntityDiff& d, std::string_view cat) {
+        return std::find(d.categories.begin(), d.categories.end(), cat) != d.categories.end();
+    };
+    auto join_fields = [](const std::vector<SceneBundleFieldDelta>& deltas,
+                          const std::function<bool(const std::string&)>& pred) {
+        std::string s;
+        for (const auto& d : deltas) {
+            if (!pred || pred(d.field)) {
+                if (!s.empty()) s += ", ";
+                s += d.field;
+            }
+        }
+        return s;
+    };
+
+    std::set<std::string> listed_replacements;
+    for (const auto& rep : report.instance_replacements) {
+        listed_replacements.insert(rep.stable_key);
+        out.robot_instance_replacements.push_back(
+                rep.scene_path + " (" + rep.stable_key + "): " +
+                rep.before_source_scene + " -> " + rep.after_source_scene);
+    }
+
+    for (const auto& delta : report.physics_settings_deltas) {
+        out.physics_timestep_and_solver_changes.push_back(
+                delta.field + ": " + delta.before.dump() + " -> " + delta.after.dump());
+    }
+
+    for (const auto& diff : report.entity_diffs) {
+        const std::string entity_label =
+                diff.entity_kind + " '" + diff.stable_key + "' (" +
+                (!diff.after_scene_path.empty() ? diff.after_scene_path : diff.before_scene_path) + ")";
+
+        if (has_cat(diff, "instance_replaced") && !listed_replacements.contains(diff.stable_key)) {
+            const std::string f = join_fields(diff.field_deltas, [](const std::string& name) {
+                return name == "source_scene_path";
+            });
+            out.robot_instance_replacements.push_back(entity_label + (f.empty() ? "" : (": " + f)));
+        }
+
+        if (has_cat(diff, "added")) {
+            out.stable_id_changes.push_back("Added " + entity_label);
+        } else if (has_cat(diff, "removed")) {
+            out.stable_id_changes.push_back("Removed " + entity_label);
+        } else {
+            const std::string id_fields = join_fields(diff.field_deltas, [](const std::string& name) {
+                return name == "stable_id" || name == "stable_id_source";
+            });
+            if (!id_fields.empty()) {
+                out.stable_id_changes.push_back(entity_label + ": " + id_fields);
+            }
+        }
+
+        if (diff.entity_kind == "joint" && has_cat(diff, "physics_changed")) {
+            const std::string f = join_fields(diff.field_deltas, [](const std::string& name) {
+                return name == "joint_type" || name == "axis" ||
+                       name.rfind("limits.", 0) == 0 || name.rfind("dynamics.", 0) == 0 ||
+                       name.rfind("actuator.", 0) == 0 || name.rfind("mimic", 0) == 0 ||
+                       name.rfind("state_separation.", 0) == 0;
+            });
+            if (!f.empty()) {
+                out.joint_and_actuator_changes.push_back(entity_label + ": " + f);
+            }
+        }
+
+        if (diff.entity_kind == "collision_shape" || diff.entity_kind == "terrain") {
+            if (has_cat(diff, "physics_changed") || has_cat(diff, "added") || has_cat(diff, "removed")) {
+                const std::string f = join_fields(diff.field_deltas, nullptr);
+                out.collision_geometry_changes.push_back(
+                        entity_label + (f.empty() ? (" [" + diff.categories.front() + "]") : (": " + f)));
+            }
+        } else if (diff.entity_kind == "robot") {
+            const std::string ex = join_fields(diff.field_deltas, [](const std::string& name) {
+                return name == "collision_exclusions";
+            });
+            if (!ex.empty()) {
+                out.collision_geometry_changes.push_back(entity_label + ": " + ex);
+            }
+        }
+
+        if (diff.entity_kind == "attachment_pad") {
+            if (has_cat(diff, "added") || has_cat(diff, "removed")) {
+                out.attachment_pad_overload_changes.push_back(
+                        entity_label + " [" + diff.categories.front() + "]");
+            } else if (has_cat(diff, "physics_changed")) {
+                const std::string f = join_fields(diff.field_deltas, [](const std::string& name) {
+                    return name.rfind("overload_limits.", 0) == 0 ||
+                           name.rfind("compliance.", 0) == 0 ||
+                           name == "enabled" || name == "mechanism" || name == "constraint_type" ||
+                           name == "pad_radius_m" || name == "engagement_distance_m" ||
+                           name == "max_alignment_angle_deg" || name == "min_engaged_points" ||
+                           name.rfind("contact_point_offsets_m", 0) == 0;
+                });
+                if (!f.empty()) {
+                    out.attachment_pad_overload_changes.push_back(entity_label + ": " + f);
+                }
+            }
+        }
+    }
+
+    for (const auto& delta : report.initial_state_deltas) {
+        if (delta.field.rfind("joints[", 0) == 0) {
+            out.joint_and_actuator_changes.push_back(
+                    "initial_state." + delta.field + ": " + delta.before.dump() + " -> " + delta.after.dump());
+        }
+    }
+    return out;
+}
+
+SceneBundleDiffReport SceneBundleWorkflow::DiffSceneBundles(
+        const std::string& before_bundle_dir,
+        const std::string& after_bundle_dir,
+        const SceneBundleDiffOptions& options) {
+    SceneBundleDiffReport report;
+    report.before_bundle_dir = before_bundle_dir;
+    report.after_bundle_dir = after_bundle_dir;
+    auto fail = [&](std::string code, std::string msg) -> SceneBundleDiffReport {
+        report.ok = false;
+        report.error_code = std::move(code);
+        report.error = std::move(msg);
+        return report;
+    };
+
+    SceneBundleVerifyOptions verify_opts;
+    verify_opts.require_double_precision = options.require_double_precision;
+    verify_opts.verify_sha256 = true;
+    verify_opts.progress_callback = options.progress_callback;
+    verify_opts.is_cancelled = options.is_cancelled;
+
+    SceneBundleDescriptorSnapshot before_snapshot;
+    SceneBundleVerifyReport before_verify;
+    if (!CaptureVerifiedBundleSnapshot(before_bundle_dir, verify_opts, &before_snapshot, &before_verify)) {
+        return fail(before_verify.error_code, "Before bundle failed verification: " + before_verify.error);
+    }
+
+    SceneBundleDescriptorSnapshot after_snapshot;
+    SceneBundleVerifyReport after_verify;
+    if (!CaptureVerifiedBundleSnapshot(after_bundle_dir, verify_opts, &after_snapshot, &after_verify)) {
+        return fail(after_verify.error_code, "After bundle failed verification: " + after_verify.error);
+    }
+
+    return DiffSceneDescriptorSnapshots(before_snapshot, after_snapshot, options);
 }
 
 SceneCatalogBatchReport SceneBundleWorkflow::RunSceneCatalogBatch(
@@ -2320,7 +2590,7 @@ SceneCatalogBatchReport SceneBundleWorkflow::RunSceneCatalogBatch(
         entries.push_back(std::move(entry));
     }
 
-    ProjectSettings project_settings;
+    ProjectSettings project_settings(/*register_singleton=*/false);
     ProjectSettings::Scope project_scope(&project_settings);
     if (!project_settings.SetProjectPath(report.project_root)) {
         return fail_catalog("invalid_argument",
@@ -2540,8 +2810,10 @@ Json SceneBundleWorkflow::ToJson(const SceneBundleDiffReport& r) {
             {"added_count", r.added_count},
             {"after_bundle_dir", r.after_bundle_dir},
             {"after_descriptor_sha256", r.after_descriptor_sha256},
+            {"after_source_scene_path", r.after_source_scene_path},
             {"before_bundle_dir", r.before_bundle_dir},
             {"before_descriptor_sha256", r.before_descriptor_sha256},
+            {"before_source_scene_path", r.before_source_scene_path},
             {"breaking_change_count", r.breaking_change_count},
             {"compiled_artifact_changed", r.compiled_artifact_changed},
             {"compiled_artifact_deltas", std::move(art_deltas)},
@@ -2564,6 +2836,7 @@ Json SceneBundleWorkflow::ToJson(const SceneBundleDiffReport& r) {
             {"removed_count", r.removed_count},
             {"renamed_count", r.renamed_count},
             {"schema_version", r.schema_version},
+            {"source_scene_changed", r.source_scene_changed},
     };
 }
 

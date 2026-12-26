@@ -21,6 +21,7 @@ inline void BuildDefaultEditorDockLayout(ImGuiID dockspace_id, ImVec2 size) {
     ImGui::DockBuilderDockWindow("###scene_view3d", main);
     ImGui::DockBuilderDockWindow("###console", bottom);
     ImGui::DockBuilderDockWindow("###python", bottom);
+    ImGui::DockBuilderDockWindow("###scene_bundle", bottom);
     ImGui::DockBuilderDockWindow("###inspector", right);
     ImGui::DockBuilderDockWindow("###physics", simulation);
     ImGui::DockBuilderDockWindow("###tactile", simulation);
@@ -41,6 +42,7 @@ inline void BuildDefaultEditorDockLayout(ImGuiID dockspace_id, ImVec2 size) {
 
     set_tab_order("###console", 0);
     set_tab_order("###python", 1);
+    set_tab_order("###scene_bundle", 2);
     ImGui::DockBuilderGetNode(bottom)->SelectedTabId = ImHashStr("###console");
 
     ImGui::DockBuilderFinish(dockspace_id);

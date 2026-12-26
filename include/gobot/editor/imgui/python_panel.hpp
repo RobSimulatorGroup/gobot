@@ -38,6 +38,8 @@ public:
 
     [[nodiscard]] const std::string& GetScriptLocalPath() const { return script_local_path_; }
 
+    bool SaveScript() { return SavePythonScript(); }
+
     [[nodiscard]] std::string GetEditorTextForTesting() const { return editor_.GetText(); }
 
     void SetEditorTextForTesting(const std::string& text);
