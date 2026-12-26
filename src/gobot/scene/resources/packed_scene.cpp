@@ -29,6 +29,7 @@
 #include "gobot/core/string_utils.hpp"
 #include "gobot/log.hpp"
 #include "gobot/scene/node.hpp"
+#include "gobot/scene/scene_identity.hpp"
 
 namespace gobot {
 
@@ -2200,7 +2201,7 @@ bool PackedScene::Pack(Node* root, PackMode mode) {
 
     const bool expand_instances = (mode == PackMode::ExpandInstances);
 
-    auto pack_node = [this, expand_instances](
+    auto pack_node = [this, root, expand_instances](
                              Node* node,
                              int parent,
                              const NodePath& parent_subpath,
@@ -2210,7 +2211,12 @@ bool PackedScene::Pack(Node* root, PackMode mode) {
         node_data.name = node->GetName();
         node_data.parent = parent;
         node_data.parent_subpath = parent_subpath;
-        if (!expand_instances) {
+        if (expand_instances) {
+            const ResolvedStableIdentity resolved = ResolveNodeStableIdentity(node, root);
+            if (resolved.source == StableIdentitySource::InstanceScoped) {
+                node_data.expanded_stable_key = resolved.stable_key;
+            }
+        } else {
             node_data.instance = node->GetSceneInstance();
             if (node_data.instance.IsValid()) {
                 node_data.overrides = node->GetPropertyOverrides();
@@ -3087,6 +3093,9 @@ struct PackedScene::InstantiationContext {
                               failed_property_name);
                     Object::Delete(node);
                     return nullptr;
+                }
+                if (!node_data->expanded_stable_key.empty()) {
+                    node->SetResolvedStableKeyOverride(node_data->expanded_stable_key);
                 }
             }
 

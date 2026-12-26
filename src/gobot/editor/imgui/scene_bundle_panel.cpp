@@ -202,6 +202,10 @@ ReadOnlySceneExportOptions SceneBundlePanel::BuildExportOptions(bool for_validat
             include_compiled_mujoco_artifact_ && ReadOnlySceneExtractor::IsMuJoCoArtifactSupported();
     opts.require_authored_stable_ids = require_authored_stable_ids_;
     opts.fail_on_compile_warnings = fail_on_compile_warnings_;
+    opts.check_initial_self_contacts = check_initial_self_contacts_;
+    opts.initial_self_contact_penetration_threshold_m =
+            std::max(0.0, initial_self_contact_threshold_mm_) * 0.001;
+    opts.fail_on_initial_self_contact = fail_on_initial_self_contact_;
     opts.fail_on_unresolved_overrides = true;
     opts.stage_external_mesh_assets = true;
     if (ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
@@ -227,11 +231,15 @@ bool SceneBundlePanel::TriggerValidate(SceneBundleValidationSource source) {
     last_validation_ = editor->ValidateEditedScene(opts);
     has_validation_result_ = true;
     last_status_is_error_ = !last_validation_.report.ok;
-    last_status_is_warning_ = false;
+    last_status_is_warning_ = last_validation_.report.ok && last_validation_.report.warning_count > 0;
     if (last_validation_.report.ok) {
         last_status_banner_ = std::string("Validation PASSED (source: ") +
                               ToString(last_validation_.source) + ", precision: " +
-                              last_validation_.report.build_real_precision + ").";
+                              last_validation_.report.build_real_precision +
+                              (last_validation_.report.warning_count > 0
+                                       ? (", warnings: " + std::to_string(last_validation_.report.warning_count))
+                                       : std::string()) +
+                              ").";
     } else {
         last_status_banner_ = last_validation_.report.error.empty()
                                       ? "Scene validation failed."
@@ -896,6 +904,24 @@ void SceneBundlePanel::DrawValidateTab() {
     ImGui::SameLine();
     ImGui::Checkbox("Fail on compile warnings", &fail_on_compile_warnings_);
 
+    // Compact row 3: t=0 initial self-contact preflight controls.
+    ImGui::Checkbox("Check initial self-contacts", &check_initial_self_contacts_);
+    ImGui::SameLine();
+    if (!check_initial_self_contacts_) ImGui::BeginDisabled();
+    ImGui::SetNextItemWidth(72.0f);
+    if (ImGui::InputDouble("Threshold (mm)##SelfContactThresholdMm",
+                           &initial_self_contact_threshold_mm_,
+                           0.0,
+                           0.0,
+                           "%.2f")) {
+        if (initial_self_contact_threshold_mm_ < 0.0) {
+            initial_self_contact_threshold_mm_ = 0.0;
+        }
+    }
+    ImGui::SameLine();
+    ImGui::Checkbox("Fail on initial self-contact", &fail_on_initial_self_contact_);
+    if (!check_initial_self_contacts_) ImGui::EndDisabled();
+
     if (!has_validation_result_) {
         ImGui::TextDisabled("Click 'Validate Live Scene' (in-memory) or 'Validate Saved Scene' (on-disk .jscn) to run preflight checks.");
         return;
@@ -953,9 +979,112 @@ void SceneBundlePanel::DrawValidateTab() {
                     static_cast<unsigned long long>(r.warning_count),
                     r.path_fallback_entity_paths.size());
 
+        const InitialSelfContactCheckReport& isc = r.initial_self_contact_check;
+        ImGui::PushTextWrapPos(0.0f);
+        if (isc.status == "passed") {
+            ImGui::TextColored(ImVec4(0.35f, 0.85f, 0.50f, 1.0f),
+                               "Self-Contact Preflight: PASSED (0 pairs > %.2f mm, %llu robot(s))",
+                               isc.penetration_threshold_m * 1000.0,
+                               static_cast<unsigned long long>(isc.checked_robot_count));
+        } else if (isc.status == "warning") {
+            ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.30f, 1.0f),
+                               "Self-Contact Preflight: WARNING (%zu pair(s), max %.2f mm > %.2f mm)",
+                               isc.pairs.size(),
+                               isc.max_penetration_m * 1000.0,
+                               isc.penetration_threshold_m * 1000.0);
+        } else if (isc.status == "failed") {
+            ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
+                               "Self-Contact Preflight: FAILED (%zu pair(s), max %.2f mm > %.2f mm)",
+                               isc.pairs.size(),
+                               isc.max_penetration_m * 1000.0,
+                               isc.penetration_threshold_m * 1000.0);
+        } else if (isc.status == "skipped_backend_unavailable") {
+            ImGui::TextColored(ImVec4(0.85f, 0.72f, 0.35f, 1.0f),
+                               "Self-Contact Preflight: NOT EXECUTED (%s)",
+                               isc.reason.c_str());
+        } else if (isc.status == "disabled") {
+            ImGui::TextDisabled("Self-Contact Preflight: DISABLED");
+        } else if (!isc.status.empty()) {
+            ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.30f, 1.0f),
+                               "Self-Contact Preflight: %s (%s)",
+                               isc.status.c_str(),
+                               isc.reason.c_str());
+        }
+        ImGui::PopTextWrapPos();
+
         ImGui::TableSetColumnIndex(1);
-        if (r.diagnostics.empty() && r.path_fallback_entity_paths.empty()) {
+        if (r.diagnostics.empty() && r.path_fallback_entity_paths.empty() && isc.pairs.empty()) {
             ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.50f, 1.0f), "No diagnostics or PathFallback identities.");
+        }
+        if (!isc.pairs.empty() &&
+            ImGui::TreeNodeEx("InitialSelfContacts", ImGuiTreeNodeFlags_DefaultOpen,
+                              "Initial Self-Contacts (%zu) — Max %.2f mm",
+                              isc.pairs.size(),
+                              isc.max_penetration_m * 1000.0)) {
+            for (std::size_t i = 0; i < isc.pairs.size(); ++i) {
+                const InitialSelfContactPair& pair = isc.pairs[i];
+                ImGui::PushID(static_cast<int>(i));
+                const ImVec4 col = (isc.status == "failed")
+                                           ? ImVec4(0.95f, 0.35f, 0.35f, 1.0f)
+                                           : ImVec4(0.95f, 0.78f, 0.30f, 1.0f);
+                ImGui::TextColored(col, "%.2f mm (%llu pt)",
+                                   pair.max_penetration_m * 1000.0,
+                                   static_cast<unsigned long long>(pair.contact_point_count));
+                ImGui::SameLine();
+                ImGui::TextWrapped("%s: %s/%s <-> %s/%s",
+                                   pair.robot_name.c_str(),
+                                   pair.link_a_name.c_str(),
+                                   pair.shape_a_name.c_str(),
+                                   pair.link_b_name.c_str(),
+                                   pair.shape_b_name.c_str());
+                ImGui::TextDisabled("Pos: [%.4f, %.4f, %.4f] m | Robot ID: %llu | Shapes: %llu / %llu",
+                                    pair.contact_position_m[0],
+                                    pair.contact_position_m[1],
+                                    pair.contact_position_m[2],
+                                    static_cast<unsigned long long>(pair.robot_stable_id),
+                                    static_cast<unsigned long long>(pair.shape_a_stable_id),
+                                    static_cast<unsigned long long>(pair.shape_b_stable_id));
+                if (!pair.shape_a_scene_path.empty()) {
+                    if (ImGui::SmallButton("Focus Shape A")) {
+                        JumpToScenePath(pair.shape_a_scene_path, true);
+                    }
+                    ImGui::SameLine();
+                }
+                if (!pair.shape_b_scene_path.empty()) {
+                    if (ImGui::SmallButton("Focus Shape B")) {
+                        JumpToScenePath(pair.shape_b_scene_path, true);
+                    }
+                    ImGui::SameLine();
+                }
+                if (!pair.robot_scene_path.empty()) {
+                    if (ImGui::SmallButton("Select Robot")) {
+                        JumpToScenePath(pair.robot_scene_path, false);
+                    }
+                }
+                if (!pair.relevant_joints.empty()) {
+                    ImGui::TextDisabled("Relevant joints:");
+                    for (std::size_t ji = 0; ji < pair.relevant_joints.size(); ++ji) {
+                        const InitialSelfContactJointInfo& j = pair.relevant_joints[ji];
+                        ImGui::PushID(static_cast<int>(ji));
+                        ImGui::SameLine();
+                        const std::string jlbl = j.joint_name + "=" +
+                                                 std::to_string(j.initial_position).substr(0, 6);
+                        if (ImGui::SmallButton(jlbl.c_str()) && !j.scene_path.empty()) {
+                            JumpToScenePath(j.scene_path, false);
+                        }
+                        if (ImGui::IsItemHovered()) {
+                            ImGui::SetTooltip("%s\ninitial_position=%.6f, ref=%.6f, stable_id=%llu",
+                                              j.scene_path.c_str(),
+                                              j.initial_position,
+                                              j.reference_position,
+                                              static_cast<unsigned long long>(j.stable_id));
+                        }
+                        ImGui::PopID();
+                    }
+                }
+                ImGui::PopID();
+            }
+            ImGui::TreePop();
         }
         if (!r.diagnostics.empty() && ImGui::TreeNodeEx("Diagnostics", ImGuiTreeNodeFlags_DefaultOpen)) {
             for (std::size_t i = 0; i < r.diagnostics.size(); ++i) {

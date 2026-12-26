@@ -117,6 +117,15 @@ public:
 
     [[nodiscard]] const std::string& GetStableId() const;
 
+    // Preserves resolved InstanceScoped stable keys on in-memory expanded runtime
+    // clones (e.g. ScenePlaySession / PackMode::ExpandInstances) without mutating
+    // user-authored local stable_id validation rules or on-disk .jscn format.
+    void SetResolvedStableKeyOverride(std::string stable_key);
+
+    [[nodiscard]] const std::string& GetResolvedStableKeyOverride() const noexcept {
+        return resolved_stable_key_override_;
+    }
+
     [[nodiscard]] std::uint32_t GetInheritedInstanceDepth() const noexcept {
         return inherited_instance_depth_;
     }
@@ -529,6 +538,7 @@ private:
     std::string name_;
     std::string semantic_label_;
     std::string stable_id_;
+    std::string resolved_stable_key_override_;
     SceneTree *tree_ = nullptr;
     SceneTree *root_owner_tree_ = nullptr;
     bool inside_tree_ = false;

@@ -780,6 +780,7 @@ public:
 private:
     bool AddAuthoredRobotToSpec(void* spec, const PhysicsRobotSnapshot& robot,
                                std::size_t robot_index, const std::string& prefix);
+    bool AddInitialStateKeyframeToSpec(void* spec, const void* model_ptr);
     void AddLooseSceneGeomsToSpec(void* spec);
     void AddTerrainGeomsToSpec(void* spec);
     void SetLastError(std::string error) { if (error_) *error_ = std::move(error); }
@@ -1005,13 +1006,43 @@ bool ModelBuilder::Compile() {
         }
     }
 
+    // Compile an isolated spec copy to resolve MuJoCo's exact nq/nv/nu/qpos0/joint/actuator layout
+    // so parent_spec is compiled strictly ONCE after attaching the initial_state keyframe (avoiding
+    // MuJoCo's double-compile mutation of authored spec attributes such as equality solimp).
+    std::unique_ptr<mjSpec, decltype(&mj_deleteSpec)> probe_spec(
+            mj_copySpec(parent_spec),
+            mj_deleteSpec);
+    if (!probe_spec) {
+        SetLastError("MuJoCo failed to copy spec for initial_state keyframe layout resolution.");
+        return false;
+    }
+    std::unique_ptr<mjModel, decltype(&mj_deleteModel)> probe_model(
+            mj_compile(probe_spec.get(), nullptr),
+            mj_deleteModel);
+    if (!probe_model) {
+        const std::string compile_error =
+                mjs_getError(probe_spec.get()) ? mjs_getError(probe_spec.get()) : "unknown error";
+        SetLastError(fmt::format("MuJoCo failed to compile authored scene model: {}", compile_error));
+        return false;
+    }
+
+    // Emit standard named MJCF keyframe "initial_state" derived from the exact authored initial state
+    // (qpos/qvel/ctrl) without ever mutating model qpos0 or joint ref attributes. External MuJoCo
+    // consumers must still explicitly invoke mj_resetDataKeyframe() to apply it.
+    if (!AddInitialStateKeyframeToSpec(parent_spec, probe_model.get())) {
+        return false;
+    }
+    probe_model.reset();
+    probe_spec.reset();
+
     std::unique_ptr<mjModel, decltype(&mj_deleteModel)> compiled_model(
             mj_compile(parent_spec, nullptr),
             mj_deleteModel);
     if (!compiled_model) {
         const std::string compile_error =
                 mjs_getError(parent_spec) ? mjs_getError(parent_spec) : "unknown error";
-        SetLastError(fmt::format("MuJoCo failed to compile authored scene model: {}", compile_error));
+        SetLastError(fmt::format("MuJoCo failed to compile authored scene model with initial_state keyframe: {}",
+                                 compile_error));
         return false;
     }
 
@@ -1429,6 +1460,186 @@ bool ModelBuilder::AddAuthoredRobotToSpec(void* parent_spec_ptr,
              robot.name,
              prefix);
     GOB_UNUSED(robot_index);
+    return true;
+}
+
+bool ModelBuilder::AddInitialStateKeyframeToSpec(void* spec_ptr, const void* model_ptr) {
+    auto* spec = static_cast<mjSpec*>(spec_ptr);
+    const auto* model = static_cast<const mjModel*>(model_ptr);
+    if (spec == nullptr || model == nullptr) {
+        SetLastError("Cannot add initial_state keyframe to null MuJoCo spec or model.");
+        return false;
+    }
+
+    const auto canonicalize_quat = [](const Matrix3& linear) -> Quaterniond {
+        const Matrix3d linear_d = linear.cast<double>();
+        Quaterniond q(linear_d);
+        if (!q.coeffs().allFinite() || q.norm() <= 1e-12) {
+            return Quaterniond::Identity();
+        }
+        q.normalize();
+        if (q.w() < 0.0 ||
+            (q.w() == 0.0 && (q.x() < 0.0 || (q.x() == 0.0 && (q.y() < 0.0 || (q.y() == 0.0 && q.z() < 0.0)))))) {
+            q.coeffs() = -q.coeffs();
+        }
+        return q;
+    };
+
+    std::vector<double> key_qpos(model->qpos0, model->qpos0 + model->nq);
+    std::vector<double> key_qvel(static_cast<std::size_t>(std::max<mjtSize>(0, model->nv)), 0.0);
+    std::vector<double> key_ctrl(static_cast<std::size_t>(std::max<mjtSize>(0, model->nu)), 0.0);
+
+    std::unordered_map<int, const PhysicsJointSnapshot*> joint_by_mj_id;
+
+    for (const MuJoCoRobotBinding& binding : robot_bindings_) {
+        if (binding.robot_index >= scene_snapshot_.robots.size()) {
+            continue;
+        }
+        const PhysicsRobotSnapshot& robot = scene_snapshot_.robots[binding.robot_index];
+        const std::string& prefix = binding.prefix;
+
+        if (robot.standalone_rigid_body && robot.links.size() == 1) {
+            const PhysicsLinkSnapshot& link = robot.links.front();
+            const std::string free_joint_name = prefix + "free_joint";
+            const int jid = mj_name2id(model, mjOBJ_JOINT, free_joint_name.c_str());
+            if (jid >= 0 && model->jnt_type[jid] == mjJNT_FREE) {
+                const int qadr = model->jnt_qposadr[jid];
+                const int dadr = model->jnt_dofadr[jid];
+                const Quaterniond q = canonicalize_quat(link.global_transform.linear());
+                const Vector3d pos = link.global_transform.translation().cast<double>();
+                const Vector3d lin_vel = link.initial_linear_velocity.cast<double>();
+                const Vector3d ang_vel_world = link.initial_angular_velocity.cast<double>();
+                const Vector3d ang_vel_body = q.conjugate() * ang_vel_world;
+                if (qadr >= 0 && qadr + 6 < model->nq) {
+                    key_qpos[static_cast<std::size_t>(qadr + 0)] = pos.x();
+                    key_qpos[static_cast<std::size_t>(qadr + 1)] = pos.y();
+                    key_qpos[static_cast<std::size_t>(qadr + 2)] = pos.z();
+                    key_qpos[static_cast<std::size_t>(qadr + 3)] = q.w();
+                    key_qpos[static_cast<std::size_t>(qadr + 4)] = q.x();
+                    key_qpos[static_cast<std::size_t>(qadr + 5)] = q.y();
+                    key_qpos[static_cast<std::size_t>(qadr + 6)] = q.z();
+                }
+                if (dadr >= 0 && dadr + 5 < model->nv) {
+                    key_qvel[static_cast<std::size_t>(dadr + 0)] = lin_vel.x();
+                    key_qvel[static_cast<std::size_t>(dadr + 1)] = lin_vel.y();
+                    key_qvel[static_cast<std::size_t>(dadr + 2)] = lin_vel.z();
+                    key_qvel[static_cast<std::size_t>(dadr + 3)] = ang_vel_body.x();
+                    key_qvel[static_cast<std::size_t>(dadr + 4)] = ang_vel_body.y();
+                    key_qvel[static_cast<std::size_t>(dadr + 5)] = ang_vel_body.z();
+                }
+            }
+            continue;
+        }
+
+        std::unordered_map<std::string, const PhysicsLinkSnapshot*> links_by_name;
+        for (const PhysicsLinkSnapshot& link : robot.links) {
+            links_by_name.emplace(link.name, &link);
+        }
+
+        for (const PhysicsJointSnapshot& joint : robot.joints) {
+            const std::string runtime_joint_name = prefix + joint.name;
+            const int jid = mj_name2id(model, mjOBJ_JOINT, runtime_joint_name.c_str());
+            if (jid < 0) {
+                continue;
+            }
+            joint_by_mj_id.emplace(jid, &joint);
+            const int qadr = model->jnt_qposadr[jid];
+            const int dadr = model->jnt_dofadr[jid];
+            const int jtype = model->jnt_type[jid];
+
+            if (jtype == mjJNT_FREE) {
+                const auto child_it = links_by_name.find(joint.child_link);
+                const PhysicsLinkSnapshot* child =
+                        child_it != links_by_name.end() ? child_it->second : nullptr;
+                const Affine3& tf = child != nullptr ? child->global_transform : joint.global_transform;
+                const Quaterniond q = canonicalize_quat(tf.linear());
+                const Vector3d pos = tf.translation().cast<double>();
+                const Vector3d lin_vel = child != nullptr
+                                                 ? Vector3d(child->initial_linear_velocity.cast<double>())
+                                                 : Vector3d::Zero();
+                const Vector3d ang_vel_world = child != nullptr
+                                                       ? Vector3d(child->initial_angular_velocity.cast<double>())
+                                                       : Vector3d::Zero();
+                const Vector3d ang_vel_body = q.conjugate() * ang_vel_world;
+                if (qadr >= 0 && qadr + 6 < model->nq) {
+                    key_qpos[static_cast<std::size_t>(qadr + 0)] = pos.x();
+                    key_qpos[static_cast<std::size_t>(qadr + 1)] = pos.y();
+                    key_qpos[static_cast<std::size_t>(qadr + 2)] = pos.z();
+                    key_qpos[static_cast<std::size_t>(qadr + 3)] = q.w();
+                    key_qpos[static_cast<std::size_t>(qadr + 4)] = q.x();
+                    key_qpos[static_cast<std::size_t>(qadr + 5)] = q.y();
+                    key_qpos[static_cast<std::size_t>(qadr + 6)] = q.z();
+                }
+                if (dadr >= 0 && dadr + 5 < model->nv) {
+                    key_qvel[static_cast<std::size_t>(dadr + 0)] = lin_vel.x();
+                    key_qvel[static_cast<std::size_t>(dadr + 1)] = lin_vel.y();
+                    key_qvel[static_cast<std::size_t>(dadr + 2)] = lin_vel.z();
+                    key_qvel[static_cast<std::size_t>(dadr + 3)] = ang_vel_body.x();
+                    key_qvel[static_cast<std::size_t>(dadr + 4)] = ang_vel_body.y();
+                    key_qvel[static_cast<std::size_t>(dadr + 5)] = ang_vel_body.z();
+                }
+            } else if (jtype == mjJNT_HINGE || jtype == mjJNT_SLIDE) {
+                const double start_pos = static_cast<double>(
+                        joint.has_authored_initial_position ? joint.initial_position : joint.joint_position);
+                if (qadr >= 0 && qadr < model->nq) {
+                    key_qpos[static_cast<std::size_t>(qadr)] = start_pos;
+                }
+                if (dadr >= 0 && dadr < model->nv) {
+                    key_qvel[static_cast<std::size_t>(dadr)] = static_cast<double>(joint.initial_velocity);
+                }
+            }
+        }
+    }
+
+    for (int actuator_id = 0; actuator_id < model->nu; ++actuator_id) {
+        if (model->actuator_trntype[actuator_id] != mjTRN_JOINT &&
+            model->actuator_trntype[actuator_id] != mjTRN_JOINTINPARENT) {
+            continue;
+        }
+        const int jid = model->actuator_trnid[2 * actuator_id];
+        const auto jit = joint_by_mj_id.find(jid);
+        if (jit == joint_by_mj_id.end() || jit->second == nullptr) {
+            continue;
+        }
+        const PhysicsJointSnapshot& joint = *jit->second;
+        const char* act_name_cstr = mj_id2name(model, mjOBJ_ACTUATOR, actuator_id);
+        const std::string actuator_name = act_name_cstr != nullptr ? act_name_cstr : std::string{};
+        const auto drive_mode = static_cast<JointDriveMode>(joint.drive_mode);
+        const double start_pos = static_cast<double>(
+                joint.has_authored_initial_position ? joint.initial_position : joint.joint_position);
+        if (EndsWith(actuator_name, "_position") || drive_mode == JointDriveMode::Position) {
+            key_ctrl[static_cast<std::size_t>(actuator_id)] = start_pos;
+        } else if (EndsWith(actuator_name, "_velocity") || drive_mode == JointDriveMode::Velocity) {
+            key_ctrl[static_cast<std::size_t>(actuator_id)] = static_cast<double>(joint.initial_velocity);
+        } else {
+            key_ctrl[static_cast<std::size_t>(actuator_id)] = 0.0;
+        }
+    }
+
+    const auto all_finite = [](const std::vector<double>& v) {
+        return std::all_of(v.begin(), v.end(), [](double x) { return std::isfinite(x); });
+    };
+    if (!all_finite(key_qpos) || !all_finite(key_qvel) || !all_finite(key_ctrl)) {
+        SetLastError("Initial state keyframe contains non-finite qpos, qvel, or ctrl values.");
+        return false;
+    }
+
+    mjsKey* key = mjs_addKey(spec);
+    if (key == nullptr) {
+        SetLastError("MuJoCo failed to allocate initial_state keyframe.");
+        return false;
+    }
+    mjs_setName(key->element, "initial_state");
+    key->time = 0.0;
+    if (model->nq > 0) {
+        mjs_setDouble(key->qpos, key_qpos.data(), model->nq);
+    }
+    if (model->nv > 0) {
+        mjs_setDouble(key->qvel, key_qvel.data(), model->nv);
+    }
+    if (model->nu > 0) {
+        mjs_setDouble(key->ctrl, key_ctrl.data(), model->nu);
+    }
     return true;
 }
 

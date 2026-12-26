@@ -1060,7 +1060,10 @@ void RegisterManualModuleFunctions(py::module_& module) {
                   bool include_compiled_mujoco_artifact,
                   bool fail_on_unresolved_overrides,
                   bool fail_on_compile_warnings,
-                  bool require_authored_stable_ids) {
+                  bool require_authored_stable_ids,
+                  bool check_initial_self_contacts,
+                  double initial_self_contact_penetration_threshold_m,
+                  bool fail_on_initial_self_contact) {
                    EnsureRuntimeContext();
                    ReadOnlySceneExportOptions options;
                    options.require_double_precision = require_double_precision;
@@ -1068,6 +1071,10 @@ void RegisterManualModuleFunctions(py::module_& module) {
                    options.fail_on_unresolved_overrides = fail_on_unresolved_overrides;
                    options.fail_on_compile_warnings = fail_on_compile_warnings;
                    options.require_authored_stable_ids = require_authored_stable_ids;
+                   options.check_initial_self_contacts = check_initial_self_contacts;
+                   options.initial_self_contact_penetration_threshold_m =
+                           initial_self_contact_penetration_threshold_m;
+                   options.fail_on_initial_self_contact = fail_on_initial_self_contact;
                    const SceneValidationReport report =
                            SceneBundleWorkflow::ValidateSceneFromPath(scene_path, options);
                    const std::string json_text = SceneBundleWorkflow::ToJson(report).dump();
@@ -1078,7 +1085,10 @@ void RegisterManualModuleFunctions(py::module_& module) {
                py::arg("include_compiled_mujoco_artifact") = false,
                py::arg("fail_on_unresolved_overrides") = true,
                py::arg("fail_on_compile_warnings") = false,
-               py::arg("require_authored_stable_ids") = false);
+               py::arg("require_authored_stable_ids") = false,
+               py::arg("check_initial_self_contacts") = true,
+               py::arg("initial_self_contact_penetration_threshold_m") = 0.001,
+               py::arg("fail_on_initial_self_contact") = false);
 
     module.def("export_readonly_scene_bundle",
                [](const std::string& scene_path,
@@ -1088,7 +1098,10 @@ void RegisterManualModuleFunctions(py::module_& module) {
                   bool fail_on_unresolved_overrides,
                   bool fail_on_compile_warnings,
                   bool overwrite,
-                  bool require_authored_stable_ids) {
+                  bool require_authored_stable_ids,
+                  bool check_initial_self_contacts,
+                  double initial_self_contact_penetration_threshold_m,
+                  bool fail_on_initial_self_contact) {
                    EnsureRuntimeContext();
                    ReadOnlySceneExportOptions options;
                    options.require_double_precision = require_double_precision;
@@ -1096,6 +1109,10 @@ void RegisterManualModuleFunctions(py::module_& module) {
                    options.fail_on_unresolved_overrides = fail_on_unresolved_overrides;
                    options.fail_on_compile_warnings = fail_on_compile_warnings;
                    options.require_authored_stable_ids = require_authored_stable_ids;
+                   options.check_initial_self_contacts = check_initial_self_contacts;
+                   options.initial_self_contact_penetration_threshold_m =
+                           initial_self_contact_penetration_threshold_m;
+                   options.fail_on_initial_self_contact = fail_on_initial_self_contact;
                    ReadOnlySceneBundleWriteOptions write_options;
                    write_options.overwrite_existing = overwrite;
                    const SceneBundleExportReport report = SceneBundleWorkflow::ExportSceneBundleFromPath(
@@ -1114,7 +1131,10 @@ void RegisterManualModuleFunctions(py::module_& module) {
                py::arg("fail_on_unresolved_overrides") = true,
                py::arg("fail_on_compile_warnings") = false,
                py::arg("overwrite") = false,
-               py::arg("require_authored_stable_ids") = false);
+               py::arg("require_authored_stable_ids") = false,
+               py::arg("check_initial_self_contacts") = true,
+               py::arg("initial_self_contact_penetration_threshold_m") = 0.001,
+               py::arg("fail_on_initial_self_contact") = false);
 
     module.def("verify_readonly_scene_bundle",
                [](const std::string& bundle_dir,
@@ -1145,7 +1165,8 @@ void RegisterManualModuleFunctions(py::module_& module) {
                   bool overwrite,
                   bool allow_f32_override,
                   bool fail_on_warnings_override,
-                  bool require_authored_stable_ids_override) {
+                  bool require_authored_stable_ids_override,
+                  bool fail_on_initial_self_contact_override) {
                    EnsureRuntimeContext();
                    SceneCatalogBatchOptions options;
                    if (mode == "validate") {
@@ -1162,6 +1183,7 @@ void RegisterManualModuleFunctions(py::module_& module) {
                    options.allow_f32_override = allow_f32_override;
                    options.fail_on_warnings_override = fail_on_warnings_override;
                    options.require_authored_stable_ids_override = require_authored_stable_ids_override;
+                   options.fail_on_initial_self_contact_override = fail_on_initial_self_contact_override;
                    const SceneCatalogBatchReport report =
                            SceneBundleWorkflow::RunSceneCatalogBatch(catalog_path, options);
                    const std::string json_text = SceneBundleWorkflow::ToJson(report).dump();
@@ -1172,7 +1194,8 @@ void RegisterManualModuleFunctions(py::module_& module) {
                py::arg("overwrite") = false,
                py::arg("allow_f32_override") = false,
                py::arg("fail_on_warnings_override") = false,
-               py::arg("require_authored_stable_ids_override") = false);
+               py::arg("require_authored_stable_ids_override") = false,
+               py::arg("fail_on_initial_self_contact_override") = false);
 
     module.def("diff_readonly_scene_bundles",
                [](const std::string& before_bundle_dir,
