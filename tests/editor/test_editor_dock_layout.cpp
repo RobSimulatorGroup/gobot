@@ -98,4 +98,34 @@ TEST_F(EditorDockLayoutTest, BottomDockTabsConsoleAndPythonAndWidensSceneTree) {
     EXPECT_GT(console->Pos.y, viewport->Pos.y);
 }
 
+TEST_F(EditorDockLayoutTest, UpgradeFromOlderLayoutAutoDocksAssetBrowserIntoBottomDock) {
+    // Simulate an older persisted imgui.ini that has Console/Python/Scene Bundle docked at the bottom
+    // but no saved entry for ###asset_browser yet.
+    ImGui::DockBuilderRemoveNode(dockspace_);
+    ImGui::DockBuilderAddNode(dockspace_);
+    ImGui::DockBuilderSetNodeSize(dockspace_, ImVec2(1600, 900));
+    ImGuiID main = dockspace_;
+    ImGuiID bottom = ImGui::DockBuilderSplitNode(main, ImGuiDir_Down, 0.22f, nullptr, &main);
+    ImGui::DockBuilderDockWindow("###scene_view3d", main);
+    ImGui::DockBuilderDockWindow("###console", bottom);
+    ImGui::DockBuilderDockWindow("###python", bottom);
+    ImGui::DockBuilderDockWindow("###scene_bundle", bottom);
+    ImGui::DockBuilderGetNode(bottom)->SelectedTabId = ImHashStr("###console");
+    ImGui::DockBuilderFinish(dockspace_);
+
+    ASSERT_EQ(Dock("###asset_browser"), nullptr);
+    EXPECT_TRUE(gobot::EnsureEditorPanelDockedWithPeers(
+            "###asset_browser", {"###console", "###scene_bundle", "###python"}, 3));
+    ASSERT_NE(Dock("###asset_browser"), nullptr);
+    EXPECT_EQ(Dock("###asset_browser"), Dock("###console"));
+    EXPECT_EQ(ImGui::FindWindowSettingsByID(ImHashStr("###asset_browser"))->DockOrder, 3);
+    EXPECT_EQ(Dock("###console")->SelectedTabId, ImHashStr("###console"));
+
+    // Subsequent calls respect saved settings (will not override if the user moves Asset Browser elsewhere).
+    ImGui::DockBuilderDockWindow("###asset_browser", Dock("###scene_view3d")->ID);
+    EXPECT_FALSE(gobot::EnsureEditorPanelDockedWithPeers(
+            "###asset_browser", {"###console", "###scene_bundle", "###python"}, 3));
+    EXPECT_EQ(Dock("###asset_browser"), Dock("###scene_view3d"));
+}
+
 } // namespace

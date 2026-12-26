@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "gobot/core/config/project_setting.hpp"
+#include "gobot/core/io/resource_format_mjcf.hpp"
 #include "gobot/core/registration.hpp"
 #include "gobot/editor/editor.hpp"
 #include "gobot/editor/scene_authoring.hpp"
@@ -55,6 +56,9 @@ std::uint64_t ComputeSelectionSignature(const AssetSelectionContext& ctx) noexce
     h = HashCombine64(h, HashString64(ctx.selected_instance_source_scene));
     for (const std::string& tag : ctx.required_mount_interface_tags) {
         h = HashCombine64(h, HashString64(tag));
+    }
+    for (const std::string& enc : ctx.enclosing_scene_paths) {
+        h = HashCombine64(h, HashString64(enc));
     }
     return h;
 }
@@ -604,14 +608,13 @@ const char* AssetBrowserPanel::DragDropPayloadTypeForEntry(const AssetMetadataEn
 
 bool AssetBrowserPanel::IsAssetDragSupported(const AssetMetadataEntry& entry,
                                              std::string* out_disabled_reason) {
-    if (entry.file_kind == AssetFileKind::MjcfModel) {
-#ifndef GOBOT_HAS_MUJOCO
+    if (entry.file_kind == AssetFileKind::MjcfModel &&
+        !ResourceFormatLoaderMJCF::IsMuJoCoAvailable()) {
         if (out_disabled_reason != nullptr) {
             *out_disabled_reason =
                     "MJCF import is unavailable (reconfigure with -DGOB_BUILD_MUJOCO=ON).";
         }
         return false;
-#endif
     }
     if (entry.default_drop_behavior == AssetDropBehavior::None &&
         entry.file_kind != AssetFileKind::PythonScript) {
@@ -640,6 +643,17 @@ AssetSelectionContext AssetBrowserPanel::BuildSelectionContextFromEditor(const E
         return ctx;
     }
     ctx.has_selection = true;
+
+    for (const Node* anc = sel->GetParent(); anc != nullptr; anc = anc->GetParent()) {
+        if (anc->GetSceneInstance().IsValid()) {
+            const std::string p = ProjectAssetIndex::NormalizeResPath(anc->GetSceneInstance()->GetPath());
+            if (!p.empty() && std::find(ctx.enclosing_scene_paths.begin(),
+                                        ctx.enclosing_scene_paths.end(), p) == ctx.enclosing_scene_paths.end()) {
+                ctx.enclosing_scene_paths.push_back(p);
+            }
+        }
+        if (anc == root) break;
+    }
 
     if (const auto* joint = Object::PointerCastTo<Joint3D>(sel)) {
         bool has_mounted = false;
@@ -867,6 +881,7 @@ void AssetBrowserPanel::DrawToolbar() {
 
 void AssetBrowserPanel::DrawCategoryAndDirectoryPane(float pane_width) {
     ImGui::BeginChild("##AssetBrowserLeftPane", ImVec2(pane_width, 0.0f), true);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 2.0f));
 
     std::unordered_map<RoboticsAssetCategory, std::size_t> counts;
     std::size_t total_visible = 0;
@@ -923,6 +938,7 @@ void AssetBrowserPanel::DrawCategoryAndDirectoryPane(float pane_width) {
         ImGui::TextDisabled("(No project)");
     }
 
+    ImGui::PopStyleVar();
     ImGui::EndChild();
 }
 
@@ -1052,16 +1068,18 @@ void AssetBrowserPanel::DrawAssetContentPane(float pane_width) {
         const ImVec4 tint = selection_context_.selected_is_mount_joint
                 ? ImVec4(0.28f, 0.88f, 0.62f, 1.0f)
                 : ImVec4(0.36f, 0.78f, 0.96f, 1.0f);
+        ImGui::PushTextWrapPos(0.0f);
         if (selection_context_.selected_is_mount_joint) {
-            ImGui::TextColored(tint, "%s Active Mount Socket selected%s",
+            ImGui::TextColored(tint, "%s Mount Socket selected%s",
                                ICON_MDI_LINK_VARIANT,
                                selection_context_.selected_joint_has_mounted_robot
-                                       ? " (occupied — select mounted tool to replace)"
-                                       : " — drag or click Mount on a compatible tool");
+                                       ? " (occupied — select mounted tool to replace)."
+                                       : " — drag or click Mount on a compatible tool.");
         } else {
-            ImGui::TextColored(tint, "%s Mounted Tool Instance selected — drag a tool to replace or click Replace",
+            ImGui::TextColored(tint, "%s Mounted Tool selected — drag a tool or click Replace.",
                                ICON_MDI_SWAP_HORIZONTAL);
         }
+        ImGui::PopTextWrapPos();
         ImGui::Separator();
     }
 
@@ -1102,7 +1120,7 @@ void AssetBrowserPanel::DrawAssetContentPane(float pane_width) {
 void AssetBrowserPanel::DrawGridView() {
     const float avail_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
     const float spacing = 8.0f;
-    const float card_w = tile_size_ + 16.0f;
+    const float card_w = std::max(tile_size_ + 28.0f, 136.0f);
     const float label_h = ImGui::GetTextLineHeight() * 2.0f + 12.0f;
     const float card_h = tile_size_ + label_h;
     const float row_stride = card_h + spacing;
@@ -1197,8 +1215,9 @@ void AssetBrowserPanel::DrawGridView() {
                 draw_list->AddRectFilled(card_min, card_max, bg_col, 5.0f);
                 draw_list->AddRect(card_min, card_max, border_col, 5.0f, 0, is_selected ? 2.0f : 1.0f);
 
-                // Thumbnail preview box
-                const ImVec2 thumb_min(card_min.x + 8.0f, card_min.y + 6.0f);
+                // Thumbnail preview box (horizontally centered inside card for wider label clearance)
+                const float thumb_x = card_min.x + std::floor((card_w - tile_size_) * 0.5f);
+                const ImVec2 thumb_min(thumb_x, card_min.y + 6.0f);
                 const ImVec2 thumb_max(thumb_min.x + tile_size_, thumb_min.y + tile_size_);
                 draw_list->AddRectFilled(thumb_min, thumb_max, IM_COL32(22, 25, 31, 255), 4.0f);
 
@@ -1389,21 +1408,9 @@ void AssetBrowserPanel::DrawDetailsDrawer(float pane_width) {
         return;
     }
 
-    // Header + favorite star toggle
-    ImGui::Text("%s %s", CategoryIcon(entry->category), entry->file_name.c_str());
-    ImGui::SameLine();
-    const bool is_fav = IsFavorite(entry->res_path);
-    if (ImGui::SmallButton(is_fav ? (ICON_MDI_STAR "##FavToggle") : (ICON_MDI_STAR_OUTLINE "##FavToggle"))) {
-        ToggleFavorite(entry->res_path);
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip(is_fav ? "Remove from Favorites" : "Add to Favorites");
-    }
-    ImGui::TextDisabled("%s", entry->res_path.c_str());
-    ImGui::Separator();
-
-    // Large studio thumbnail preview
-    const float preview_px = std::clamp(ImGui::GetContentRegionAvail().x - 16.0f, 72.0f, 136.0f);
+    // Compact horizontal header: square studio thumbnail beside title, path, type & key counts
+    // so Preview, Type, Mount, Action Buttons, Dependencies, and Used By stay visible above the fold.
+    const float preview_px = 64.0f;
     AssetThumbnailView thumb;
     if (thumbnail_service_) {
         thumb = thumbnail_service_->RequestOrGet(
@@ -1427,60 +1434,136 @@ void AssetBrowserPanel::DrawDetailsDrawer(float pane_width) {
     dl->AddRect(pmin, pmax, IM_COL32(66, 74, 88, 255), 5.0f);
     ImGui::Dummy(ImVec2(preview_px, preview_px));
 
-    // Type & robotics counts
-    ImGui::Text("Type: %s (%s)", CategoryDisplayName(entry->category), ToString(entry->file_kind));
-    ImGui::TextDisabled("Drop: %s · %s",
-                        ToString(entry->default_drop_behavior),
-                        FormatByteSize(entry->file_size_bytes).c_str());
-    if (!entry->semantic_label.empty()) {
-        ImGui::Text("Semantic: %s", entry->semantic_label.c_str());
+    ImGui::SameLine(0.0f, 8.0f);
+    ImGui::BeginGroup();
+    const float header_text_w = std::max(60.0f, ImGui::GetContentRegionAvail().x - 28.0f);
+    const std::string header_name = TruncateLabelForWidth(entry->file_name, header_text_w);
+    ImGui::Text("%s %s", CategoryIcon(entry->category), header_name.c_str());
+    if (ImGui::IsItemHovered() && header_name != entry->file_name) {
+        ImGui::SetTooltip("%s", entry->file_name.c_str());
     }
-    if (!entry->stable_id.empty()) {
-        ImGui::TextDisabled("Stable ID: %s", entry->stable_id.c_str());
+    ImGui::SameLine();
+    const bool is_fav = IsFavorite(entry->res_path);
+    if (ImGui::SmallButton(is_fav ? (ICON_MDI_STAR "##FavToggle") : (ICON_MDI_STAR_OUTLINE "##FavToggle"))) {
+        ToggleFavorite(entry->res_path);
     }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip(is_fav ? "Remove from Favorites" : "Add to Favorites");
+    }
+    const std::string compact_path =
+            TruncateLabelForWidth(entry->res_path, std::max(60.0f, ImGui::GetContentRegionAvail().x));
+    ImGui::TextDisabled("%s", compact_path.c_str());
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", entry->res_path.c_str());
+    }
+    ImGui::Text("Type: %s", CategoryDisplayName(entry->category));
     if (entry->file_kind == AssetFileKind::SceneJscn) {
-        ImGui::Text("Nodes: %u | Links: %u | Joints: %u (%u DOF)",
-                    entry->node_count, entry->link_count, entry->joint_count, entry->actuated_dof_count);
         if (entry->attachment_pad_count > 0 || entry->camera_count > 0 || entry->sensor_count > 0) {
-            ImGui::Text("Pads: %u | Cams: %u | Sensors: %u",
-                        entry->attachment_pad_count, entry->camera_count, entry->sensor_count);
+            ImGui::TextDisabled("%uL · %uJ (%u DOF) · %u pad",
+                                entry->link_count, entry->joint_count, entry->actuated_dof_count,
+                                entry->attachment_pad_count);
+        } else {
+            ImGui::TextDisabled("%u nodes · %uL · %uJ (%u DOF)",
+                                entry->node_count, entry->link_count, entry->joint_count,
+                                entry->actuated_dof_count);
         }
-        if (entry->tool_mechanism_flags != ToolMechanism_None) {
-            ImGui::Text("Mechanism: %s", BuildToolMechanismSummary(entry->tool_mechanism_flags).c_str());
+    } else {
+        ImGui::TextDisabled("%s · %s",
+                            ToString(entry->file_kind),
+                            FormatByteSize(entry->file_size_bytes).c_str());
+    }
+    ImGui::EndGroup();
+
+    const AssetCompatibilityResult compat =
+            ProjectAssetIndex::EvaluateCompatibility(*entry, selection_context_);
+
+    // Primary action buttons immediately below header so Add / Mount / Replace stay above the fold.
+    auto* editor = Editor::GetInstanceOrNull();
+    const bool read_only = (editor == nullptr || editor->IsSceneTreeReadOnly());
+    std::string drag_disabled_reason;
+    const bool drag_supported = IsAssetDragSupported(*entry, &drag_disabled_reason);
+
+    if (!drag_supported && !drag_disabled_reason.empty()) {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(ImVec4(0.96f, 0.56f, 0.28f, 1.0f), "%s", drag_disabled_reason.c_str());
+        ImGui::PopTextWrapPos();
+    }
+
+    if (entry->file_kind == AssetFileKind::SceneJscn) {
+        const char* primary_label =
+                (compat.compatible && compat.kind == AssetMountCompatibilityKind::MountableOnJoint)
+                        ? (ICON_MDI_LINK_VARIANT " Mount")
+                        : (ICON_MDI_PLUS " Add");
+        if (read_only) ImGui::BeginDisabled();
+        if (ImGui::SmallButton(primary_label)) {
+            ExecutePrimaryInsertOrMountAction(*entry);
         }
-        if (entry->sensor_flags != SensorCapability_None) {
-            ImGui::Text("Sensors: %s", BuildSensorSummary(entry->sensor_flags).c_str());
+        if (selection_context_.selected_is_scene_instance) {
+            ImGui::SameLine(0.0f, 4.0f);
+            if (ImGui::SmallButton(ICON_MDI_SWAP_HORIZONTAL " Replace")) {
+                ExecuteReplaceSelectedAction(*entry);
+            }
+        }
+        if (read_only) ImGui::EndDisabled();
+
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ImGui::SmallButton(ICON_MDI_OPEN_IN_NEW " Open")) {
+            ExecuteDefaultOpenAction(*entry);
+        }
+        ImGui::SameLine(0.0f, 4.0f);
+        if (ImGui::SmallButton(ICON_MDI_REFRESH "##RebuildThumb") && thumbnail_service_) {
+            thumbnail_service_->InvalidateAsset(entry->res_path);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Rebuild Thumbnail");
+        }
+    } else if (entry->file_kind == AssetFileKind::PythonScript) {
+        if (ImGui::SmallButton(ICON_MDI_OPEN_IN_NEW " Open Script")) {
+            ExecuteDefaultOpenAction(*entry);
+        }
+    } else {
+        const bool can_exec = !read_only && drag_supported;
+        if (!can_exec) ImGui::BeginDisabled();
+        const char* action_label = "Add";
+        if (entry->file_kind == AssetFileKind::Mesh) action_label = ICON_MDI_CUBE " Add Mesh";
+        else if (entry->category == RoboticsAssetCategory::Material) action_label = ICON_MDI_PALETTE " Apply";
+        else if (entry->file_kind == AssetFileKind::UrdfModel ||
+                 entry->file_kind == AssetFileKind::MjcfModel) action_label = ICON_MDI_ROBOT " Import";
+        if (ImGui::SmallButton(action_label)) {
+            ExecutePrimaryInsertOrMountAction(*entry);
+        }
+        if (!can_exec) ImGui::EndDisabled();
+        if (thumbnail_service_) {
+            ImGui::SameLine(0.0f, 4.0f);
+            if (ImGui::SmallButton(ICON_MDI_REFRESH "##RebuildThumb")) {
+                thumbnail_service_->InvalidateAsset(entry->res_path);
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Rebuild Thumbnail");
+            }
         }
     }
 
-    // Mount & selection compatibility
     ImGui::Separator();
-    ImGui::TextDisabled("Mount & Compatibility");
+
+    // Compact Mount & Compatibility + Dependencies / Used By summary (visible above fold)
+    ImGui::PushTextWrapPos(0.0f);
     if (entry->is_mountable_tool_candidate) {
         ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.58f, 1.0f),
-                           "%s Mountable on Joint3D (root: %s)",
+                           "%s Mount: Joint3D (root: %s)",
                            ICON_MDI_CHECK_CIRCLE,
                            entry->single_root_link_name.c_str());
-    }
-    if (!entry->open_mount_socket_names.empty()) {
+    } else if (!entry->open_mount_socket_names.empty()) {
         std::string socks;
         for (std::size_t i = 0; i < entry->open_mount_socket_names.size(); ++i) {
             if (i > 0) socks += ", ";
             socks += entry->open_mount_socket_names[i];
         }
-        ImGui::TextWrapped("Open Sockets (%zu): %s", entry->open_mount_socket_names.size(), socks.c_str());
-    }
-    if (!entry->mount_interface_tags.empty()) {
-        std::string tags;
-        for (std::size_t i = 0; i < entry->mount_interface_tags.size(); ++i) {
-            if (i > 0) tags += ", ";
-            tags += entry->mount_interface_tags[i];
-        }
-        ImGui::TextWrapped("Mount Tags: %s", tags.c_str());
+        ImGui::Text("Mount Sockets (%zu): %s", entry->open_mount_socket_names.size(), socks.c_str());
+    } else {
+        ImGui::TextDisabled("Mount: %s", ToString(entry->default_drop_behavior));
     }
 
-    const AssetCompatibilityResult compat =
-            ProjectAssetIndex::EvaluateCompatibility(*entry, selection_context_);
     if (compat.kind != AssetMountCompatibilityKind::NotApplicable) {
         const ImVec4 col = compat.compatible
                 ? ImVec4(0.35f, 0.92f, 0.58f, 1.0f)
@@ -1490,33 +1573,41 @@ void AssetBrowserPanel::DrawDetailsDrawer(float pane_width) {
                            compat.reason.c_str());
     }
 
-    // Dependencies
-    ImGui::Separator();
     const std::size_t total_deps =
             entry->referenced_scene_paths.size() + entry->referenced_resource_paths.size();
-    ImGui::Text("Dependencies (%zu)", total_deps);
-    if (total_deps > 0) {
-        std::size_t shown = 0;
-        for (const std::string& p : entry->referenced_scene_paths) {
-            if (shown++ >= 5u) break;
-            ImGui::BulletText("%s", p.c_str());
-        }
-        for (const std::string& p : entry->referenced_resource_paths) {
-            if (shown++ >= 5u) break;
-            ImGui::BulletText("%s", p.c_str());
-        }
-        if (total_deps > 5u) {
-            ImGui::TextDisabled("... +%zu more", total_deps - 5u);
+    const std::vector<std::string> rev_refs = snapshot_->GetReverseReferences(entry->res_path);
+    ImGui::Text("Dependencies: %zu  |  Used By: %zu", total_deps, rev_refs.size());
+    if (entry->file_kind == AssetFileKind::SceneJscn && editor != nullptr) {
+        ImGui::SameLine(0.0f, 6.0f);
+        if (ImGui::SmallButton(ICON_MDI_FILE_FIND " Refs")) {
+            editor->RequestShowSceneReferences(entry->res_path);
         }
     }
-
-    // Used By (reverse references)
-    const std::vector<std::string> rev_refs = snapshot_->GetReverseReferences(entry->res_path);
-    ImGui::Text("Used By (%zu)", rev_refs.size());
-    auto* editor = Editor::GetInstanceOrNull();
-    for (std::size_t i = 0; i < std::min<std::size_t>(rev_refs.size(), 5u); ++i) {
+    if (entry->tool_mechanism_flags != ToolMechanism_None) {
+        ImGui::TextDisabled("Mechanism: %s", BuildToolMechanismSummary(entry->tool_mechanism_flags).c_str());
+    }
+    if (!entry->semantic_label.empty()) {
+        ImGui::TextDisabled("Semantic: %s", entry->semantic_label.c_str());
+    }
+    if (!entry->stable_id.empty()) {
+        ImGui::TextDisabled("Stable ID: %s", entry->stable_id.c_str());
+    }
+    if (!entry->mount_interface_tags.empty()) {
+        std::string tags;
+        for (std::size_t i = 0; i < entry->mount_interface_tags.size(); ++i) {
+            if (i > 0) tags += ", ";
+            tags += entry->mount_interface_tags[i];
+        }
+        ImGui::TextDisabled("Mount Tags: %s", tags.c_str());
+    }
+    if (entry->sensor_flags != SensorCapability_None) {
+        ImGui::TextDisabled("Sensors: %s", BuildSensorSummary(entry->sensor_flags).c_str());
+    }
+    for (std::size_t i = 0; i < std::min<std::size_t>(rev_refs.size(), 4u); ++i) {
         ImGui::PushID(static_cast<int>(i));
-        ImGui::BulletText("%s", rev_refs[i].c_str());
+        const std::string compact_ref =
+                TruncateLabelForWidth(rev_refs[i], std::max(60.0f, ImGui::GetContentRegionAvail().x - 30.0f));
+        ImGui::BulletText("%s", compact_ref.c_str());
         if (editor != nullptr) {
             ImGui::SameLine();
             if (ImGui::SmallButton(ICON_MDI_OPEN_IN_NEW "##OpenReferrer")) {
@@ -1525,69 +1616,21 @@ void AssetBrowserPanel::DrawDetailsDrawer(float pane_width) {
         }
         ImGui::PopID();
     }
-    if (entry->file_kind == AssetFileKind::SceneJscn && editor != nullptr) {
-        if (ImGui::SmallButton(ICON_MDI_FILE_FIND " Find All References...")) {
-            editor->RequestShowSceneReferences(entry->res_path);
+    if (total_deps > 0) {
+        std::size_t shown = 0;
+        for (const std::string& p : entry->referenced_scene_paths) {
+            if (shown++ >= 4u) break;
+            ImGui::TextDisabled("  -> %s", p.c_str());
+        }
+        for (const std::string& p : entry->referenced_resource_paths) {
+            if (shown++ >= 4u) break;
+            ImGui::TextDisabled("  -> %s", p.c_str());
+        }
+        if (total_deps > 4u) {
+            ImGui::TextDisabled("  ... +%zu more", total_deps - 4u);
         }
     }
-
-    // Action buttons (Add / Mount / Replace / Open / Rebuild Thumbnail)
-    ImGui::Separator();
-    const bool read_only = (editor == nullptr || editor->IsSceneTreeReadOnly());
-    std::string drag_disabled_reason;
-    const bool drag_supported = IsAssetDragSupported(*entry, &drag_disabled_reason);
-
-    if (!drag_supported && !drag_disabled_reason.empty()) {
-        ImGui::TextColored(ImVec4(0.96f, 0.56f, 0.28f, 1.0f), "%s", drag_disabled_reason.c_str());
-    }
-
-    if (entry->file_kind == AssetFileKind::SceneJscn) {
-        const char* primary_label =
-                (compat.compatible && compat.kind == AssetMountCompatibilityKind::MountableOnJoint)
-                        ? (ICON_MDI_LINK_VARIANT " Mount on Joint")
-                        : (ICON_MDI_PLUS " Add to Scene");
-        if (read_only) ImGui::BeginDisabled();
-        if (ImGui::Button(primary_label)) {
-            ExecutePrimaryInsertOrMountAction(*entry);
-        }
-        if (selection_context_.selected_is_scene_instance) {
-            ImGui::SameLine();
-            if (ImGui::Button(ICON_MDI_SWAP_HORIZONTAL " Replace")) {
-                ExecuteReplaceSelectedAction(*entry);
-            }
-        }
-        if (read_only) ImGui::EndDisabled();
-
-        if (ImGui::SmallButton(ICON_MDI_OPEN_IN_NEW " Open")) {
-            ExecuteDefaultOpenAction(*entry);
-        }
-        ImGui::SameLine();
-        if (ImGui::SmallButton(ICON_MDI_REFRESH " Thumbnail") && thumbnail_service_) {
-            thumbnail_service_->InvalidateAsset(entry->res_path);
-        }
-    } else if (entry->file_kind == AssetFileKind::PythonScript) {
-        if (ImGui::Button(ICON_MDI_OPEN_IN_NEW " Open Script")) {
-            ExecuteDefaultOpenAction(*entry);
-        }
-    } else {
-        const bool can_exec = !read_only && drag_supported;
-        if (!can_exec) ImGui::BeginDisabled();
-        const char* action_label = "Add to Scene";
-        if (entry->file_kind == AssetFileKind::Mesh) action_label = ICON_MDI_CUBE " Add Mesh";
-        else if (entry->category == RoboticsAssetCategory::Material) action_label = ICON_MDI_PALETTE " Apply Material";
-        else if (entry->file_kind == AssetFileKind::UrdfModel ||
-                 entry->file_kind == AssetFileKind::MjcfModel) action_label = ICON_MDI_ROBOT " Import Model";
-        if (ImGui::Button(action_label)) {
-            ExecutePrimaryInsertOrMountAction(*entry);
-        }
-        if (!can_exec) ImGui::EndDisabled();
-        if (thumbnail_service_) {
-            ImGui::SameLine();
-            if (ImGui::SmallButton(ICON_MDI_REFRESH " Thumbnail")) {
-                thumbnail_service_->InvalidateAsset(entry->res_path);
-            }
-        }
-    }
+    ImGui::PopTextWrapPos();
 
     ImGui::EndChild();
 }
@@ -1614,6 +1657,16 @@ void AssetBrowserPanel::ExecutePrimaryInsertOrMountAction(const AssetMetadataEnt
             parent = editor->GetSelected();
         }
         editor->AddSceneToEditedScene(entry.res_path, parent);
+    } else if (entry.file_kind == AssetFileKind::Mesh) {
+        editor->AddMeshToEditedSceneAtTransform(
+                entry.res_path, editor->GetEditedSceneRoot(), Affine3::Identity(), false);
+    } else if (entry.category == RoboticsAssetCategory::Material &&
+               entry.file_kind == AssetFileKind::ResourceJres) {
+        editor->ApplyMaterialToNode(editor->GetSelected(), entry.res_path);
+    } else if (entry.file_kind == AssetFileKind::UrdfModel ||
+               entry.file_kind == AssetFileKind::MjcfModel) {
+        editor->ImportRobotModelToEditedSceneAtTransform(
+                entry.res_path, editor->GetEditedSceneRoot(), Affine3::Identity(), false);
     }
 }
 
@@ -1635,8 +1688,8 @@ void AssetBrowserPanel::OnImGuiContent() {
     ImGui::Separator();
 
     const float total_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-    const float left_w = std::clamp(total_w * 0.20f, 145.0f, 220.0f);
-    const float details_w = show_details_drawer_ ? std::clamp(total_w * 0.28f, 200.0f, 320.0f) : 0.0f;
+    const float left_w = std::clamp(total_w * 0.17f, 140.0f, 195.0f);
+    const float details_w = show_details_drawer_ ? std::clamp(total_w * 0.30f, 220.0f, 320.0f) : 0.0f;
     const float spacing = ImGui::GetStyle().ItemSpacing.x;
     const float center_w = std::max(
             120.0f,

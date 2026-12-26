@@ -176,6 +176,7 @@ struct GOBOT_EXPORT AssetDirectoryNode {
 struct GOBOT_EXPORT AssetSelectionContext {
     bool has_selection{false};
     std::string owner_scene_path;
+    std::vector<std::string> enclosing_scene_paths;
     bool selected_is_mount_joint{false};
     bool selected_joint_has_mounted_robot{false};
     bool selected_is_mounted_tool_instance{false};

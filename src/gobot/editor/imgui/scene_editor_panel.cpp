@@ -30,9 +30,12 @@
 #include "gobot/editor/scene_authoring.hpp"
 #include "gobot/editor/python_script_template.hpp"
 #include "gobot/main/engine_context.hpp"
+#include "gobot/scene/joint_3d.hpp"
+#include "gobot/scene/mesh_instance_3d.hpp"
 #include "gobot/scene/node_3d.hpp"
 #include "gobot/scene/node_creation_registry.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
+#include "gobot/scene/robot_3d.hpp"
 #include "gobot/scene/scene_command.hpp"
 #include "gobot/scene/scene_tree.hpp"
 #include "imgui_extension/icon_fonts/icons_material_design_icons.h"
@@ -254,6 +257,42 @@ bool AcceptSceneResourceDrop() {
                 accepted = editor->AddSceneToEditedScene(scene_path);
             } else if (!validation.reason.empty()) {
                 editor->SetAuthoringStatusNotice(true, validation.reason);
+            }
+        }
+    }
+
+    if (!accepted) {
+        const ImGuiPayload* mesh_peek = ImGui::AcceptDragDropPayload(
+                "GobotMeshResource", ImGuiDragDropFlags_AcceptPeekOnly);
+        if (mesh_peek != nullptr && mesh_peek->Data != nullptr && mesh_peek->DataSize > 0) {
+            const std::string mesh_path(static_cast<const char*>(mesh_peek->Data));
+            ImGui::BeginTooltip();
+            ImGui::TextColored({0.35f, 0.92f, 0.58f, 1.0f}, "%s Add mesh '%s' to scene root",
+                               ICON_MDI_CHECK_CIRCLE,
+                               std::filesystem::path(mesh_path).filename().string().c_str());
+            ImGui::EndTooltip();
+            const ImGuiPayload* delivered = ImGui::AcceptDragDropPayload("GobotMeshResource");
+            if (delivered != nullptr && delivered->IsDelivery()) {
+                accepted = editor->AddMeshToEditedSceneAtTransform(
+                        mesh_path, editor->GetEditedSceneRoot(), Affine3::Identity(), false);
+            }
+        }
+    }
+
+    if (!accepted) {
+        const ImGuiPayload* model_peek = ImGui::AcceptDragDropPayload(
+                "GobotRobotModelResource", ImGuiDragDropFlags_AcceptPeekOnly);
+        if (model_peek != nullptr && model_peek->Data != nullptr && model_peek->DataSize > 0) {
+            const std::string model_path(static_cast<const char*>(model_peek->Data));
+            ImGui::BeginTooltip();
+            ImGui::TextColored({0.35f, 0.92f, 0.58f, 1.0f}, "%s Import robot model '%s' in-memory",
+                               ICON_MDI_CHECK_CIRCLE,
+                               std::filesystem::path(model_path).filename().string().c_str());
+            ImGui::EndTooltip();
+            const ImGuiPayload* delivered = ImGui::AcceptDragDropPayload("GobotRobotModelResource");
+            if (delivered != nullptr && delivered->IsDelivery()) {
+                accepted = editor->ImportRobotModelToEditedSceneAtTransform(
+                        model_path, editor->GetEditedSceneRoot(), Affine3::Identity(), false);
             }
         }
     }
@@ -1188,47 +1227,224 @@ bool SceneEditorPanel::AcceptResourceDropOnNode(Node* node) {
                     (editor->GetEngineContext() != nullptr && !editor->GetEngineContext()->GetSceneSourcePath().empty())
                             ? editor->GetEngineContext()->GetSceneSourcePath()
                             : editor->GetCurrentScenePath();
-            const SceneDropValidation validation = SceneAuthoring::InspectSceneResourceDrop(
-                    scene_path, node, edited_root, owner_path, read_only);
 
-            const ImU32 border_col = validation.valid
-                    ? (validation.action_kind == SceneDropActionKind::MountRobotOnJoint
-                               ? IM_COL32(48, 224, 148, 240)
-                               : IM_COL32(72, 180, 248, 240))
-                    : IM_COL32(245, 76, 76, 240);
-            ImGui::GetWindowDrawList()->AddRect(
-                    ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), border_col, 2.0f, 0, 1.8f);
+            // Dropping a Robot3D tool .jscn directly onto an editable mounted Robot3D scene instance
+            // routes to RequestReplaceSceneInstance (lossless direct / lossy confirmation modal).
+            const bool is_editable_mounted_tool_instance =
+                    node->GetSceneInstance().IsValid() &&
+                    !Node::IsInheritedSceneInstanceNode(node, edited_root) &&
+                    Object::PointerCastTo<Robot3D>(node) != nullptr &&
+                    Object::PointerCastTo<Joint3D>(node->GetParent()) != nullptr;
+            const SceneAssetSummary dragged_summary =
+                    is_editable_mounted_tool_instance ? SceneAuthoring::InspectSceneAsset(scene_path)
+                                                      : SceneAssetSummary{};
 
-            ImGui::BeginTooltip();
-            if (validation.valid) {
-                ImGui::TextColored({0.35f, 0.92f, 0.58f, 1.0f},
-                                   "%s %s",
-                                   ICON_MDI_CHECK_CIRCLE,
-                                   validation.summary.c_str());
-                if (!validation.advisory_warning.empty()) {
-                    ImGui::TextColored({0.96f, 0.76f, 0.28f, 1.0f}, "%s", validation.advisory_warning.c_str());
+            if (is_editable_mounted_tool_instance && dragged_summary.valid && dragged_summary.root_is_robot3d) {
+                const ReplaceSceneInstancePreview preview = SceneAuthoring::InspectReplaceSceneInstance(
+                        node, scene_path, edited_root, owner_path, read_only);
+                const bool same_scene = preview.valid && preview.old_scene_path == preview.new_scene_path;
+                const bool can_replace = preview.valid && !same_scene;
+                const ImU32 border_col = !can_replace
+                        ? IM_COL32(245, 76, 76, 240)
+                        : (preview.HasPotentialDataLoss()
+                                   ? IM_COL32(245, 188, 66, 240)
+                                   : IM_COL32(52, 212, 248, 240));
+                ImGui::GetWindowDrawList()->AddRect(
+                        ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), border_col, 2.0f, 0, 1.8f);
+
+                ImGui::BeginTooltip();
+                if (can_replace) {
+                    ImGui::TextColored({0.35f, 0.92f, 0.58f, 1.0f},
+                                       "%s Replace '%s' with '%s'",
+                                       ICON_MDI_SWAP_HORIZONTAL,
+                                       node->GetName().c_str(),
+                                       preview.replacement_asset.file_name.c_str());
+                    if (preview.HasPotentialDataLoss()) {
+                        ImGui::TextColored({0.96f, 0.74f, 0.26f, 1.0f},
+                                           "%s Confirmation required: %zu incompatible override(s), %zu local child(ren).",
+                                           ICON_MDI_ALERT,
+                                           preview.incompatible_overrides.size(),
+                                           preview.local_child_count);
+                    }
+                } else {
+                    const std::string err_msg = same_scene
+                            ? ("Already mounts '" + preview.replacement_asset.file_name + "'.")
+                            : preview.reason;
+                    ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f},
+                                       "%s %s",
+                                       ICON_MDI_ALERT_CIRCLE,
+                                       err_msg.c_str());
+                }
+                ImGui::EndTooltip();
+
+                const ImGuiPayload* delivered = ImGui::AcceptDragDropPayload(
+                        "GobotSceneResource", ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+                if (delivered != nullptr && delivered->IsDelivery()) {
+                    if (can_replace) {
+                        pending_drop_action_ = PendingDropAction{
+                                PendingDropAction::Kind::ReplaceSceneInstance,
+                                node->GetInstanceId(),
+                                ObjectID{},
+                                scene_path};
+                        accepted = true;
+                    } else if (!same_scene && !preview.reason.empty()) {
+                        editor->SetAuthoringStatusNotice(true, preview.reason);
+                    }
                 }
             } else {
-                ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f},
-                                   "%s %s",
-                                   ICON_MDI_ALERT_CIRCLE,
-                                   validation.reason.c_str());
+                const SceneDropValidation validation = SceneAuthoring::InspectSceneResourceDrop(
+                        scene_path, node, edited_root, owner_path, read_only);
+
+                const ImU32 border_col = validation.valid
+                        ? (validation.action_kind == SceneDropActionKind::MountRobotOnJoint
+                                   ? IM_COL32(48, 224, 148, 240)
+                                   : IM_COL32(72, 180, 248, 240))
+                        : IM_COL32(245, 76, 76, 240);
+                ImGui::GetWindowDrawList()->AddRect(
+                        ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), border_col, 2.0f, 0, 1.8f);
+
+                ImGui::BeginTooltip();
+                if (validation.valid) {
+                    ImGui::TextColored({0.35f, 0.92f, 0.58f, 1.0f},
+                                       "%s %s",
+                                       ICON_MDI_CHECK_CIRCLE,
+                                       validation.summary.c_str());
+                    if (!validation.advisory_warning.empty()) {
+                        ImGui::TextColored({0.96f, 0.76f, 0.28f, 1.0f}, "%s", validation.advisory_warning.c_str());
+                    }
+                } else {
+                    ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f},
+                                       "%s %s",
+                                       ICON_MDI_ALERT_CIRCLE,
+                                       validation.reason.c_str());
+                }
+                ImGui::EndTooltip();
+
+                const ImGuiPayload* delivered = ImGui::AcceptDragDropPayload(
+                        "GobotSceneResource", ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+                if (delivered != nullptr && delivered->IsDelivery()) {
+                    if (validation.valid) {
+                        pending_drop_action_ = PendingDropAction{
+                                PendingDropAction::Kind::AddSceneInstance,
+                                node->GetInstanceId(),
+                                ObjectID{},
+                                scene_path};
+                        accepted = true;
+                    } else if (!validation.reason.empty()) {
+                        editor->SetAuthoringStatusNotice(true, validation.reason);
+                    }
+                }
+            }
+        }
+    }
+
+    if (!accepted) {
+        const ImGuiPayload* mesh_peek = ImGui::AcceptDragDropPayload(
+                "GobotMeshResource",
+                ImGuiDragDropFlags_AcceptPeekOnly | ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+        if (mesh_peek != nullptr && mesh_peek->Data != nullptr && mesh_peek->DataSize > 0) {
+            const std::string mesh_path(static_cast<const char*>(mesh_peek->Data));
+            const bool can_add = CanAddChildToNode(node, edited_root, read_only);
+            ImGui::GetWindowDrawList()->AddRect(
+                    ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
+                    can_add ? IM_COL32(72, 180, 248, 240) : IM_COL32(245, 76, 76, 240), 2.0f, 0, 1.8f);
+            ImGui::BeginTooltip();
+            if (can_add) {
+                ImGui::TextColored({0.35f, 0.92f, 0.58f, 1.0f}, "%s Add mesh '%s' under '%s'",
+                                   ICON_MDI_CHECK_CIRCLE,
+                                   std::filesystem::path(mesh_path).filename().string().c_str(),
+                                   node->GetName().c_str());
+            } else {
+                ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f}, "%s Cannot add mesh under '%s'",
+                                   ICON_MDI_ALERT_CIRCLE, node->GetName().c_str());
             }
             ImGui::EndTooltip();
-
             const ImGuiPayload* delivered = ImGui::AcceptDragDropPayload(
-                    "GobotSceneResource", ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+                    "GobotMeshResource", ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+            if (delivered != nullptr && delivered->IsDelivery() && can_add) {
+                pending_drop_action_ = PendingDropAction{
+                        PendingDropAction::Kind::AddMeshInstance,
+                        node->GetInstanceId(),
+                        ObjectID{},
+                        mesh_path};
+                accepted = true;
+            }
+        }
+    }
+
+    if (!accepted) {
+        const ImGuiPayload* mat_peek = ImGui::AcceptDragDropPayload(
+                "GobotMaterialResource",
+                ImGuiDragDropFlags_AcceptPeekOnly | ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+        if (mat_peek != nullptr && mat_peek->Data != nullptr && mat_peek->DataSize > 0) {
+            const std::string mat_path(static_cast<const char*>(mat_peek->Data));
+            const auto* mesh_node = Object::PointerCastTo<MeshInstance3D>(node);
+            std::string prop_err;
+            const bool can_apply = (mesh_node != nullptr && mesh_node->CanEditProperty("material", &prop_err));
+            ImGui::GetWindowDrawList()->AddRect(
+                    ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
+                    can_apply ? IM_COL32(52, 224, 148, 240) : IM_COL32(245, 76, 76, 240), 2.0f, 0, 1.8f);
+            ImGui::BeginTooltip();
+            if (can_apply) {
+                ImGui::TextColored({0.35f, 0.92f, 0.58f, 1.0f}, "%s Apply material '%s' to '%s'",
+                                   ICON_MDI_CHECK_CIRCLE,
+                                   std::filesystem::path(mat_path).filename().string().c_str(),
+                                   node->GetName().c_str());
+            } else {
+                ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f}, "%s %s",
+                                   ICON_MDI_ALERT_CIRCLE,
+                                   mesh_node == nullptr ? "Drop material onto a MeshInstance3D node."
+                                                        : (prop_err.empty() ? "Target material is read-only." : prop_err.c_str()));
+            }
+            ImGui::EndTooltip();
+            const ImGuiPayload* delivered = ImGui::AcceptDragDropPayload(
+                    "GobotMaterialResource", ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
             if (delivered != nullptr && delivered->IsDelivery()) {
-                if (validation.valid) {
+                if (can_apply) {
                     pending_drop_action_ = PendingDropAction{
-                            PendingDropAction::Kind::AddSceneInstance,
+                            PendingDropAction::Kind::ApplyMaterial,
                             node->GetInstanceId(),
                             ObjectID{},
-                            scene_path};
+                            mat_path};
                     accepted = true;
-                } else if (!validation.reason.empty()) {
-                    editor->SetAuthoringStatusNotice(true, validation.reason);
+                } else {
+                    editor->SetAuthoringStatusNotice(
+                            true, mesh_node == nullptr ? "Material must be dropped onto a MeshInstance3D." : prop_err);
                 }
+            }
+        }
+    }
+
+    if (!accepted) {
+        const ImGuiPayload* model_peek = ImGui::AcceptDragDropPayload(
+                "GobotRobotModelResource",
+                ImGuiDragDropFlags_AcceptPeekOnly | ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+        if (model_peek != nullptr && model_peek->Data != nullptr && model_peek->DataSize > 0) {
+            const std::string model_path(static_cast<const char*>(model_peek->Data));
+            const bool can_add = CanAddChildToNode(node, edited_root, read_only);
+            ImGui::GetWindowDrawList()->AddRect(
+                    ImGui::GetItemRectMin(), ImGui::GetItemRectMax(),
+                    can_add ? IM_COL32(72, 180, 248, 240) : IM_COL32(245, 76, 76, 240), 2.0f, 0, 1.8f);
+            ImGui::BeginTooltip();
+            if (can_add) {
+                ImGui::TextColored({0.35f, 0.92f, 0.58f, 1.0f}, "%s Import '%s' in-memory under '%s'",
+                                   ICON_MDI_CHECK_CIRCLE,
+                                   std::filesystem::path(model_path).filename().string().c_str(),
+                                   node->GetName().c_str());
+            } else {
+                ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f}, "%s Cannot import under '%s'",
+                                   ICON_MDI_ALERT_CIRCLE, node->GetName().c_str());
+            }
+            ImGui::EndTooltip();
+            const ImGuiPayload* delivered = ImGui::AcceptDragDropPayload(
+                    "GobotRobotModelResource", ImGuiDragDropFlags_AcceptNoDrawDefaultRect);
+            if (delivered != nullptr && delivered->IsDelivery() && can_add) {
+                pending_drop_action_ = PendingDropAction{
+                        PendingDropAction::Kind::ImportRobotModel,
+                        node->GetInstanceId(),
+                        ObjectID{},
+                        model_path};
+                accepted = true;
             }
         }
     }
@@ -2674,6 +2890,32 @@ void SceneEditorPanel::FlushPendingDropAction() {
                               action.resource_path,
                               target->GetName());
                 }
+            }
+            break;
+        }
+        case PendingDropAction::Kind::ReplaceSceneInstance: {
+            if (target != nullptr) {
+                editor->RequestReplaceSceneInstance(target, action.resource_path);
+            }
+            break;
+        }
+        case PendingDropAction::Kind::AddMeshInstance: {
+            if (target != nullptr && CanAddChildToNode(target, edited_root, false)) {
+                editor->AddMeshToEditedSceneAtTransform(
+                        action.resource_path, target, Affine3::Identity(), false);
+            }
+            break;
+        }
+        case PendingDropAction::Kind::ApplyMaterial: {
+            if (target != nullptr) {
+                editor->ApplyMaterialToNode(target, action.resource_path);
+            }
+            break;
+        }
+        case PendingDropAction::Kind::ImportRobotModel: {
+            if (target != nullptr && CanAddChildToNode(target, edited_root, false)) {
+                editor->ImportRobotModelToEditedSceneAtTransform(
+                        action.resource_path, target, Affine3::Identity(), false);
             }
             break;
         }

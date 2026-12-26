@@ -601,16 +601,17 @@ void ParseJresMetadata(const std::filesystem::path& abs_path, AssetMetadataEntry
         entry.parse_error = "Resource JSON root must be an object.";
         return;
     }
+    if (doc.contains("__TYPE__") && doc["__TYPE__"].is_string()) {
+        entry.root_type = doc["__TYPE__"].get<std::string>();
+    }
     if (doc.contains("__RESOURCE__") && doc["__RESOURCE__"].is_object()) {
         const Json& res = doc["__RESOURCE__"];
-        if (res.contains("__TYPE__") && res["__TYPE__"].is_string()) {
+        if (entry.root_type.empty() && res.contains("__TYPE__") && res["__TYPE__"].is_string()) {
             entry.root_type = res["__TYPE__"].get<std::string>();
         }
         if (res.contains("resource_name") && res["resource_name"].is_string()) {
             entry.root_name = res["resource_name"].get<std::string>();
         }
-    } else if (doc.contains("__TYPE__") && doc["__TYPE__"].is_string()) {
-        entry.root_type = doc["__TYPE__"].get<std::string>();
     }
     const std::string lower_type = ToLowerAscii(entry.root_type);
     if (lower_type.find("material") != std::string::npos) {
@@ -856,6 +857,14 @@ AssetCompatibilityResult ProjectAssetIndex::EvaluateCompatibility(
             res.reason = "Self-reference would create a scene dependency cycle.";
             return res;
         }
+        for (const std::string& enc : selection.enclosing_scene_paths) {
+            if (!enc.empty() && NormalizeResPath(enc) == entry.res_path) {
+                res.kind = AssetMountCompatibilityKind::Incompatible;
+                res.compatible = false;
+                res.reason = "Cannot reference enclosing ancestor scene inside itself.";
+                return res;
+            }
+        }
         if (entry.root_type != "Robot3D") {
             res.kind = AssetMountCompatibilityKind::Incompatible;
             res.compatible = false;
@@ -920,6 +929,14 @@ AssetCompatibilityResult ProjectAssetIndex::EvaluateCompatibility(
             res.compatible = false;
             res.reason = "Self-reference would create a scene dependency cycle.";
             return res;
+        }
+        for (const std::string& enc : selection.enclosing_scene_paths) {
+            if (!enc.empty() && NormalizeResPath(enc) == entry.res_path) {
+                res.kind = AssetMountCompatibilityKind::Incompatible;
+                res.compatible = false;
+                res.reason = "Cannot reference enclosing ancestor scene inside itself.";
+                return res;
+            }
         }
         res.kind = AssetMountCompatibilityKind::ReplaceExistingInstance;
         res.compatible = true;

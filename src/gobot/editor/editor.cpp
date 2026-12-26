@@ -44,6 +44,7 @@
 
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/io/python_script.hpp"
+#include "gobot/core/io/resource_format_mjcf.hpp"
 #include "gobot/core/io/resource_format_scene.hpp"
 #include "gobot/core/io/resource_loader.hpp"
 #include "gobot/core/io/resource_saver.hpp"
@@ -86,6 +87,7 @@
 #include "gobot/scene/node_3d.hpp"
 #include "gobot/scene/resources/array_mesh.hpp"
 #include "gobot/scene/resources/box_shape_3d.hpp"
+#include "gobot/scene/resources/material.hpp"
 #include "gobot/scene/resources/mesh.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
 #include "gobot/scene/resources/primitive_mesh.hpp"
@@ -1848,6 +1850,249 @@ bool Editor::AddSceneToEditedSceneAtTransform(const std::string& path,
     } else {
         SetAuthoringStatusNotice(false, validation.summary);
     }
+    return true;
+}
+
+bool Editor::AddMeshToEditedSceneAtTransform(const std::string& mesh_path,
+                                             Node* parent,
+                                             const Affine3& world_transform,
+                                             bool apply_world_transform,
+                                             std::string* out_error) {
+    auto fail = [&](const std::string& msg) {
+        if (out_error != nullptr) *out_error = msg;
+        SetAuthoringStatusNotice(true, msg);
+        LOG_ERROR("Cannot add mesh '{}': {}", mesh_path, msg);
+        return false;
+    };
+
+    if (IsPlayActiveOrResetPending()) {
+        return fail("Cannot add mesh while Scene Play is active.");
+    }
+    Node3D* root = GetEditedSceneRoot();
+    if (root == nullptr || engine_context_ == nullptr) {
+        return fail("No active edited scene.");
+    }
+    Node* target_parent = parent != nullptr ? parent : static_cast<Node*>(root);
+    if (target_parent->IsDeletedInUndo() ||
+        (target_parent != root && !root->IsAncestorOf(target_parent))) {
+        return fail("Drop target is not part of the active edited scene.");
+    }
+
+    const std::string norm_path = NormalizeResourcePath(mesh_path);
+    Ref<Resource> res = ResourceLoader::Load(norm_path, "Mesh", ResourceFormatLoader::CacheMode::Reuse);
+    Ref<Mesh> mesh = dynamic_pointer_cast<Mesh>(res);
+    if (!mesh.IsValid()) {
+        return fail("Failed to load mesh resource '" + norm_path + "'.");
+    }
+    if (mesh->GetPath().empty()) {
+        mesh->SetPath(norm_path, false);
+    }
+
+    auto* mesh_node = Object::New<MeshInstance3D>();
+    std::string stem = std::filesystem::path(norm_path).stem().string();
+    if (stem.empty()) stem = "MeshInstance3D";
+    mesh_node->SetName(stem);
+    mesh_node->SetMesh(mesh);
+
+    std::string edit_error;
+    if (!target_parent->CanEditChildren(mesh_node, &edit_error)) {
+        Object::Delete(mesh_node);
+        return fail(edit_error.empty() ? "Cannot add mesh under selected target." : edit_error);
+    }
+
+    Affine3 placed_tf = world_transform;
+    if (apply_world_transform) {
+        if (auto geom = mesh->GetGeometry(); geom != nullptr && !geom->surfaces.empty()) {
+            RealType min_z = std::numeric_limits<RealType>::infinity();
+            for (const auto& s : geom->surfaces) {
+                if (s.bounds.IsValid()) {
+                    min_z = std::min(min_z, s.bounds.GetMin().z());
+                }
+            }
+            if (std::isfinite(static_cast<double>(min_z)) && min_z < static_cast<RealType>(0.0)) {
+                placed_tf.translation().z() -= min_z;
+            }
+        }
+    }
+
+    const bool needs_tx = apply_world_transform;
+    if (needs_tx && !engine_context_->BeginSceneTransaction("Add Mesh Instance")) {
+        Object::Delete(mesh_node);
+        return fail("Failed to begin add mesh transaction.");
+    }
+    if (!engine_context_->ExecuteSceneCommand(std::make_unique<AddChildNodeCommand>(
+                target_parent->GetInstanceId(), mesh_node->GetInstanceId(), true))) {
+        if (needs_tx) engine_context_->CancelSceneTransaction();
+        Object::Delete(mesh_node);
+        return fail("Failed to attach MeshInstance3D.");
+    }
+    if (apply_world_transform &&
+        !engine_context_->ExecuteSceneCommand(std::make_unique<SetNode3DTransformCommand>(
+                mesh_node->GetInstanceId(), placed_tf, /*global=*/true))) {
+        engine_context_->CancelSceneTransaction();
+        return fail("Failed to place MeshInstance3D at drop transform.");
+    }
+    if (needs_tx && !engine_context_->CommitSceneTransaction()) {
+        engine_context_->CancelSceneTransaction();
+        return fail("Failed to commit add mesh transaction.");
+    }
+
+    SetSelected(mesh_node);
+    SetAuthoringStatusNotice(false, "Added mesh '" + mesh_node->GetName() + "'");
+    return true;
+}
+
+bool Editor::ApplyMaterialToNode(Node* target_node,
+                                 const std::string& material_path,
+                                 std::string* out_error) {
+    auto fail = [&](const std::string& msg) {
+        if (out_error != nullptr) *out_error = msg;
+        SetAuthoringStatusNotice(true, msg);
+        LOG_ERROR("Cannot apply material '{}': {}", material_path, msg);
+        return false;
+    };
+
+    if (IsPlayActiveOrResetPending()) {
+        return fail("Cannot apply material while Scene Play is active.");
+    }
+    Node3D* root = GetEditedSceneRoot();
+    if (root == nullptr || engine_context_ == nullptr) {
+        return fail("No active edited scene.");
+    }
+    auto* mesh_node = Object::PointerCastTo<MeshInstance3D>(target_node);
+    if (mesh_node == nullptr || mesh_node->IsDeletedInUndo() ||
+        (mesh_node != root && !root->IsAncestorOf(mesh_node))) {
+        return fail("Material must be applied to an editable MeshInstance3D node.");
+    }
+
+    std::string prop_err;
+    if (!mesh_node->CanEditProperty("material", &prop_err)) {
+        return fail(prop_err.empty() ? "Target MeshInstance3D material is read-only." : prop_err);
+    }
+
+    const std::string norm_path = NormalizeResourcePath(material_path);
+    Ref<Resource> res = ResourceLoader::Load(norm_path, "Material", ResourceFormatLoader::CacheMode::Reuse);
+    Ref<Material> mat = dynamic_pointer_cast<Material>(res);
+    if (!mat.IsValid()) {
+        return fail("Failed to load material resource '" + norm_path + "'.");
+    }
+    if (mat->GetPath().empty()) {
+        mat->SetPath(norm_path, false);
+    }
+
+    if (!engine_context_->ExecuteSceneCommand(std::make_unique<SetNodePropertyCommand>(
+                mesh_node->GetInstanceId(),
+                "material",
+                Variant(mat),
+                /*allow_merge=*/false,
+                "Assign Material"))) {
+        return fail("Failed to assign material to '" + mesh_node->GetName() + "'.");
+    }
+
+    SetSelected(mesh_node);
+    SetAuthoringStatusNotice(false, "Applied material '" +
+                                    std::filesystem::path(norm_path).filename().string() +
+                                    "' to '" + mesh_node->GetName() + "'");
+    return true;
+}
+
+bool Editor::ImportRobotModelToEditedSceneAtTransform(const std::string& model_path,
+                                                      Node* parent,
+                                                      const Affine3& world_transform,
+                                                      bool apply_world_transform,
+                                                      std::string* out_error) {
+    auto fail = [&](const std::string& msg) {
+        if (out_error != nullptr) *out_error = msg;
+        SetAuthoringStatusNotice(true, msg);
+        LOG_ERROR("Cannot import robot model '{}': {}", model_path, msg);
+        return false;
+    };
+
+    if (IsPlayActiveOrResetPending()) {
+        return fail("Cannot import robot model while Scene Play is active.");
+    }
+    Node3D* root = GetEditedSceneRoot();
+    if (root == nullptr || engine_context_ == nullptr) {
+        return fail("No active edited scene.");
+    }
+    Node* target_parent = parent != nullptr ? parent : static_cast<Node*>(root);
+    if (target_parent->IsDeletedInUndo() ||
+        (target_parent != root && !root->IsAncestorOf(target_parent))) {
+        return fail("Drop target is not part of the active edited scene.");
+    }
+
+    const std::string norm_path = NormalizeResourcePath(model_path);
+    const std::string ext_lower = ToLower(std::filesystem::path(norm_path).extension().string());
+    bool is_mjcf = (ext_lower == ".mjcf");
+    if (!is_mjcf && ext_lower == ".xml") {
+        std::string global_path = norm_path;
+        if (ProjectSettings::HasInstance() && ProjectSettings::GetInstance() != nullptr) {
+            global_path = ProjectSettings::GetInstance()->GlobalizePath(norm_path);
+        }
+        std::ifstream ifs(global_path, std::ios::binary);
+        if (ifs.is_open()) {
+            std::string head(4096u, '\0');
+            ifs.read(head.data(), static_cast<std::streamsize>(head.size()));
+            head.resize(static_cast<std::size_t>(ifs.gcount()));
+            const std::string head_lower = ToLower(head);
+            if (head_lower.find("<mujoco") != std::string::npos) {
+                is_mjcf = true;
+            }
+        }
+    }
+
+    if (is_mjcf && !ResourceFormatLoaderMJCF::IsMuJoCoAvailable()) {
+        return fail("MJCF import requires MuJoCo support (reconfigure with -DGOB_BUILD_MUJOCO=ON).");
+    }
+
+    // In-memory import (D3 Option A): never writes an implicit .jscn beside the source URDF/MJCF.
+    Ref<Resource> res = ResourceLoader::Load(norm_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore);
+    Ref<PackedScene> packed = dynamic_pointer_cast<PackedScene>(res);
+    if (!packed.IsValid()) {
+        return fail("Failed to import robot model '" + norm_path + "' into memory.");
+    }
+
+    if (Node* probe = packed->InstantiateDeferred(nullptr)) {
+        std::string edit_error;
+        const bool ok = target_parent->CanEditChildren(probe, &edit_error);
+        Object::Delete(probe);
+        if (!ok) {
+            return fail(edit_error.empty() ? "Cannot import robot model under selected target." : edit_error);
+        }
+    }
+
+    const bool needs_tx = apply_world_transform;
+    if (needs_tx && !engine_context_->BeginSceneTransaction("Import Robot Model")) {
+        return fail("Failed to begin robot model import transaction.");
+    }
+
+    auto cmd_result = std::make_shared<SceneCommandNodeResult>();
+    if (!engine_context_->ExecuteSceneCommand(std::make_unique<AddPackedSceneChildCommand>(
+                target_parent->GetInstanceId(),
+                packed,
+                /*force_readable_name=*/true,
+                /*mark_scene_instance=*/false,
+                cmd_result))) {
+        if (needs_tx) engine_context_->CancelSceneTransaction();
+        return fail("Failed to attach imported robot model.");
+    }
+
+    auto* added = Object::PointerCastTo<Node>(ObjectDB::GetInstance(cmd_result->node_id));
+    if (apply_world_transform && added != nullptr && Object::PointerCastTo<Node3D>(added) != nullptr) {
+        if (!engine_context_->ExecuteSceneCommand(std::make_unique<SetNode3DTransformCommand>(
+                    added->GetInstanceId(), world_transform, /*global=*/true))) {
+            engine_context_->CancelSceneTransaction();
+            return fail("Failed to place imported robot model at drop transform.");
+        }
+    }
+    if (needs_tx && !engine_context_->CommitSceneTransaction()) {
+        engine_context_->CancelSceneTransaction();
+        return fail("Failed to commit robot model import transaction.");
+    }
+
+    SetSelected(added);
+    SetAuthoringStatusNotice(false, "Imported '" + std::filesystem::path(norm_path).filename().string() +
+                                    "' in-memory (undoable; no source directory files written)");
     return true;
 }
 
@@ -5770,6 +6015,9 @@ void Editor::BeginDockSpace() {
         for (int i=0; i<GetChildCount(); ++i) {
             if (auto* panel=Object::PointerCastTo<PhysicsPanel>(GetChild(i))) panel->RequestFocus();
         }
+    } else {
+        EnsureEditorPanelDockedWithPeers(
+                "###asset_browser", {"###console", "###scene_bundle", "###python"}, 3);
     }
 
     // Submit the DockSpace

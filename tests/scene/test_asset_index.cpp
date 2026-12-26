@@ -170,11 +170,12 @@ TEST(TestAssetIndex, ClassifiesRoboticsAssetsDropBehaviorsAndReverseRefsHeadless
     proj.WriteFile("models/plain.xml", "<config><item value=\"1\"/></config>");
     proj.WriteFile("meshes/palm.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
     proj.WriteFile("materials/aluminum.jres", R"({"__META_TYPE__":"RESOURCE","__RESOURCE__":{"__TYPE__":"PBRMaterial3D","resource_name":"BrushedAlu"}})");
+    proj.WriteFile("materials/safety_orange.jres", R"({"__TYPE__":"PBRMaterial3D","__RESOURCE__":{"resource_name":"SafetyOrange"}})");
     proj.WriteFile("scripts/controller.py", "print('hello')\n");
 
     const AssetIndexSnapshot snap = ProjectAssetIndex::ScanProjectSync(proj.root.string());
     ASSERT_TRUE(snap.ok) << snap.error;
-    EXPECT_EQ(snap.entries.size(), 13u);
+    EXPECT_EQ(snap.entries.size(), 14u);
 
     const auto* robot = snap.FindByResPath("res://robots/dual_arm.jscn");
     ASSERT_NE(robot, nullptr);
@@ -259,6 +260,13 @@ TEST(TestAssetIndex, ClassifiesRoboticsAssetsDropBehaviorsAndReverseRefsHeadless
     ASSERT_NE(mat, nullptr);
     EXPECT_EQ(mat->category, RoboticsAssetCategory::Material);
     EXPECT_EQ(mat->default_drop_behavior, AssetDropBehavior::ApplyMaterialResource);
+
+    const auto* top_level_mat = snap.FindByResPath("res://materials/safety_orange.jres");
+    ASSERT_NE(top_level_mat, nullptr);
+    EXPECT_EQ(top_level_mat->category, RoboticsAssetCategory::Material);
+    EXPECT_EQ(top_level_mat->default_drop_behavior, AssetDropBehavior::ApplyMaterialResource);
+    EXPECT_EQ(top_level_mat->root_type, "PBRMaterial3D");
+    EXPECT_EQ(top_level_mat->root_name, "SafetyOrange");
 
     const auto* script = snap.FindByResPath("res://scripts/controller.py");
     ASSERT_NE(script, nullptr);
@@ -358,13 +366,21 @@ TEST(TestAssetIndex, EvaluatesJoint3DMountCompatibilityAndRejectsIncompatibleWit
     EXPECT_FALSE(bad_prop.compatible);
     EXPECT_NE(bad_prop.reason.find("Robot3D"), std::string::npos);
 
-    // Self-reference cycle rejection
+    // Self-reference cycle rejection (direct owner and enclosing ancestor scene instance)
     AssetSelectionContext self_cycle = joint_sel;
     self_cycle.owner_scene_path = "res://tools/hybrid_iso50.jscn";
     const auto bad_cycle = ProjectAssetIndex::EvaluateCompatibility(
             *snap.FindByResPath("res://tools/hybrid_iso50.jscn"), self_cycle);
     EXPECT_FALSE(bad_cycle.compatible);
     EXPECT_NE(bad_cycle.reason.find("cycle"), std::string::npos);
+
+    AssetSelectionContext ancestor_cycle = joint_sel;
+    ancestor_cycle.owner_scene_path.clear();
+    ancestor_cycle.enclosing_scene_paths = {"res://tools/hybrid_iso50.jscn"};
+    const auto bad_ancestor = ProjectAssetIndex::EvaluateCompatibility(
+            *snap.FindByResPath("res://tools/hybrid_iso50.jscn"), ancestor_cycle);
+    EXPECT_FALSE(bad_ancestor.compatible);
+    EXPECT_NE(bad_ancestor.reason.find("ancestor"), std::string::npos);
 
     // Contextual query returns ONLY compatible tool
     AssetIndexQuery compat_q;

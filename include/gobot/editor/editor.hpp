@@ -177,6 +177,23 @@ public:
                                           bool apply_world_transform,
                                           std::string* out_error = nullptr);
 
+    // S2.4.6d: Undoable Asset Browser drag-and-drop & insert commands for meshes, materials, and URDF/MJCF.
+    bool AddMeshToEditedSceneAtTransform(const std::string& mesh_path,
+                                         Node* parent,
+                                         const Affine3& world_transform,
+                                         bool apply_world_transform,
+                                         std::string* out_error = nullptr);
+
+    bool ApplyMaterialToNode(Node* target_node,
+                             const std::string& material_path,
+                             std::string* out_error = nullptr);
+
+    bool ImportRobotModelToEditedSceneAtTransform(const std::string& model_path,
+                                                  Node* parent,
+                                                  const Affine3& world_transform,
+                                                  bool apply_world_transform,
+                                                  std::string* out_error = nullptr);
+
     bool ReplaceSceneInstance(Node* instance_root,
                               const std::string& new_scene_path,
                               ReplaceSceneInstanceReport* out_report = nullptr,

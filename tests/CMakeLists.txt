@@ -235,6 +235,23 @@ gtest_discover_tests(test_editor_scene_bundle_workflow
         EXTRA_ARGS --gtest_color=yes
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 set_target_properties(test_editor_scene_bundle_workflow PROPERTIES FOLDER tests)
+add_executable(test_editor_asset_browser
+        editor/test_editor_asset_browser.cpp)
+target_compile_options(test_editor_asset_browser PUBLIC "${GOBOT_COMPILE_OPTIONS}")
+target_include_directories(test_editor_asset_browser PRIVATE
+        ${PROJECT_SOURCE_DIR}/3rdparty/ImGuiColorTextEdit
+        ${PROJECT_SOURCE_DIR}/3rdparty/imgui
+        ${PROJECT_SOURCE_DIR}/3rdparty/imgui_extension)
+target_link_libraries(test_editor_asset_browser gtest gmock gobot_editor_runtime imgui)
+if (MSVC)
+    target_link_libraries(test_editor_asset_browser -Wl,--whole-archive gobot_test_support)
+else ()
+    target_link_libraries(test_editor_asset_browser -Wl,--no-as-needed gobot_test_support)
+endif ()
+gtest_discover_tests(test_editor_asset_browser
+        EXTRA_ARGS --gtest_color=yes
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+set_target_properties(test_editor_asset_browser PROPERTIES FOLDER tests)
 add_executable(test_ik_ghost_preview
         editor/test_ik_ghost_preview.cpp)
 target_compile_options(test_ik_ghost_preview PUBLIC "${GOBOT_COMPILE_OPTIONS}")

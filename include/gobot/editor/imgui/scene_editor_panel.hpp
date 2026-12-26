@@ -230,6 +230,10 @@ private:
             None,
             AttachScript,
             AddSceneInstance,
+            ReplaceSceneInstance,
+            AddMeshInstance,
+            ApplyMaterial,
+            ImportRobotModel,
             ReparentNode
         };
         Kind kind{Kind::None};

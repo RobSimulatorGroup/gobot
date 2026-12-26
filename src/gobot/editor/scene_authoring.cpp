@@ -339,6 +339,7 @@ void CollectMountJointCandidatesRecursive(const Node* node,
                 cand.world_position = cand.world_transform.translation();
                 cand.occupied_by_mounted_robot = (mounted_robot != nullptr);
                 if (mounted_robot != nullptr) {
+                    cand.mounted_robot_id = mounted_robot->GetInstanceId();
                     cand.mounted_robot_name = mounted_robot->GetName();
                 }
                 cand.motion_locked = joint->IsMotionEditLocked() || !joint->CanEditChildren(nullptr);
@@ -688,6 +689,50 @@ ViewportSceneDropResult SceneAuthoring::ResolveViewportSceneDrop(
                 result.placement_point = best_candidate->world_position;
                 result.ghost_world_transform =
                         best_candidate->world_transform * result.asset.root_default_local_transform;
+
+                // If the mount socket already holds an editable outermost scene instance, resolve as an
+                // explicit ReplaceMountedInstance action validated by InspectReplaceSceneInstance!
+                if (best_candidate->occupied_by_mounted_robot && best_candidate->mounted_robot_id.IsValid()) {
+                    auto* mounted = Object::PointerCastTo<Robot3D>(
+                            ObjectDB::GetInstance(best_candidate->mounted_robot_id));
+                    if (mounted != nullptr && !mounted->IsDeletedInUndo() &&
+                        mounted->GetSceneInstance().IsValid() &&
+                        !Node::IsInheritedSceneInstanceNode(mounted, scene_root)) {
+                        const ReplaceSceneInstancePreview rep = InspectReplaceSceneInstance(
+                                mounted, scene_path, scene_root, owner_scene_path, is_read_only);
+                        result.validation.target_parent_id = mount_joint->GetInstanceId();
+                        result.validation.target_parent_name = mount_joint->GetName();
+                        result.validation.replace_target_node_id = mounted->GetInstanceId();
+                        if (!rep.valid) {
+                            result.validation.valid = false;
+                            result.validation.action_kind = SceneDropActionKind::Invalid;
+                            result.validation.reason = rep.reason;
+                        } else if (rep.old_scene_path == rep.new_scene_path) {
+                            result.validation.valid = false;
+                            result.validation.action_kind = SceneDropActionKind::Invalid;
+                            result.validation.reason = "Joint3D '" + mount_joint->GetName() +
+                                                       "' already mounts '" + result.asset.file_name + "'.";
+                        } else {
+                            result.validation.valid = true;
+                            result.validation.action_kind = SceneDropActionKind::ReplaceMountedInstance;
+                            result.validation.replace_requires_confirmation = rep.HasPotentialDataLoss();
+                            result.validation.update_mount_child_link = rep.update_mount_child_link;
+                            result.validation.resolved_mount_child_link = rep.resolved_mount_child_link;
+                            result.validation.summary = "Replace '" + mounted->GetName() + "' with '" +
+                                                        result.asset.file_name + "' on '" +
+                                                        mount_joint->GetName() + "'";
+                            if (rep.HasPotentialDataLoss()) {
+                                result.validation.advisory_warning =
+                                        "Confirmation required: " +
+                                        std::to_string(rep.incompatible_overrides.size()) +
+                                        " incompatible override(s), " +
+                                        std::to_string(rep.local_child_count) + " local child(ren).";
+                            }
+                        }
+                        return result;
+                    }
+                }
+
                 result.validation = InspectSceneResourceDrop(
                         scene_path, mount_joint, scene_root, owner_scene_path, is_read_only);
                 return result;
@@ -695,49 +740,73 @@ ViewportSceneDropResult SceneAuthoring::ResolveViewportSceneDrop(
         }
     }
 
-    // 2. General placement under scene_root: pick existing surface mesh first, then intersect z = 0 ground.
+    // 2. General placement under scene_root (or direct hover replacement on an editable mounted tool):
+    //    pick existing surface mesh first, then intersect z = 0 ground.
     Vector3 base_point = Vector3::Zero();
-    bool have_point = false;
-    if (viewport_renderer != nullptr) {
-        Vector3 hit_point = Vector3::Zero();
-        Node* hit_node = viewport_renderer->PickNode(
-                scene_root,
-                camera,
-                viewport_position,
-                viewport_size,
-                mouse_position,
-                &hit_point,
-                /*prefer_mesh=*/true,
-                /*surface_only=*/true,
-                JointHandleDisplayMode::Hidden,
-                nullptr);
-        if (hit_node != nullptr && hit_point.allFinite()) {
-            base_point = hit_point;
-            result.hit_surface = true;
-            have_point = true;
-        }
-    }
+    Node* hit_node = nullptr;
+    bool hit_surface = false;
+    const bool have_point = ResolveViewportPlacementPoint(
+            scene_root,
+            camera,
+            viewport_position,
+            viewport_size,
+            mouse_position,
+            viewport_renderer,
+            &base_point,
+            &hit_node,
+            &hit_surface);
+    result.hit_surface = hit_surface;
 
-    if (!have_point) {
-        Vector3 ray_origin = Vector3::Zero();
-        Vector3 ray_dir = Vector3::UnitX();
-        if (EditorViewportRenderer::ScreenPointToWorldRay(
-                    camera, viewport_position, viewport_size, mouse_position, &ray_origin, &ray_dir)) {
-            if (std::abs(ray_dir.z()) > static_cast<RealType>(1e-5)) {
-                const RealType t = -ray_origin.z() / ray_dir.z();
-                if (t > static_cast<RealType>(0.0) && t < static_cast<RealType>(500.0)) {
-                    base_point = ray_origin + ray_dir * t;
-                    base_point.z() = static_cast<RealType>(0.0);
-                    have_point = true;
+    // If dragging a Robot3D tool directly onto an editable mounted tool's meshes in 3D Viewport,
+    // snap and resolve as ReplaceMountedInstance!
+    if (result.asset.root_is_robot3d && hit_node != nullptr) {
+        for (Node* cursor = hit_node; cursor != nullptr && cursor != scene_root; cursor = cursor->GetParent()) {
+            auto* mounted_robot = Object::PointerCastTo<Robot3D>(cursor);
+            if (mounted_robot != nullptr && mounted_robot->GetSceneInstance().IsValid() &&
+                !Node::IsInheritedSceneInstanceNode(mounted_robot, scene_root)) {
+                auto* parent_joint = Object::PointerCastTo<Joint3D>(mounted_robot->GetParent());
+                if (parent_joint != nullptr && Robot3D::FindOwningRobot(parent_joint) != nullptr) {
+                    const ReplaceSceneInstancePreview rep = InspectReplaceSceneInstance(
+                            mounted_robot, scene_path, scene_root, owner_scene_path, is_read_only);
+                    result.snapped_to_mount_joint = true;
+                    result.placement_point = parent_joint->GetGlobalPosition();
+                    result.ghost_world_transform =
+                            parent_joint->GetGlobalTransform() * result.asset.root_default_local_transform;
+                    result.validation.target_parent_id = parent_joint->GetInstanceId();
+                    result.validation.target_parent_name = parent_joint->GetName();
+                    result.validation.replace_target_node_id = mounted_robot->GetInstanceId();
+                    if (!rep.valid) {
+                        result.validation.valid = false;
+                        result.validation.action_kind = SceneDropActionKind::Invalid;
+                        result.validation.reason = rep.reason;
+                    } else if (rep.old_scene_path == rep.new_scene_path) {
+                        result.validation.valid = false;
+                        result.validation.action_kind = SceneDropActionKind::Invalid;
+                        result.validation.reason = "Joint3D '" + parent_joint->GetName() +
+                                                   "' already mounts '" + result.asset.file_name + "'.";
+                    } else {
+                        result.validation.valid = true;
+                        result.validation.action_kind = SceneDropActionKind::ReplaceMountedInstance;
+                        result.validation.replace_requires_confirmation = rep.HasPotentialDataLoss();
+                        result.validation.update_mount_child_link = rep.update_mount_child_link;
+                        result.validation.resolved_mount_child_link = rep.resolved_mount_child_link;
+                        result.validation.summary = "Replace '" + mounted_robot->GetName() + "' with '" +
+                                                    result.asset.file_name + "' on '" +
+                                                    parent_joint->GetName() + "'";
+                        if (rep.HasPotentialDataLoss()) {
+                            result.validation.advisory_warning =
+                                    "Confirmation required: " +
+                                    std::to_string(rep.incompatible_overrides.size()) +
+                                    " incompatible override(s), " +
+                                    std::to_string(rep.local_child_count) + " local child(ren).";
+                        }
+                    }
+                    return result;
                 }
             }
-            if (!have_point) {
-                base_point = ray_origin + ray_dir * static_cast<RealType>(2.5);
-                base_point.z() = static_cast<RealType>(0.0);
-                have_point = true;
-            }
         }
     }
+    (void)have_point;
 
     // Rest the asset's bottom flush on the picked surface or ground plane.
     RealType z_lift = static_cast<RealType>(0.0);
@@ -757,17 +826,90 @@ ViewportSceneDropResult SceneAuthoring::ResolveViewportSceneDrop(
     return result;
 }
 
+bool SceneAuthoring::ResolveViewportPlacementPoint(
+        Node* scene_root,
+        const Camera3D* camera,
+        const ImVec2& viewport_position,
+        const ImVec2& viewport_size,
+        const ImVec2& mouse_position,
+        const EditorViewportRenderer* viewport_renderer,
+        Vector3* out_point,
+        Node** out_hit_node,
+        bool* out_hit_surface) {
+    if (out_point != nullptr) *out_point = Vector3::Zero();
+    if (out_hit_node != nullptr) *out_hit_node = nullptr;
+    if (out_hit_surface != nullptr) *out_hit_surface = false;
+    if (scene_root == nullptr || camera == nullptr) {
+        return false;
+    }
+
+    if (viewport_renderer != nullptr) {
+        Vector3 hit_point = Vector3::Zero();
+        Node* hit_node = viewport_renderer->PickNode(
+                scene_root,
+                camera,
+                viewport_position,
+                viewport_size,
+                mouse_position,
+                &hit_point,
+                /*prefer_mesh=*/true,
+                /*surface_only=*/true,
+                JointHandleDisplayMode::Hidden,
+                nullptr);
+        if (hit_node != nullptr && hit_point.allFinite()) {
+            if (out_point != nullptr) *out_point = hit_point;
+            if (out_hit_node != nullptr) *out_hit_node = hit_node;
+            if (out_hit_surface != nullptr) *out_hit_surface = true;
+            return true;
+        }
+    }
+
+    Vector3 ray_origin = Vector3::Zero();
+    Vector3 ray_dir = Vector3::UnitX();
+    if (EditorViewportRenderer::ScreenPointToWorldRay(
+                camera, viewport_position, viewport_size, mouse_position, &ray_origin, &ray_dir)) {
+        if (std::abs(ray_dir.z()) > static_cast<RealType>(1e-5)) {
+            const RealType t = -ray_origin.z() / ray_dir.z();
+            if (t > static_cast<RealType>(0.0) && t < static_cast<RealType>(500.0)) {
+                Vector3 pt = ray_origin + ray_dir * t;
+                pt.z() = static_cast<RealType>(0.0);
+                if (out_point != nullptr) *out_point = pt;
+                return true;
+            }
+        }
+        Vector3 pt = ray_origin + ray_dir * static_cast<RealType>(2.5);
+        pt.z() = static_cast<RealType>(0.0);
+        if (out_point != nullptr) *out_point = pt;
+        return true;
+    }
+    return false;
+}
+
 void SceneAuthoring::BuildDropPreviewOverlays(
         const ViewportSceneDropResult& drop,
         std::vector<VisualMeshRenderItem>* out_meshes,
         DebugPrimitivesData* out_primitives) {
     const Color valid_albedo(0.18f, 0.86f, 0.62f, 0.45f);
     const Color valid_emissive(0.05f, 0.24f, 0.16f, 1.0f);
+    const Color replace_albedo(0.22f, 0.78f, 0.96f, 0.48f);
+    const Color replace_emissive(0.06f, 0.22f, 0.30f, 1.0f);
+    const Color warn_albedo(0.95f, 0.72f, 0.20f, 0.48f);
+    const Color warn_emissive(0.28f, 0.20f, 0.04f, 1.0f);
     const Color invalid_albedo(0.95f, 0.26f, 0.26f, 0.48f);
     const Color invalid_emissive(0.30f, 0.06f, 0.06f, 1.0f);
 
-    const Color& albedo = drop.validation.valid ? valid_albedo : invalid_albedo;
-    const Color& emissive = drop.validation.valid ? valid_emissive : invalid_emissive;
+    const bool is_replace = drop.validation.valid &&
+                            drop.validation.action_kind == SceneDropActionKind::ReplaceMountedInstance;
+    const Color& albedo = !drop.validation.valid
+            ? invalid_albedo
+            : (is_replace
+                       ? (drop.validation.replace_requires_confirmation ? warn_albedo : replace_albedo)
+                       : valid_albedo);
+    const Color& emissive = !drop.validation.valid
+            ? invalid_emissive
+            : (is_replace
+                       ? (drop.validation.replace_requires_confirmation ? warn_emissive : replace_emissive)
+                       : valid_emissive);
 
     if (out_meshes != nullptr && drop.asset.valid) {
         const Matrix4 root_model = drop.ghost_world_transform.matrix();

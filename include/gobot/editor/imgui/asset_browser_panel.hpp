@@ -178,7 +178,7 @@ private:
     std::unordered_set<std::string> favorite_paths_;
 
     ViewMode view_mode_{ViewMode::Grid};
-    float tile_size_{96.0f};
+    float tile_size_{80.0f};
     bool show_details_drawer_{true};
     std::string selected_res_path_;
 
