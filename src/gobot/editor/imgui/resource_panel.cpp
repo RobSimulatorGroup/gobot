@@ -684,6 +684,11 @@ void ResourcePanel::DrawResourceTree(DirectoryInformation* dir_info, bool root)
                 LOG_INFO("Set project main scene: {}", dir_info->local_path);
             }
         }
+        if (IsSceneFile(dir_info) && ImGui::MenuItem(ICON_MDI_FILE_FIND " Find References...")) {
+            if (auto* editor = Editor::GetInstanceOrNull(); editor != nullptr) {
+                editor->RequestShowSceneReferences(dir_info->local_path);
+            }
+        }
         if (IsSceneFile(dir_info)) {
             ImGui::Separator();
         }

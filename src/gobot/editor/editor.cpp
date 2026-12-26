@@ -9,18 +9,44 @@
 #include "imgui/default_dock_layout.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <unordered_set>
 #include <utility>
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <process.h>
+#include <sys/stat.h>
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE (1U << 0)
+#endif
+#elif defined(__APPLE__)
+#include <stdio.h>
+#endif
+#endif
+
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/io/python_script.hpp"
+#include "gobot/core/io/resource_format_scene.hpp"
 #include "gobot/core/io/resource_loader.hpp"
+#include "gobot/core/io/resource_saver.hpp"
 #include "gobot/core/os/input.hpp"
 #include "gobot/core/string_utils.hpp"
 #include "gobot/editor/edited_scene.hpp"
@@ -80,6 +106,833 @@ std::string ToLower(std::string value) {
         return static_cast<char>(std::tolower(c));
     });
     return value;
+}
+
+thread_local Editor::SaveBranchTestHooksForTesting g_save_branch_test_hooks;
+
+std::uint64_t CurrentProcessIdValue() {
+#ifdef _WIN32
+    return static_cast<std::uint64_t>(::_getpid());
+#else
+    return static_cast<std::uint64_t>(::getpid());
+#endif
+}
+
+bool ResolveSymlinkChainForRollback(const std::filesystem::path& initial_path,
+                                    std::filesystem::path* out_resolved,
+                                    std::string* out_error) {
+    if (out_resolved == nullptr) {
+        return false;
+    }
+    std::filesystem::path current = initial_path;
+    for (unsigned hops = 0; hops <= 40; ++hops) {
+        std::error_code ec;
+        const std::filesystem::file_status st = std::filesystem::symlink_status(current, ec);
+        if (st.type() == std::filesystem::file_type::not_found ||
+            ec == std::errc::no_such_file_or_directory) {
+            *out_resolved = current;
+            return true;
+        }
+        if (ec) {
+            if (out_error != nullptr) {
+                *out_error = "Cannot inspect path '" + current.string() + "': " + ec.message();
+            }
+            return false;
+        }
+        if (st.type() != std::filesystem::file_type::symlink) {
+            *out_resolved = current;
+            return true;
+        }
+        if (hops == 40) {
+            if (out_error != nullptr) {
+                *out_error = "Too many symbolic link hops resolving '" + initial_path.string() + "'.";
+            }
+            return false;
+        }
+        const std::filesystem::path link_target = std::filesystem::read_symlink(current, ec);
+        if (ec) {
+            if (out_error != nullptr) {
+                *out_error = "Cannot read symbolic link '" + current.string() + "': " + ec.message();
+            }
+            return false;
+        }
+        current = link_target.is_absolute() ? link_target : (current.parent_path() / link_target);
+    }
+    return false;
+}
+
+bool ReadRegularFileBytesNoFollow(const std::filesystem::path& file_path,
+                                  std::string* out_bytes,
+                                  bool* out_not_found,
+                                  bool* out_not_regular,
+                                  std::optional<std::filesystem::perms>* out_perms,
+                                  std::string* out_error) {
+    if (out_bytes != nullptr) {
+        out_bytes->clear();
+    }
+    if (out_not_found != nullptr) {
+        *out_not_found = false;
+    }
+    if (out_not_regular != nullptr) {
+        *out_not_regular = false;
+    }
+    if (out_perms != nullptr) {
+        out_perms->reset();
+    }
+#ifdef _WIN32
+    std::error_code ec;
+    const std::filesystem::file_status st = std::filesystem::symlink_status(file_path, ec);
+    if (st.type() == std::filesystem::file_type::not_found ||
+        ec == std::errc::no_such_file_or_directory) {
+        if (out_not_found != nullptr) {
+            *out_not_found = true;
+        }
+        return false;
+    }
+    if (ec) {
+        if (out_error != nullptr) {
+            *out_error = ec.message();
+        }
+        return false;
+    }
+    if (st.type() != std::filesystem::file_type::regular) {
+        if (out_not_regular != nullptr) {
+            *out_not_regular = true;
+        }
+        if (out_error != nullptr) {
+            *out_error = "Target is not a regular file.";
+        }
+        return false;
+    }
+    if (out_perms != nullptr) {
+        *out_perms = st.permissions();
+    }
+    std::ifstream in(file_path, std::ios::binary);
+    if (!in.is_open()) {
+        if (out_error != nullptr) {
+            *out_error = "Failed to open file for reading.";
+        }
+        return false;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    if (in.bad()) {
+        if (out_error != nullptr) {
+            *out_error = "I/O error while reading file.";
+        }
+        return false;
+    }
+    if (out_bytes != nullptr) {
+        *out_bytes = ss.str();
+    }
+    return true;
+#else
+    const int fd = ::open(file_path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        const int err = errno;
+        if (err == ENOENT) {
+            if (out_not_found != nullptr) {
+                *out_not_found = true;
+            }
+        } else if (err == ELOOP) {
+            if (out_not_regular != nullptr) {
+                *out_not_regular = true;
+            }
+            if (out_error != nullptr) {
+                *out_error = "Target is a symbolic link rather than a regular file.";
+            }
+        } else if (out_error != nullptr) {
+            *out_error = std::generic_category().message(err);
+        }
+        return false;
+    }
+    struct stat st{};
+    if (::fstat(fd, &st) != 0) {
+        const int err = errno;
+        ::close(fd);
+        if (out_error != nullptr) {
+            *out_error = std::generic_category().message(err);
+        }
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        ::close(fd);
+        if (out_not_regular != nullptr) {
+            *out_not_regular = true;
+        }
+        if (out_error != nullptr) {
+            *out_error = "Target is not a regular file.";
+        }
+        return false;
+    }
+    if (out_perms != nullptr) {
+        *out_perms = static_cast<std::filesystem::perms>(st.st_mode & 0777);
+    }
+    std::string buffer;
+    if (st.st_size > 0) {
+        buffer.reserve(static_cast<std::size_t>(st.st_size));
+    }
+    char chunk[16384];
+    for (;;) {
+        const ssize_t n = ::read(fd, chunk, sizeof(chunk));
+        if (n > 0) {
+            buffer.append(chunk, static_cast<std::size_t>(n));
+        } else if (n == 0) {
+            break;
+        } else if (errno != EINTR) {
+            const int err = errno;
+            ::close(fd);
+            if (out_error != nullptr) {
+                *out_error = std::generic_category().message(err);
+            }
+            return false;
+        }
+    }
+    if (::close(fd) != 0) {
+        const int err = errno;
+        if (out_error != nullptr) {
+            *out_error = std::generic_category().message(err);
+        }
+        return false;
+    }
+    if (out_bytes != nullptr) {
+        *out_bytes = std::move(buffer);
+    }
+    return true;
+#endif
+}
+
+struct ExclusiveTempWriteResult {
+    bool ok{false};
+    std::filesystem::path path;
+    std::string error;
+};
+
+ExclusiveTempWriteResult WriteBytesToUniqueExclusiveFile(
+        const std::filesystem::path& dir,
+        std::string_view prefix,
+        std::string_view suffix,
+        const std::string& bytes,
+        std::optional<std::filesystem::perms> desired_perms,
+        bool use_default_create_mode = false) {
+    ExclusiveTempWriteResult result;
+    if (dir.empty()) {
+        result.error = "Target directory path is empty.";
+        return result;
+    }
+    static std::atomic<std::uint64_t> s_exclusive_file_seq{0};
+    const std::uint64_t pid = CurrentProcessIdValue();
+    constexpr std::size_t kMaxAttempts = 4096;
+
+    int fd = -1;
+    std::filesystem::path candidate;
+    int last_errno = 0;
+    for (std::size_t attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        const std::uint64_t seq = s_exclusive_file_seq.fetch_add(1, std::memory_order_relaxed);
+        candidate = dir / (std::string(prefix) + std::to_string(pid) + "-" + std::to_string(seq) +
+                           std::string(suffix));
+#ifdef _WIN32
+        fd = ::_wopen(candidate.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+        const mode_t create_mode = (!desired_perms.has_value() && use_default_create_mode) ? 0666 : 0600;
+        fd = ::open(candidate.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, create_mode);
+#endif
+        if (fd >= 0) {
+            break;
+        }
+        last_errno = errno;
+        if (last_errno != EEXIST) {
+            break;
+        }
+    }
+    if (fd < 0) {
+        result.error = "Cannot exclusively create temp file in '" + dir.string() + "': " +
+                       (last_errno != 0 ? std::generic_category().message(last_errno)
+                                        : "exhausted unique candidate names");
+        return result;
+    }
+
+    int write_error = 0;
+#ifdef _WIN32
+    std::FILE* file = ::_fdopen(fd, "wb");
+    if (file == nullptr) {
+        write_error = errno != 0 ? errno : EIO;
+        ::_close(fd);
+    } else {
+        if (!bytes.empty() &&
+            std::fwrite(bytes.data(), 1, bytes.size(), file) != bytes.size()) {
+            write_error = errno != 0 ? errno : EIO;
+        }
+        if (write_error == 0 && std::fflush(file) != 0) {
+            write_error = errno != 0 ? errno : EIO;
+        }
+        if (std::fclose(file) != 0 && write_error == 0) {
+            write_error = errno != 0 ? errno : EIO;
+        }
+    }
+    if (write_error == 0 && desired_perms.has_value()) {
+        std::error_code perm_ec;
+        std::filesystem::permissions(candidate, *desired_perms, std::filesystem::perm_options::replace, perm_ec);
+    }
+#else
+    std::FILE* file = ::fdopen(fd, "wb");
+    if (file == nullptr) {
+        write_error = errno != 0 ? errno : EIO;
+        ::close(fd);
+    } else {
+        if (!bytes.empty() &&
+            std::fwrite(bytes.data(), 1, bytes.size(), file) != bytes.size()) {
+            write_error = errno != 0 ? errno : EIO;
+        }
+        if (write_error == 0 && std::fflush(file) != 0) {
+            write_error = errno != 0 ? errno : EIO;
+        }
+        if (write_error == 0 && ::fsync(fd) != 0 &&
+            errno != EINVAL && errno != EROFS && errno != ENOTSUP) {
+            write_error = errno != 0 ? errno : EIO;
+        }
+        if (write_error == 0 && desired_perms.has_value()) {
+            const mode_t mode = static_cast<mode_t>(*desired_perms) & 0777;
+            if (::fchmod(fd, mode) != 0) {
+                write_error = errno != 0 ? errno : EIO;
+            }
+        }
+        if (std::fclose(file) != 0 && write_error == 0) {
+            write_error = errno != 0 ? errno : EIO;
+        }
+    }
+#endif
+    if (write_error != 0) {
+        std::error_code rm_ec;
+        std::filesystem::remove(candidate, rm_ec);
+        result.error = "Failed writing exclusive temp file '" + candidate.string() + "': " +
+                       std::generic_category().message(write_error);
+        return result;
+    }
+
+    result.ok = true;
+    result.path = std::move(candidate);
+    return result;
+}
+
+bool AtomicReplaceFile(const std::filesystem::path& temp_path,
+                       const std::filesystem::path& target_path,
+                       std::string* out_error) {
+#ifdef _WIN32
+    if (::MoveFileExW(temp_path.c_str(), target_path.c_str(),
+                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+        return true;
+    }
+    if (out_error != nullptr) {
+        *out_error = "MoveFileExW failed with error code " + std::to_string(::GetLastError());
+    }
+    return false;
+#else
+    if (::rename(temp_path.c_str(), target_path.c_str()) == 0) {
+        return true;
+    }
+    if (out_error != nullptr) {
+        *out_error = std::generic_category().message(errno);
+    }
+    return false;
+#endif
+}
+
+bool PublishNewFileExclusive(const std::filesystem::path& stage_path,
+                             const std::filesystem::path& target_path,
+                             bool* out_already_exists,
+                             std::string* out_error) {
+    if (out_already_exists != nullptr) {
+        *out_already_exists = false;
+    }
+    auto fail_exists = [&]() {
+        if (out_already_exists != nullptr) {
+            *out_already_exists = true;
+        }
+        if (out_error != nullptr) {
+            *out_error = "target path was created concurrently before publish";
+        }
+        return false;
+    };
+#ifdef _WIN32
+    if (::MoveFileExW(stage_path.c_str(), target_path.c_str(), MOVEFILE_WRITE_THROUGH) != 0) {
+        return true;
+    }
+    const DWORD err = ::GetLastError();
+    if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) {
+        return fail_exists();
+    }
+    if (out_error != nullptr) {
+        *out_error = "MoveFileExW failed with error code " + std::to_string(err);
+    }
+    return false;
+#else
+    // 1. Prefer atomic kernel-enforced non-replacing rename when available:
+    //    - Linux: renameat2(AT_FDCWD, stage, AT_FDCWD, target, RENAME_NOREPLACE)
+    //    - macOS: renamex_np(stage, target, RENAME_EXCL)
+    int injected_rename_err = 0;
+    if (g_save_branch_test_hooks.inject_exclusive_rename_errno) {
+        injected_rename_err = g_save_branch_test_hooks.inject_exclusive_rename_errno(
+                stage_path.string(), target_path.string());
+    }
+    int atomic_rename_err = ENOSYS;
+    bool attempted_atomic_rename = false;
+#if defined(__linux__) && defined(SYS_renameat2)
+    attempted_atomic_rename = true;
+    if (injected_rename_err != 0) {
+        atomic_rename_err = injected_rename_err;
+    } else if (::syscall(SYS_renameat2,
+                         AT_FDCWD,
+                         stage_path.c_str(),
+                         AT_FDCWD,
+                         target_path.c_str(),
+                         static_cast<unsigned int>(RENAME_NOREPLACE)) == 0) {
+        return true;
+    } else {
+        atomic_rename_err = errno;
+    }
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    attempted_atomic_rename = true;
+    if (injected_rename_err != 0) {
+        atomic_rename_err = injected_rename_err;
+    } else if (::renamex_np(stage_path.c_str(), target_path.c_str(), RENAME_EXCL) == 0) {
+        return true;
+    } else {
+        atomic_rename_err = errno;
+    }
+#else
+    if (injected_rename_err != 0) {
+        attempted_atomic_rename = true;
+        atomic_rename_err = injected_rename_err;
+    }
+#endif
+    if (attempted_atomic_rename) {
+        if (atomic_rename_err == EEXIST) {
+            return fail_exists();
+        }
+        const bool rename_unsupported =
+                atomic_rename_err == ENOSYS ||
+                atomic_rename_err == EINVAL ||
+                atomic_rename_err == ENOTSUP ||
+                atomic_rename_err == EOPNOTSUPP;
+        if (!rename_unsupported) {
+            if (out_error != nullptr) {
+                *out_error = std::generic_category().message(atomic_rename_err);
+            }
+            return false;
+        }
+    }
+
+    // 2. Fallback to atomic POSIX hard-link publish (link() atomically fails with EEXIST if target exists).
+    int injected_link_err = 0;
+    if (g_save_branch_test_hooks.inject_exclusive_link_errno) {
+        injected_link_err = g_save_branch_test_hooks.inject_exclusive_link_errno(
+                stage_path.string(), target_path.string());
+    }
+    int link_err = 0;
+    if (injected_link_err != 0) {
+        link_err = injected_link_err;
+    } else if (::link(stage_path.c_str(), target_path.c_str()) == 0) {
+        ::unlink(stage_path.c_str());
+        return true;
+    } else {
+        link_err = errno;
+    }
+    if (link_err == EEXIST) {
+        return fail_exists();
+    }
+    const bool link_unsupported =
+            link_err == EPERM ||
+            link_err == EXDEV ||
+            link_err == ENOTSUP ||
+            link_err == EOPNOTSUPP ||
+            link_err == ENOSYS;
+    if (link_unsupported) {
+        // Never degrade to lstat() + rename(), which introduces a TOCTOU overwrite window.
+        if (out_error != nullptr) {
+            *out_error =
+                    "cannot guarantee atomic exclusive file publish on this filesystem "
+                    "(atomic no-replace rename failed with '" +
+                    std::generic_category().message(atomic_rename_err) +
+                    "' and hard link failed with '" +
+                    std::generic_category().message(link_err) + "')";
+        }
+        return false;
+    }
+    if (out_error != nullptr) {
+        *out_error = std::generic_category().message(link_err);
+    }
+    return false;
+#endif
+}
+
+std::string PreserveRecoverableBackup(const std::filesystem::path& target_path,
+                                      const std::string& original_bytes,
+                                      std::string* out_backup_error) {
+    const std::string base_name = target_path.filename().string();
+    const ExclusiveTempWriteResult sibling_res = WriteBytesToUniqueExclusiveFile(
+            target_path.parent_path(),
+            ".gobot-recovery-" + base_name + "-",
+            ".bak",
+            original_bytes,
+            std::nullopt);
+    if (sibling_res.ok) {
+        return sibling_res.path.string();
+    }
+
+    std::error_code tmp_ec;
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path(tmp_ec);
+    if (!tmp_ec && !tmp_dir.empty()) {
+        const ExclusiveTempWriteResult tmp_res = WriteBytesToUniqueExclusiveFile(
+                tmp_dir,
+                "gobot-recovery-" + base_name + "-",
+                ".bak",
+                original_bytes,
+                std::nullopt);
+        if (tmp_res.ok) {
+            return tmp_res.path.string();
+        }
+        if (out_backup_error != nullptr) {
+            *out_backup_error = "sibling backup failed (" + sibling_res.error +
+                                "); temp-dir backup failed (" + tmp_res.error + ")";
+        }
+        return {};
+    }
+
+    if (out_backup_error != nullptr) {
+        *out_backup_error = sibling_res.error;
+    }
+    return {};
+}
+
+struct ManagedDiskFileSnapshot {
+    std::filesystem::path path;
+    bool existed_before{false};
+    std::string original_bytes;
+    std::optional<std::filesystem::perms> original_perms;
+    bool written_by_transaction{false};
+    std::string transaction_written_bytes;
+};
+
+struct FileRollbackResult {
+    bool ok{false};
+    bool ownership_conflict{false};
+    std::string error;
+    std::string recovery_backup_path;
+};
+
+FileRollbackResult RollbackManagedDiskFile(
+        const ManagedDiskFileSnapshot& snap,
+        const Editor::SaveBranchTestHooksForTesting& hooks) {
+    FileRollbackResult res;
+    if (snap.path.empty()) {
+        res.ok = true;
+        return res;
+    }
+
+    auto format_with_backup = [&](const std::string& reason, const std::string& existing_backup_path) {
+        std::string backup_path = existing_backup_path;
+        std::string backup_err;
+        if (backup_path.empty() && snap.existed_before) {
+            backup_path = PreserveRecoverableBackup(snap.path, snap.original_bytes, &backup_err);
+        }
+        res.recovery_backup_path = backup_path;
+        if (!backup_path.empty()) {
+            res.error = reason + " Recoverable backup of original contents preserved at '" + backup_path + "'.";
+        } else if (snap.existed_before) {
+            res.error = reason + " Additionally failed to write recoverable backup (" + backup_err + ").";
+        } else {
+            res.error = reason;
+        }
+    };
+
+    std::string current_bytes;
+    bool not_found = false;
+    bool not_regular = false;
+    std::string read_err;
+    const bool read_ok = ReadRegularFileBytesNoFollow(
+            snap.path, &current_bytes, &not_found, &not_regular, nullptr, &read_err);
+
+    if (!snap.existed_before) {
+        if (not_found) {
+            res.ok = true;
+            return res;
+        }
+        if (!snap.written_by_transaction) {
+            res.ownership_conflict = true;
+            res.error = "Rollback refused to delete '" + snap.path.string() +
+                        "': file was not confirmed written by this save transaction.";
+            return res;
+        }
+        if (not_regular) {
+            res.ownership_conflict = true;
+            res.error = "Rollback refused to delete '" + snap.path.string() +
+                        "': path was concurrently replaced by a non-regular entry (symlink or directory).";
+            return res;
+        }
+        if (!read_ok) {
+            res.error = "Rollback could not verify transaction ownership of '" + snap.path.string() +
+                        "': " + read_err;
+            return res;
+        }
+        if (current_bytes != snap.transaction_written_bytes) {
+            res.ownership_conflict = true;
+            res.error = "Rollback refused to delete '" + snap.path.string() +
+                        "': file contents changed concurrently outside this save transaction.";
+            return res;
+        }
+        if (hooks.inject_rollback_failure) {
+            const std::string injected = hooks.inject_rollback_failure(snap.path.string());
+            if (!injected.empty()) {
+                res.error = "Rollback failed to remove newly created '" + snap.path.string() + "': " + injected;
+                return res;
+            }
+        }
+        std::error_code rm_ec;
+        const bool removed = std::filesystem::remove(snap.path, rm_ec);
+        if (rm_ec || !removed) {
+            res.error = "Rollback failed to remove newly created '" + snap.path.string() + "': " +
+                        (rm_ec ? rm_ec.message() : "file could not be removed");
+            return res;
+        }
+        res.ok = true;
+        return res;
+    }
+
+    // Pre-existing file rollback: verify current disk state before overwriting anything.
+    if (read_ok && current_bytes == snap.original_bytes) {
+        res.ok = true;
+        return res;
+    }
+    if (not_found) {
+        res.ownership_conflict = true;
+        format_with_backup(
+                "Rollback refused to recreate '" + snap.path.string() +
+                        "': file disappeared concurrently during save transaction.",
+                {});
+        return res;
+    }
+    if (not_regular) {
+        res.ownership_conflict = true;
+        format_with_backup(
+                "Rollback refused to overwrite '" + snap.path.string() +
+                        "': target was concurrently replaced by a non-regular entry (symlink or directory).",
+                {});
+        return res;
+    }
+    if (!read_ok) {
+        format_with_backup(
+                "Rollback could not verify transaction ownership of '" + snap.path.string() + "': " + read_err + ".",
+                {});
+        return res;
+    }
+    if (!snap.written_by_transaction || current_bytes != snap.transaction_written_bytes) {
+        res.ownership_conflict = true;
+        format_with_backup(
+                "Rollback refused to overwrite concurrently modified '" + snap.path.string() +
+                        "': on-disk bytes no longer match this save transaction.",
+                {});
+        return res;
+    }
+
+    if (hooks.inject_rollback_failure) {
+        const std::string injected = hooks.inject_rollback_failure(snap.path.string());
+        if (!injected.empty()) {
+            format_with_backup(
+                    "Rollback failed to restore '" + snap.path.string() + "': " + injected + ".",
+                    {});
+            return res;
+        }
+    }
+
+    const ExclusiveTempWriteResult temp_res = WriteBytesToUniqueExclusiveFile(
+            snap.path.parent_path(),
+            ".gobot-rollback-" + snap.path.filename().string() + "-",
+            ".tmp",
+            snap.original_bytes,
+            snap.original_perms);
+    if (!temp_res.ok) {
+        format_with_backup(
+                "Rollback failed to stage restoration of '" + snap.path.string() + "': " + temp_res.error + ".",
+                {});
+        return res;
+    }
+
+    std::string rename_err;
+    if (!AtomicReplaceFile(temp_res.path, snap.path, &rename_err)) {
+        // Keep the already verified exclusive temp file on disk as the recoverable backup!
+        format_with_backup(
+                "Rollback failed to replace '" + snap.path.string() + "': " + rename_err + ".",
+                temp_res.path.string());
+        return res;
+    }
+
+    res.ok = true;
+    return res;
+}
+
+bool StageVerifyAndPublishSceneToDisk(
+        const Ref<PackedScene>& packed_scene,
+        const std::string& logical_scene_path,
+        ResourceSaverFlags flags,
+        ManagedDiskFileSnapshot* snap,
+        const std::function<void(const std::string&, const std::string&)>& pre_publish_hook,
+        std::string* out_error) {
+    auto fail = [&](const std::string& msg) {
+        if (out_error != nullptr) {
+            *out_error = msg;
+        }
+        return false;
+    };
+    if (!packed_scene.IsValid() || snap == nullptr || snap->path.empty()) {
+        return fail("Invalid scene or destination path for transactional publish.");
+    }
+
+    // 1. Serialize deterministically in memory FIRST so transaction ownership bytes come
+    //    strictly from this transaction's own serialized artifact (never re-read from target_path).
+    USING_ENUM_BITWISE_OPERATORS;
+    const std::string old_resource_path = packed_scene->GetPath();
+    const bool change_path = static_cast<bool>(flags & ResourceSaverFlags::ChangePath);
+    if (change_path && ProjectSettings::HasInstance()) {
+        packed_scene->SetPath(ProjectSettings::GetInstance()->LocalizePath(logical_scene_path));
+    }
+    std::string serialized_payload;
+    std::string serialize_err;
+    std::vector<std::pair<Ref<Resource>, std::string>> pending_takeovers;
+    ResourceFormatSaverSceneInstance saver;
+    const bool serialized = saver.SerializeToString(
+            logical_scene_path, packed_scene, &serialized_payload, flags, &serialize_err, &pending_takeovers);
+    if (change_path) {
+        packed_scene->SetPath(old_resource_path);
+    }
+    if (!serialized) {
+        return fail(serialize_err.empty()
+                            ? ("Failed to serialize scene '" + logical_scene_path + "'")
+                            : serialize_err);
+    }
+
+    // 2. Ensure destination parent directory exists before creating exclusive staging file.
+    const std::filesystem::path target_dir = snap->path.parent_path();
+    if (!target_dir.empty()) {
+        std::error_code dir_ec;
+        if (!std::filesystem::exists(target_dir, dir_ec)) {
+            if (!std::filesystem::create_directories(target_dir, dir_ec) && dir_ec) {
+                return fail("Cannot create directory '" + target_dir.string() + "' for '" +
+                            logical_scene_path + "': " + dir_ec.message());
+            }
+        }
+    }
+
+    // 3. Write deterministic payload to a unique exclusive .jscn staging file in the same directory.
+    const std::string base_name = snap->path.filename().string();
+    const ExclusiveTempWriteResult stage_res = WriteBytesToUniqueExclusiveFile(
+            target_dir,
+            ".gobot-stage-" + base_name + "-",
+            ".jscn",
+            serialized_payload,
+            snap->existed_before ? snap->original_perms : std::nullopt,
+            /*use_default_create_mode=*/!snap->existed_before);
+    if (!stage_res.ok) {
+        return fail("Failed to stage scene '" + logical_scene_path + "': " + stage_res.error);
+    }
+    struct ScopedStageCleanup {
+        std::filesystem::path path;
+        bool active{true};
+        ~ScopedStageCleanup() {
+            if (active && !path.empty()) {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+            }
+        }
+    } stage_cleanup{stage_res.path, true};
+
+    // 4. Verify staged .jscn round-trips cleanly BEFORE touching the live target path.
+    {
+        Ref<Resource> verify_res = ResourceLoader::Load(
+                stage_res.path.string(), "PackedScene", ResourceFormatLoader::CacheMode::Ignore);
+        Ref<PackedScene> verify_packed = dynamic_pointer_cast<PackedScene>(verify_res);
+        if (!verify_packed.IsValid()) {
+            return fail("Round-trip verification failed: staged scene for '" + logical_scene_path +
+                        "' could not be reloaded");
+        }
+        Node* verify_inst = verify_packed->InstantiateDeferred(nullptr);
+        if (verify_inst == nullptr) {
+            return fail("Round-trip verification failed: staged scene for '" + logical_scene_path +
+                        "' could not be instantiated");
+        }
+        Object::Delete(verify_inst);
+    }
+
+    if (pre_publish_hook) {
+        pre_publish_hook(stage_res.path.string(), snap->path.string());
+    }
+
+    // 5. Re-verify target path still matches the initial pre-transaction snapshot before publishing.
+    {
+        std::string live_bytes;
+        bool live_not_found = false;
+        bool live_not_regular = false;
+        std::string live_read_err;
+        const bool live_read_ok = ReadRegularFileBytesNoFollow(
+                snap->path, &live_bytes, &live_not_found, &live_not_regular, nullptr, &live_read_err);
+        if (!snap->existed_before) {
+            if (!live_not_found) {
+                return fail("Refused to publish scene '" + logical_scene_path +
+                            "': target path was created concurrently before publish.");
+            }
+        } else {
+            if (live_not_found) {
+                return fail("Refused to publish scene '" + logical_scene_path +
+                            "': target file disappeared concurrently before publish.");
+            }
+            if (live_not_regular) {
+                return fail("Refused to publish scene '" + logical_scene_path +
+                            "': target path was concurrently replaced by a non-regular entry before publish.");
+            }
+            if (!live_read_ok) {
+                return fail("Refused to publish scene '" + logical_scene_path +
+                            "': failed to verify target snapshot before publish (" + live_read_err + ").");
+            }
+            if (live_bytes != snap->original_bytes) {
+                return fail("Refused to publish scene '" + logical_scene_path +
+                            "': target file was modified concurrently before publish.");
+            }
+        }
+    }
+
+    // 6. Anchor transaction ownership bytes strictly from our in-memory serialized artifact BEFORE publish.
+    snap->transaction_written_bytes = std::move(serialized_payload);
+
+    // 7. Publish atomically: non-overwriting exclusive publish for new targets; atomic rename for overwrites.
+    std::string publish_err;
+    bool published = false;
+    if (!snap->existed_before) {
+        bool already_exists = false;
+        published = PublishNewFileExclusive(stage_res.path, snap->path, &already_exists, &publish_err);
+        if (published) {
+            stage_cleanup.active = false;
+        }
+    } else {
+        published = AtomicReplaceFile(stage_res.path, snap->path, &publish_err);
+        if (published) {
+            stage_cleanup.active = false;
+        }
+    }
+
+    if (!published) {
+        snap->transaction_written_bytes.clear();
+        snap->written_by_transaction = false;
+        return fail("Failed to publish scene '" + logical_scene_path + "': " + publish_err);
+    }
+
+    snap->written_by_transaction = true;
+    if (static_cast<bool>(flags & ResourceSaverFlags::ReplaceSubResourcePaths)) {
+        for (const auto& [saved_resource, sub_id] : pending_takeovers) {
+            saved_resource->SetUniqueId(sub_id);
+            saved_resource->SetPathWithoutCache(logical_scene_path + "::" + sub_id);
+        }
+    }
+    return true;
 }
 
 std::string NativeScenePathForImport(const std::filesystem::path& selected_path) {
@@ -1037,6 +1890,717 @@ bool Editor::ReplaceSceneInstance(Node* instance_root,
     }
     SetAuthoringStatusNotice(false, std::move(notice));
     return true;
+}
+
+void Editor::SetSaveBranchTestHooksForTesting(SaveBranchTestHooksForTesting hooks) {
+    g_save_branch_test_hooks = std::move(hooks);
+}
+
+bool Editor::SaveBranchAsScene(Node* branch_root,
+                               const std::string& target_scene_path,
+                               const SaveBranchAsSceneOptions& options,
+                               SaveBranchAsSceneReport* out_report,
+                               std::string* out_error) {
+    SaveBranchAsSceneReport local_report;
+    auto fail = [&](const std::string& msg) {
+        if (out_report != nullptr) {
+            *out_report = local_report;
+        }
+        if (out_error != nullptr) {
+            *out_error = msg;
+        }
+        SetAuthoringStatusNotice(true, msg);
+        LOG_ERROR("SaveBranchAsScene('{}') failed: {}", target_scene_path, msg);
+        return false;
+    };
+
+    if (IsPlayActiveOrResetPending()) {
+        return fail("Cannot save branch as scene while Scene Play is active.");
+    }
+    Node3D* root = GetEditedSceneRoot();
+    if (root == nullptr || engine_context_ == nullptr || branch_root == nullptr) {
+        return fail("No active branch selected.");
+    }
+
+    const std::string owner_scene_path =
+            !engine_context_->GetSceneSourcePath().empty()
+                    ? engine_context_->GetSceneSourcePath()
+                    : current_scene_path_;
+
+    // Stage 1: Full preflight inspection & in-memory packing + instantiation probe (zero disk/tree mutation).
+    const SaveBranchAsScenePreview preview = SceneAuthoring::InspectSaveBranchAsScene(
+            branch_root, target_scene_path, root, owner_scene_path, IsSceneTreeReadOnly(), options);
+    if (!preview.valid) {
+        return fail(preview.reason.empty() ? "Branch extraction preflight failed." : preview.reason);
+    }
+
+    if (options.save_parent_scene && current_scene_path_.empty()) {
+        return fail("Cannot save parent scene during branch extraction: current scene has no path.");
+    }
+
+    Ref<PackedScene> branch_packed;
+    std::string pack_error;
+    if (!SceneAuthoring::PackBranchForSave(
+                branch_root, options.normalize_root_transform, &branch_packed, &pack_error)) {
+        return fail(pack_error.empty() ? "Failed to pack selected branch." : pack_error);
+    }
+
+    // Verify in-memory instantiation & parent attachability before writing anything to disk.
+    Node* parent = branch_root->GetParent();
+    {
+        Node* probe = branch_packed->InstantiateDeferred(nullptr);
+        if (probe == nullptr) {
+            return fail("Packed branch failed in-memory instantiation precheck.");
+        }
+        if (options.replace_with_instance && parent != nullptr) {
+            std::string attach_error;
+            if (!parent->CanEditChildren(probe, &attach_error)) {
+                Object::Delete(probe);
+                return fail(attach_error.empty()
+                                    ? ("Parent '" + parent->GetName() + "' cannot attach extracted scene instance.")
+                                    : attach_error);
+            }
+        }
+        Object::Delete(probe);
+    }
+
+    // Snapshot pre-extraction resolved identities keyed by relative NodePath from branch_root.
+    std::vector<std::pair<NodePath, ResolvedStableIdentity>> before_identities;
+    {
+        auto collect_ids = [&](const Node* node, auto&& self_ref) -> void {
+            if (node == nullptr) {
+                return;
+            }
+            const NodePath rel = (node == branch_root) ? NodePath(".") : branch_root->GetPathTo(node);
+            before_identities.emplace_back(rel, ResolveNodeStableIdentity(node, root));
+            for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+                self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+            }
+        };
+        collect_ids(branch_root, collect_ids);
+    }
+
+    // Stage 2: Snapshot existing target (and parent if saving parent), save target .jscn, verify round-trip reload.
+    ManagedDiskFileSnapshot target_snap;
+    {
+        std::string resolve_err;
+        if (!ResolveSymlinkChainForRollback(std::filesystem::path(preview.global_target_path),
+                                            &target_snap.path,
+                                            &resolve_err)) {
+            return fail("Failed to inspect target scene '" + preview.normalized_target_path + "': " + resolve_err);
+        }
+        bool not_found = false;
+        bool not_regular = false;
+        std::string read_err;
+        if (ReadRegularFileBytesNoFollow(target_snap.path,
+                                         &target_snap.original_bytes,
+                                         &not_found,
+                                         &not_regular,
+                                         &target_snap.original_perms,
+                                         &read_err)) {
+            target_snap.existed_before = true;
+        } else if (!not_found) {
+            return fail("Failed to back up existing target scene '" + preview.normalized_target_path +
+                        "' before overwrite: " + read_err);
+        }
+    }
+
+    ManagedDiskFileSnapshot parent_snap;
+    if (options.save_parent_scene) {
+        const std::string parent_abs = ResolveAbsoluteResourcePath(current_scene_path_);
+        if (!parent_abs.empty()) {
+            std::string resolve_err;
+            if (!ResolveSymlinkChainForRollback(std::filesystem::path(parent_abs),
+                                                &parent_snap.path,
+                                                &resolve_err)) {
+                return fail("Failed to inspect parent scene '" + current_scene_path_ +
+                            "' before multi-file save: " + resolve_err);
+            }
+            bool not_found = false;
+            bool not_regular = false;
+            std::string read_err;
+            if (ReadRegularFileBytesNoFollow(parent_snap.path,
+                                             &parent_snap.original_bytes,
+                                             &not_found,
+                                             &not_regular,
+                                             &parent_snap.original_perms,
+                                             &read_err)) {
+                parent_snap.existed_before = true;
+            } else if (!not_found) {
+                return fail("Failed to back up parent scene '" + current_scene_path_ +
+                            "' before multi-file save: " + read_err);
+            }
+        }
+    }
+
+    local_report.saved_scene_path = preview.normalized_target_path;
+    local_report.old_node_id = branch_root->GetInstanceId();
+    local_report.new_node_id = branch_root->GetInstanceId();
+
+    auto rollback_disk_and_fail = [&](const std::string& base_reason, bool include_parent) {
+        local_report.rollback_attempted = true;
+        local_report.rollback_succeeded = true;
+        local_report.rollback_errors.clear();
+        local_report.recovery_backup_paths.clear();
+
+        const FileRollbackResult target_rb = RollbackManagedDiskFile(target_snap, g_save_branch_test_hooks);
+        if (!target_rb.ok) {
+            local_report.rollback_succeeded = false;
+            local_report.rollback_errors.push_back(target_rb.error);
+            if (!target_rb.recovery_backup_path.empty()) {
+                local_report.recovery_backup_paths.push_back(target_rb.recovery_backup_path);
+            }
+        } else if (target_snap.existed_before) {
+            // Re-sync cache with restored original file if it was cached.
+            ResourceLoader::Load(
+                    preview.normalized_target_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace);
+        }
+
+        if (include_parent && !parent_snap.path.empty()) {
+            const FileRollbackResult parent_rb = RollbackManagedDiskFile(parent_snap, g_save_branch_test_hooks);
+            if (!parent_rb.ok) {
+                local_report.rollback_succeeded = false;
+                local_report.rollback_errors.push_back(parent_rb.error);
+                if (!parent_rb.recovery_backup_path.empty()) {
+                    local_report.recovery_backup_paths.push_back(parent_rb.recovery_backup_path);
+                }
+            }
+        }
+
+        SceneAuthoring::InvalidateAssetCache();
+        if (resource_panel_ != nullptr) {
+            resource_panel_->Refresh();
+        }
+
+        std::string full_msg = base_reason;
+        if (local_report.rollback_succeeded) {
+            full_msg += "; rolled back extracted scene and live edits.";
+        } else {
+            full_msg += "; ROLLBACK FAILED:";
+            for (const std::string& rb_err : local_report.rollback_errors) {
+                full_msg += " " + rb_err;
+            }
+        }
+        return fail(full_msg);
+    };
+
+    USING_ENUM_BITWISE_OPERATORS;
+    {
+        std::string target_publish_err;
+        if (!StageVerifyAndPublishSceneToDisk(
+                    branch_packed,
+                    preview.normalized_target_path,
+                    ResourceSaverFlags::ReplaceSubResourcePaths | ResourceSaverFlags::ChangePath,
+                    &target_snap,
+                    g_save_branch_test_hooks.before_target_publish,
+                    &target_publish_err)) {
+            if (target_snap.written_by_transaction) {
+                return rollback_disk_and_fail(target_publish_err, false);
+            }
+            return fail(target_publish_err);
+        }
+    }
+
+    if (g_save_branch_test_hooks.after_target_saved) {
+        g_save_branch_test_hooks.after_target_saved(target_snap.path.string());
+    }
+
+    auto save_parent_transactional = [&](std::string* out_parent_err) -> bool {
+        SaveCurrentSceneViewState(true);
+        if (edited_scene_ == nullptr) {
+            if (out_parent_err != nullptr) {
+                *out_parent_err = "Failed to save parent scene '" + current_scene_path_ + "': edited scene is null.";
+            }
+            return false;
+        }
+        Ref<PackedScene> parent_packed = edited_scene_->Pack(PackedScene::PackMode::Authoring);
+        if (!parent_packed.IsValid()) {
+            if (out_parent_err != nullptr) {
+                *out_parent_err = "Failed to pack parent scene '" + current_scene_path_ + "'.";
+            }
+            return false;
+        }
+        std::string stage_err;
+        if (!StageVerifyAndPublishSceneToDisk(
+                    parent_packed,
+                    current_scene_path_,
+                    ResourceSaverFlags::ReplaceSubResourcePaths | ResourceSaverFlags::ChangePath,
+                    &parent_snap,
+                    g_save_branch_test_hooks.before_parent_publish,
+                    &stage_err)) {
+            if (out_parent_err != nullptr) {
+                *out_parent_err = "Failed to save parent scene '" + current_scene_path_ + "': " + stage_err;
+            }
+            return false;
+        }
+        if (g_save_branch_test_hooks.after_parent_saved) {
+            g_save_branch_test_hooks.after_parent_saved(parent_snap.path.string());
+        }
+        if (g_save_branch_test_hooks.inject_post_parent_save_failure) {
+            const std::string injected = g_save_branch_test_hooks.inject_post_parent_save_failure();
+            if (!injected.empty()) {
+                if (out_parent_err != nullptr) {
+                    *out_parent_err = "Failed after saving parent scene '" + current_scene_path_ + "': " + injected;
+                }
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // Stage 3: Optionally replace live branch with a linked instance via atomic SceneCommand.
+    if (options.replace_with_instance) {
+        Ref<Resource> loaded_res = ResourceLoader::Load(
+                preview.normalized_target_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace);
+        Ref<PackedScene> loaded_packed = dynamic_pointer_cast<PackedScene>(loaded_res);
+        if (!loaded_packed.IsValid()) {
+            return rollback_disk_and_fail(
+                    "Failed to load cached extracted PackedScene '" + preview.normalized_target_path + "'", false);
+        }
+        if (loaded_packed->GetPath().empty()) {
+            loaded_packed->SetPath(preview.normalized_target_path, false);
+        }
+
+        // Build explicit stable_id continuity overrides for authored descendants so their
+        // resolved stable_key / stable_id remains bit-for-bit invariant after extraction.
+        std::vector<ReplaceBranchWithSceneInstanceCommand::InitialOverride> initial_overrides;
+        if (options.preserve_existing_identities) {
+            for (const auto& [rel_path, before_id] : before_identities) {
+                if (static_cast<std::string>(rel_path) == ".") {
+                    continue;
+                }
+                if (before_id.source == StableIdentitySource::Authored &&
+                    !before_id.stable_key.empty() &&
+                    Node::IsValidStableId(before_id.stable_key)) {
+                    initial_overrides.push_back({rel_path, "stable_id", Variant(before_id.stable_key)});
+                }
+            }
+        }
+
+        const bool needs_transaction =
+                (preview.update_mount_child_link && parent != nullptr) || options.save_parent_scene;
+        if (needs_transaction && !engine_context_->BeginSceneTransaction("Save Branch as Scene")) {
+            return rollback_disk_and_fail("Failed to begin branch extraction transaction", false);
+        }
+
+        auto cmd_report = std::make_shared<ReplaceSceneInstanceReport>();
+        auto cmd = std::make_unique<ReplaceBranchWithSceneInstanceCommand>(
+                branch_root->GetInstanceId(),
+                loaded_packed,
+                /*preserve_root_transform=*/options.normalize_root_transform,
+                initial_overrides,
+                cmd_report);
+        if (!engine_context_->ExecuteSceneCommand(std::move(cmd))) {
+            if (needs_transaction) {
+                engine_context_->CancelSceneTransaction();
+            }
+            return rollback_disk_and_fail("Failed to replace branch with linked scene instance", false);
+        }
+
+        if (preview.update_mount_child_link && parent != nullptr && !preview.resolved_mount_child_link.empty()) {
+            if (!engine_context_->ExecuteSceneCommand(std::make_unique<SetNodePropertyCommand>(
+                        parent->GetInstanceId(),
+                        "child_link",
+                        Variant(preview.resolved_mount_child_link),
+                        /*allow_merge=*/false,
+                        "Update Mount Joint Child Link"))) {
+                engine_context_->CancelSceneTransaction();
+                return rollback_disk_and_fail(
+                        "Failed to update mount Joint3D child_link during branch extraction", false);
+            }
+            local_report.updated_mount_child_link = true;
+            local_report.resolved_mount_child_link = preview.resolved_mount_child_link;
+        }
+
+        // If multi-file atomic save is requested, execute Stage 4 BEFORE committing the transaction
+        // so any failure rolls back live scene without leaving a dangling Redo entry!
+        if (options.save_parent_scene) {
+            std::string parent_err;
+            if (!save_parent_transactional(&parent_err)) {
+                engine_context_->CancelSceneTransaction();
+                if (auto* restored = Object::PointerCastTo<Node>(ObjectDB::GetInstance(local_report.old_node_id))) {
+                    SetSelected(restored);
+                }
+                return rollback_disk_and_fail(parent_err, parent_snap.written_by_transaction);
+            }
+            local_report.saved_parent_scene = true;
+        }
+
+        if (needs_transaction && !engine_context_->CommitSceneTransaction()) {
+            engine_context_->CancelSceneTransaction();
+            return rollback_disk_and_fail(
+                    "Failed to commit branch extraction transaction", parent_snap.written_by_transaction);
+        }
+        if (local_report.saved_parent_scene) {
+            ClearSceneDirty();
+        }
+
+        local_report.replaced_with_instance = true;
+        local_report.new_node_id = cmd_report->new_node_id;
+        local_report.preserved_identity_override_count = initial_overrides.size();
+
+        auto* replacement = Object::PointerCastTo<Node>(ObjectDB::GetInstance(cmd_report->new_node_id));
+        if (replacement != nullptr) {
+            for (const auto& [rel_path, before_id] : before_identities) {
+                const Node* after_node = (static_cast<std::string>(rel_path) == ".")
+                        ? replacement
+                        : replacement->GetNodeOrNull(rel_path);
+                if (after_node == nullptr) {
+                    continue;
+                }
+                const ResolvedStableIdentity after_id = ResolveNodeStableIdentity(after_node, root);
+                if (after_id.stable_id == before_id.stable_id &&
+                    after_id.stable_key == before_id.stable_key &&
+                    after_id.source == before_id.source) {
+                    ++local_report.unchanged_identity_count;
+                } else {
+                    local_report.identity_changes.push_back({
+                            static_cast<std::string>(rel_path),
+                            before_id.stable_key,
+                            after_id.stable_key,
+                            before_id.stable_id,
+                            after_id.stable_id,
+                            before_id.source,
+                            after_id.source});
+                }
+            }
+            SetSelected(replacement);
+        }
+    } else {
+        local_report.unchanged_identity_count = before_identities.size();
+    }
+
+    // Stage 4 (when replace_with_instance is false): save parent scene with disk rollback on failure.
+    if (options.save_parent_scene && !local_report.saved_parent_scene) {
+        std::string parent_err;
+        if (!save_parent_transactional(&parent_err)) {
+            return rollback_disk_and_fail(parent_err, parent_snap.written_by_transaction);
+        }
+        ClearSceneDirty();
+        local_report.saved_parent_scene = true;
+    }
+
+    SceneAuthoring::InvalidateAssetCache();
+    if (resource_panel_ != nullptr) {
+        resource_panel_->Refresh();
+    }
+
+    if (out_report != nullptr) {
+        *out_report = std::move(local_report);
+    }
+
+    std::string notice = options.replace_with_instance
+            ? ("Saved branch to '" + preview.normalized_target_path + "' and replaced with linked instance")
+            : ("Saved branch copy to '" + preview.normalized_target_path + "'");
+    SetAuthoringStatusNotice(false, std::move(notice));
+    return true;
+}
+
+bool Editor::AssignMissingStableIds(Node* scope_root,
+                                    std::size_t* out_assigned_count,
+                                    std::string* out_error) {
+    if (out_assigned_count != nullptr) {
+        *out_assigned_count = 0;
+    }
+    auto fail = [&](const std::string& msg) {
+        if (out_error != nullptr) {
+            *out_error = msg;
+        }
+        SetAuthoringStatusNotice(true, msg);
+        return false;
+    };
+
+    if (IsPlayActiveOrResetPending()) {
+        return fail("Cannot assign stable IDs while Scene Play is active.");
+    }
+    Node3D* edited_root = GetEditedSceneRoot();
+    if (edited_root == nullptr || engine_context_ == nullptr) {
+        return fail("No active edited scene.");
+    }
+    Node* effective_scope = scope_root != nullptr ? scope_root : edited_root;
+    if (effective_scope != edited_root && !edited_root->IsAncestorOf(effective_scope)) {
+        return fail("Selected scope node does not belong to the active edited scene.");
+    }
+
+    const AssignStableIdsPlan plan = SceneAuthoring::PlanAssignMissingStableIds(
+            effective_scope, edited_root, /*include_inherited_descendants=*/false);
+    if (plan.assignments.empty()) {
+        std::string msg = "No missing stable IDs to assign";
+        if (plan.skipped_inherited_descendants > 0) {
+            msg += fmt::format(" ({} inherited descendant(s) inherit from source scene)",
+                               plan.skipped_inherited_descendants);
+        }
+        SetAuthoringStatusNotice(false, std::move(msg));
+        return true;
+    }
+
+    std::vector<std::unique_ptr<SceneCommand>> commands;
+    commands.reserve(plan.assignments.size());
+    for (const AssignStableIdEntry& entry : plan.assignments) {
+        commands.push_back(std::make_unique<SetNodePropertyCommand>(
+                entry.node_id,
+                "stable_id",
+                Variant(entry.assigned_stable_id),
+                /*allow_merge=*/false,
+                fmt::format("Assign stable_id '{}'", entry.assigned_stable_id)));
+    }
+
+    std::unique_ptr<SceneCommand> cmd =
+            commands.size() == 1
+                    ? std::move(commands.front())
+                    : std::make_unique<CompoundSceneCommand>(
+                              fmt::format("Assign Missing Stable IDs ({} nodes)", commands.size()),
+                              std::move(commands),
+                              /*allow_merge=*/false,
+                              /*merge_group_id=*/0);
+    if (!engine_context_->ExecuteSceneCommand(std::move(cmd))) {
+        return fail("Failed to execute Assign Missing Stable IDs command.");
+    }
+
+    if (out_assigned_count != nullptr) {
+        *out_assigned_count = plan.assignments.size();
+    }
+    SetAuthoringStatusNotice(
+            false,
+            fmt::format("Assigned {} missing stable ID(s) (Ctrl+Z to undo).", plan.assignments.size()));
+    return true;
+}
+
+void Editor::RequestShowSceneReferences(const std::string& scene_path) {
+    if (scene_path.empty()) {
+        return;
+    }
+    scene_references_target_path_ = scene_path;
+    scene_references_report_ = SceneAuthoring::FindSceneReferences(scene_path);
+    open_scene_references_dialog_ = true;
+}
+
+void Editor::DrawSceneReferencesDialog() {
+    if (open_scene_references_dialog_) {
+        ImGui::OpenPopup("Scene References");
+        open_scene_references_dialog_ = false;
+    }
+
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, {0.5f, 0.5f});
+    ImGui::SetNextWindowSize({820.0f, 520.0f}, ImGuiCond_Appearing);
+
+    scene_references_dialog_open_ = false;
+    if (!ImGui::BeginPopupModal("Scene References", nullptr, ImGuiWindowFlags_NoCollapse)) {
+        return;
+    }
+    scene_references_dialog_open_ = true;
+
+    const SceneReferencesReport& report = scene_references_report_;
+    ImGui::Text("Target Scene: %s", report.target_scene_path.c_str());
+    ImGui::SameLine();
+    if (report.target_exists) {
+        ImGui::TextColored({0.35f, 0.90f, 0.56f, 1.0f}, "[Exists]");
+    } else {
+        ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f}, "[Missing on disk]");
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton(ICON_MDI_REFRESH " Refresh")) {
+        scene_references_report_ = SceneAuthoring::FindSceneReferences(scene_references_target_path_);
+    }
+    ImGui::TextDisabled("Scanned %zu scene(s)  |  Used By: %zu direct, %zu transitive  |  Depends On: %zu direct, %zu transitive  |  Issues: %zu",
+                        report.scanned_scene_count,
+                        report.reverse_direct.size(),
+                        report.reverse_transitive.size(),
+                        report.forward_direct.size(),
+                        report.forward_transitive.size(),
+                        report.issues.size());
+    ImGui::Separator();
+
+    std::string pending_open_scene;
+    auto format_chain = [](const std::vector<std::string>& chain) -> std::string {
+        std::string s;
+        for (std::size_t i = 0; i < chain.size(); ++i) {
+            if (i > 0) {
+                s += " -> ";
+            }
+            s += chain[i];
+        }
+        return s;
+    };
+    auto format_node_path_tail = [](const std::string& full_path) -> std::string {
+        constexpr std::size_t kMaxInlineLen = 48;
+        if (full_path.size() <= kMaxInlineLen) {
+            return full_path;
+        }
+        std::vector<std::string_view> segments;
+        const std::string_view sv(full_path);
+        std::size_t pos = 0;
+        while (pos < sv.size()) {
+            const std::size_t slash = sv.find('/', pos);
+            const std::string_view part =
+                    (slash == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, slash - pos);
+            if (!part.empty()) {
+                segments.push_back(part);
+            }
+            if (slash == std::string_view::npos) {
+                break;
+            }
+            pos = slash + 1;
+        }
+        if (segments.size() <= 3) {
+            return full_path;
+        }
+        const std::string prefix = (!full_path.empty() && full_path[0] == '/')
+                ? ("/" + std::string(segments.front()))
+                : std::string(segments.front());
+        return prefix + "/.../" + std::string(segments[segments.size() - 2]) + "/" +
+               std::string(segments.back());
+    };
+    auto show_full_path_tooltip = [](const SceneReferenceOccurrence& occ) {
+        if (!ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay)) {
+            return;
+        }
+        ImGui::BeginTooltip();
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 38.0f);
+        if (!occ.node_path.empty()) {
+            ImGui::Text("Node Path: %s", occ.node_path.c_str());
+        }
+        if (!occ.node_stable_id.empty()) {
+            ImGui::Text("Stable ID: %s", occ.node_stable_id.c_str());
+        }
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    };
+
+    ImGui::BeginChild(
+            "SceneReferencesScroll", {0.0f, -36.0f}, true, ImGuiWindowFlags_HorizontalScrollbar);
+
+    if (ImGui::CollapsingHeader(
+                fmt::format("Used By — Reverse References ({} direct, {} transitive)###RevRefsHeader",
+                            report.reverse_direct.size(),
+                            report.reverse_transitive.size())
+                        .c_str(),
+                ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (report.reverse_direct.empty() && report.reverse_transitive.empty()) {
+            ImGui::TextDisabled("No scenes in this project reference this scene.");
+        }
+        int row_idx = 0;
+        for (const SceneReferenceOccurrence& occ : report.reverse_direct) {
+            ImGui::PushID(row_idx++);
+            if (ImGui::SmallButton(ICON_MDI_OPEN_IN_NEW "##OpenRevDirect")) {
+                pending_open_scene = occ.referrer_scene_path;
+            }
+            ImGui::SameLine();
+            ImGui::TextColored({0.38f, 0.78f, 1.0f, 1.0f}, "[Direct]");
+            ImGui::SameLine();
+            const std::string short_path = format_node_path_tail(occ.node_path);
+            if (!occ.node_stable_id.empty()) {
+                ImGui::Text("%s  (%s)  [%s]",
+                            occ.referrer_scene_path.c_str(),
+                            short_path.c_str(),
+                            occ.node_stable_id.c_str());
+            } else {
+                ImGui::Text("%s  (%s)", occ.referrer_scene_path.c_str(), short_path.c_str());
+            }
+            show_full_path_tooltip(occ);
+            ImGui::PopID();
+        }
+        for (const SceneReferenceOccurrence& occ : report.reverse_transitive) {
+            ImGui::PushID(row_idx++);
+            if (ImGui::SmallButton(ICON_MDI_OPEN_IN_NEW "##OpenRevTrans")) {
+                pending_open_scene = occ.referrer_scene_path;
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("[Transitive]");
+            ImGui::SameLine();
+            ImGui::Text("%s  [%s]", occ.referrer_scene_path.c_str(), format_chain(occ.dependency_chain).c_str());
+            ImGui::PopID();
+        }
+    }
+
+    if (ImGui::CollapsingHeader(
+                fmt::format("Depends On — Forward Dependencies ({} direct, {} transitive)###FwdRefsHeader",
+                            report.forward_direct.size(),
+                            report.forward_transitive.size())
+                        .c_str(),
+                ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (report.forward_direct.empty() && report.forward_transitive.empty()) {
+            ImGui::TextDisabled("This scene has no subscene dependencies.");
+        }
+        int row_idx = 10000;
+        for (const SceneReferenceOccurrence& occ : report.forward_direct) {
+            ImGui::PushID(row_idx++);
+            if (occ.target_missing) {
+                ImGui::BeginDisabled();
+            }
+            if (ImGui::SmallButton(ICON_MDI_OPEN_IN_NEW "##OpenFwdDirect") && !occ.target_missing) {
+                pending_open_scene = occ.target_scene_path;
+            }
+            if (occ.target_missing) {
+                ImGui::EndDisabled();
+            }
+            ImGui::SameLine();
+            if (occ.target_missing) {
+                ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f}, "[Missing]");
+            } else {
+                ImGui::TextColored({0.35f, 0.90f, 0.56f, 1.0f}, "[Direct]");
+            }
+            ImGui::SameLine();
+            const std::string short_path = format_node_path_tail(occ.node_path);
+            if (!occ.node_stable_id.empty()) {
+                ImGui::Text("%s  (%s)  [%s]",
+                            occ.target_scene_path.c_str(),
+                            short_path.c_str(),
+                            occ.node_stable_id.c_str());
+            } else {
+                ImGui::Text("%s  (%s)", occ.target_scene_path.c_str(), short_path.c_str());
+            }
+            show_full_path_tooltip(occ);
+            ImGui::PopID();
+        }
+        for (const SceneReferenceOccurrence& occ : report.forward_transitive) {
+            ImGui::PushID(row_idx++);
+            if (occ.target_missing) {
+                ImGui::BeginDisabled();
+            }
+            if (ImGui::SmallButton(ICON_MDI_OPEN_IN_NEW "##OpenFwdTrans") && !occ.target_missing) {
+                pending_open_scene = occ.target_scene_path;
+            }
+            if (occ.target_missing) {
+                ImGui::EndDisabled();
+            }
+            ImGui::SameLine();
+            if (occ.target_missing) {
+                ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f}, "[Missing]");
+            } else {
+                ImGui::TextDisabled("[Transitive]");
+            }
+            ImGui::SameLine();
+            ImGui::Text("%s  [%s]", occ.target_scene_path.c_str(), format_chain(occ.dependency_chain).c_str());
+            ImGui::PopID();
+        }
+    }
+
+    if (!report.issues.empty()) {
+        if (ImGui::CollapsingHeader(
+                    fmt::format("Diagnostics ({})###RefIssuesHeader", report.issues.size()).c_str(),
+                    ImGuiTreeNodeFlags_DefaultOpen)) {
+            for (const SceneReferenceIssue& issue : report.issues) {
+                ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f},
+                                   "%s %s",
+                                   ICON_MDI_ALERT_CIRCLE,
+                                   issue.message.c_str());
+            }
+        }
+    }
+
+    ImGui::EndChild();
+
+    if (ImGui::Button("Close", {110.0f, 0.0f}) || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+        scene_references_dialog_open_ = false;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+
+    if (!pending_open_scene.empty()) {
+        RequestOpenSceneFromPath(pending_open_scene);
+    }
 }
 
 bool Editor::RequestReplaceSceneInstance(Node* instance_root,
@@ -2467,6 +4031,7 @@ void Editor::OnImGuiContent() {
     DrawExportNoticeDialog();
     DrawProjectLoadDialog();
     DrawLossyReplaceConfirmDialog();
+    DrawSceneReferencesDialog();
 }
 
 void Editor::DrawMenuBar() {
@@ -2514,6 +4079,9 @@ void Editor::DrawMenuBar() {
             ImGui::Separator();
             if (ImGui::MenuItem("Add Ground", nullptr, false, !play_running)) {
                 AddGroundToEditedScene();
+            }
+            if (ImGui::MenuItem("Assign Missing Stable IDs (Scene)", nullptr, false, !play_running)) {
+                AssignMissingStableIds(GetEditedSceneRoot());
             }
             ImGui::EndMenu();
         }

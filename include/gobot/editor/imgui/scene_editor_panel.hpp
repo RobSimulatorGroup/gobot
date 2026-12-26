@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "gobot/core/object_id.hpp"
+#include "gobot/editor/scene_authoring.hpp"
 #include "gobot/scene/imgui_window.hpp"
 
 class ImGuiTextFilter;
@@ -220,6 +221,10 @@ private:
 
     void DrawReplaceInstanceDialog();
 
+    void RequestOpenSaveBranchDialog(Node* node);
+
+    void DrawSaveBranchDialog();
+
     struct PendingDropAction {
         enum class Kind {
             None,
@@ -244,6 +249,10 @@ private:
     std::string replace_instance_search_;
     std::vector<std::string> replace_instance_candidates_;
     std::string replace_instance_selected_path_;
+    ObjectID save_branch_node_id_{};
+    bool open_save_branch_dialog_{false};
+    std::string save_branch_target_path_;
+    SaveBranchAsSceneOptions save_branch_options_{};
     ObjectID double_clicked_id_{};
     std::string rename_buffer_;
     bool rename_focus_pending_{false};

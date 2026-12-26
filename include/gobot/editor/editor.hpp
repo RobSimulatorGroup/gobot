@@ -173,6 +173,48 @@ public:
                               ReplaceSceneInstanceReport* out_report = nullptr,
                               std::string* out_error = nullptr);
 
+    // Extract a non-root editable branch into an independent reusable .jscn scene asset with
+    // preflight reference/cycle checks, staged atomic disk publish, failure rollback,
+    // identity continuity preservation, and optional in-place linked-instance replacement (Undo/Redo).
+    bool SaveBranchAsScene(Node* branch_root,
+                           const std::string& target_scene_path,
+                           const SaveBranchAsSceneOptions& options = {},
+                           SaveBranchAsSceneReport* out_report = nullptr,
+                           std::string* out_error = nullptr);
+
+    struct SaveBranchTestHooksForTesting {
+        std::function<void(const std::string& stage_global_path, const std::string& target_global_path)>
+                before_target_publish;
+        std::function<void(const std::string& target_global_path)> after_target_saved;
+        std::function<void(const std::string& stage_global_path, const std::string& parent_global_path)>
+                before_parent_publish;
+        std::function<void(const std::string& parent_global_path)> after_parent_saved;
+        std::function<std::string()> inject_post_parent_save_failure;
+        std::function<std::string(const std::string& file_global_path)> inject_rollback_failure;
+        // Optional POSIX errno overrides for testing exclusive publish boundaries (0 = execute real syscall).
+        std::function<int(const std::string& stage_global_path, const std::string& target_global_path)>
+                inject_exclusive_rename_errno;
+        std::function<int(const std::string& stage_global_path, const std::string& target_global_path)>
+                inject_exclusive_link_errno;
+    };
+    static void SetSaveBranchTestHooksForTesting(SaveBranchTestHooksForTesting hooks);
+
+    // Non-destructively assign deterministic stable_id slugs to physical/semantic entities missing
+    // a stable_id under scope_root (defaults to edited scene root), wrapped in a single Undo command.
+    bool AssignMissingStableIds(Node* scope_root = nullptr,
+                                std::size_t* out_assigned_count = nullptr,
+                                std::string* out_error = nullptr);
+
+    void RequestShowSceneReferences(const std::string& scene_path);
+
+    [[nodiscard]] bool IsSceneReferencesDialogOpen() const {
+        return scene_references_dialog_open_ || open_scene_references_dialog_;
+    }
+
+    [[nodiscard]] const SceneReferencesReport& GetLastSceneReferencesReport() const {
+        return scene_references_report_;
+    }
+
     // Unified UI entry point for replacing a scene instance (from Inspector drag-drop, Inspector modal,
     // or SceneTree context modal): executes immediately when lossless, or queues an explicit confirmation
     // modal when incompatible overrides or local children would be dropped/detached.
@@ -334,6 +376,8 @@ private:
 
     void DrawLossyReplaceConfirmDialog();
 
+    void DrawSceneReferencesDialog();
+
     bool OpenProjectFromPath(const std::string& path);
 
     void BeginCurrentProjectLoad();
@@ -458,6 +502,11 @@ private:
     ObjectID pending_lossy_replace_node_id_{};
     std::string pending_lossy_replace_path_;
     ReplaceSceneInstancePreview pending_lossy_replace_preview_;
+
+    bool open_scene_references_dialog_{false};
+    bool scene_references_dialog_open_{false};
+    std::string scene_references_target_path_;
+    SceneReferencesReport scene_references_report_;
 
 };
 

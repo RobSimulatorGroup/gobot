@@ -2273,6 +2273,15 @@ bool SceneEditorPanel::DrawNode(Node* node)
             if (!can_open_scene_instance) {
                 ImGui::EndDisabled();
             }
+            if (!can_open_scene_instance) {
+                ImGui::BeginDisabled();
+            }
+            if (ImGui::MenuItem(ICON_MDI_FILE_FIND " Find Scene References...")) {
+                editor->RequestShowSceneReferences(scene_instance->GetPath());
+            }
+            if (!can_open_scene_instance) {
+                ImGui::EndDisabled();
+            }
             const bool can_replace_scene_instance =
                     !read_only &&
                     display_info.is_outermost_instance_root &&
@@ -2286,6 +2295,29 @@ bool SceneEditorPanel::DrawNode(Node* node)
                 RequestOpenReplaceInstanceDialog(node);
             }
             if (!can_replace_scene_instance) {
+                ImGui::EndDisabled();
+            }
+            const bool can_save_branch_as_scene =
+                    !read_only &&
+                    node != edited_scene_root &&
+                    node->GetParent() != nullptr &&
+                    !display_info.is_inherited;
+            if (!can_save_branch_as_scene) {
+                ImGui::BeginDisabled();
+            }
+            if (ImGui::MenuItem(ICON_MDI_CONTENT_SAVE_MOVE " Save Branch as Scene...")) {
+                RequestOpenSaveBranchDialog(node);
+            }
+            if (!can_save_branch_as_scene) {
+                ImGui::EndDisabled();
+            }
+            if (read_only) {
+                ImGui::BeginDisabled();
+            }
+            if (ImGui::MenuItem(ICON_MDI_FINGERPRINT " Assign Missing Stable IDs")) {
+                editor->AssignMissingStableIds(node);
+            }
+            if (read_only) {
                 ImGui::EndDisabled();
             }
             const std::size_t revertible_override_count =
@@ -2554,6 +2586,10 @@ void SceneEditorPanel::ClearTransientNodeReferences() {
     replace_instance_search_.clear();
     replace_instance_candidates_.clear();
     replace_instance_selected_path_.clear();
+    save_branch_node_id_ = ObjectID{};
+    open_save_branch_dialog_ = false;
+    save_branch_target_path_.clear();
+    save_branch_options_ = {};
     current_ = nullptr;
     add_child_parent_id_ = ObjectID{};
     open_add_child_dialog_ = false;
@@ -2582,6 +2618,7 @@ bool SceneEditorPanel::HasTransientNodeReferences() const {
            pending_flatten_node_id_.IsValid() ||
            confirm_flatten_node_id_.IsValid() ||
            replace_instance_node_id_.IsValid() ||
+           save_branch_node_id_.IsValid() ||
            current_ != nullptr ||
            add_child_parent_id_.IsValid() ||
            attach_script_node_id_.IsValid() ||
@@ -2885,6 +2922,134 @@ void SceneEditorPanel::DrawReplaceInstanceDialog() {
     ImGui::EndPopup();
 }
 
+void SceneEditorPanel::RequestOpenSaveBranchDialog(Node* node) {
+    if (node == nullptr || Editor::GetInstance()->IsSceneTreeReadOnly()) {
+        return;
+    }
+    save_branch_node_id_ = node->GetInstanceId();
+    std::string slug = SanitizeScriptBaseName(node->GetName());
+    if (slug.empty()) {
+        slug = "branch";
+    }
+    save_branch_target_path_ = "res://" + slug + ".jscn";
+    save_branch_options_ = SaveBranchAsSceneOptions{};
+    open_save_branch_dialog_ = true;
+}
+
+void SceneEditorPanel::DrawSaveBranchDialog() {
+    if (open_save_branch_dialog_) {
+        ImGui::OpenPopup("Save Branch as Scene");
+        open_save_branch_dialog_ = false;
+    }
+
+    const ImGuiViewport* viewport = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, {0.5f, 0.5f});
+    ImGui::SetNextWindowSize({640.0f, 410.0f}, ImGuiCond_Appearing);
+
+    if (!ImGui::BeginPopupModal("Save Branch as Scene", nullptr, ImGuiWindowFlags_NoCollapse)) {
+        return;
+    }
+
+    auto* editor = Editor::GetInstanceOrNull();
+    Node* edited_root = editor != nullptr ? editor->GetEditedSceneRoot() : nullptr;
+    const bool read_only = editor == nullptr || editor->IsSceneTreeReadOnly();
+    Node* target = ResolveLiveEditedSceneNode(save_branch_node_id_, edited_root);
+    if (target == nullptr || read_only || target == edited_root) {
+        save_branch_node_id_ = ObjectID{};
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
+
+    const std::string target_type_name(target->GetClassStringName());
+    ImGui::Text("Branch Root: %s (%s)", target->GetName().c_str(), target_type_name.c_str());
+    ImGui::Separator();
+
+    ImGui::TextUnformatted("Target Scene Path:");
+    ImGui::SetNextItemWidth(-1.0f);
+    if (ImGui::IsWindowAppearing()) {
+        ImGui::SetKeyboardFocusHere();
+    }
+    ImGui::InputText("##SaveBranchTargetPath", &save_branch_target_path_);
+
+    ImGui::Spacing();
+    ImGui::Checkbox("Normalize root transform to origin (keep pose on instance)",
+                    &save_branch_options_.normalize_root_transform);
+    ImGui::Checkbox("Replace branch with linked scene instance (Undoable)",
+                    &save_branch_options_.replace_with_instance);
+    if (!save_branch_options_.replace_with_instance) {
+        ImGui::BeginDisabled();
+    }
+    ImGui::Checkbox("Preserve existing resolved stable identities on this instance",
+                    &save_branch_options_.preserve_existing_identities);
+    if (!save_branch_options_.replace_with_instance) {
+        ImGui::EndDisabled();
+    }
+
+    const std::string owner_path =
+            (editor->GetEngineContext() != nullptr && !editor->GetEngineContext()->GetSceneSourcePath().empty())
+                    ? editor->GetEngineContext()->GetSceneSourcePath()
+                    : editor->GetCurrentScenePath();
+    const SaveBranchAsScenePreview preview = SceneAuthoring::InspectSaveBranchAsScene(
+            target, save_branch_target_path_, edited_root, owner_path, read_only, save_branch_options_);
+
+    if (preview.target_file_exists) {
+        ImGui::Checkbox("Overwrite existing .jscn file", &save_branch_options_.allow_overwrite);
+    } else {
+        save_branch_options_.allow_overwrite = false;
+    }
+
+    ImGui::Spacing();
+    ImGui::BeginChild("SaveBranchPreflightBox", {0.0f, 128.0f}, true);
+    if (!preview.valid) {
+        ImGui::TextColored({0.96f, 0.36f, 0.36f, 1.0f},
+                           "%s %s",
+                           ICON_MDI_ALERT_CIRCLE,
+                           preview.reason.c_str());
+        for (const SaveBranchReferenceIssue& issue : preview.blocking_external_references) {
+            ImGui::TextWrapped("  - %s", issue.message.c_str());
+        }
+    } else {
+        ImGui::TextColored({0.35f, 0.92f, 0.58f, 1.0f},
+                           "%s Ready: %zu node(s) -> %s",
+                           ICON_MDI_CHECK_CIRCLE,
+                           preview.node_count,
+                           preview.normalized_target_path.c_str());
+        if (preview.is_mounted_robot_under_joint) {
+            ImGui::TextDisabled("Mounted Robot3D under Joint3D '%s' (mount link validated).",
+                                preview.mount_joint_name.c_str());
+        }
+        if (save_branch_options_.replace_with_instance && preview.will_preserve_identity_override_count > 0) {
+            ImGui::TextDisabled("Preserving %zu authored descendant stable_id(s) via instance overrides.",
+                                preview.will_preserve_identity_override_count);
+        }
+    }
+    for (const std::string& warn : preview.warnings) {
+        ImGui::TextColored({0.96f, 0.74f, 0.26f, 1.0f}, "%s %s", ICON_MDI_ALERT, warn.c_str());
+    }
+    ImGui::EndChild();
+
+    const bool can_save = preview.valid;
+    if (!can_save) {
+        ImGui::BeginDisabled();
+    }
+    if (ImGui::Button(ICON_MDI_CONTENT_SAVE_MOVE " Save Branch", {150.0f, 0.0f})) {
+        if (editor->SaveBranchAsScene(target, save_branch_target_path_, save_branch_options_)) {
+            save_branch_node_id_ = ObjectID{};
+            ImGui::CloseCurrentPopup();
+        }
+    }
+    if (!can_save) {
+        ImGui::EndDisabled();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel", {100.0f, 0.0f})) {
+        save_branch_node_id_ = ObjectID{};
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::EndPopup();
+}
+
 void SceneEditorPanel::OnImGuiContent()
 {
     FlushPendingScriptOpen();
@@ -3038,6 +3203,7 @@ void SceneEditorPanel::OnImGuiContent()
     DrawAttachScriptDialog();
     DrawFlattenConfirmDialog();
     DrawReplaceInstanceDialog();
+    DrawSaveBranchDialog();
 
     FlushPendingSceneInstanceOpen();
 }

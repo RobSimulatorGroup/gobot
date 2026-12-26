@@ -15,6 +15,7 @@
 #include "gobot/editor/property_inspector/editor_property.hpp"
 #include "gobot/scene/imgui_node.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
+#include "gobot/scene/scene_identity.hpp"
 #include "gobot/scene/scene_override_repair.hpp"
 #include "gobot/core/ref_counted.hpp"
 
@@ -163,11 +164,30 @@ struct InspectorGroupChip {
     bool runtime_only{false};
 };
 
+enum class InspectorEditScopeKind {
+    None = 0,
+    SourceLocalNode = 1,
+    InstanceRootOverride = 2,
+    InheritedNodeOverride = 3,
+    RuntimeReadOnly = 4,
+    MixedMultiSelection = 5,
+};
+
+struct GOBOT_EXPORT InspectorEditScopeInfo {
+    InspectorEditScopeKind kind{InspectorEditScopeKind::None};
+    std::string badge_text;
+    std::string detail_text;
+    std::string owning_instance_name;
+    std::string source_scene_path;
+    std::string relative_override_path;
+};
+
 struct InspectorGroupsSummary {
     bool visible{false};
     bool read_only{false};
     bool is_multi_target{false};
     std::size_t target_count{0};
+    InspectorEditScopeInfo edit_scope;
     PropertyProvenance provenance{PropertyProvenance::ClassDefault};
     bool is_scene_instance_property{false};
     bool can_revert_to_source{false};
@@ -175,6 +195,41 @@ struct InspectorGroupsSummary {
     bool has_explicit_empty_override{false};
     std::vector<InspectorGroupChip> chips;
     std::vector<std::string> autocomplete_suggestions;
+};
+
+struct GOBOT_EXPORT InspectorSemanticLabelSummary {
+    bool visible{false};
+    bool read_only{false};
+    bool is_multi_target{false};
+    bool is_mixed_value{false};
+    std::size_t target_count{0};
+    InspectorEditScopeInfo edit_scope;
+    std::string value;
+    PropertyProvenance provenance{PropertyProvenance::ClassDefault};
+    bool is_scene_instance_property{false};
+    bool can_revert_to_source{false};
+    bool has_explicit_empty_override{false};
+    std::vector<std::string> autocomplete_suggestions;
+};
+
+struct GOBOT_EXPORT InspectorIdentitySummary {
+    bool visible{false};
+    bool read_only{false};
+    bool is_multi_target{false};
+    std::size_t target_count{0};
+    std::size_t missing_stable_id_count{0};
+    std::size_t path_fallback_count{0};
+    InspectorEditScopeInfo edit_scope;
+    std::string authored_stable_id;
+    std::string resolved_stable_key;
+    std::uint64_t resolved_stable_id{0};
+    std::string resolved_stable_id_hex;
+    StableIdentitySource source{StableIdentitySource::PathFallback};
+    PropertyProvenance stable_id_provenance{PropertyProvenance::ClassDefault};
+    bool is_scene_instance_property{false};
+    bool can_revert_stable_id_to_source{false};
+    bool has_duplicate_resolved_id{false};
+    std::vector<std::string> duplicate_node_paths;
 };
 
 class GOBOT_EXPORT EditorInspector : public ImGuiNode {
@@ -348,12 +403,41 @@ public:
         return groups_error_notice_;
     }
 
+    [[nodiscard]] InspectorSemanticLabelSummary InspectSemanticLabel(const Node* scope_root = nullptr) const;
+
+    bool SetSemanticLabelOnTargets(std::string_view label, EngineContext* context = nullptr);
+
+    bool RevertSemanticLabelToSource(EngineContext* context = nullptr);
+
+    [[nodiscard]] const std::string& GetSemanticLabelErrorNotice() const noexcept {
+        return semantic_label_error_notice_;
+    }
+
+    static InspectorEditScopeInfo DescribeEditScope(
+            const std::vector<Node*>& nodes,
+            const Node* edited_scene_root,
+            bool is_runtime_or_play);
+
+    [[nodiscard]] InspectorIdentitySummary InspectIdentity(const Node* scope_root = nullptr) const;
+
+    bool SetStableIdOnTargets(std::string_view stable_id, EngineContext* context = nullptr);
+
+    bool RevertStableIdToSource(EngineContext* context = nullptr);
+
+    [[nodiscard]] const std::string& GetIdentityErrorNotice() const noexcept {
+        return identity_error_notice_;
+    }
+
 private:
     void BuildCommonPropertiesAndEditors();
 
     void DrawOverrideWarningsSection();
 
     void DrawInstanceOverridesSection();
+
+    void DrawIdentitySection();
+
+    void DrawSemanticLabelSection();
 
     void DrawGroupsSection();
 
@@ -437,6 +521,16 @@ private:
 
     std::string groups_add_input_;
     std::string groups_error_notice_;
+
+    ObjectID identity_input_node_id_{};
+    std::string identity_input_buffer_;
+    std::string identity_synced_authored_id_;
+    std::string identity_error_notice_;
+
+    ObjectID semantic_input_node_id_{};
+    std::string semantic_input_buffer_;
+    std::string semantic_synced_value_;
+    std::string semantic_label_error_notice_;
 };
 
 

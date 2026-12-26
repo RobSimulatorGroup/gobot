@@ -8,24 +8,32 @@
 
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/io/resource_loader.hpp"
+#include "gobot/core/io/scene_document_migration.hpp"
 #include "gobot/editor/editor_viewport_renderer.hpp"
 #include "gobot/physics/physics_scene_compiler.hpp"
+#include "gobot/scene/attachment_pad_3d.hpp"
 #include "gobot/scene/camera_3d.hpp"
+#include "gobot/scene/collision_shape_3d.hpp"
 #include "gobot/scene/joint_3d.hpp"
 #include "gobot/scene/link_3d.hpp"
 #include "gobot/scene/node.hpp"
 #include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/node_path.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
 #include "gobot/scene/rigid_body_3d.hpp"
 #include "gobot/scene/robot_3d.hpp"
+#include "gobot/scene/sensor_3d.hpp"
+#include "gobot/scene/terrain_3d.hpp"
 
 #include "imgui.h"
 
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <mutex>
+#include <queue>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -1022,6 +1030,1164 @@ std::vector<std::string> SceneAuthoring::FindProjectSceneFiles() {
     }
     std::sort(scenes.begin(), scenes.end());
     return scenes;
+}
+
+namespace {
+
+void CollectSubtreeNodes(const Node* root, std::unordered_set<const Node*>* out_nodes) {
+    if (root == nullptr || out_nodes == nullptr) {
+        return;
+    }
+    out_nodes->insert(root);
+    for (std::size_t i = 0; i < root->GetChildCount(); ++i) {
+        CollectSubtreeNodes(root->GetChild(static_cast<int>(i)), out_nodes);
+    }
+}
+
+std::string CanonicalAbsolutePathForComparison(const std::string& raw_path) {
+    const std::string global = ResolveGlobalScenePath(raw_path);
+    if (global.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    const std::filesystem::path p(global);
+    const std::filesystem::path weak = std::filesystem::weakly_canonical(p, ec);
+    if (!ec && !weak.empty()) {
+        return weak.lexically_normal().generic_string();
+    }
+    const std::filesystem::path abs = std::filesystem::absolute(p, ec);
+    if (!ec && !abs.empty()) {
+        return abs.lexically_normal().generic_string();
+    }
+    return p.lexically_normal().generic_string();
+}
+
+bool HasLinkAncestorInsideSet(const Node* node, const std::unordered_set<const Node*>& allowed_nodes) {
+    for (const Node* cursor = node != nullptr ? node->GetParent() : nullptr;
+         cursor != nullptr;
+         cursor = cursor->GetParent()) {
+        if (!allowed_nodes.contains(cursor)) {
+            return false;
+        }
+        if (Object::PointerCastTo<Link3D>(cursor) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool HasLinkAncestorOutsideSet(const Node* node, const std::unordered_set<const Node*>& excluded_nodes) {
+    for (const Node* cursor = node != nullptr ? node->GetParent() : nullptr;
+         cursor != nullptr;
+         cursor = cursor->GetParent()) {
+        if (excluded_nodes.contains(cursor)) {
+            continue;
+        }
+        if (Object::PointerCastTo<Link3D>(cursor) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void InspectSubtreeNodePathsAndPhysicsRefs(
+        const Node* branch_root,
+        const Node* edited_scene_root,
+        const std::unordered_set<const Node*>& branch_nodes,
+        SaveBranchAsScenePreview* preview) {
+    if (branch_root == nullptr || edited_scene_root == nullptr || preview == nullptr) {
+        return;
+    }
+
+    // Collect link & joint names per owning Robot3D inside branch_root (and outside branch_root).
+    std::unordered_map<const Robot3D*, std::unordered_set<std::string>> inside_links_by_robot;
+    std::unordered_map<const Robot3D*, std::unordered_set<std::string>> inside_joints_by_robot;
+    std::unordered_map<const Robot3D*, std::unordered_set<std::string>> outside_links_by_robot;
+    std::unordered_map<const Robot3D*, std::unordered_set<std::string>> outside_joints_by_robot;
+
+    auto classify_scene = [&](const Node* node, auto&& self_ref) -> void {
+        if (node == nullptr) {
+            return;
+        }
+        const bool in_branch = branch_nodes.contains(node);
+        if (const auto* link = Object::PointerCastTo<Link3D>(node)) {
+            const Robot3D* owner = Robot3D::FindOwningRobot(link);
+            if (in_branch) {
+                inside_links_by_robot[owner].insert(link->GetName());
+            } else {
+                outside_links_by_robot[owner].insert(link->GetName());
+            }
+        }
+        if (const auto* joint = Object::PointerCastTo<Joint3D>(node)) {
+            const Robot3D* owner = Robot3D::FindOwningRobot(joint);
+            if (in_branch) {
+                inside_joints_by_robot[owner].insert(joint->GetName());
+            } else {
+                outside_joints_by_robot[owner].insert(joint->GetName());
+            }
+        }
+        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+            self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+        }
+    };
+    classify_scene(edited_scene_root, classify_scene);
+
+    // 1. Check all nodes inside branch_root for outgoing NodePath / Joint3D / Robot3D references.
+    auto check_inside = [&](const Node* node, auto&& self_ref) -> void {
+        if (node == nullptr) {
+            return;
+        }
+        const std::string node_scene_path = CanonicalScenePath(node, edited_scene_root);
+        const Type node_type = Object::GetDerivedTypeByInstance(Instance(const_cast<Node*>(node)));
+        if (node_type.is_valid()) {
+            for (const auto& prop : node_type.get_properties()) {
+                if (prop.is_readonly() || prop.get_type() != Type::get<NodePath>()) {
+                    continue;
+                }
+                const std::string prop_name = prop.get_name().data();
+                const Variant value = const_cast<Node*>(node)->Get(prop_name);
+                if (!value.is_valid() || !value.is_type<NodePath>()) {
+                    continue;
+                }
+                const NodePath np = value.get_value<NodePath>();
+                if (np.IsEmpty()) {
+                    continue;
+                }
+                const Node* resolved = node->GetNodeOrNull(np);
+                const std::string np_str = static_cast<std::string>(np);
+                if (resolved != nullptr && !branch_nodes.contains(resolved)) {
+                    preview->blocking_external_references.push_back({
+                            node_scene_path,
+                            prop_name,
+                            CanonicalScenePath(resolved, edited_scene_root),
+                            "NodePath '" + prop_name + "' on '" + node_scene_path +
+                                    "' references external node '" +
+                                    CanonicalScenePath(resolved, edited_scene_root) + "'."});
+                } else if (resolved == nullptr &&
+                           (np.IsAbsolute() || np_str == ".." || np_str.starts_with("../"))) {
+                    preview->blocking_external_references.push_back({
+                            node_scene_path,
+                            prop_name,
+                            np_str,
+                            "NodePath '" + prop_name + "' ('" + np_str + "') on '" +
+                                    node_scene_path + "' escapes the extracted branch."});
+                }
+            }
+        }
+
+        if (const auto* joint = Object::PointerCastTo<Joint3D>(node)) {
+            const Robot3D* owner = Robot3D::FindOwningRobot(joint);
+            const auto& in_links = inside_links_by_robot[owner];
+            const auto& out_links = outside_links_by_robot[owner];
+            const auto& in_joints = inside_joints_by_robot[owner];
+            const auto& out_joints = outside_joints_by_robot[owner];
+
+            auto check_link_ref = [&](const std::string& prop_name, const std::string& link_name) {
+                if (link_name.empty()) {
+                    return;
+                }
+                if (!in_links.contains(link_name) && out_links.contains(link_name)) {
+                    preview->blocking_external_references.push_back({
+                            node_scene_path,
+                            prop_name,
+                            link_name,
+                            "Joint3D '" + node_scene_path + "' property '" + prop_name +
+                                    "' references external Link3D '" + link_name + "'."});
+                }
+            };
+            check_link_ref("parent_link", joint->GetParentLink());
+            check_link_ref("child_link", joint->GetChildLink());
+
+            const std::string& mimic = joint->GetMimicJoint();
+            if (!mimic.empty() && !in_joints.contains(mimic) && out_joints.contains(mimic)) {
+                preview->blocking_external_references.push_back({
+                        node_scene_path,
+                        "mimic_joint",
+                        mimic,
+                        "Joint3D '" + node_scene_path + "' mimics external Joint3D '" + mimic + "'."});
+            }
+        }
+
+        if (const auto* robot = Object::PointerCastTo<Robot3D>(node)) {
+            const auto& in_links = inside_links_by_robot[robot];
+            const auto& out_links = outside_links_by_robot[robot];
+            for (const auto& pair : robot->GetCollisionExclusions()) {
+                for (const std::string& link_name : pair) {
+                    if (!link_name.empty() && !in_links.contains(link_name) && out_links.contains(link_name)) {
+                        preview->blocking_external_references.push_back({
+                                node_scene_path,
+                                "collision_exclusions",
+                                link_name,
+                                "Robot3D '" + node_scene_path +
+                                        "' collision_exclusions references external link '" + link_name + "'."});
+                    }
+                }
+            }
+        }
+
+        if (Object::PointerCastTo<AttachmentPad3D>(node) != nullptr ||
+            Object::PointerCastTo<Sensor3D>(node) != nullptr) {
+            if (!HasLinkAncestorInsideSet(node, branch_nodes) &&
+                HasLinkAncestorOutsideSet(node, branch_nodes)) {
+                preview->warnings.push_back(
+                        "Node '" + node_scene_path +
+                        "' depends on a parent Link3D outside the extracted branch; mount it under a Link3D when reusing.");
+            }
+        }
+
+        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+            self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+        }
+    };
+    check_inside(branch_root, check_inside);
+
+    // 2. Check nodes OUTSIDE branch_root for incoming NodePath references pointing INTO branch_root.
+    auto check_outside = [&](const Node* node, auto&& self_ref) -> void {
+        if (node == nullptr || branch_nodes.contains(node)) {
+            return;
+        }
+        const std::string node_scene_path = CanonicalScenePath(node, edited_scene_root);
+        const Type node_type = Object::GetDerivedTypeByInstance(Instance(const_cast<Node*>(node)));
+        if (node_type.is_valid()) {
+            for (const auto& prop : node_type.get_properties()) {
+                if (prop.is_readonly() || prop.get_type() != Type::get<NodePath>()) {
+                    continue;
+                }
+                const std::string prop_name = prop.get_name().data();
+                const Variant value = const_cast<Node*>(node)->Get(prop_name);
+                if (!value.is_valid() || !value.is_type<NodePath>()) {
+                    continue;
+                }
+                const NodePath np = value.get_value<NodePath>();
+                if (np.IsEmpty()) {
+                    continue;
+                }
+                const Node* resolved = node->GetNodeOrNull(np);
+                if (resolved != nullptr && branch_nodes.contains(resolved)) {
+                    preview->incoming_external_references.push_back({
+                            node_scene_path,
+                            prop_name,
+                            CanonicalScenePath(resolved, edited_scene_root),
+                            "External node '" + node_scene_path + "' (" + prop_name + ") references '" +
+                                    CanonicalScenePath(resolved, edited_scene_root) + "' inside branch."});
+                }
+            }
+        }
+        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+            self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+        }
+    };
+    check_outside(edited_scene_root, check_outside);
+
+    if (!preview->incoming_external_references.empty()) {
+        preview->warnings.push_back(
+                std::to_string(preview->incoming_external_references.size()) +
+                " external NodePath reference(s) point into this branch (preserved when replaced in-place with the same node names).");
+    }
+}
+
+std::size_t CountAuthoredDescendantIdentities(const Node* branch_root, const Node* edited_scene_root) {
+    if (branch_root == nullptr) {
+        return 0;
+    }
+    std::size_t count = 0;
+    auto visit = [&](const Node* node, auto&& self_ref) -> void {
+        if (node == nullptr) {
+            return;
+        }
+        if (node != branch_root) {
+            const ResolvedStableIdentity resolved = ResolveNodeStableIdentity(node, edited_scene_root);
+            if (resolved.source == StableIdentitySource::Authored) {
+                ++count;
+            }
+        }
+        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+            self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+        }
+    };
+    visit(branch_root, visit);
+    return count;
+}
+
+} // namespace
+
+SaveBranchAsScenePreview SceneAuthoring::InspectSaveBranchAsScene(
+        const Node* branch_root,
+        const std::string& target_scene_path,
+        const Node* edited_scene_root,
+        const std::string& owner_scene_path,
+        bool is_read_only,
+        const SaveBranchAsSceneOptions& options) {
+    SaveBranchAsScenePreview preview;
+    if (is_read_only) {
+        preview.reason = "Cannot save branch as scene while Play Mode is active.";
+        return preview;
+    }
+    if (branch_root == nullptr || edited_scene_root == nullptr) {
+        preview.reason = "No branch node selected.";
+        return preview;
+    }
+    if (branch_root == edited_scene_root || branch_root->GetParent() == nullptr) {
+        preview.reason = "Cannot save the scene root as a branch; use File -> Save Scene As instead.";
+        return preview;
+    }
+    if (!edited_scene_root->IsAncestorOf(branch_root)) {
+        preview.reason = "Selected node does not belong to the active edited scene.";
+        return preview;
+    }
+    if (Node::IsInheritedSceneInstanceNode(branch_root, edited_scene_root)) {
+        preview.reason = "Cannot extract an inherited read-only node inside a scene instance. Edit its source scene instead.";
+        return preview;
+    }
+    if (options.replace_with_instance) {
+        std::string edit_error;
+        if (!branch_root->GetParent()->CanEditChildren(branch_root, &edit_error)) {
+            preview.reason = edit_error.empty()
+                    ? ("Parent '" + branch_root->GetParent()->GetName() + "' is read-only.")
+                    : edit_error;
+            return preview;
+        }
+    }
+
+    preview.branch_root_name = branch_root->GetName();
+    preview.branch_root_type = branch_root->GetClassStringName();
+
+    std::unordered_set<const Node*> branch_nodes;
+    CollectSubtreeNodes(branch_root, &branch_nodes);
+    preview.node_count = branch_nodes.size();
+
+    std::string trimmed = target_scene_path;
+    while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.front()))) {
+        trimmed.erase(trimmed.begin());
+    }
+    while (!trimmed.empty() && std::isspace(static_cast<unsigned char>(trimmed.back()))) {
+        trimmed.pop_back();
+    }
+    if (trimmed.empty()) {
+        preview.reason = "Target .jscn scene path is empty.";
+        return preview;
+    }
+
+    std::string normalized = NormalizeScenePath(trimmed);
+    if (!HasJscnExtension(std::filesystem::path(normalized))) {
+        normalized += ".jscn";
+    }
+    preview.normalized_target_path = normalized;
+    preview.global_target_path = ResolveGlobalScenePath(normalized);
+    if (preview.global_target_path.empty()) {
+        preview.reason = "Unable to resolve target scene file path '" + normalized + "'.";
+        return preview;
+    }
+
+    std::error_code fs_ec;
+    const std::filesystem::path target_fs(preview.global_target_path);
+    if (std::filesystem::is_directory(target_fs, fs_ec)) {
+        preview.reason = "Target path '" + normalized + "' is a directory, not a .jscn file.";
+        return preview;
+    }
+    preview.target_file_exists = std::filesystem::exists(target_fs, fs_ec) && !fs_ec;
+    preview.requires_overwrite_confirmation = preview.target_file_exists && !options.allow_overwrite;
+
+    const std::string canonical_target = CanonicalAbsolutePathForComparison(preview.global_target_path);
+    const std::string canonical_owner = CanonicalAbsolutePathForComparison(owner_scene_path);
+    if (!canonical_owner.empty() && canonical_target == canonical_owner) {
+        preview.reason = "Refusing to overwrite the currently open authored scene '" + owner_scene_path + "'.";
+        return preview;
+    }
+
+    // Check whether saving to target_scene_path would create a cyclic scene dependency inside branch_root.
+    {
+        std::unordered_set<std::string> branch_refs;
+        std::string scan_err;
+        if (!PackedScene::CollectReferencedScenePaths(branch_root, &branch_refs, &scan_err)) {
+            preview.reason = "Cannot verify nested scene dependencies inside branch (" +
+                             (scan_err.empty() ? std::string("incomplete dependency scan") : scan_err) + ").";
+            return preview;
+        }
+        if (branch_refs.contains(canonical_target)) {
+            preview.reason = "Cyclic scene dependency: branch already references '" + normalized + "'.";
+            return preview;
+        }
+    }
+
+    // Check external NodePath & physics references.
+    InspectSubtreeNodePathsAndPhysicsRefs(branch_root, edited_scene_root, branch_nodes, &preview);
+    if (!preview.blocking_external_references.empty()) {
+        preview.reason = preview.blocking_external_references.front().message;
+        return preview;
+    }
+
+    // Check Robot3D mounted under parent Joint3D compatibility.
+    const auto* mount_joint = Object::PointerCastTo<Joint3D>(branch_root->GetParent());
+    const Robot3D* owning_robot = mount_joint != nullptr ? Robot3D::FindOwningRobot(mount_joint) : nullptr;
+    const auto* branch_robot = Object::PointerCastTo<Robot3D>(branch_root);
+    if (mount_joint != nullptr && owning_robot != nullptr && branch_robot != nullptr) {
+        preview.is_mounted_robot_under_joint = true;
+        preview.mount_joint_name = mount_joint->GetName();
+
+        SceneAssetSummary synthetic_asset;
+        synthetic_asset.valid = true;
+        synthetic_asset.file_name = ExtractFilename(normalized);
+        synthetic_asset.root_is_robot3d = true;
+        synthetic_asset.root_is_node3d = true;
+        AnalyzeRobotRootLinks(branch_robot, &synthetic_asset);
+
+        std::string mount_error;
+        if (!ValidateRobotMountCompatibility(synthetic_asset,
+                                             mount_joint,
+                                             branch_root,
+                                             &mount_error,
+                                             &preview.update_mount_child_link,
+                                             &preview.resolved_mount_child_link)) {
+            preview.reason = mount_error;
+            return preview;
+        }
+    }
+
+    if (options.replace_with_instance && options.preserve_existing_identities) {
+        preview.will_preserve_identity_override_count =
+                CountAuthoredDescendantIdentities(branch_root, edited_scene_root);
+    }
+    if (preview.target_file_exists) {
+        preview.warnings.push_back("Target file '" + normalized + "' already exists and will be overwritten.");
+    }
+    if (preview.requires_overwrite_confirmation) {
+        preview.reason = "Target file '" + normalized + "' already exists. Confirm overwrite to replace it.";
+        return preview;
+    }
+
+    preview.valid = true;
+    return preview;
+}
+
+bool SceneAuthoring::PackBranchForSave(
+        Node* branch_root,
+        bool normalize_root_transform,
+        Ref<PackedScene>* out_packed,
+        std::string* out_error) {
+    if (out_error != nullptr) {
+        out_error->clear();
+    }
+    if (branch_root == nullptr || out_packed == nullptr) {
+        if (out_error != nullptr) {
+            *out_error = "Invalid arguments for PackBranchForSave.";
+        }
+        return false;
+    }
+
+    Ref<PackedScene> packed = MakeRef<PackedScene>();
+    if (!packed->Pack(branch_root, PackedScene::PackMode::Authoring)) {
+        if (out_error != nullptr) {
+            *out_error = "PackedScene::Pack failed for branch '" + branch_root->GetName() + "'.";
+        }
+        return false;
+    }
+
+    if (normalize_root_transform && Object::PointerCastTo<Node3D>(branch_root) != nullptr) {
+        const Ref<SceneState> src_state = packed->GetState();
+        if (src_state.IsValid() && src_state->GetNodeCount() > 0) {
+            Ref<SceneState> norm_state = MakeRef<SceneState>();
+            for (std::size_t i = 0; i < src_state->GetNodeCount(); ++i) {
+                const SceneState::NodeData* data = src_state->GetNodeData(i);
+                if (data == nullptr) {
+                    continue;
+                }
+                SceneState::NodeData copy = *data;
+                if (i == 0) {
+                    if (!copy.instance.IsValid()) {
+                        auto set_prop = [&](const std::string& prop_name, const Variant& val) {
+                            for (auto& prop : copy.properties) {
+                                if (prop.name == prop_name) {
+                                    prop.value = val;
+                                    return;
+                                }
+                            }
+                            copy.properties.push_back({prop_name, val});
+                        };
+                        const Vector3 zero_vec = Vector3::Zero();
+                        const Vector3 ones_vec = Vector3::Ones();
+                        set_prop("position", Variant(zero_vec));
+                        set_prop("rotation_degrees", Variant(zero_vec));
+                        set_prop("scale", Variant(ones_vec));
+                    } else {
+                        // Drop local "." transform overrides when normalizing an instanced branch root,
+                        // and explicitly override to identity only if the source scene had non-identity defaults.
+                        copy.overrides.erase(
+                                std::remove_if(copy.overrides.begin(),
+                                               copy.overrides.end(),
+                                               [](const PropertyOverride& ov) {
+                                                   const std::string t = static_cast<std::string>(ov.target);
+                                                   return t == "." &&
+                                                          (ov.property == "position" ||
+                                                           ov.property == "rotation_degrees" ||
+                                                           ov.property == "scale");
+                                               }),
+                                copy.overrides.end());
+                        auto ensure_identity_override = [&](const std::string& prop_name, const Vector3& identity_val) {
+                            Variant inherited;
+                            if (copy.instance->TryGetInheritedProperty(NodePath("."), prop_name, &inherited) &&
+                                inherited.is_valid() && inherited.is_type<Vector3>()) {
+                                const Vector3 v = inherited.get_value<Vector3>();
+                                if ((v - identity_val).norm() > static_cast<RealType>(1e-6)) {
+                                    PropertyOverride ov;
+                                    ov.target = NodePath(".");
+                                    ov.property = prop_name;
+                                    ov.value = Variant(identity_val);
+                                    ov.status = PropertyOverrideStatus::Applied;
+                                    copy.overrides.push_back(std::move(ov));
+                                }
+                            }
+                        };
+                        ensure_identity_override("position", Vector3::Zero());
+                        ensure_identity_override("rotation_degrees", Vector3::Zero());
+                        ensure_identity_override("scale", Vector3::Ones());
+                    }
+                }
+                norm_state->AddNode(copy);
+            }
+            packed->SetState(norm_state);
+        }
+    }
+
+    *out_packed = std::move(packed);
+    return true;
+}
+
+namespace {
+
+bool HasLinkOrRigidBodyAncestor(const Node* node, const Node* stop_at_root) {
+    for (const Node* cursor = node != nullptr ? node->GetParent() : nullptr;
+         cursor != nullptr;
+         cursor = cursor->GetParent()) {
+        if (Object::PointerCastTo<Link3D>(cursor) != nullptr ||
+            Object::PointerCastTo<RigidBody3D>(cursor) != nullptr) {
+            return true;
+        }
+        if (cursor == stop_at_root) {
+            break;
+        }
+    }
+    return false;
+}
+
+bool IsEligibleAutoStableIdEntity(const Node* node, const Node* edited_scene_root) {
+    if (node == nullptr) {
+        return false;
+    }
+    if (node->GetSceneInstance().IsValid() &&
+        !Node::IsInheritedSceneInstanceNode(node, edited_scene_root)) {
+        return true;
+    }
+    if (Object::PointerCastTo<Robot3D>(node) != nullptr ||
+        Object::PointerCastTo<Link3D>(node) != nullptr ||
+        Object::PointerCastTo<Joint3D>(node) != nullptr ||
+        Object::PointerCastTo<AttachmentPad3D>(node) != nullptr ||
+        Object::PointerCastTo<Camera3D>(node) != nullptr ||
+        Object::PointerCastTo<Sensor3D>(node) != nullptr ||
+        Object::PointerCastTo<RigidBody3D>(node) != nullptr ||
+        Object::PointerCastTo<Terrain3D>(node) != nullptr) {
+        return true;
+    }
+    if (Object::PointerCastTo<CollisionShape3D>(node) != nullptr) {
+        return !HasLinkOrRigidBodyAncestor(node, edited_scene_root);
+    }
+    return false;
+}
+
+std::string SanitizeStableIdSlug(std::string_view name) {
+    std::string out;
+    out.reserve(name.size() + 4);
+    bool last_underscore = true;
+    for (std::size_t i = 0; i < name.size(); ++i) {
+        const unsigned char ch = static_cast<unsigned char>(name[i]);
+        if (std::isalnum(ch)) {
+            const bool is_upper = std::isupper(ch) != 0;
+            if (is_upper && !out.empty() && !last_underscore) {
+                const unsigned char prev = static_cast<unsigned char>(name[i - 1]);
+                const bool prev_lower_or_digit = std::islower(prev) != 0 || std::isdigit(prev) != 0;
+                const bool next_lower = (i + 1 < name.size()) &&
+                                        (std::islower(static_cast<unsigned char>(name[i + 1])) != 0);
+                if (prev_lower_or_digit || (std::isupper(prev) != 0 && next_lower)) {
+                    out.push_back('_');
+                }
+            }
+            out.push_back(static_cast<char>(std::tolower(ch)));
+            last_underscore = false;
+        } else if (!last_underscore) {
+            out.push_back('_');
+            last_underscore = true;
+        }
+    }
+    while (!out.empty() && out.back() == '_') {
+        out.pop_back();
+    }
+    if (out.empty()) {
+        out = "entity";
+    }
+    constexpr std::size_t kMaxBaseLen = Node::kMaxStableIdLength > 16 ? (Node::kMaxStableIdLength - 16) : 32;
+    if (out.size() > kMaxBaseLen) {
+        out.resize(kMaxBaseLen);
+        while (!out.empty() && out.back() == '_') {
+            out.pop_back();
+        }
+        if (out.empty()) {
+            out = "entity";
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+AssignStableIdsPlan SceneAuthoring::PlanAssignMissingStableIds(
+        const Node* scope_root,
+        const Node* edited_scene_root,
+        bool include_inherited_descendants) {
+    AssignStableIdsPlan plan;
+    if (scope_root == nullptr || edited_scene_root == nullptr) {
+        return plan;
+    }
+
+    // Collect every existing authored stable_id and resolved stable_key across the scene
+    // so newly assigned slugs are guaranteed globally unique.
+    std::unordered_set<std::string> used_tokens;
+    std::unordered_set<std::uint64_t> used_hashes;
+    auto collect_existing = [&](const Node* node, auto&& self_ref) -> void {
+        if (node == nullptr) {
+            return;
+        }
+        if (!node->GetStableId().empty()) {
+            used_tokens.insert(node->GetStableId());
+        }
+        const ResolvedStableIdentity resolved = ResolveNodeStableIdentity(node, edited_scene_root);
+        if (!resolved.stable_key.empty()) {
+            used_tokens.insert(resolved.stable_key);
+        }
+        if (resolved.stable_id != 0) {
+            used_hashes.insert(resolved.stable_id);
+        }
+        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+            self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+        }
+    };
+    collect_existing(edited_scene_root, collect_existing);
+
+    auto visit_scope = [&](const Node* node, auto&& self_ref) -> void {
+        if (node == nullptr) {
+            return;
+        }
+        const bool is_inherited = Node::IsInheritedSceneInstanceNode(node, edited_scene_root);
+        if (IsEligibleAutoStableIdEntity(node, edited_scene_root)) {
+            if (!node->GetStableId().empty()) {
+                ++plan.skipped_already_authored;
+            } else if (is_inherited && !include_inherited_descendants) {
+                ++plan.skipped_inherited_descendants;
+            } else if (node->CanEditProperty("stable_id")) {
+                const std::string base = SanitizeStableIdSlug(node->GetName());
+                std::string candidate = base;
+                std::size_t suffix = 2;
+                while (!Node::IsValidStableId(candidate) ||
+                       used_tokens.contains(candidate) ||
+                       used_hashes.contains(HashStableIdentityFnv1a64("uid:" + candidate))) {
+                    candidate = base + "_" + std::to_string(suffix++);
+                }
+                used_tokens.insert(candidate);
+                used_hashes.insert(HashStableIdentityFnv1a64("uid:" + candidate));
+                plan.assignments.push_back({
+                        node->GetInstanceId(),
+                        CanonicalScenePath(node, edited_scene_root),
+                        node->GetName(),
+                        std::string(node->GetClassStringName()),
+                        std::move(candidate)});
+            }
+        }
+        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+            self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+        }
+    };
+    visit_scope(scope_root, visit_scope);
+    return plan;
+}
+
+namespace {
+
+struct DirectSceneEdge {
+    std::string referrer;
+    std::string target;
+    std::string node_path;
+    std::string node_name;
+    std::string node_stable_id;
+    bool target_missing{false};
+};
+
+struct ProjectSceneRefGraph {
+    std::size_t scanned_count{0};
+    std::unordered_map<std::string, std::vector<DirectSceneEdge>> forward_edges;
+    std::unordered_map<std::string, std::vector<DirectSceneEdge>> reverse_edges;
+    std::vector<SceneReferenceIssue> issues;
+};
+
+bool SceneFileExistsOnDisk(const std::string& scene_path) {
+    const std::string global = ResolveGlobalScenePath(scene_path);
+    if (global.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    return std::filesystem::is_regular_file(std::filesystem::path(global), ec) && !ec;
+}
+
+std::string NormalizeSceneRefPath(const std::string& raw_path) {
+    if (raw_path.empty()) {
+        return {};
+    }
+    std::string norm = NormalizeScenePath(raw_path);
+    std::replace(norm.begin(), norm.end(), '\\', '/');
+    return norm;
+}
+
+std::string ExtractNodeStableIdFromJson(const Json& node_json) {
+    if (node_json.contains("overrides") && node_json["overrides"].is_object()) {
+        const Json& ov = node_json["overrides"];
+        if (ov.contains(".") && ov["."].is_object() &&
+            ov["."].contains("stable_id") && ov["."]["stable_id"].is_string()) {
+            return ov["."]["stable_id"].get<std::string>();
+        }
+    }
+    if (node_json.contains("properties") && node_json["properties"].is_object()) {
+        const Json& props = node_json["properties"];
+        if (props.contains("stable_id") && props["stable_id"].is_string()) {
+            return props["stable_id"].get<std::string>();
+        }
+    }
+    return {};
+}
+
+void ScanSingleSceneDocumentEdges(const std::string& scene_path, ProjectSceneRefGraph* graph) {
+    if (graph == nullptr || scene_path.empty()) {
+        return;
+    }
+    const std::string global_path = ResolveGlobalScenePath(scene_path);
+    std::error_code ec;
+    if (global_path.empty() || !std::filesystem::is_regular_file(std::filesystem::path(global_path), ec) || ec) {
+        return;
+    }
+    ++graph->scanned_count;
+
+    std::ifstream in(global_path, std::ios::binary);
+    if (!in.is_open()) {
+        graph->issues.push_back({
+                SceneReferenceIssueKind::UnreadableSceneFile,
+                scene_path,
+                {},
+                {},
+                "Cannot open scene file '" + scene_path + "' for reference scanning."});
+        return;
+    }
+
+    Json doc;
+    try {
+        in >> doc;
+    } catch (const std::exception& e) {
+        graph->issues.push_back({
+                SceneReferenceIssueKind::InvalidSceneJson,
+                scene_path,
+                {},
+                {},
+                "Invalid JSON in '" + scene_path + "': " + e.what()});
+        return;
+    }
+    if (!doc.is_object()) {
+        graph->issues.push_back({
+                SceneReferenceIssueKind::InvalidSceneJson,
+                scene_path,
+                {},
+                {},
+                "Scene file '" + scene_path + "' root JSON value is not an object."});
+        return;
+    }
+
+    std::vector<SceneDocumentExternalResourceEntry> ext_entries;
+    std::string ext_err;
+    if (!ParseSceneDocumentExternalResources(doc, scene_path, &ext_entries, &ext_err)) {
+        graph->issues.push_back({
+                SceneReferenceIssueKind::InvalidSceneJson,
+                scene_path,
+                {},
+                {},
+                "Malformed __EXT_RESOURCES__ in '" + scene_path + "': " + ext_err});
+        return;
+    }
+
+    std::unordered_map<std::string, std::string> ext_scene_by_id;
+    std::unordered_set<std::string> emitted_ext_ids;
+    for (const SceneDocumentExternalResourceEntry& entry : ext_entries) {
+        if (entry.type != "PackedScene") {
+            continue;
+        }
+        const std::string resolved = NormalizeSceneRefPath(
+                entry.resolved_path.empty() ? entry.raw_path : entry.resolved_path);
+        if (!entry.id.empty() && !resolved.empty()) {
+            ext_scene_by_id.emplace(entry.id, resolved);
+        }
+    }
+
+    auto record_edge = [&](const std::string& target_path,
+                           const std::string& node_path,
+                           const std::string& node_name,
+                           const std::string& node_stable_id) {
+        const bool missing = !SceneFileExistsOnDisk(target_path);
+        DirectSceneEdge edge{scene_path, target_path, node_path, node_name, node_stable_id, missing};
+        graph->forward_edges[scene_path].push_back(edge);
+        graph->reverse_edges[target_path].push_back(edge);
+        if (missing) {
+            graph->issues.push_back({
+                    SceneReferenceIssueKind::MissingReferencedScene,
+                    scene_path,
+                    target_path,
+                    node_path,
+                    "Scene '" + scene_path + "' references missing scene '" + target_path +
+                            (node_path.empty() ? "'." : ("' at node '" + node_path + "'."))});
+        }
+    };
+
+    if (doc.contains("__NODES__") && doc["__NODES__"].is_array()) {
+        const Json& nodes = doc["__NODES__"];
+        const std::size_t node_count = nodes.size();
+        std::vector<std::string> node_names(node_count);
+        std::vector<int> parent_indices(node_count, -1);
+        std::vector<std::string> parent_subpaths(node_count);
+
+        for (std::size_t i = 0; i < node_count; ++i) {
+            const Json& n = nodes[i];
+            if (!n.is_object()) {
+                continue;
+            }
+            if (n.contains("name") && n["name"].is_string()) {
+                node_names[i] = n["name"].get<std::string>();
+            }
+            if (n.contains("parent")) {
+                int p = -1;
+                if (ReadSceneDocumentParentIndex(n["parent"], node_count, p)) {
+                    parent_indices[i] = p;
+                }
+            }
+            if (n.contains("parent_subpath") && n["parent_subpath"].is_string()) {
+                parent_subpaths[i] = n["parent_subpath"].get<std::string>();
+            }
+        }
+
+        auto build_node_path = [&](std::size_t idx) -> std::string {
+            std::vector<std::string> segments;
+            std::unordered_set<std::size_t> visited;
+            std::size_t cur = idx;
+            while (cur < node_count && visited.insert(cur).second) {
+                if (!node_names[cur].empty()) {
+                    segments.push_back(node_names[cur]);
+                }
+                if (!parent_subpaths[cur].empty() && parent_subpaths[cur] != ".") {
+                    segments.push_back(parent_subpaths[cur]);
+                }
+                const int p = parent_indices[cur];
+                if (p < 0 || static_cast<std::size_t>(p) >= node_count) {
+                    break;
+                }
+                cur = static_cast<std::size_t>(p);
+            }
+            std::string full;
+            for (auto it = segments.rbegin(); it != segments.rend(); ++it) {
+                full.push_back('/');
+                full += *it;
+            }
+            return full.empty() ? std::string("/") : full;
+        };
+
+        for (std::size_t i = 0; i < node_count; ++i) {
+            const Json& n = nodes[i];
+            if (!n.is_object() || !n.contains("instance")) {
+                continue;
+            }
+            bool is_external = false;
+            std::string ref_id;
+            if (!ParseSceneDocumentResourceReference(n["instance"], &is_external, &ref_id) ||
+                !is_external) {
+                continue;
+            }
+            const auto it = ext_scene_by_id.find(ref_id);
+            if (it == ext_scene_by_id.end()) {
+                continue;
+            }
+            emitted_ext_ids.insert(ref_id);
+            record_edge(it->second, build_node_path(i), node_names[i], ExtractNodeStableIdFromJson(n));
+        }
+    }
+
+    // Also include any external PackedScene declarations not bound to a node's "instance" field.
+    for (const auto& [ext_id, target_path] : ext_scene_by_id) {
+        if (emitted_ext_ids.contains(ext_id)) {
+            continue;
+        }
+        record_edge(target_path, "(external_resource)", {}, {});
+    }
+}
+
+void DetectCyclesInGraph(const ProjectSceneRefGraph& graph,
+                         const std::vector<std::string>& start_scenes,
+                         std::vector<SceneReferenceIssue>* out_issues) {
+    if (out_issues == nullptr) {
+        return;
+    }
+    std::unordered_map<std::string, int> color; // 0=unvisited, 1=visiting, 2=done
+    std::vector<std::string> stack;
+    std::unordered_set<std::string> reported_cycles;
+
+    auto dfs = [&](const std::string& u, auto&& self_ref) -> void {
+        color[u] = 1;
+        stack.push_back(u);
+        if (const auto it = graph.forward_edges.find(u); it != graph.forward_edges.end()) {
+            std::unordered_set<std::string> seen_targets;
+            for (const DirectSceneEdge& edge : it->second) {
+                const std::string& v = edge.target;
+                if (!seen_targets.insert(v).second) {
+                    continue;
+                }
+                const int v_color = color[v];
+                if (v_color == 1) {
+                    auto cycle_start = std::find(stack.begin(), stack.end(), v);
+                    std::string chain_str;
+                    if (cycle_start != stack.end()) {
+                        for (auto cit = cycle_start; cit != stack.end(); ++cit) {
+                            if (!chain_str.empty()) {
+                                chain_str += " -> ";
+                            }
+                            chain_str += *cit;
+                        }
+                        chain_str += " -> " + v;
+                    } else {
+                        chain_str = u + " -> " + v;
+                    }
+                    if (reported_cycles.insert(chain_str).second) {
+                        out_issues->push_back({
+                                SceneReferenceIssueKind::CyclicSceneReference,
+                                u,
+                                v,
+                                edge.node_path,
+                                "Cyclic scene dependency detected: " + chain_str});
+                    }
+                } else if (v_color == 0) {
+                    self_ref(v, self_ref);
+                }
+            }
+        }
+        stack.pop_back();
+        color[u] = 2;
+    };
+
+    for (const std::string& scene : start_scenes) {
+        if (color[scene] == 0) {
+            dfs(scene, dfs);
+        }
+    }
+}
+
+ProjectSceneRefGraph BuildProjectSceneRefGraph(const std::string& extra_scene_path = {}) {
+    ProjectSceneRefGraph graph;
+    std::vector<std::string> all_scenes = SceneAuthoring::FindProjectSceneFiles();
+    std::unordered_set<std::string> seen(all_scenes.begin(), all_scenes.end());
+    if (!extra_scene_path.empty()) {
+        const std::string norm = NormalizeSceneRefPath(extra_scene_path);
+        if (!norm.empty() && seen.insert(norm).second) {
+            all_scenes.push_back(norm);
+        }
+    }
+    std::sort(all_scenes.begin(), all_scenes.end());
+    for (const std::string& scene : all_scenes) {
+        ScanSingleSceneDocumentEdges(scene, &graph);
+    }
+    return graph;
+}
+
+void SortOccurrences(std::vector<SceneReferenceOccurrence>* items) {
+    std::sort(items->begin(), items->end(), [](const SceneReferenceOccurrence& a, const SceneReferenceOccurrence& b) {
+        if (a.referrer_scene_path != b.referrer_scene_path) {
+            return a.referrer_scene_path < b.referrer_scene_path;
+        }
+        if (a.target_scene_path != b.target_scene_path) {
+            return a.target_scene_path < b.target_scene_path;
+        }
+        if (a.node_path != b.node_path) {
+            return a.node_path < b.node_path;
+        }
+        return a.dependency_chain < b.dependency_chain;
+    });
+}
+
+void SortIssues(std::vector<SceneReferenceIssue>* items) {
+    std::sort(items->begin(), items->end(), [](const SceneReferenceIssue& a, const SceneReferenceIssue& b) {
+        if (a.kind != b.kind) {
+            return static_cast<int>(a.kind) < static_cast<int>(b.kind);
+        }
+        if (a.scene_path != b.scene_path) {
+            return a.scene_path < b.scene_path;
+        }
+        if (a.referenced_path != b.referenced_path) {
+            return a.referenced_path < b.referenced_path;
+        }
+        return a.message < b.message;
+    });
+}
+
+} // namespace
+
+SceneReferencesReport SceneAuthoring::FindSceneReferences(const std::string& target_scene_path) {
+    SceneReferencesReport report;
+    const std::string norm_target = NormalizeSceneRefPath(target_scene_path);
+    report.target_scene_path = norm_target;
+    if (norm_target.empty()) {
+        return report;
+    }
+
+    report.target_exists = SceneFileExistsOnDisk(norm_target);
+    const ProjectSceneRefGraph graph = BuildProjectSceneRefGraph(norm_target);
+    report.scanned_scene_count = graph.scanned_count;
+
+    // 1. Direct & transitive forward dependencies (scenes that norm_target depends on).
+    std::unordered_set<std::string> forward_closure;
+    forward_closure.insert(norm_target);
+    if (const auto it = graph.forward_edges.find(norm_target); it != graph.forward_edges.end()) {
+        std::queue<std::pair<std::string, std::vector<std::string>>> q;
+        std::unordered_set<std::string> enqueued_forward;
+        enqueued_forward.insert(norm_target);
+        for (const DirectSceneEdge& edge : it->second) {
+            report.forward_direct.push_back({
+                    edge.referrer,
+                    edge.target,
+                    edge.node_path,
+                    edge.node_name,
+                    edge.node_stable_id,
+                    /*is_direct=*/true,
+                    edge.target_missing,
+                    {norm_target, edge.target}});
+            forward_closure.insert(edge.target);
+            if (enqueued_forward.insert(edge.target).second) {
+                q.push({edge.target, {norm_target, edge.target}});
+            }
+        }
+        std::unordered_set<std::string> recorded_transitive_targets;
+        while (!q.empty()) {
+            auto [cur, chain] = std::move(q.front());
+            q.pop();
+            const auto cur_it = graph.forward_edges.find(cur);
+            if (cur_it == graph.forward_edges.end()) {
+                continue;
+            }
+            for (const DirectSceneEdge& edge : cur_it->second) {
+                if (edge.target == norm_target) {
+                    continue; // Cycle back to target handled by cycle diagnostics.
+                }
+                std::vector<std::string> next_chain = chain;
+                next_chain.push_back(edge.target);
+                forward_closure.insert(edge.target);
+                const std::string dedup_key = edge.referrer + "->" + edge.target + "@" + edge.node_path;
+                if (recorded_transitive_targets.insert(dedup_key).second) {
+                    report.forward_transitive.push_back({
+                            edge.referrer,
+                            edge.target,
+                            edge.node_path,
+                            edge.node_name,
+                            edge.node_stable_id,
+                            /*is_direct=*/false,
+                            edge.target_missing,
+                            next_chain});
+                }
+                if (enqueued_forward.insert(edge.target).second) {
+                    q.push({edge.target, std::move(next_chain)});
+                }
+            }
+        }
+    }
+
+    // 2. Direct & transitive reverse references (scenes that depend on norm_target).
+    std::unordered_set<std::string> reverse_closure;
+    reverse_closure.insert(norm_target);
+    if (const auto it = graph.reverse_edges.find(norm_target); it != graph.reverse_edges.end()) {
+        std::queue<std::pair<std::string, std::vector<std::string>>> q;
+        std::unordered_set<std::string> enqueued_reverse;
+        enqueued_reverse.insert(norm_target);
+        for (const DirectSceneEdge& edge : it->second) {
+            report.reverse_direct.push_back({
+                    edge.referrer,
+                    edge.target,
+                    edge.node_path,
+                    edge.node_name,
+                    edge.node_stable_id,
+                    /*is_direct=*/true,
+                    edge.target_missing,
+                    {edge.referrer, norm_target}});
+            reverse_closure.insert(edge.referrer);
+            if (enqueued_reverse.insert(edge.referrer).second) {
+                q.push({edge.referrer, {edge.referrer, norm_target}});
+            }
+        }
+        std::unordered_set<std::string> recorded_transitive_referrers;
+        while (!q.empty()) {
+            auto [cur, chain] = std::move(q.front());
+            q.pop();
+            const auto cur_it = graph.reverse_edges.find(cur);
+            if (cur_it == graph.reverse_edges.end()) {
+                continue;
+            }
+            for (const DirectSceneEdge& edge : cur_it->second) {
+                if (edge.referrer == norm_target) {
+                    continue; // Cycle back to target handled by cycle diagnostics.
+                }
+                std::vector<std::string> next_chain;
+                next_chain.reserve(chain.size() + 1);
+                next_chain.push_back(edge.referrer);
+                next_chain.insert(next_chain.end(), chain.begin(), chain.end());
+                reverse_closure.insert(edge.referrer);
+                const std::string dedup_key = edge.referrer + "->" + edge.target + "@" + edge.node_path;
+                if (recorded_transitive_referrers.insert(dedup_key).second) {
+                    report.reverse_transitive.push_back({
+                            edge.referrer,
+                            norm_target,
+                            edge.node_path,
+                            edge.node_name,
+                            edge.node_stable_id,
+                            /*is_direct=*/false,
+                            !report.target_exists,
+                            next_chain});
+                }
+                if (enqueued_reverse.insert(edge.referrer).second) {
+                    q.push({edge.referrer, std::move(next_chain)});
+                }
+            }
+        }
+    }
+
+    // 3. Collect relevant missing/parse/cycle diagnostics for target and its dependency closures.
+    for (const SceneReferenceIssue& issue : graph.issues) {
+        if (forward_closure.contains(issue.scene_path) ||
+            issue.referenced_path == norm_target) {
+            report.issues.push_back(issue);
+        }
+    }
+    DetectCyclesInGraph(graph, {norm_target}, &report.issues);
+
+    SortOccurrences(&report.forward_direct);
+    SortOccurrences(&report.forward_transitive);
+    SortOccurrences(&report.reverse_direct);
+    SortOccurrences(&report.reverse_transitive);
+    SortIssues(&report.issues);
+    return report;
+}
+
+std::vector<SceneReferenceIssue> SceneAuthoring::ScanProjectSceneReferenceIssues() {
+    const ProjectSceneRefGraph graph = BuildProjectSceneRefGraph();
+    std::vector<SceneReferenceIssue> issues = graph.issues;
+    const std::vector<std::string> all_scenes = FindProjectSceneFiles();
+    DetectCyclesInGraph(graph, all_scenes, &issues);
+    SortIssues(&issues);
+    return issues;
 }
 
 } // namespace gobot
