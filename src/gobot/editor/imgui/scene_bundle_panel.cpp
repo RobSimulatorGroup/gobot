@@ -196,6 +196,22 @@ void SceneBundlePanel::ApplyCompletedExportResult(EditorSceneBundleExportResult 
         return;
     }
 
+    if (last_export_.blocked_by_target_changed_since_preflight ||
+        last_export_.error_code == "target_changed_since_preflight") {
+        // Target directory changed after preflight/preview: invalidate cached preview and disarm any
+        // prior cross-source confirmation so the user must re-preview and re-confirm the new target.
+        has_pre_overwrite_preview_ = false;
+        confirm_cross_source_overwrite_ = false;
+        detected_cross_source_existing_scene_.clear();
+        detected_cross_source_current_scene_.clear();
+        last_status_is_error_ = true;
+        last_status_is_warning_ = false;
+        last_status_banner_ = last_export_.error.empty()
+                                      ? "Target bundle directory changed since preflight; refresh preview and retry."
+                                      : last_export_.error;
+        return;
+    }
+
     if (!last_export_.bundle_written) {
         if (last_export_.cancelled) {
             last_status_is_error_ = false;
@@ -275,6 +291,11 @@ std::uint64_t SceneBundlePanel::TriggerExportAsync(bool save_dirty_dependencies_
     opts.output_dir = output_bundle_dir_;
     opts.export_options = BuildExportOptions(/*for_validation=*/false);
     opts.write_options.overwrite_existing = overwrite_existing_;
+    if (has_pre_overwrite_preview_ && last_pre_overwrite_preview_.ok &&
+        last_pre_overwrite_preview_.target_preflight_snapshot.has_value() &&
+        last_pre_overwrite_preview_.target_bundle_dir == output_bundle_dir_) {
+        opts.write_options.expected_target_snapshot = last_pre_overwrite_preview_.target_preflight_snapshot;
+    }
     opts.save_dirty_dependencies_before_export = save_dirty_dependencies_first;
     opts.allow_cross_source_scene_overwrite = confirm_cross_source_overwrite_;
     opts.verify_after_export = true;

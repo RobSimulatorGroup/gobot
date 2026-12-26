@@ -131,6 +131,7 @@ struct GOBOT_EXPORT EditorSceneBundleExportResult {
     bool blocked_by_dirty_scene{false};
     bool blocked_by_precision{false};
     bool blocked_by_cross_source_scene_overwrite{false};
+    bool blocked_by_target_changed_since_preflight{false};
     std::string existing_bundle_source_scene_path;
     std::string target_source_scene_path;
     std::string error_code;
@@ -159,6 +160,7 @@ struct GOBOT_EXPORT EditorPreOverwriteDiffResult {
     SceneBundleVerifyReport existing_bundle_verify;
     SceneBundleDiffReport diff_report;
     SceneBundleDiffHighlights highlights;
+    std::optional<SceneBundleTargetPreflightSnapshot> target_preflight_snapshot;
 };
 
 // Pure off-SceneTree disk export job payload prepared on the Editor main thread and executed

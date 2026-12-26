@@ -11,6 +11,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -498,6 +499,35 @@ struct ReadOnlySceneExportOptions {
     bool require_authored_stable_ids{false};
 };
 
+enum class SceneBundleTargetStateKind : std::uint8_t {
+    NotFound = 0,
+    ExistingEmptyDir = 1,
+    ExistingVerifiedBundle = 2,
+};
+
+struct SceneBundleTargetPreflightSnapshot {
+    SceneBundleTargetStateKind kind{SceneBundleTargetStateKind::NotFound};
+    // Populated only when kind == ExistingVerifiedBundle:
+    std::string source_scene_path;
+    std::string descriptor_sha256;
+    std::string manifest_sha256_file_hash;
+    std::map<std::string, std::string> file_sha256;
+    std::set<std::string> allowed_dirs;
+
+    bool operator==(const SceneBundleTargetPreflightSnapshot& other) const {
+        return kind == other.kind &&
+               source_scene_path == other.source_scene_path &&
+               descriptor_sha256 == other.descriptor_sha256 &&
+               manifest_sha256_file_hash == other.manifest_sha256_file_hash &&
+               file_sha256 == other.file_sha256 &&
+               allowed_dirs == other.allowed_dirs;
+    }
+
+    bool operator!=(const SceneBundleTargetPreflightSnapshot& other) const {
+        return !(*this == other);
+    }
+};
+
 struct ReadOnlySceneBundleWriteOptions {
     // By default, WriteBundle refuses to write into any non-empty output directory to prevent
     // accidentally clobbering user assets. When explicitly enabled, WriteBundle still permits
@@ -505,6 +535,12 @@ struct ReadOnlySceneBundleWriteOptions {
     // (with no untracked files), staging into a sibling temporary directory, verifying SHA-256
     // integrity on disk, and swapping safely with rollback.
     bool overwrite_existing{false};
+    // Optional preflight target snapshot bound to this export transaction. When present,
+    // WriteBundle enforces that output_dir still matches this exact state (NotFound,
+    // ExistingEmptyDir, or the exact ExistingVerifiedBundle manifest/file digest and source
+    // scene identity) both before staging AND during atomic target publication; any discrepancy
+    // fails closed with out_error_code="target_changed_since_preflight" without mutating output_dir.
+    std::optional<SceneBundleTargetPreflightSnapshot> expected_target_snapshot;
     // Optional background progress, cancellation, and atomic publish critical-section hooks.
     // Cancellation is honored during pre-stage verification, staging writes, and staged SHA-256
     // verification, and is deferred once atomic target publication begins so an existing bundle
@@ -594,6 +630,17 @@ public:
             bool* out_cancelled = nullptr,
             std::string* out_error = nullptr);
 
+    // Captures the preflight target directory state (NotFound, ExistingEmptyDir, or a verified
+    // Gobot bundle snapshot with full cryptographic file digests and source_scene_path) so callers
+    // can bind preflight cross-source and overwrite decisions directly into WriteBundle().
+    static bool CaptureTargetPreflightSnapshot(
+            const std::string& output_dir,
+            SceneBundleTargetPreflightSnapshot* out_snapshot,
+            std::string* out_error = nullptr,
+            const SceneBundleProgressCallback& progress_callback = {},
+            const SceneBundleCancelCheck& is_cancelled = {},
+            bool* out_cancelled = nullptr);
+
     // Converts a ReadOnlySceneDescriptor to canonical deterministic JSON.
     static Json ToJson(const ReadOnlySceneDescriptor& descriptor);
 
@@ -610,9 +657,10 @@ public:
             const std::string& output_dir,
             std::string* out_error = nullptr,
             const ReadOnlySceneBundleWriteOptions& write_options = {},
-            bool* out_cancelled = nullptr);
+            bool* out_cancelled = nullptr,
+            std::string* out_error_code = nullptr);
 
-    // Internal test-only thread-local hook invoked after staging verification succeeds and
+    // Internal test-only mutex-protected hook invoked after staging verification succeeds and
     // immediately before publishing/swapping into output_dir (for deterministic TOCTOU tests).
     using WriteBundleStageHook =
             std::function<void(const std::string& stage_dir, const std::string& target_dir)>;

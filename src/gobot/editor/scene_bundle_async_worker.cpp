@@ -100,66 +100,170 @@ EditorSceneBundleExportResult ExecuteSceneBundleDiskExportJob(
         return fail("invalid_argument", "Output Scene Bundle directory must not be empty.");
     }
 
-    // Step 1: Pre-overwrite target check, SHA-256 snapshot capture, and cross-source-scene identity guard.
+    // Step 1: Pre-overwrite target inspection, cryptographic preflight snapshot capture, and
+    // cross-source-scene identity guard. The captured preflight_snapshot is bound directly into
+    // WriteBundle() so any concurrent target replacement between preflight and atomic publish
+    // fails closed with "target_changed_since_preflight".
     bool has_before_snapshot = false;
     SceneBundleDescriptorSnapshot before_snapshot;
+    SceneBundleTargetPreflightSnapshot preflight_snapshot;
+    const std::optional<SceneBundleTargetPreflightSnapshot> caller_expected_snapshot =
+            job.write_options.expected_target_snapshot;
     {
         std::error_code ec;
         const std::filesystem::path target_path(job.output_dir);
         const auto target_st = std::filesystem::symlink_status(target_path, ec);
-        if (!ec && target_st.type() == std::filesystem::file_type::directory) {
+        const bool target_exists = (target_st.type() != std::filesystem::file_type::not_found);
+        if (ec && target_exists) {
+            return fail("io_error",
+                        "Failed to inspect bundle output path '" + job.output_dir + "': " + ec.message());
+        }
+        ec.clear();
+
+        if (!target_exists) {
+            preflight_snapshot.kind = SceneBundleTargetStateKind::NotFound;
+        } else if (target_st.type() == std::filesystem::file_type::symlink) {
+            if (caller_expected_snapshot.has_value()) {
+                result.blocked_by_target_changed_since_preflight = true;
+                return fail("target_changed_since_preflight",
+                            "Bundle output path '" + job.output_dir +
+                                    "' changed since preflight preview (target is now a symlink); refresh preview and retry.");
+            }
+            return fail("io_error", "Bundle output path '" + job.output_dir + "' must not be a symlink.");
+        } else if (target_st.type() != std::filesystem::file_type::directory) {
+            if (caller_expected_snapshot.has_value()) {
+                result.blocked_by_target_changed_since_preflight = true;
+                return fail("target_changed_since_preflight",
+                            "Bundle output path '" + job.output_dir +
+                                    "' changed since preflight preview (target is no longer a directory); refresh preview and retry.");
+            }
+            return fail("io_error",
+                        "Bundle output path '" + job.output_dir + "' exists and is not a directory.");
+        } else {
             auto dir_it = std::filesystem::directory_iterator(target_path, ec);
-            if (!ec && dir_it != std::filesystem::directory_iterator()) {
+            if (ec) {
+                return fail("io_error",
+                            "Failed to inspect bundle output directory '" + job.output_dir + "': " + ec.message());
+            }
+            if (dir_it == std::filesystem::directory_iterator()) {
+                preflight_snapshot.kind = SceneBundleTargetStateKind::ExistingEmptyDir;
+            } else {
                 if (!job.write_options.overwrite_existing) {
+                    if (caller_expected_snapshot.has_value() &&
+                        caller_expected_snapshot->kind != SceneBundleTargetStateKind::ExistingVerifiedBundle) {
+                        result.blocked_by_target_changed_since_preflight = true;
+                        return fail("target_changed_since_preflight",
+                                    "Bundle output directory '" + job.output_dir +
+                                            "' changed since preflight preview (directory is no longer empty/missing); "
+                                            "refresh Pre-Overwrite Diff preview and confirm before retrying.");
+                    }
                     return fail("io_error",
                                 "Bundle output directory '" + job.output_dir +
-                                "' is not empty; refusing to overwrite existing contents without explicit "
-                                "overwrite_existing=true (--overwrite).");
+                                        "' is not empty; refusing to overwrite existing contents without explicit "
+                                        "overwrite_existing=true (--overwrite).");
                 }
                 if (progress_callback) {
                     progress_callback(SceneBundleProgressInfo{"pre_overwrite_snapshot", 0, 0, job.output_dir});
                 }
-                SceneBundleVerifyOptions pre_verify;
-                pre_verify.require_double_precision = job.export_options.require_double_precision;
-                pre_verify.verify_sha256 = true;
-                pre_verify.progress_callback = progress_callback;
-                pre_verify.is_cancelled = is_cancelled;
 
-                SceneBundleVerifyReport pre_verify_report;
-                has_before_snapshot = SceneBundleWorkflow::CaptureVerifiedBundleSnapshot(
-                        job.output_dir, pre_verify, &before_snapshot, &pre_verify_report);
-                if (!has_before_snapshot && pre_verify_report.error_code == "precision_mismatch") {
-                    // Existing bundle is a valid f32 preview bundle being overwritten by an f64 export:
-                    // still verify cryptographic integrity and source-scene identity.
-                    pre_verify.require_double_precision = false;
+                std::string preflight_err;
+                bool preflight_cancelled = false;
+                if (!ReadOnlySceneExtractor::CaptureTargetPreflightSnapshot(
+                            job.output_dir,
+                            &preflight_snapshot,
+                            &preflight_err,
+                            progress_callback,
+                            is_cancelled,
+                            &preflight_cancelled)) {
+                    if (preflight_cancelled || cancelled_now()) {
+                        return cancel_before_publish();
+                    }
+                    if (caller_expected_snapshot.has_value()) {
+                        result.blocked_by_target_changed_since_preflight = true;
+                        return fail("target_changed_since_preflight",
+                                    "Bundle output directory '" + job.output_dir +
+                                            "' changed since preflight preview (" + preflight_err +
+                                            "); refresh Pre-Overwrite Diff preview and confirm before retrying.");
+                    }
+                    return fail("io_error", preflight_err);
+                }
+
+                if (caller_expected_snapshot.has_value() && preflight_snapshot != *caller_expected_snapshot) {
+                    result.blocked_by_target_changed_since_preflight = true;
+                    return fail("target_changed_since_preflight",
+                                "Bundle output directory '" + job.output_dir +
+                                        "' changed since Pre-Overwrite Diff preview (existing bundle digest or source scene changed); "
+                                        "refresh Pre-Overwrite Diff preview and re-confirm before retrying.");
+                }
+
+                if (preflight_snapshot.kind != SceneBundleTargetStateKind::ExistingVerifiedBundle) {
+                    result.blocked_by_target_changed_since_preflight = true;
+                    return fail("target_changed_since_preflight",
+                                "Bundle output directory '" + job.output_dir +
+                                        "' changed during preflight inspection (no longer a verified bundle); "
+                                        "refresh Pre-Overwrite Diff preview and retry.");
+                }
+
+                {
+                    SceneBundleVerifyOptions pre_verify;
+                    pre_verify.require_double_precision = job.export_options.require_double_precision;
+                    pre_verify.verify_sha256 = true;
+                    pre_verify.progress_callback = progress_callback;
+                    pre_verify.is_cancelled = is_cancelled;
+
+                    SceneBundleVerifyReport pre_verify_report;
                     has_before_snapshot = SceneBundleWorkflow::CaptureVerifiedBundleSnapshot(
                             job.output_dir, pre_verify, &before_snapshot, &pre_verify_report);
-                }
-                if (pre_verify_report.error_code == "cancelled" || cancelled_now()) {
-                    return cancel_before_publish();
-                }
-                if (!has_before_snapshot) {
-                    return fail("io_error",
-                                "Refusing to overwrite non-bundle or modified directory '" + job.output_dir +
-                                "': " + pre_verify_report.error);
-                }
+                    if (!has_before_snapshot && pre_verify_report.error_code == "precision_mismatch") {
+                        // Existing bundle is a valid f32 preview bundle being overwritten by an f64 export:
+                        // still verify cryptographic integrity and source-scene identity.
+                        pre_verify.require_double_precision = false;
+                        has_before_snapshot = SceneBundleWorkflow::CaptureVerifiedBundleSnapshot(
+                                job.output_dir, pre_verify, &before_snapshot, &pre_verify_report);
+                    }
+                    if (pre_verify_report.error_code == "cancelled" || cancelled_now()) {
+                        return cancel_before_publish();
+                    }
+                    if (!has_before_snapshot) {
+                        result.blocked_by_target_changed_since_preflight = true;
+                        return fail("target_changed_since_preflight",
+                                    "Bundle output directory '" + job.output_dir +
+                                            "' changed during preflight verification (" + pre_verify_report.error +
+                                            "); refresh Pre-Overwrite Diff preview and retry.");
+                    }
+                    if (before_snapshot.descriptor_sha256 != preflight_snapshot.descriptor_sha256 ||
+                        before_snapshot.source_scene_path != preflight_snapshot.source_scene_path) {
+                        result.blocked_by_target_changed_since_preflight = true;
+                        return fail("target_changed_since_preflight",
+                                    "Bundle output directory '" + job.output_dir +
+                                            "' changed during preflight verification (descriptor/source mismatch); "
+                                            "refresh Pre-Overwrite Diff preview and retry.");
+                    }
 
-                const std::string& existing_src = before_snapshot.source_scene_path;
-                const std::string& target_src = job.extracted.descriptor.provenance.source_scene_path;
-                if (SourceSceneDiffers(existing_src, target_src)) {
-                    result.existing_bundle_source_scene_path = existing_src;
-                    result.target_source_scene_path = target_src;
-                    if (!job.allow_cross_source_scene_overwrite) {
-                        result.blocked_by_cross_source_scene_overwrite = true;
-                        return fail("cross_source_scene_overwrite",
-                                    "Refusing to overwrite bundle exported from '" +
-                                    (existing_src.empty() ? std::string("[unsaved]") : existing_src) +
-                                    "' with a different source scene '" +
-                                    (target_src.empty() ? std::string("[unsaved]") : target_src) +
-                                    "'. Inspect Pre-Overwrite Diff and explicitly confirm cross-source overwrite if intended.");
+                    const std::string& existing_src = preflight_snapshot.source_scene_path;
+                    const std::string& target_src = job.extracted.descriptor.provenance.source_scene_path;
+                    if (SourceSceneDiffers(existing_src, target_src)) {
+                        result.existing_bundle_source_scene_path = existing_src;
+                        result.target_source_scene_path = target_src;
+                        if (!job.allow_cross_source_scene_overwrite) {
+                            result.blocked_by_cross_source_scene_overwrite = true;
+                            return fail("cross_source_scene_overwrite",
+                                        "Refusing to overwrite bundle exported from '" +
+                                                (existing_src.empty() ? std::string("[unsaved]") : existing_src) +
+                                                "' with a different source scene '" +
+                                                (target_src.empty() ? std::string("[unsaved]") : target_src) +
+                                                "'. Inspect Pre-Overwrite Diff and explicitly confirm cross-source overwrite if intended.");
+                        }
                     }
                 }
             }
+        }
+
+        if (caller_expected_snapshot.has_value() && preflight_snapshot != *caller_expected_snapshot) {
+            result.blocked_by_target_changed_since_preflight = true;
+            return fail("target_changed_since_preflight",
+                        "Bundle output directory '" + job.output_dir +
+                                "' changed since Pre-Overwrite Diff preview; refresh preview and retry.");
         }
     }
 
@@ -213,16 +317,19 @@ EditorSceneBundleExportResult ExecuteSceneBundleDiskExportJob(
         return cancel_before_publish();
     }
 
-    // Step 3: Stage, re-verify staged SHA-256, and atomically publish with publish-stage protection.
+    // Step 3: Stage, re-verify staged SHA-256, and atomically publish with preflight snapshot binding
+    // and publish-stage protection.
     ReadOnlySceneBundleWriteOptions write_opts = job.write_options;
+    write_opts.expected_target_snapshot = preflight_snapshot;
     write_opts.progress_callback = progress_callback;
     write_opts.is_cancelled = is_cancelled;
     write_opts.on_publish_phase_changed = on_publish_phase_changed;
 
     std::string write_err;
+    std::string write_error_code;
     bool write_cancelled = false;
     if (!ReadOnlySceneExtractor::WriteBundle(
-                job.extracted, job.output_dir, &write_err, write_opts, &write_cancelled)) {
+                job.extracted, job.output_dir, &write_err, write_opts, &write_cancelled, &write_error_code)) {
         if (write_cancelled) {
             return cancel_before_publish();
         }
@@ -230,7 +337,15 @@ EditorSceneBundleExportResult ExecuteSceneBundleDiskExportJob(
         result.export_report.error_code = ReadOnlySceneExportErrorCode::IoError;
         result.export_report.error = write_err;
         result.export_report.extracted = std::move(job.extracted);
-        return fail("io_error", write_err.empty() ? "Scene Bundle export failed." : write_err);
+        if (write_error_code == "target_changed_since_preflight") {
+            result.blocked_by_target_changed_since_preflight = true;
+            return fail("target_changed_since_preflight",
+                        write_err.empty()
+                                ? "Bundle target directory changed since preflight; refresh preview and retry."
+                                : write_err);
+        }
+        return fail(write_error_code.empty() ? "io_error" : write_error_code,
+                    write_err.empty() ? "Scene Bundle export failed." : write_err);
     }
 
     // Bundle has been atomically published on disk. Preserve files even if subsequent verify fails!
@@ -554,25 +669,51 @@ void SceneBundleAsyncWorker::WorkerLoop() {
                     preview.error = preview.existing_bundle_verify.error;
                     preview.cancelled = (preview.error_code == "cancelled") || is_cancelled();
                 } else {
-                    preview.target_is_verified_bundle = true;
-                    preview.existing_source_scene_path = before_snapshot.source_scene_path;
-                    preview.candidate_source_scene_path = job.candidate_snapshot.source_scene_path;
-                    preview.cross_source_scene_overwrite =
-                            SourceSceneDiffers(before_snapshot.source_scene_path,
-                                               job.candidate_snapshot.source_scene_path);
-                    job.diff_options.progress_callback = update_progress;
-                    job.diff_options.is_cancelled = is_cancelled;
-                    preview.diff_report = SceneBundleWorkflow::DiffSceneDescriptorSnapshots(
-                            before_snapshot, job.candidate_snapshot, job.diff_options);
-                    preview.cancelled = (preview.diff_report.error_code == "cancelled") || is_cancelled();
-                    if (preview.diff_report.ok) {
-                        preview.ok = true;
-                        preview.error_code = "ok";
-                        preview.highlights = SceneBundleWorkflow::SummarizeDiffHighlights(preview.diff_report);
-                    } else {
+                    SceneBundleTargetPreflightSnapshot preview_preflight;
+                    std::string preflight_err;
+                    bool preflight_cancelled = false;
+                    const bool captured_preflight = ReadOnlySceneExtractor::CaptureTargetPreflightSnapshot(
+                            job.bundle_dir,
+                            &preview_preflight,
+                            &preflight_err,
+                            update_progress,
+                            is_cancelled,
+                            &preflight_cancelled);
+                    if (preflight_cancelled || is_cancelled()) {
                         preview.ok = false;
-                        preview.error_code = preview.diff_report.error_code;
-                        preview.error = preview.diff_report.error;
+                        preview.cancelled = true;
+                        preview.error_code = "cancelled";
+                        preview.error = "Pre-overwrite diff preview cancelled.";
+                    } else if (!captured_preflight ||
+                               preview_preflight.kind != SceneBundleTargetStateKind::ExistingVerifiedBundle ||
+                               preview_preflight.descriptor_sha256 != before_snapshot.descriptor_sha256 ||
+                               preview_preflight.source_scene_path != before_snapshot.source_scene_path) {
+                        preview.ok = false;
+                        preview.target_is_verified_bundle = false;
+                        preview.error_code = "target_changed_since_preflight";
+                        preview.error = "Target bundle directory changed during Pre-Overwrite Diff preview; retry preview.";
+                    } else {
+                        preview.target_is_verified_bundle = true;
+                        preview.target_preflight_snapshot = std::move(preview_preflight);
+                        preview.existing_source_scene_path = before_snapshot.source_scene_path;
+                        preview.candidate_source_scene_path = job.candidate_snapshot.source_scene_path;
+                        preview.cross_source_scene_overwrite =
+                                SourceSceneDiffers(before_snapshot.source_scene_path,
+                                                   job.candidate_snapshot.source_scene_path);
+                        job.diff_options.progress_callback = update_progress;
+                        job.diff_options.is_cancelled = is_cancelled;
+                        preview.diff_report = SceneBundleWorkflow::DiffSceneDescriptorSnapshots(
+                                before_snapshot, job.candidate_snapshot, job.diff_options);
+                        preview.cancelled = (preview.diff_report.error_code == "cancelled") || is_cancelled();
+                        if (preview.diff_report.ok) {
+                            preview.ok = true;
+                            preview.error_code = "ok";
+                            preview.highlights = SceneBundleWorkflow::SummarizeDiffHighlights(preview.diff_report);
+                        } else {
+                            preview.ok = false;
+                            preview.error_code = preview.diff_report.error_code;
+                            preview.error = preview.diff_report.error;
+                        }
                     }
                 }
             }

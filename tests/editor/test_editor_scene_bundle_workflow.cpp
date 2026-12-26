@@ -1107,4 +1107,232 @@ TEST(TestEditorSceneBundleWorkflow, S44d_8_AsyncExportProgressPrePublishCancelAn
               ReadWholeFile(cli_parity_dir / "manifest.sha256"));
 }
 
+TEST(TestEditorSceneBundleWorkflow, S44d_9_ConcurrentTargetReplacementRejectedWithTargetChangedSincePreflight) {
+    SceneBundleEditorFixture f("gobot_s44d_9_concurrent_target_replacement");
+    const std::string tool_path = "res://assets/tool_v1.jscn";
+    BuildModularWorkstationInEditor(f, tool_path, /*leave_prop_missing_stable_id=*/false);
+
+    const std::string scene_a = "res://scene_a.jscn";
+    const std::string scene_b = "res://scene_b.jscn";
+    const std::string scene_c = "res://scene_c.jscn";
+    ASSERT_TRUE(f.editor->SaveEditedScene(scene_a));
+
+    auto create_distinct_prop_scene = [&](const std::string& path,
+                                          const std::string& name,
+                                          const std::string& stable_id,
+                                          double mass) {
+        ASSERT_TRUE(f.editor->NewEditedScene());
+        auto* prop = Object::New<RigidBody3D>();
+        prop->SetName(name);
+        prop->SetStableId(stable_id);
+        prop->SetMass(mass);
+        prop->SetPosition(Vector3(0.0, 0.3, 0.25));
+        AddBoxCollision(prop, stable_id + "_col", Vector3(0.25, 0.25, 0.25), stable_id + "_col");
+        f.Root()->AddChild(prop);
+        ASSERT_TRUE(f.editor->SaveEditedScene(path));
+    };
+    create_distinct_prop_scene(scene_b, "SceneBProp", "scene_b_prop", 2.0);
+    create_distinct_prop_scene(scene_c, "SceneCProp", "scene_c_prop", 3.5);
+
+    // Pre-generate valid canonical bundles for Scene B and Scene C to inject concurrently.
+    const std::filesystem::path seed_bundle_b = f.temp_dir / "seed_bundle_b";
+    const std::filesystem::path seed_bundle_c = f.temp_dir / "seed_bundle_c";
+    ASSERT_TRUE(SceneBundleWorkflow::ExportSceneBundleFromPath(
+                        scene_b, seed_bundle_b.string(), MakeNativePrecisionExportOptions(), {})
+                        .ok);
+    ASSERT_TRUE(SceneBundleWorkflow::ExportSceneBundleFromPath(
+                        scene_c, seed_bundle_c.string(), MakeNativePrecisionExportOptions(), {})
+                        .ok);
+    const std::string bundle_b_manifest_sha = ReadWholeFile(seed_bundle_b / "manifest.sha256");
+    const std::string bundle_b_desc_bytes = ReadWholeFile(seed_bundle_b / "scene_descriptor.v1.json");
+    const std::string bundle_c_manifest_sha = ReadWholeFile(seed_bundle_c / "manifest.sha256");
+    const std::string bundle_c_desc_bytes = ReadWholeFile(seed_bundle_c / "scene_descriptor.v1.json");
+
+    auto replace_target_with_bundle = [](const std::filesystem::path& target,
+                                         const std::filesystem::path& source_bundle) {
+        std::error_code ec;
+        std::filesystem::remove_all(target, ec);
+        std::filesystem::copy(source_bundle, target, std::filesystem::copy_options::recursive, ec);
+        ASSERT_FALSE(ec) << ec.message();
+    };
+    auto count_leftover_temp_dirs = [](const std::filesystem::path& parent) -> std::size_t {
+        std::size_t count = 0;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(parent, ec)) {
+            const std::string name = entry.path().filename().string();
+            if (name.rfind(".gobot_bundle_stage", 0) == 0 || name.rfind(".gobot_bundle_backup", 0) == 0) {
+                ++count;
+            }
+        }
+        return count;
+    };
+
+    struct ScopedBeforeStageHook {
+        explicit ScopedBeforeStageHook(std::function<void(const std::string&)> fn) {
+            SetSceneBundleExportBeforeStageHookForTesting(std::move(fn));
+        }
+        ~ScopedBeforeStageHook() {
+            SetSceneBundleExportBeforeStageHookForTesting({});
+        }
+    };
+    struct ScopedPrePublishHook {
+        explicit ScopedPrePublishHook(ReadOnlySceneExtractor::WriteBundleStageHook fn) {
+            ReadOnlySceneExtractor::SetWriteBundlePrePublishHookForTesting(std::move(fn));
+        }
+        ~ScopedPrePublishHook() {
+            ReadOnlySceneExtractor::SetWriteBundlePrePublishHookForTesting({});
+        }
+    };
+
+    ASSERT_TRUE(f.editor->OpenSceneFromPath(scene_a));
+    SceneBundlePanel* panel = f.Panel();
+    ASSERT_NE(panel, nullptr);
+    if (!ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
+        panel->SetAllowF32PreviewExport(true);
+        panel->SetInspectF32PreviewBundles(true);
+    }
+
+    // Case 1: Initial state = ExistingVerifiedBundle (same-source Bundle A).
+    // Between Step 1 preflight (confirmed same-source A) and WriteBundle(), another task replaces
+    // target with valid cross-source Bundle B. Even with overwrite_existing=true, WriteBundle()
+    // MUST fail closed with target_changed_since_preflight and preserve Bundle B untouched!
+    const std::filesystem::path target_existing = f.temp_dir / "race_existing_bundle";
+    panel->SetOutputBundleDir(target_existing.string());
+    panel->SetOverwriteExisting(false);
+    ASSERT_TRUE(panel->TriggerExport(false)) << panel->GetLastExportResult().error;
+    panel->SetOverwriteExisting(true);
+    {
+        ScopedBeforeStageHook hook([&](const std::string& out_dir) {
+            replace_target_with_bundle(std::filesystem::path(out_dir), seed_bundle_b);
+        });
+        EXPECT_FALSE(panel->TriggerExport(false));
+    }
+    {
+        const EditorSceneBundleExportResult& res = panel->GetLastExportResult();
+        EXPECT_FALSE(res.ok);
+        EXPECT_FALSE(res.bundle_written);
+        EXPECT_TRUE(res.blocked_by_target_changed_since_preflight);
+        EXPECT_EQ(res.error_code, "target_changed_since_preflight");
+        EXPECT_EQ(ReadWholeFile(target_existing / "manifest.sha256"), bundle_b_manifest_sha);
+        EXPECT_EQ(ReadWholeFile(target_existing / "scene_descriptor.v1.json"), bundle_b_desc_bytes);
+        EXPECT_TRUE(ReadOnlySceneExtractor::VerifyBundleDirectoryIntegrity(target_existing.string()));
+        EXPECT_EQ(count_leftover_temp_dirs(f.temp_dir), 0u);
+    }
+
+    // Case 2a & 2b: Initial state = NotFound (tested with BOTH overwrite=false and overwrite=true).
+    // Another task publishes valid Bundle B into target after preflight saw NotFound -> MUST fail
+    // closed with target_changed_since_preflight and preserve Bundle B untouched!
+    for (bool allow_overwrite : {false, true}) {
+        const std::filesystem::path target_missing =
+                f.temp_dir / (allow_overwrite ? "race_nonexistent_overwrite_on" : "race_nonexistent_overwrite_off");
+        ASSERT_FALSE(std::filesystem::exists(target_missing));
+        panel->SetOutputBundleDir(target_missing.string());
+        panel->SetOverwriteExisting(allow_overwrite);
+        {
+            ScopedBeforeStageHook hook([&](const std::string& out_dir) {
+                replace_target_with_bundle(std::filesystem::path(out_dir), seed_bundle_b);
+            });
+            EXPECT_FALSE(panel->TriggerExport(false));
+        }
+        const EditorSceneBundleExportResult& res = panel->GetLastExportResult();
+        EXPECT_FALSE(res.ok);
+        EXPECT_FALSE(res.bundle_written);
+        EXPECT_TRUE(res.blocked_by_target_changed_since_preflight);
+        EXPECT_EQ(res.error_code, "target_changed_since_preflight");
+        EXPECT_EQ(ReadWholeFile(target_missing / "manifest.sha256"), bundle_b_manifest_sha);
+        EXPECT_EQ(ReadWholeFile(target_missing / "scene_descriptor.v1.json"), bundle_b_desc_bytes);
+        EXPECT_TRUE(ReadOnlySceneExtractor::VerifyBundleDirectoryIntegrity(target_missing.string()));
+        EXPECT_EQ(count_leftover_temp_dirs(f.temp_dir), 0u);
+    }
+
+    // Case 3: Initial state = ExistingEmptyDir (with overwrite_existing=true).
+    // Another task populates that empty directory with valid Bundle B before WriteBundle() ->
+    // MUST fail closed with target_changed_since_preflight and preserve Bundle B untouched!
+    {
+        const std::filesystem::path target_empty = f.temp_dir / "race_empty_dir";
+        std::filesystem::create_directories(target_empty);
+        panel->SetOutputBundleDir(target_empty.string());
+        panel->SetOverwriteExisting(true);
+        {
+            ScopedBeforeStageHook hook([&](const std::string& out_dir) {
+                replace_target_with_bundle(std::filesystem::path(out_dir), seed_bundle_b);
+            });
+            EXPECT_FALSE(panel->TriggerExport(false));
+        }
+        const EditorSceneBundleExportResult& res = panel->GetLastExportResult();
+        EXPECT_FALSE(res.ok);
+        EXPECT_FALSE(res.bundle_written);
+        EXPECT_TRUE(res.blocked_by_target_changed_since_preflight);
+        EXPECT_EQ(res.error_code, "target_changed_since_preflight");
+        EXPECT_EQ(ReadWholeFile(target_empty / "manifest.sha256"), bundle_b_manifest_sha);
+        EXPECT_EQ(ReadWholeFile(target_empty / "scene_descriptor.v1.json"), bundle_b_desc_bytes);
+        EXPECT_TRUE(ReadOnlySceneExtractor::VerifyBundleDirectoryIntegrity(target_empty.string()));
+        EXPECT_EQ(count_leftover_temp_dirs(f.temp_dir), 0u);
+    }
+
+    // Case 4: Stage -> Publish window (ExistingVerifiedBundle A replaced by valid Bundle B right
+    // before atomic swap inside WriteBundle) -> rollback MUST preserve Bundle B and return
+    // target_changed_since_preflight!
+    {
+        const std::filesystem::path target_prepublish = f.temp_dir / "race_pre_publish_bundle";
+        panel->SetOutputBundleDir(target_prepublish.string());
+        panel->SetOverwriteExisting(false);
+        ASSERT_TRUE(panel->TriggerExport(false)) << panel->GetLastExportResult().error;
+        panel->SetOverwriteExisting(true);
+        {
+            ScopedPrePublishHook hook([&](const std::string& /*stage_dir*/, const std::string& target_dir) {
+                replace_target_with_bundle(std::filesystem::path(target_dir), seed_bundle_b);
+            });
+            EXPECT_FALSE(panel->TriggerExport(false));
+        }
+        const EditorSceneBundleExportResult& res = panel->GetLastExportResult();
+        EXPECT_FALSE(res.ok);
+        EXPECT_FALSE(res.bundle_written);
+        EXPECT_TRUE(res.blocked_by_target_changed_since_preflight);
+        EXPECT_EQ(res.error_code, "target_changed_since_preflight");
+        EXPECT_EQ(ReadWholeFile(target_prepublish / "manifest.sha256"), bundle_b_manifest_sha);
+        EXPECT_EQ(ReadWholeFile(target_prepublish / "scene_descriptor.v1.json"), bundle_b_desc_bytes);
+        EXPECT_TRUE(ReadOnlySceneExtractor::VerifyBundleDirectoryIntegrity(target_prepublish.string()));
+        EXPECT_EQ(count_leftover_temp_dirs(f.temp_dir), 0u);
+    }
+
+    // Case 5: UI Pre-Overwrite Diff Preview -> user confirms cross-source overwrite for Bundle A ->
+    // external task swaps target to Bundle C before clicking Export -> MUST reject with
+    // target_changed_since_preflight, disarm ConfirmCrossSourceOverwrite, clear stale preview,
+    // and preserve Bundle C untouched!
+    {
+        const std::filesystem::path target_preview_race = f.temp_dir / "race_preview_to_export";
+        panel->SetOutputBundleDir(target_preview_race.string());
+        panel->SetOverwriteExisting(false);
+        ASSERT_TRUE(panel->TriggerExport(false)) << panel->GetLastExportResult().error;
+
+        ASSERT_TRUE(f.editor->OpenSceneFromPath(scene_b));
+        panel->SetOutputBundleDir(target_preview_race.string());
+        panel->SetOverwriteExisting(true);
+        ASSERT_NE(panel->TriggerPreviewOverwriteDiffAsync(), 0u);
+        ASSERT_TRUE(panel->WaitForAsyncIdleForTesting());
+        ASSERT_TRUE(panel->HasLastPreOverwritePreview());
+        ASSERT_TRUE(panel->GetLastPreOverwritePreview().ok);
+        ASSERT_TRUE(panel->GetLastPreOverwritePreview().cross_source_scene_overwrite);
+        ASSERT_TRUE(panel->GetLastPreOverwritePreview().target_preflight_snapshot.has_value());
+
+        panel->SetConfirmCrossSourceOverwrite(true);
+        // External process replaces Bundle A with Bundle C between Preview and clicking Export.
+        replace_target_with_bundle(target_preview_race, seed_bundle_c);
+
+        EXPECT_FALSE(panel->TriggerExport(false));
+        const EditorSceneBundleExportResult& res = panel->GetLastExportResult();
+        EXPECT_FALSE(res.ok);
+        EXPECT_FALSE(res.bundle_written);
+        EXPECT_TRUE(res.blocked_by_target_changed_since_preflight);
+        EXPECT_EQ(res.error_code, "target_changed_since_preflight");
+        EXPECT_FALSE(panel->IsConfirmCrossSourceOverwriteChecked());
+        EXPECT_FALSE(panel->HasLastPreOverwritePreview());
+        EXPECT_EQ(ReadWholeFile(target_preview_race / "manifest.sha256"), bundle_c_manifest_sha);
+        EXPECT_EQ(ReadWholeFile(target_preview_race / "scene_descriptor.v1.json"), bundle_c_desc_bytes);
+        EXPECT_TRUE(ReadOnlySceneExtractor::VerifyBundleDirectoryIntegrity(target_preview_race.string()));
+        EXPECT_EQ(count_leftover_temp_dirs(f.temp_dir), 0u);
+    }
+}
+
 } // namespace
