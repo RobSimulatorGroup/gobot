@@ -14,6 +14,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <thread>
@@ -237,6 +238,8 @@ std::string MakeUniqueSiblingTag(std::string_view prefix) {
 }
 
 thread_local ReadOnlySceneExtractor::WriteBundleStageHook g_write_bundle_pre_publish_hook;
+std::mutex g_write_bundle_in_publish_hook_mutex;
+ReadOnlySceneExtractor::WriteBundleInPublishHook g_write_bundle_in_publish_hook;
 
 bool RemoveEmptyDirectoryOnly(const std::filesystem::path& dir, std::error_code& ec) {
     ec.clear();
@@ -2609,6 +2612,52 @@ bool ReadOnlySceneExtractor::VerifyBundleDirectoryIntegrityWithProgress(
             abs_dir, &snapshot, out_error, progress_callback, is_cancelled, out_cancelled);
 }
 
+ReadOnlySceneExportResult ReadOnlySceneExtractor::LoadAndExtractFromPathCore(
+        const std::string& scene_path,
+        const ReadOnlySceneExportOptions& options) {
+    ReadOnlySceneExportResult result;
+    if (scene_path.empty()) {
+        result.error_code = ReadOnlySceneExportErrorCode::InvalidArgument;
+        result.error = "Scene path must not be empty.";
+        return result;
+    }
+
+    if (options.require_double_precision && !IsDoublePrecisionBuild()) {
+        result.error_code = ReadOnlySceneExportErrorCode::PrecisionMismatch;
+        result.error = "Read-only scene export requires a double-precision Gobot build "
+                       "(GOB_REAL_T_IS_DOUBLE=ON), but this binary was built with RealType=f32. "
+                       "Pass require_double_precision=false (--allow-f32) only for non-production preview.";
+        return result;
+    }
+
+    // Load PackedScene cleanly with CacheMode::Ignore (strict read-only, fresh load).
+    Ref<PackedScene> packed = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(scene_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    if (!packed.IsValid()) {
+        result.error_code = ReadOnlySceneExportErrorCode::SceneLoadFailed;
+        result.error = "Failed to load PackedScene from '" + NormalizeSourceSceneLabel(scene_path) + "'.";
+        return result;
+    }
+
+    Node* root = packed->Instantiate();
+    if (root == nullptr) {
+        result.error_code = ReadOnlySceneExportErrorCode::SceneLoadFailed;
+        result.error = "Failed to instantiate PackedScene from '" + NormalizeSourceSceneLabel(scene_path) + "'.";
+        return result;
+    }
+
+    struct NodeGuard {
+        Node* ptr;
+        ~NodeGuard() {
+            if (ptr != nullptr) {
+                Object::Delete(ptr);
+            }
+        }
+    } guard{root};
+
+    return Extract(root, scene_path, options);
+}
+
 ReadOnlySceneExportResult ReadOnlySceneExtractor::LoadAndExtractFromPath(
         const std::string& scene_path,
         const ReadOnlySceneExportOptions& options) {
@@ -2637,32 +2686,8 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::LoadAndExtractFromPath(
         return result;
     }
 
-    // 2. Load PackedScene cleanly with CacheMode::Ignore (strict read-only, fresh load).
-    Ref<PackedScene> packed = dynamic_pointer_cast<PackedScene>(
-            ResourceLoader::Load(scene_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
-    if (!packed.IsValid()) {
-        result.error_code = ReadOnlySceneExportErrorCode::SceneLoadFailed;
-        result.error = "Failed to load PackedScene from '" + NormalizeSourceSceneLabel(scene_path) + "'.";
-        return result;
-    }
-
-    Node* root = packed->Instantiate();
-    if (root == nullptr) {
-        result.error_code = ReadOnlySceneExportErrorCode::SceneLoadFailed;
-        result.error = "Failed to instantiate PackedScene from '" + NormalizeSourceSceneLabel(scene_path) + "'.";
-        return result;
-    }
-
-    struct NodeGuard {
-        Node* ptr;
-        ~NodeGuard() {
-            if (ptr != nullptr) {
-                Object::Delete(ptr);
-            }
-        }
-    } guard{root};
-
-    result = Extract(root, scene_path, options);
+    // 2. Load PackedScene cleanly with CacheMode::Ignore and extract strict-f64 descriptor.
+    result = LoadAndExtractFromPathCore(scene_path, options);
     if (!result.ok) {
         return result;
     }
@@ -3108,7 +3133,35 @@ Json ReadOnlySceneExtractor::ToJson(const ReadOnlySceneDescriptor& d) {
 bool ReadOnlySceneExtractor::WriteBundle(const ReadOnlySceneExportResult& extracted,
                                          const std::string& output_dir,
                                          std::string* out_error,
-                                         const ReadOnlySceneBundleWriteOptions& write_options) {
+                                         const ReadOnlySceneBundleWriteOptions& write_options,
+                                         bool* out_cancelled) {
+    if (out_cancelled != nullptr) {
+        *out_cancelled = false;
+    }
+    auto check_cancelled = [&]() -> bool {
+        if (write_options.is_cancelled && write_options.is_cancelled()) {
+            if (out_cancelled != nullptr) {
+                *out_cancelled = true;
+            }
+            if (out_error != nullptr) {
+                *out_error = "Scene Bundle export cancelled before publication.";
+            }
+            return true;
+        }
+        return false;
+    };
+    auto report_progress = [&](const char* stage,
+                               std::uint64_t completed,
+                               std::uint64_t total,
+                               const std::string& current_path) {
+        if (write_options.progress_callback) {
+            write_options.progress_callback(SceneBundleProgressInfo{stage, completed, total, current_path});
+        }
+    };
+
+    if (check_cancelled()) {
+        return false;
+    }
     if (!extracted.ok) {
         if (out_error) {
             *out_error = "Cannot write bundle from failed extraction result: " + extracted.error;
@@ -3191,7 +3244,23 @@ bool ReadOnlySceneExtractor::WriteBundle(const ReadOnlySceneExportResult& extrac
                 return false;
             }
             std::string existing_reason;
-            if (!ValidateExistingGobotBundleDirectory(abs_out, &pre_stage_bundle_snapshot, &existing_reason)) {
+            bool pre_validate_cancelled = false;
+            if (!ValidateExistingGobotBundleDirectory(
+                        abs_out,
+                        &pre_stage_bundle_snapshot,
+                        &existing_reason,
+                        write_options.progress_callback,
+                        write_options.is_cancelled,
+                        &pre_validate_cancelled)) {
+                if (pre_validate_cancelled) {
+                    if (out_cancelled != nullptr) {
+                        *out_cancelled = true;
+                    }
+                    if (out_error) {
+                        *out_error = "Scene Bundle export cancelled before publication.";
+                    }
+                    return false;
+                }
                 if (out_error) {
                     *out_error = "Refusing to overwrite non-bundle or modified directory '" + output_dir +
                                  "': " + existing_reason + ".";
@@ -3314,21 +3383,46 @@ bool ReadOnlySceneExtractor::WriteBundle(const ReadOnlySceneExportResult& extrac
         }
     } stage_guard{stage_dir, true};
 
-    // Write every file cleanly into the isolated staging directory.
-    for (const auto& [relpath, bytes] : payload_files) {
-        if (!WriteTextFileStrict(stage_dir / relpath, bytes, out_error)) {
-            return false;
-        }
-    }
-    if (!WriteTextFileStrict(stage_dir / "manifest.json", manifest_text, out_error)) {
-        return false;
-    }
-    if (!WriteTextFileStrict(stage_dir / "manifest.sha256", manifest_sha_text, out_error)) {
+    if (check_cancelled()) {
         return false;
     }
 
+    // Write every file cleanly into the isolated staging directory.
+    const std::uint64_t total_stage_files = static_cast<std::uint64_t>(payload_files.size() + 2);
+    std::uint64_t staged_files_done = 0;
+    for (const auto& [relpath, bytes] : payload_files) {
+        if (check_cancelled()) {
+            return false;
+        }
+        report_progress("staging_bundle", staged_files_done, total_stage_files, relpath);
+        if (!WriteTextFileStrict(stage_dir / relpath, bytes, out_error)) {
+            return false;
+        }
+        ++staged_files_done;
+    }
+    if (check_cancelled()) {
+        return false;
+    }
+    report_progress("staging_bundle", staged_files_done, total_stage_files, "manifest.json");
+    if (!WriteTextFileStrict(stage_dir / "manifest.json", manifest_text, out_error)) {
+        return false;
+    }
+    ++staged_files_done;
+    if (check_cancelled()) {
+        return false;
+    }
+    report_progress("staging_bundle", staged_files_done, total_stage_files, "manifest.sha256");
+    if (!WriteTextFileStrict(stage_dir / "manifest.sha256", manifest_sha_text, out_error)) {
+        return false;
+    }
+    ++staged_files_done;
+    report_progress("staging_bundle", staged_files_done, total_stage_files, output_dir);
+
     // Verify all staged files back from disk (SHA-256 + manifest.sha256 exact match) before touching target.
     {
+        if (check_cancelled()) {
+            return false;
+        }
         std::string disk_manifest_sha;
         {
             std::ifstream ifs(stage_dir / "manifest.sha256", std::ios::binary);
@@ -3344,7 +3438,13 @@ bool ReadOnlySceneExtractor::WriteBundle(const ReadOnlySceneExportResult& extrac
             if (out_error) *out_error = "Staged manifest.sha256 verification mismatch.";
             return false;
         }
+        const std::uint64_t total_verify_files = static_cast<std::uint64_t>(sha256_inventory.size());
+        std::uint64_t verified_files_done = 0;
         for (const auto& [relpath, expected_sha] : sha256_inventory) {
+            if (check_cancelled()) {
+                return false;
+            }
+            report_progress("verifying_staged", verified_files_done, total_verify_files, relpath);
             std::string actual_sha;
             std::string hash_err;
             if (!Sha256FileHex(stage_dir / relpath, &actual_sha, &hash_err)) {
@@ -3357,11 +3457,44 @@ bool ReadOnlySceneExtractor::WriteBundle(const ReadOnlySceneExportResult& extrac
                 }
                 return false;
             }
+            ++verified_files_done;
         }
+        report_progress("verifying_staged", verified_files_done, total_verify_files, output_dir);
     }
 
     if (g_write_bundle_pre_publish_hook) {
         g_write_bundle_pre_publish_hook(stage_dir.string(), abs_out.string());
+    }
+
+    // Final cancellation check BEFORE entering the non-cancellable atomic publish critical section.
+    if (check_cancelled()) {
+        return false;
+    }
+
+    struct PublishPhaseGuard {
+        const std::function<void(bool)>& callback;
+        explicit PublishPhaseGuard(const std::function<void(bool)>& cb) : callback(cb) {
+            if (callback) {
+                callback(true);
+            }
+        }
+        ~PublishPhaseGuard() {
+            if (callback) {
+                callback(false);
+            }
+        }
+    } publish_guard{write_options.on_publish_phase_changed};
+    report_progress("publishing_bundle", 0, 1, output_dir);
+
+    {
+        WriteBundleInPublishHook in_publish_hook;
+        {
+            std::lock_guard<std::mutex> lock(g_write_bundle_in_publish_hook_mutex);
+            in_publish_hook = g_write_bundle_in_publish_hook;
+        }
+        if (in_publish_hook) {
+            in_publish_hook(abs_out.string());
+        }
     }
 
     auto allocate_backup_dir = [&]() -> std::filesystem::path {
@@ -3544,6 +3677,7 @@ bool ReadOnlySceneExtractor::WriteBundle(const ReadOnlySceneExportResult& extrac
         RemoveVerifiedBundleBackupOnly(backup_dir, pre_stage_bundle_snapshot);
     }
 
+    report_progress("publishing_bundle", 1, 1, output_dir);
     if (out_error != nullptr) {
         out_error->clear();
     }
@@ -3552,6 +3686,11 @@ bool ReadOnlySceneExtractor::WriteBundle(const ReadOnlySceneExportResult& extrac
 
 void ReadOnlySceneExtractor::SetWriteBundlePrePublishHookForTesting(WriteBundleStageHook hook) {
     g_write_bundle_pre_publish_hook = std::move(hook);
+}
+
+void ReadOnlySceneExtractor::SetWriteBundleInPublishHookForTesting(WriteBundleInPublishHook hook) {
+    std::lock_guard<std::mutex> lock(g_write_bundle_in_publish_hook_mutex);
+    g_write_bundle_in_publish_hook = std::move(hook);
 }
 
 } // namespace gobot

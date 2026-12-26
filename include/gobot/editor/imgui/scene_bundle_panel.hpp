@@ -53,14 +53,19 @@ public:
     void SetRequireAuthoredStableIds(bool enable) noexcept { require_authored_stable_ids_ = enable; }
     void SetFailOnCompileWarnings(bool enable) noexcept { fail_on_compile_warnings_ = enable; }
     void SetOverwriteExisting(bool enable) noexcept { overwrite_existing_ = enable; }
+    void SetConfirmCrossSourceOverwrite(bool enable) noexcept { confirm_cross_source_overwrite_ = enable; }
     void SetAllowF32PreviewExport(bool enable) noexcept { allow_f32_preview_export_ = enable; }
     void SetInspectF32PreviewBundles(bool enable) noexcept { inspect_f32_preview_bundles_ = enable; }
 
     [[nodiscard]] bool IsAllowF32PreviewExportChecked() const noexcept { return allow_f32_preview_export_; }
     [[nodiscard]] bool IsOverwriteExistingChecked() const noexcept { return overwrite_existing_; }
+    [[nodiscard]] bool IsConfirmCrossSourceOverwriteChecked() const noexcept {
+        return confirm_cross_source_overwrite_;
+    }
 
-    // Programmatic actions (identical paths invoked by ImGui buttons).
+    // Programmatic actions (UI buttons invoke TriggerExportAsync / Trigger*Async directly without blocking).
     bool TriggerValidate(SceneBundleValidationSource source = SceneBundleValidationSource::LiveScene);
+    std::uint64_t TriggerExportAsync(bool save_dirty_dependencies_first = false);
     bool TriggerExport(bool save_dirty_dependencies_first = false);
     std::uint64_t TriggerPreviewOverwriteDiffAsync();
     std::uint64_t TriggerVerifyBundleAsync();
@@ -81,9 +86,14 @@ public:
     [[nodiscard]] const EditorSceneValidationResult& GetLastValidationResult() const noexcept {
         return last_validation_;
     }
+    [[nodiscard]] bool HasLastExportResult() const noexcept { return has_export_result_; }
     [[nodiscard]] const EditorSceneBundleExportResult& GetLastExportResult() const noexcept {
         return last_export_;
     }
+    [[nodiscard]] bool HasLastValidationResult() const noexcept { return has_validation_result_; }
+    [[nodiscard]] const std::string& GetLastStatusBanner() const noexcept { return last_status_banner_; }
+    [[nodiscard]] bool IsLastStatusError() const noexcept { return last_status_is_error_; }
+    [[nodiscard]] bool IsLastStatusWarning() const noexcept { return last_status_is_warning_; }
     [[nodiscard]] bool HasLastVerifyReport() const noexcept { return has_verify_report_; }
     [[nodiscard]] const SceneBundleVerifyReport& GetLastVerifyReport() const noexcept {
         return last_verify_report_;
@@ -114,6 +124,7 @@ private:
                                const SceneBundleDiffHighlights& highlights,
                                const char* id_prefix);
     void JumpToScenePath(const std::string& scene_path, bool focus_camera);
+    void ApplyCompletedExportResult(EditorSceneBundleExportResult result);
 
     ReadOnlySceneExportOptions BuildExportOptions(bool for_validation) const;
 
@@ -131,8 +142,11 @@ private:
     bool require_authored_stable_ids_{false};
     bool fail_on_compile_warnings_{false};
     bool overwrite_existing_{false};
+    bool confirm_cross_source_overwrite_{false};
     bool allow_f32_preview_export_{false};
     bool inspect_f32_preview_bundles_{false};
+    std::string detected_cross_source_existing_scene_;
+    std::string detected_cross_source_current_scene_;
 
     bool pending_reverify_after_save_{false};
     bool has_validation_result_{false};
@@ -149,6 +163,7 @@ private:
     std::string last_diff_heading_;
     std::string last_status_banner_;
     bool last_status_is_error_{false};
+    bool last_status_is_warning_{false};
 
     std::unique_ptr<SceneBundleAsyncWorker> async_worker_;
 };

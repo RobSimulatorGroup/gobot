@@ -1711,6 +1711,10 @@ void Editor::RequestImportSceneFromPath(const std::string& path) {
             if (engine_context_ != nullptr) {
                 engine_context_->MarkSceneDirtyBaseline();
             }
+            loaded_dependency_disk_state_.clear();
+            if (scene_bundle_panel_ != nullptr) {
+                scene_bundle_panel_->NotifySceneSwitched(current_scene_path_);
+            }
             LOG_INFO("Imported scene: {}. Native save target: {}", path, current_scene_path_);
         } else {
             LOG_ERROR("Failed to import scene: {}", path);
@@ -3567,6 +3571,7 @@ EditorPreOverwriteDiffResult Editor::PreviewOverwriteSceneBundleDiff(
         return result;
     }
     result.target_is_verified_bundle = true;
+    result.existing_source_scene_path = before_snap.source_scene_path;
 
     SceneBundleDescriptorSnapshot candidate_snap;
     std::string extract_err;
@@ -3580,6 +3585,10 @@ EditorPreOverwriteDiffResult Editor::PreviewOverwriteSceneBundleDiff(
         result.error = "Failed to extract candidate scene for overwrite preview: " + extract_err;
         return result;
     }
+    result.candidate_source_scene_path = candidate_snap.source_scene_path;
+    result.cross_source_scene_overwrite =
+            (before_snap.source_scene_path != candidate_snap.source_scene_path) &&
+            !(before_snap.source_scene_path.empty() && candidate_snap.source_scene_path.empty());
 
     SceneBundleDiffOptions diff_opts;
     diff_opts.require_double_precision = !allow_f32_existing_bundle && export_options.require_double_precision;
@@ -3595,17 +3604,28 @@ EditorPreOverwriteDiffResult Editor::PreviewOverwriteSceneBundleDiff(
     return result;
 }
 
-EditorSceneBundleExportResult Editor::ExportEditedSceneBundle(
-        const EditorSceneBundleExportOptions& options) {
+bool Editor::PrepareSceneBundleDiskExportJob(
+        const EditorSceneBundleExportOptions& options,
+        SceneBundleExportDiskJob* out_job,
+        EditorSceneBundleExportResult* out_early_failure) {
     EditorSceneBundleExportResult result;
     result.dirty_state = InspectExportDirtyDependencies();
 
-    auto fail = [&](std::string code, std::string msg) -> EditorSceneBundleExportResult {
+    auto fail = [&](std::string code, std::string msg) -> bool {
         result.ok = false;
+        result.bundle_written = false;
+        result.outcome = EditorSceneBundleExportOutcome::Failed;
         result.error_code = std::move(code);
         result.error = std::move(msg);
-        return result;
+        if (out_early_failure != nullptr) {
+            *out_early_failure = std::move(result);
+        }
+        return false;
     };
+
+    if (out_job == nullptr) {
+        return fail("invalid_argument", "Disk export job output pointer must not be null.");
+    }
 
     if (IsPlayActiveOrResetPending() ||
         (trajectory_execution_session_ != nullptr &&
@@ -3656,67 +3676,75 @@ EditorSceneBundleExportResult Editor::ExportEditedSceneBundle(
         return fail("unsaved_scene", "Current scene has no saved .jscn path.");
     }
 
-    bool has_before_snapshot = false;
-    SceneBundleDescriptorSnapshot before_snapshot;
-    if (options.write_options.overwrite_existing && options.diff_previous_bundle_on_overwrite) {
-        std::error_code ec;
-        if (std::filesystem::is_directory(options.output_dir, ec) && !ec) {
-            SceneBundleVerifyOptions pre_verify;
-            pre_verify.require_double_precision = options.export_options.require_double_precision;
-            pre_verify.verify_sha256 = true;
-            has_before_snapshot = SceneBundleWorkflow::CaptureVerifiedBundleSnapshot(
-                    options.output_dir, pre_verify, &before_snapshot, nullptr);
-        }
+    // Load & extract on the Editor main thread because ResourceLoader/PackedScene instantiation
+    // touches non-thread-safe RenderServer storage and ResourceLoader registry. Transitive SHA-256
+    // dependency hashing, pre-overwrite snapshot checks, bundle staging/publishing, post-export
+    // verification, and semantic diffing all run off-thread via ExecuteSceneBundleDiskExportJob.
+    ReadOnlySceneExportResult extracted =
+            ReadOnlySceneExtractor::LoadAndExtractFromPathCore(current_scene_path_, options.export_options);
+    if (!extracted.ok) {
+        result.export_report.ok = false;
+        result.export_report.error_code = extracted.error_code;
+        result.export_report.error = extracted.error;
+        result.export_report.output_dir = options.output_dir;
+        result.export_report.extracted = extracted;
+        return fail(ToString(extracted.error_code),
+                    extracted.error.empty() ? "Scene Bundle extraction failed." : extracted.error);
     }
 
-    result.export_report = SceneBundleWorkflow::ExportSceneBundleFromPath(
-            current_scene_path_,
-            options.output_dir,
-            options.export_options,
-            options.write_options);
-    if (!result.export_report.ok) {
-        return fail(ToString(result.export_report.error_code),
-                    result.export_report.error.empty()
-                            ? "Scene Bundle export failed."
-                            : result.export_report.error);
+    SceneBundleExportDiskJob job;
+    if (ProjectSettings::HasInstance()) {
+        job.project_dir = ProjectSettings::GetInstance()->GetProjectPath();
     }
+    job.source_scene_path = current_scene_path_;
+    job.output_dir = options.output_dir;
+    job.export_options = options.export_options;
+    job.write_options = options.write_options;
+    job.allow_cross_source_scene_overwrite = options.allow_cross_source_scene_overwrite;
+    job.verify_after_export = options.verify_after_export;
+    job.diff_previous_bundle_on_overwrite = options.diff_previous_bundle_on_overwrite;
+    job.dependency_provenance_populated = false;
+    job.extracted = std::move(extracted);
+    job.dirty_state = std::move(result.dirty_state);
+    *out_job = std::move(job);
+    return true;
+}
 
-    if (options.verify_after_export) {
-        result.verify_report = VerifySceneBundleAtPath(
-                options.output_dir,
-                options.export_options.require_double_precision,
-                /*against_current_project=*/true);
-        result.has_verify_report = true;
+void Editor::FinalizeBundleExportMainThread(const EditorSceneBundleExportResult& result) {
+    if (!result.bundle_written) {
+        return;
     }
-
-    if (has_before_snapshot) {
-        SceneBundleDescriptorSnapshot after_snapshot;
-        after_snapshot.label = options.output_dir;
-        after_snapshot.descriptor_json = ReadOnlySceneExtractor::ToJson(result.export_report.extracted.descriptor);
-        after_snapshot.descriptor_sha256 = result.export_report.descriptor_sha256;
-        after_snapshot.build_real_precision = result.export_report.build_real_precision;
-        after_snapshot.allow_f32_preview = result.export_report.allow_f32_preview;
-        after_snapshot.source_scene_path = result.export_report.source_scene_path;
-        after_snapshot.has_compiled_mujoco_artifact = result.export_report.has_compiled_mujoco_artifact;
-
-        SceneBundleDiffOptions diff_opts;
-        diff_opts.require_double_precision = options.export_options.require_double_precision;
-        result.overwrite_diff = SceneBundleWorkflow::DiffSceneDescriptorSnapshots(
-                before_snapshot, after_snapshot, diff_opts);
-        if (result.overwrite_diff.ok) {
-            result.overwrite_highlights = SceneBundleWorkflow::SummarizeDiffHighlights(result.overwrite_diff);
-            result.has_overwrite_diff = true;
-        }
-    }
-
     if (resource_panel_ != nullptr) {
         resource_panel_->Refresh();
     }
     RecordLoadedDependencyDiskState();
-    result.ok = true;
-    result.error_code = "ok";
-    LOG_INFO("Exported Scene Bundle: '{}' -> '{}' (sha256={})",
-             current_scene_path_, options.output_dir, result.export_report.descriptor_sha256);
+    if (result.ok) {
+        LOG_INFO("Exported and verified Scene Bundle: '{}' -> '{}' (sha256={})",
+                 result.export_report.source_scene_path,
+                 result.export_report.output_dir,
+                 result.export_report.descriptor_sha256);
+    } else if (result.outcome == EditorSceneBundleExportOutcome::ExportedButStale) {
+        LOG_WARN("Exported Scene Bundle '{}' -> '{}', but post-export verification reported STALE: {}",
+                 result.export_report.source_scene_path,
+                 result.export_report.output_dir,
+                 result.error);
+    } else {
+        LOG_ERROR("Exported Scene Bundle '{}' -> '{}', but post-export verification FAILED: {}",
+                  result.export_report.source_scene_path,
+                  result.export_report.output_dir,
+                  result.error);
+    }
+}
+
+EditorSceneBundleExportResult Editor::ExportEditedSceneBundle(
+        const EditorSceneBundleExportOptions& options) {
+    SceneBundleExportDiskJob disk_job;
+    EditorSceneBundleExportResult early_failure;
+    if (!PrepareSceneBundleDiskExportJob(options, &disk_job, &early_failure)) {
+        return early_failure;
+    }
+    EditorSceneBundleExportResult result = ExecuteSceneBundleDiskExportJob(std::move(disk_job));
+    FinalizeBundleExportMainThread(result);
     return result;
 }
 
@@ -5553,6 +5581,7 @@ void Editor::HandleSceneFileDialogSelection() {
 
     const std::string scene_path = ProjectSettings::GetInstance()->LocalizePath(selected_path.string());
     if (scene_file_dialog_mode_ == SceneFileDialogMode::SaveAs) {
+        const std::string previous_scene_path = current_scene_path_;
         if (SaveEditedScene(scene_path)) {
             current_scene_path_ = scene_path;
             if (engine_context_ != nullptr) {
@@ -5560,6 +5589,14 @@ void Editor::HandleSceneFileDialogSelection() {
             }
             SaveCurrentSceneViewState();
             ClearSceneDirty();
+            RecordLoadedDependencyDiskState();
+            if (scene_bundle_panel_ != nullptr) {
+                if (!previous_scene_path.empty() && previous_scene_path != current_scene_path_) {
+                    scene_bundle_panel_->NotifySceneSwitched(current_scene_path_);
+                } else {
+                    scene_bundle_panel_->NotifySceneSavedOrChanged();
+                }
+            }
             LOG_INFO("Saved scene: {}", current_scene_path_);
             if (pending_quit_request_) {
                 pending_quit_request_ = false;

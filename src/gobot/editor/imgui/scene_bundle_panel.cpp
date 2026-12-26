@@ -36,6 +36,7 @@ const char* JobKindLabel(SceneBundleAsyncJobKind kind) {
         case SceneBundleAsyncJobKind::VerifyBundle: return "Verifying Scene Bundle";
         case SceneBundleAsyncJobKind::DiffBundles: return "Diffing Scene Bundles";
         case SceneBundleAsyncJobKind::PreviewOverwriteDiff: return "Previewing Pre-Overwrite Diff";
+        case SceneBundleAsyncJobKind::ExportBundle: return "Exporting Scene Bundle";
     }
     return "Working";
 }
@@ -115,11 +116,12 @@ void SceneBundlePanel::SelectTab(Tab tab) {
 }
 
 void SceneBundlePanel::SetOutputBundleDir(std::string dir) {
-    output_bundle_dir_ = std::move(dir);
-    has_pre_overwrite_preview_ = false;
-    if (Editor* editor = Editor::GetInstanceOrNull();
-        editor != nullptr && editor->HasCurrentScenePath() && !output_bundle_dir_.empty()) {
-        last_export_dir_by_scene_[editor->GetCurrentScenePath()] = output_bundle_dir_;
+    if (output_bundle_dir_ != dir) {
+        output_bundle_dir_ = std::move(dir);
+        has_pre_overwrite_preview_ = false;
+        confirm_cross_source_overwrite_ = false;
+        detected_cross_source_existing_scene_.clear();
+        detected_cross_source_current_scene_.clear();
     }
 }
 
@@ -167,6 +169,7 @@ bool SceneBundlePanel::TriggerValidate(SceneBundleValidationSource source) {
     last_validation_ = editor->ValidateEditedScene(opts);
     has_validation_result_ = true;
     last_status_is_error_ = !last_validation_.report.ok;
+    last_status_is_warning_ = false;
     if (last_validation_.report.ok) {
         last_status_banner_ = std::string("Validation PASSED (source: ") +
                               ToString(last_validation_.source) + ", precision: " +
@@ -179,35 +182,48 @@ bool SceneBundlePanel::TriggerValidate(SceneBundleValidationSource source) {
     return last_validation_.report.ok;
 }
 
-bool SceneBundlePanel::TriggerExport(bool save_dirty_dependencies_first) {
+void SceneBundlePanel::ApplyCompletedExportResult(EditorSceneBundleExportResult result) {
     Editor* editor = Editor::GetInstanceOrNull();
-    if (editor == nullptr) {
-        return false;
-    }
-
-    EditorSceneBundleExportOptions opts;
-    opts.output_dir = output_bundle_dir_;
-    opts.export_options = BuildExportOptions(/*for_validation=*/false);
-    opts.write_options.overwrite_existing = overwrite_existing_;
-    opts.save_dirty_dependencies_before_export = save_dirty_dependencies_first;
-    opts.verify_after_export = true;
-    opts.diff_previous_bundle_on_overwrite = true;
-
-    last_export_ = editor->ExportEditedSceneBundle(opts);
+    last_export_ = std::move(result);
     has_export_result_ = true;
-    if (!last_export_.ok) {
+
+    if (last_export_.blocked_by_cross_source_scene_overwrite) {
+        detected_cross_source_existing_scene_ = last_export_.existing_bundle_source_scene_path;
+        detected_cross_source_current_scene_ = last_export_.target_source_scene_path;
         last_status_is_error_ = true;
+        last_status_is_warning_ = false;
         last_status_banner_ = last_export_.error;
-        return false;
+        return;
     }
 
-    if (editor->HasCurrentScenePath() && !output_bundle_dir_.empty()) {
-        last_export_dir_by_scene_[editor->GetCurrentScenePath()] = output_bundle_dir_;
+    if (!last_export_.bundle_written) {
+        if (last_export_.cancelled) {
+            last_status_is_error_ = false;
+            last_status_is_warning_ = true;
+            last_status_banner_ = "Scene Bundle export cancelled before publication (target directory untouched).";
+        } else {
+            last_status_is_error_ = true;
+            last_status_is_warning_ = false;
+            last_status_banner_ = last_export_.error.empty() ? "Scene Bundle export failed." : last_export_.error;
+        }
+        return;
     }
-    verify_bundle_dir_ = output_bundle_dir_;
-    diff_target_dir_ = output_bundle_dir_;
+
+    // Bundle was atomically written on disk. Synchronize main-thread caches & reflect exact P2-1 status!
+    if (editor != nullptr) {
+        editor->FinalizeBundleExportMainThread(last_export_);
+        if (editor->HasCurrentScenePath() && !last_export_.export_report.output_dir.empty()) {
+            last_export_dir_by_scene_[editor->GetCurrentScenePath()] = last_export_.export_report.output_dir;
+        }
+    }
+    verify_bundle_dir_ = last_export_.export_report.output_dir;
+    diff_target_dir_ = last_export_.export_report.output_dir;
     pending_reverify_after_save_ = false;
     has_pre_overwrite_preview_ = false;
+    confirm_cross_source_overwrite_ = false;
+    detected_cross_source_existing_scene_.clear();
+    detected_cross_source_current_scene_.clear();
+
     if (last_export_.has_verify_report) {
         last_verify_report_ = last_export_.verify_report;
         has_verify_report_ = true;
@@ -218,16 +234,89 @@ bool SceneBundlePanel::TriggerExport(bool save_dirty_dependencies_first) {
         last_diff_heading_ = "Post-Overwrite Diff (Prev -> New)";
         has_diff_report_ = true;
     }
-    last_status_is_error_ = false;
-    last_status_banner_ = "Exported Scene Bundle to '" + output_bundle_dir_ + "' (SHA-256: " +
-                          ShortHash(last_export_.export_report.descriptor_sha256) + "...).";
+
+    if (last_export_.outcome == EditorSceneBundleExportOutcome::SucceededVerified && last_export_.ok) {
+        last_status_is_error_ = false;
+        last_status_is_warning_ = false;
+        last_status_banner_ = "Exported and verified Scene Bundle (FRESH) to '" +
+                              last_export_.export_report.output_dir + "' (SHA-256: " +
+                              ShortHash(last_export_.export_report.descriptor_sha256) + "...).";
+    } else if (last_export_.outcome == EditorSceneBundleExportOutcome::ExportedButStale) {
+        last_status_is_error_ = false;
+        last_status_is_warning_ = true;
+        last_status_banner_ = "STALE: Bundle written to '" + last_export_.export_report.output_dir +
+                              "' (files preserved on disk), but source assets changed — NOT ready for production.";
+    } else {
+        last_status_is_error_ = true;
+        last_status_is_warning_ = false;
+        const std::string code = last_export_.has_verify_report ? last_export_.verify_report.error_code
+                                                                : last_export_.error_code;
+        last_status_banner_ = "VERIFY FAILED [" + code + "]: Bundle written to '" +
+                              last_export_.export_report.output_dir +
+                              "' (files preserved on disk) — NOT ready for production.";
+    }
     SelectTab(Tab::Audit);
-    return true;
+}
+
+std::uint64_t SceneBundlePanel::TriggerExportAsync(bool save_dirty_dependencies_first) {
+    Editor* editor = Editor::GetInstanceOrNull();
+    if (editor == nullptr || !async_worker_) {
+        return 0;
+    }
+    const SceneBundleAsyncStatus current_status = async_worker_->GetStatus();
+    if (current_status.running && current_status.kind == SceneBundleAsyncJobKind::ExportBundle) {
+        last_status_is_error_ = false;
+        last_status_is_warning_ = true;
+        last_status_banner_ = "A Scene Bundle export is already in progress.";
+        return 0;
+    }
+
+    EditorSceneBundleExportOptions opts;
+    opts.output_dir = output_bundle_dir_;
+    opts.export_options = BuildExportOptions(/*for_validation=*/false);
+    opts.write_options.overwrite_existing = overwrite_existing_;
+    opts.save_dirty_dependencies_before_export = save_dirty_dependencies_first;
+    opts.allow_cross_source_scene_overwrite = confirm_cross_source_overwrite_;
+    opts.verify_after_export = true;
+    opts.diff_previous_bundle_on_overwrite = true;
+
+    SceneBundleExportDiskJob disk_job;
+    EditorSceneBundleExportResult early_failure;
+    if (!editor->PrepareSceneBundleDiskExportJob(opts, &disk_job, &early_failure)) {
+        ApplyCompletedExportResult(std::move(early_failure));
+        return 0;
+    }
+
+    last_status_is_error_ = false;
+    last_status_is_warning_ = false;
+    last_status_banner_ = "Exporting Scene Bundle to '" + output_bundle_dir_ + "' in background...";
+    return async_worker_->SubmitExportBundle(std::move(disk_job));
+}
+
+bool SceneBundlePanel::TriggerExport(bool save_dirty_dependencies_first) {
+    const std::uint64_t job_id = TriggerExportAsync(save_dirty_dependencies_first);
+    if (job_id == 0) {
+        return false;
+    }
+    if (!WaitForAsyncIdleForTesting(std::chrono::milliseconds(60000))) {
+        last_status_is_error_ = true;
+        last_status_is_warning_ = false;
+        last_status_banner_ = "Timed out waiting for background Scene Bundle export.";
+        return false;
+    }
+    return has_export_result_ && last_export_.ok;
 }
 
 std::uint64_t SceneBundlePanel::TriggerPreviewOverwriteDiffAsync() {
     Editor* editor = Editor::GetInstanceOrNull();
     if (editor == nullptr || !async_worker_) {
+        return 0;
+    }
+    const SceneBundleAsyncStatus current_status = async_worker_->GetStatus();
+    if (current_status.running && current_status.kind == SceneBundleAsyncJobKind::ExportBundle) {
+        last_status_is_error_ = false;
+        last_status_is_warning_ = true;
+        last_status_banner_ = "Wait for active Scene Bundle export to finish (or cancel it) before previewing.";
         return 0;
     }
     if (output_bundle_dir_.empty()) {
@@ -269,6 +358,13 @@ std::uint64_t SceneBundlePanel::TriggerVerifyBundleAsync() {
     if (!async_worker_ || verify_bundle_dir_.empty()) {
         return 0;
     }
+    const SceneBundleAsyncStatus current_status = async_worker_->GetStatus();
+    if (current_status.running && current_status.kind == SceneBundleAsyncJobKind::ExportBundle) {
+        last_status_is_error_ = false;
+        last_status_is_warning_ = true;
+        last_status_banner_ = "Wait for active Scene Bundle export to finish (or cancel it) before verifying.";
+        return 0;
+    }
     SceneBundleVerifyOptions opts;
     opts.require_double_precision = !inspect_f32_preview_bundles_;
     opts.verify_sha256 = true;
@@ -284,6 +380,13 @@ std::uint64_t SceneBundlePanel::TriggerVerifyBundleAsync() {
 
 std::uint64_t SceneBundlePanel::TriggerDiffBundlesAsync() {
     if (!async_worker_ || diff_baseline_dir_.empty() || diff_target_dir_.empty()) {
+        return 0;
+    }
+    const SceneBundleAsyncStatus current_status = async_worker_->GetStatus();
+    if (current_status.running && current_status.kind == SceneBundleAsyncJobKind::ExportBundle) {
+        last_status_is_error_ = false;
+        last_status_is_warning_ = true;
+        last_status_banner_ = "Wait for active Scene Bundle export to finish (or cancel it) before diffing.";
         return 0;
     }
     SceneBundleDiffOptions opts;
@@ -306,14 +409,22 @@ bool SceneBundlePanel::PollAsyncResults() {
         return false;
     }
     if (completed->cancelled) {
+        if (completed->kind == SceneBundleAsyncJobKind::ExportBundle) {
+            ApplyCompletedExportResult(std::move(completed->export_result));
+            return true;
+        }
         last_status_is_error_ = false;
+        last_status_is_warning_ = true;
         last_status_banner_ = "Background Scene Bundle operation cancelled.";
         return true;
     }
-    if (completed->kind == SceneBundleAsyncJobKind::VerifyBundle) {
+    if (completed->kind == SceneBundleAsyncJobKind::ExportBundle) {
+        ApplyCompletedExportResult(std::move(completed->export_result));
+    } else if (completed->kind == SceneBundleAsyncJobKind::VerifyBundle) {
         last_verify_report_ = std::move(completed->verify_report);
         has_verify_report_ = true;
         last_status_is_error_ = !last_verify_report_.ok && !last_verify_report_.stale;
+        last_status_is_warning_ = last_verify_report_.stale;
         if (last_verify_report_.ok) {
             last_status_banner_ = "Bundle verified FRESH (" +
                                   std::to_string(last_verify_report_.checked_file_count) + " bundle files, " +
@@ -328,6 +439,7 @@ bool SceneBundlePanel::PollAsyncResults() {
         last_diff_heading_ = "Manual Bundle Diff";
         has_diff_report_ = true;
         last_status_is_error_ = !last_diff_report_.ok;
+        last_status_is_warning_ = false;
         last_status_banner_ = last_diff_report_.ok
                                       ? ("Diff complete: " + std::to_string(last_diff_report_.breaking_change_count) +
                                          " breaking change(s).")
@@ -336,15 +448,31 @@ bool SceneBundlePanel::PollAsyncResults() {
         last_pre_overwrite_preview_ = std::move(completed->preview_diff_result);
         has_pre_overwrite_preview_ = true;
         last_status_is_error_ = !last_pre_overwrite_preview_.ok;
+        last_status_is_warning_ = last_pre_overwrite_preview_.ok &&
+                                  last_pre_overwrite_preview_.cross_source_scene_overwrite;
         if (last_pre_overwrite_preview_.ok) {
+            if (last_pre_overwrite_preview_.cross_source_scene_overwrite) {
+                detected_cross_source_existing_scene_ = last_pre_overwrite_preview_.existing_source_scene_path;
+                detected_cross_source_current_scene_ = last_pre_overwrite_preview_.candidate_source_scene_path;
+            } else {
+                detected_cross_source_existing_scene_.clear();
+                detected_cross_source_current_scene_.clear();
+            }
             last_diff_report_ = last_pre_overwrite_preview_.diff_report;
             last_diff_highlights_ = last_pre_overwrite_preview_.highlights;
             last_diff_heading_ = std::string("Pre-Overwrite Preview (Existing Bundle -> ") +
                                  ToString(last_pre_overwrite_preview_.candidate_source) + ")";
             has_diff_report_ = true;
-            last_status_banner_ = "Pre-overwrite diff preview ready: " +
-                                  std::to_string(last_pre_overwrite_preview_.diff_report.breaking_change_count) +
-                                  " breaking change(s).";
+            if (last_pre_overwrite_preview_.cross_source_scene_overwrite) {
+                last_status_banner_ =
+                        "WARNING: Target bundle comes from different source scene '" +
+                        last_pre_overwrite_preview_.existing_source_scene_path + "' (current: '" +
+                        last_pre_overwrite_preview_.candidate_source_scene_path + "').";
+            } else {
+                last_status_banner_ = "Pre-overwrite diff preview ready: " +
+                                      std::to_string(last_pre_overwrite_preview_.diff_report.breaking_change_count) +
+                                      " breaking change(s).";
+            }
         } else {
             last_status_banner_ = last_pre_overwrite_preview_.error;
         }
@@ -363,11 +491,34 @@ void SceneBundlePanel::NotifySceneSwitched(const std::string& new_scene_path) {
     if (async_worker_) {
         async_worker_->InvalidatePendingResults();
     }
+    // P1 guard: Always clear previous scene's paths, overwrite arming, cross-source confirmation,
+    // and cached Validate/Export/Verify/Diff/Preview state before restoring the new scene's history.
+    output_bundle_dir_.clear();
+    verify_bundle_dir_.clear();
+    diff_baseline_dir_.clear();
+    diff_target_dir_.clear();
+    overwrite_existing_ = false;
+    confirm_cross_source_overwrite_ = false;
+    detected_cross_source_existing_scene_.clear();
+    detected_cross_source_current_scene_.clear();
+
     has_validation_result_ = false;
+    last_validation_ = {};
     has_export_result_ = false;
+    last_export_ = {};
     has_pre_overwrite_preview_ = false;
+    last_pre_overwrite_preview_ = {};
+    has_verify_report_ = false;
+    last_verify_report_ = {};
+    has_diff_report_ = false;
+    last_diff_report_ = {};
+    last_diff_highlights_ = {};
+    last_diff_heading_.clear();
     pending_reverify_after_save_ = false;
     last_status_banner_.clear();
+    last_status_is_error_ = false;
+    last_status_is_warning_ = false;
+
     if (!new_scene_path.empty()) {
         if (const auto it = last_export_dir_by_scene_.find(new_scene_path); it != last_export_dir_by_scene_.end()) {
             output_bundle_dir_ = it->second;
@@ -433,7 +584,14 @@ void SceneBundlePanel::DrawAsyncProgressBar() {
     ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f), "%s [%s]",
                        JobKindLabel(status.kind), status.progress.stage.c_str());
     ImGui::SameLine();
-    if (ImGui::SmallButton("Cancel##SceneBundleAsyncCancel")) {
+    if (status.publish_in_progress) {
+        ImGui::BeginDisabled();
+        ImGui::SmallButton("Publishing...##SceneBundleAsyncPublishLock");
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Atomic bundle publication is in progress and cannot be interrupted.");
+        }
+    } else if (ImGui::SmallButton("Cancel##SceneBundleAsyncCancel")) {
         CancelBackgroundJob();
     }
     if (status.progress.total > 0) {
@@ -499,6 +657,13 @@ void SceneBundlePanel::DrawDiffReportDetails(const SceneBundleDiffReport& diff,
                            "Diff Failed [%s]: %s", diff.error_code.c_str(), diff.error.c_str());
         ImGui::PopID();
         return;
+    }
+
+    if (diff.source_scene_changed) {
+        ImGui::TextColored(ImVec4(0.98f, 0.42f, 0.28f, 1.0f),
+                           "SOURCE SCENE CHANGED: %s -> %s",
+                           diff.before_source_scene_path.empty() ? "[unsaved]" : diff.before_source_scene_path.c_str(),
+                           diff.after_source_scene_path.empty() ? "[unsaved]" : diff.after_source_scene_path.c_str());
     }
 
     const ImVec4 break_col = diff.has_breaking_changes ? ImVec4(0.98f, 0.36f, 0.36f, 1.0f)
@@ -756,12 +921,15 @@ void SceneBundlePanel::DrawExportTab() {
     const bool target_dir_exists = !output_bundle_dir_.empty() &&
                                    std::filesystem::exists(output_bundle_dir_, target_ec) && !target_ec;
 
-    // Row 1: Always-visible action toolbar (Export / Save & Export + Pre-Overwrite Diff + CLI Copy + Precision).
+    // Row 1: Always-visible action toolbar (Async Export / Save & Export + Pre-Overwrite Diff + CLI Copy + Precision).
+    const SceneBundleAsyncStatus async_status = GetAsyncStatus();
+    const bool export_running = async_status.running && async_status.kind == SceneBundleAsyncJobKind::ExportBundle;
     const bool precision_allowed = is_f64 || allow_f32_preview_export_;
-    const bool can_export_directly = !play_active && precision_allowed && !output_bundle_dir_.empty() &&
-                                     !dirty.HasBlockingDirtyAssets();
-    const bool can_save_and_export = !play_active && precision_allowed && !output_bundle_dir_.empty() &&
-                                     dirty.HasBlockingDirtyAssets() && dirty.CanAutoSaveAllBlocking();
+    const bool can_export_directly = !export_running && !play_active && precision_allowed &&
+                                     !output_bundle_dir_.empty() && !dirty.HasBlockingDirtyAssets();
+    const bool can_save_and_export = !export_running && !play_active && precision_allowed &&
+                                     !output_bundle_dir_.empty() && dirty.HasBlockingDirtyAssets() &&
+                                     dirty.CanAutoSaveAllBlocking();
 
     if (dirty.root_scene_unsaved) {
         if (ImGui::Button("Save Scene As...##BtnExportSaveAs")) {
@@ -774,22 +942,24 @@ void SceneBundlePanel::DrawExportTab() {
                 is_f64 ? ICON_MDI_EXPORT " Save Dirty Assets & Export (f64)"
                        : ICON_MDI_EXPORT " Save Dirty & Export f32 Preview";
         if (ImGui::Button(save_export_label)) {
-            TriggerExport(/*save_dirty_dependencies_first=*/true);
+            TriggerExportAsync(/*save_dirty_dependencies_first=*/true);
         }
     } else {
         if (!can_export_directly) ImGui::BeginDisabled();
         const char* export_label = is_f64 ? ICON_MDI_EXPORT " Export Scene Bundle (f64)"
                                           : ICON_MDI_EXPORT " Export f32 Preview Bundle";
         if (ImGui::Button(export_label)) {
-            TriggerExport(/*save_dirty_dependencies_first=*/false);
+            TriggerExportAsync(/*save_dirty_dependencies_first=*/false);
         }
         if (!can_export_directly) ImGui::EndDisabled();
     }
     if (target_dir_exists) {
         ImGui::SameLine();
+        if (export_running) ImGui::BeginDisabled();
         if (ImGui::Button("Preview Overwrite Diff##BtnPreOverwriteDiff")) {
             TriggerPreviewOverwriteDiffAsync();
         }
+        if (export_running) ImGui::EndDisabled();
     }
     ImGui::SameLine();
     if (ImGui::Button("Copy f64 CLI##BtnCopyCli")) {
@@ -797,6 +967,7 @@ void SceneBundlePanel::DrawExportTab() {
                 output_bundle_dir_, cli_export_opts, cli_write_opts, /*force_production_f64=*/true);
         ImGui::SetClipboardText(cli_cmd.c_str());
         last_status_is_error_ = false;
+        last_status_is_warning_ = false;
         last_status_banner_ = "Copied production f64 CLI export command to clipboard.";
     }
     ImGui::SameLine();
@@ -806,6 +977,9 @@ void SceneBundlePanel::DrawExportTab() {
     ImGui::SetNextItemWidth(std::max(260.0f, ImGui::GetContentRegionAvail().x * 0.44f));
     if (ImGui::InputTextWithHint("##OutputBundleDir", "Output Scene Bundle directory...", &output_bundle_dir_)) {
         has_pre_overwrite_preview_ = false;
+        confirm_cross_source_overwrite_ = false;
+        detected_cross_source_existing_scene_.clear();
+        detected_cross_source_current_scene_.clear();
     }
     ImGui::SameLine();
     if (ImGui::Button("Browse...##BrowseExportDir")) {
@@ -826,7 +1000,9 @@ void SceneBundlePanel::DrawExportTab() {
     ImGui::SameLine();
     ImGui::Checkbox("Fail Warn##ExpWarn", &fail_on_compile_warnings_);
     ImGui::SameLine();
-    ImGui::Checkbox("Overwrite##ExpOverwrite", &overwrite_existing_);
+    if (ImGui::Checkbox("Overwrite##ExpOverwrite", &overwrite_existing_) && !overwrite_existing_) {
+        confirm_cross_source_overwrite_ = false;
+    }
 
     if (!is_f64) {
         ImGui::Checkbox("Allow f32 preview export (non-production; rejected by f64 consumers)",
@@ -835,6 +1011,23 @@ void SceneBundlePanel::DrawExportTab() {
     if (play_active) {
         ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
                            "Scene Play is active. Stop simulation before exporting.");
+    }
+    const bool has_cross_source_alert =
+            (has_pre_overwrite_preview_ && last_pre_overwrite_preview_.cross_source_scene_overwrite) ||
+            !detected_cross_source_existing_scene_.empty() || !detected_cross_source_current_scene_.empty();
+    if (has_cross_source_alert) {
+        const std::string& prev_src = !detected_cross_source_existing_scene_.empty()
+                                              ? detected_cross_source_existing_scene_
+                                              : last_pre_overwrite_preview_.existing_source_scene_path;
+        const std::string& curr_src = !detected_cross_source_current_scene_.empty()
+                                              ? detected_cross_source_current_scene_
+                                              : last_pre_overwrite_preview_.candidate_source_scene_path;
+        ImGui::TextColored(ImVec4(0.98f, 0.42f, 0.28f, 1.0f),
+                           "CROSS-SOURCE OVERWRITE: Existing bundle is from '%s', current scene is '%s'.",
+                           prev_src.empty() ? "[unsaved]" : prev_src.c_str(),
+                           curr_src.empty() ? "[unsaved]" : curr_src.c_str());
+        ImGui::SameLine();
+        ImGui::Checkbox("Confirm cross-source overwrite##ExpCrossSource", &confirm_cross_source_overwrite_);
     }
 
     ImGui::Separator();
@@ -892,7 +1085,10 @@ void SceneBundlePanel::DrawAuditTab() {
         return;
     }
 
-    if (pending_reverify_after_save_ && !verify_bundle_dir_.empty() && !GetAsyncStatus().running) {
+    const SceneBundleAsyncStatus audit_async_status = GetAsyncStatus();
+    const bool export_running =
+            audit_async_status.running && audit_async_status.kind == SceneBundleAsyncJobKind::ExportBundle;
+    if (pending_reverify_after_save_ && !verify_bundle_dir_.empty() && !audit_async_status.running) {
         TriggerVerifyBundleAsync();
     }
 
@@ -919,9 +1115,11 @@ void SceneBundlePanel::DrawAuditTab() {
             editor->OpenVerifySceneBundleDirDialog();
         }
         ImGui::SameLine();
+        if (export_running) ImGui::BeginDisabled();
         if (ImGui::Button("Verify##BtnVerifyBundle")) {
             TriggerVerifyBundleAsync();
         }
+        if (export_running) ImGui::EndDisabled();
 
         if (has_verify_report_) {
             const SceneBundleVerifyReport& v = last_verify_report_;
@@ -955,7 +1153,8 @@ void SceneBundlePanel::DrawAuditTab() {
                     ImGui::SetClipboardText(v.descriptor_sha256.c_str());
                 }
             }
-            if (has_export_result_ && last_export_.ok && last_export_.export_report.output_dir == v.bundle_dir &&
+            if (has_export_result_ && last_export_.bundle_written &&
+                last_export_.export_report.output_dir == v.bundle_dir &&
                 last_export_.export_report.extracted.descriptor.compiled_physics_artifact.has_value()) {
                 const auto& art = *last_export_.export_report.extracted.descriptor.compiled_physics_artifact;
                 ImGui::SameLine();
@@ -963,6 +1162,16 @@ void SceneBundlePanel::DrawAuditTab() {
                                     static_cast<unsigned long long>(art.nq),
                                     static_cast<unsigned long long>(art.nv),
                                     static_cast<unsigned long long>(art.nu));
+            }
+            if (has_export_result_ && last_export_.bundle_written && !last_export_.ok &&
+                last_export_.export_report.output_dir == v.bundle_dir) {
+                if (last_export_.outcome == EditorSceneBundleExportOutcome::ExportedButStale) {
+                    ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.22f, 1.0f),
+                                       "Export wrote files to disk, but source assets changed (STALE — NOT production-ready).");
+                } else {
+                    ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
+                                       "Export wrote files to disk, but verification FAILED (files kept on disk — NOT production-ready).");
+                }
             }
             if (!v.stale_dependencies.empty() &&
                 ImGui::TreeNodeEx("StaleDeps", ImGuiTreeNodeFlags_DefaultOpen,
@@ -1008,9 +1217,11 @@ void SceneBundlePanel::DrawAuditTab() {
                 editor->OpenDiffTargetBundleDirDialog();
             }
             ImGui::SameLine();
+            if (export_running) ImGui::BeginDisabled();
             if (ImGui::Button("Run Diff##BtnRunDiff")) {
                 TriggerDiffBundlesAsync();
             }
+            if (export_running) ImGui::EndDisabled();
             if (has_diff_report_) {
                 ImGui::Separator();
             }
@@ -1055,8 +1266,10 @@ void SceneBundlePanel::OnImGuiContent() {
 
     if (!last_status_banner_.empty()) {
         ImGui::Separator();
-        const ImVec4 col = last_status_is_error_ ? ImVec4(0.95f, 0.35f, 0.35f, 1.0f)
-                                                 : ImVec4(0.75f, 0.85f, 0.78f, 1.0f);
+        const ImVec4 col = last_status_is_error_
+                                   ? ImVec4(0.95f, 0.35f, 0.35f, 1.0f)
+                                   : (last_status_is_warning_ ? ImVec4(0.95f, 0.72f, 0.22f, 1.0f)
+                                                              : ImVec4(0.75f, 0.85f, 0.78f, 1.0f));
         ImGui::TextColored(col, "%s", last_status_banner_.c_str());
     }
     ImGui::Dummy(ImVec2(0.0f, ImGui::GetStyle().FramePadding.y * 2.0f));

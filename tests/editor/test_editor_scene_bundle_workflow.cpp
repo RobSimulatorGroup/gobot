@@ -21,6 +21,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -720,6 +721,390 @@ TEST(TestEditorSceneBundleWorkflow, S44d_5_StalenessBackgroundWorkerProgressCanc
     }
     io.ConfigDebugHighlightIdConflicts = prev_conflict;
     EXPECT_TRUE(panel->GetLastValidationResult().report.ok);
+}
+
+TEST(TestEditorSceneBundleWorkflow, S44d_6_SceneSwitchResetsOverwriteAndCrossSourceGuard) {
+    SceneBundleEditorFixture f("gobot_s44d_6_scene_switch_and_cross_source");
+    const std::string tool_path = "res://assets/tool_v1.jscn";
+    BuildModularWorkstationInEditor(f, tool_path, /*leave_prop_missing_stable_id=*/false);
+
+    const std::string scene_a = "res://scene_a.jscn";
+    const std::string scene_b = "res://scene_b.jscn";
+    ASSERT_TRUE(f.editor->SaveEditedScene(scene_a));
+
+    // Create a second distinct saved scene B (never exported yet).
+    ASSERT_TRUE(f.editor->NewEditedScene());
+    {
+        auto* prop_b = Object::New<RigidBody3D>();
+        prop_b->SetName("SceneBProp");
+        prop_b->SetStableId("scene_b_prop");
+        prop_b->SetMass(2.0);
+        prop_b->SetPosition(Vector3(0.0, 0.3, 0.25));
+        AddBoxCollision(prop_b, "scene_b_col", Vector3(0.25, 0.25, 0.25), "scene_b_col");
+        f.Root()->AddChild(prop_b);
+    }
+    ASSERT_TRUE(f.editor->SaveEditedScene(scene_b));
+
+    // 1. Open Scene A, export to bundle_a, arm Overwrite, populate Validate/Verify/Preview/Diff.
+    ASSERT_TRUE(f.editor->OpenSceneFromPath(scene_a));
+    SceneBundlePanel* panel = f.Panel();
+    ASSERT_NE(panel, nullptr);
+    const std::filesystem::path bundle_a = f.temp_dir / "bundle_scene_a";
+    panel->SetOutputBundleDir(bundle_a.string());
+    if (!ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
+        panel->SetAllowF32PreviewExport(true);
+        panel->SetInspectF32PreviewBundles(true);
+    }
+    ASSERT_TRUE(panel->TriggerValidate(SceneBundleValidationSource::LiveScene));
+    ASSERT_TRUE(panel->TriggerExport(false)) << panel->GetLastExportResult().error;
+    EXPECT_EQ(panel->GetLastExportResult().outcome, EditorSceneBundleExportOutcome::SucceededVerified);
+    const std::string bundle_a_manifest_sha = ReadWholeFile(bundle_a / "manifest.sha256");
+    const std::string bundle_a_desc_bytes = ReadWholeFile(bundle_a / "scene_descriptor.v1.json");
+
+    panel->SetOverwriteExisting(true);
+    panel->SetDiffBaselineDir(bundle_a.string());
+    ASSERT_NE(panel->TriggerPreviewOverwriteDiffAsync(), 0u);
+    ASSERT_TRUE(panel->WaitForAsyncIdleForTesting());
+    ASSERT_TRUE(panel->HasLastPreOverwritePreview());
+    ASSERT_TRUE(panel->HasLastVerifyReport());
+    ASSERT_TRUE(panel->HasLastDiffReport());
+    EXPECT_TRUE(panel->IsOverwriteExistingChecked());
+
+    // 2. Switch A -> B (never exported): output/verify/diff paths MUST clear, Overwrite MUST reset,
+    //    and all stale Validate/Export/Verify/Diff/Preview results MUST clear.
+    ASSERT_TRUE(f.editor->OpenSceneFromPath(scene_b));
+    EXPECT_TRUE(panel->GetOutputBundleDir().empty());
+    EXPECT_TRUE(panel->GetVerifyBundleDir().empty());
+    EXPECT_TRUE(panel->GetDiffBaselineDir().empty());
+    EXPECT_TRUE(panel->GetDiffTargetDir().empty());
+    EXPECT_FALSE(panel->IsOverwriteExistingChecked());
+    EXPECT_FALSE(panel->IsConfirmCrossSourceOverwriteChecked());
+    EXPECT_FALSE(panel->HasLastValidationResult());
+    EXPECT_FALSE(panel->HasLastExportResult());
+    EXPECT_FALSE(panel->HasLastVerifyReport());
+    EXPECT_FALSE(panel->HasLastDiffReport());
+    EXPECT_FALSE(panel->HasLastPreOverwritePreview());
+
+    // Clicking export immediately on B MUST fail cleanly without touching bundle_a!
+    EXPECT_FALSE(panel->TriggerExport(false));
+    EXPECT_EQ(panel->GetLastExportResult().error_code, "invalid_argument");
+    EXPECT_EQ(ReadWholeFile(bundle_a / "manifest.sha256"), bundle_a_manifest_sha);
+
+    // 3. Even if the user manually points B at bundle_a and checks Overwrite, Pre-Overwrite Diff
+    //    MUST surface cross-source identity change, and Export MUST block without explicit opt-in.
+    panel->SetOutputBundleDir(bundle_a.string());
+    panel->SetOverwriteExisting(true);
+
+    ASSERT_NE(panel->TriggerPreviewOverwriteDiffAsync(), 0u);
+    ASSERT_TRUE(panel->WaitForAsyncIdleForTesting());
+    ASSERT_TRUE(panel->HasLastPreOverwritePreview());
+    const EditorPreOverwriteDiffResult& cross_preview = panel->GetLastPreOverwritePreview();
+    ASSERT_TRUE(cross_preview.ok) << cross_preview.error;
+    EXPECT_TRUE(cross_preview.cross_source_scene_overwrite);
+    EXPECT_EQ(cross_preview.existing_source_scene_path, scene_a);
+    EXPECT_EQ(cross_preview.candidate_source_scene_path, scene_b);
+    EXPECT_TRUE(cross_preview.diff_report.source_scene_changed);
+    EXPECT_EQ(cross_preview.diff_report.before_source_scene_path, scene_a);
+    EXPECT_EQ(cross_preview.diff_report.after_source_scene_path, scene_b);
+    EXPECT_TRUE(panel->IsLastStatusWarning());
+
+    EXPECT_FALSE(panel->TriggerExport(false));
+    const EditorSceneBundleExportResult& blocked = panel->GetLastExportResult();
+    EXPECT_FALSE(blocked.ok);
+    EXPECT_FALSE(blocked.bundle_written);
+    EXPECT_TRUE(blocked.blocked_by_cross_source_scene_overwrite);
+    EXPECT_EQ(blocked.error_code, "cross_source_scene_overwrite");
+    EXPECT_EQ(blocked.existing_bundle_source_scene_path, scene_a);
+    EXPECT_EQ(blocked.target_source_scene_path, scene_b);
+    EXPECT_EQ(ReadWholeFile(bundle_a / "manifest.sha256"), bundle_a_manifest_sha);
+    EXPECT_EQ(ReadWholeFile(bundle_a / "scene_descriptor.v1.json"), bundle_a_desc_bytes);
+
+    // 4. Switch B -> A: A's own bundle_a directory is restored, but Overwrite & cross-source opt-in
+    //    stay disarmed and B's preview/diff reports remain cleared!
+    ASSERT_TRUE(f.editor->OpenSceneFromPath(scene_a));
+    EXPECT_EQ(panel->GetOutputBundleDir(), bundle_a.string());
+    EXPECT_EQ(panel->GetVerifyBundleDir(), bundle_a.string());
+    EXPECT_FALSE(panel->IsOverwriteExistingChecked());
+    EXPECT_FALSE(panel->IsConfirmCrossSourceOverwriteChecked());
+    EXPECT_FALSE(panel->HasLastPreOverwritePreview());
+    EXPECT_FALSE(panel->HasLastDiffReport());
+    EXPECT_FALSE(panel->HasLastVerifyReport());
+
+    // 5. Explicit opt-in cross-source overwrite succeeds when both Overwrite and Cross-Source Confirm
+    //    are deliberately checked, and automatically disarms Cross-Source Confirm afterward.
+    ASSERT_TRUE(f.editor->OpenSceneFromPath(scene_b));
+    panel->SetOutputBundleDir(bundle_a.string());
+    panel->SetOverwriteExisting(true);
+    panel->SetConfirmCrossSourceOverwrite(true);
+    ASSERT_TRUE(panel->TriggerExport(false)) << panel->GetLastExportResult().error;
+    EXPECT_TRUE(panel->GetLastExportResult().bundle_written);
+    EXPECT_EQ(panel->GetLastExportResult().outcome, EditorSceneBundleExportOutcome::SucceededVerified);
+    EXPECT_FALSE(panel->IsConfirmCrossSourceOverwriteChecked());
+    EXPECT_EQ(panel->GetLastExportResult().export_report.source_scene_path, scene_b);
+    EXPECT_NE(ReadWholeFile(bundle_a / "manifest.sha256"), bundle_a_manifest_sha);
+}
+
+TEST(TestEditorSceneBundleWorkflow, S44d_7_PostExportVerificationThreeWayOutcomes) {
+    SceneBundleEditorFixture f("gobot_s44d_7_post_export_verify_outcomes");
+    const std::string tool_path = "res://assets/tool_v1.jscn";
+    BuildModularWorkstationInEditor(f, tool_path, /*leave_prop_missing_stable_id=*/false);
+
+    const std::string scene_path = "res://workstation.jscn";
+    ASSERT_TRUE(f.editor->SaveEditedScene(scene_path));
+    ASSERT_TRUE(f.editor->OpenSceneFromPath(scene_path));
+
+    SceneBundlePanel* panel = f.Panel();
+    ASSERT_NE(panel, nullptr);
+    if (!ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
+        panel->SetAllowF32PreviewExport(true);
+        panel->SetInspectF32PreviewBundles(true);
+    }
+
+    struct ScopedPostWriteHook {
+        explicit ScopedPostWriteHook(std::function<void(const std::string&)> fn) {
+            SetSceneBundleExportPostWriteBeforeVerifyHookForTesting(std::move(fn));
+        }
+        ~ScopedPostWriteHook() {
+            SetSceneBundleExportPostWriteBeforeVerifyHookForTesting({});
+        }
+    };
+
+    // Outcome 1: Export succeeded AND post-export verification PASSED -> ok=true, SucceededVerified.
+    const std::filesystem::path bundle_ok = f.temp_dir / "bundle_verified_ok";
+    panel->SetOutputBundleDir(bundle_ok.string());
+    ASSERT_TRUE(panel->TriggerExport(false)) << panel->GetLastExportResult().error;
+    EXPECT_TRUE(panel->GetLastExportResult().ok);
+    EXPECT_TRUE(panel->GetLastExportResult().bundle_written);
+    EXPECT_EQ(panel->GetLastExportResult().outcome, EditorSceneBundleExportOutcome::SucceededVerified);
+    EXPECT_TRUE(panel->GetLastExportResult().verify_report.ok);
+    EXPECT_FALSE(panel->GetLastExportResult().verify_report.stale);
+    EXPECT_FALSE(panel->IsLastStatusError());
+    EXPECT_FALSE(panel->IsLastStatusWarning());
+
+    // Outcome 2: Export succeeded on disk, BUT source sub-scene changed before verification ->
+    //            STALE, ok=false (MUST NOT report production-ready), exported files preserved on disk!
+    const std::filesystem::path bundle_stale = f.temp_dir / "bundle_post_export_stale";
+    panel->SetOutputBundleDir(bundle_stale.string());
+    {
+        const std::filesystem::path tool_fs = f.temp_dir / "assets" / "tool_v1.jscn";
+        const std::string orig_tool_bytes = ReadWholeFile(tool_fs);
+        ScopedPostWriteHook hook([tool_fs, orig_tool_bytes](const std::string& /*out_dir*/) {
+            WriteWholeFile(tool_fs, orig_tool_bytes + "\n");
+        });
+        EXPECT_FALSE(panel->TriggerExport(false));
+    }
+    const EditorSceneBundleExportResult& stale_res = panel->GetLastExportResult();
+    EXPECT_FALSE(stale_res.ok);
+    EXPECT_TRUE(stale_res.bundle_written);
+    EXPECT_EQ(stale_res.outcome, EditorSceneBundleExportOutcome::ExportedButStale);
+    EXPECT_EQ(stale_res.error_code, "post_export_stale");
+    ASSERT_TRUE(stale_res.has_verify_report);
+    EXPECT_FALSE(stale_res.verify_report.ok);
+    EXPECT_TRUE(stale_res.verify_report.stale);
+    EXPECT_TRUE(std::filesystem::is_regular_file(bundle_stale / "manifest.json"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(bundle_stale / "scene_descriptor.v1.json"));
+    EXPECT_TRUE(ReadOnlySceneExtractor::VerifyBundleDirectoryIntegrity(bundle_stale.string()));
+    EXPECT_FALSE(panel->IsLastStatusError());
+    EXPECT_TRUE(panel->IsLastStatusWarning());
+    EXPECT_NE(panel->GetLastStatusBanner().find("STALE"), std::string::npos) << panel->GetLastStatusBanner();
+    EXPECT_NE(panel->GetLastStatusBanner().find("NOT ready for production"), std::string::npos)
+            << panel->GetLastStatusBanner();
+
+    // Outcome 3: Export succeeded on disk, BUT post-export cryptographic integrity verification FAILED ->
+    //            ExportedButVerifyFailed, ok=false, exported files preserved on disk!
+    const std::filesystem::path bundle_corrupt = f.temp_dir / "bundle_post_export_verify_failed";
+    panel->SetOutputBundleDir(bundle_corrupt.string());
+    {
+        ScopedPostWriteHook hook([](const std::string& out_dir) {
+            WriteWholeFile(std::filesystem::path(out_dir) / "untracked_tamper.txt", "tamper");
+        });
+        EXPECT_FALSE(panel->TriggerExport(false));
+    }
+    const EditorSceneBundleExportResult& bad_res = panel->GetLastExportResult();
+    EXPECT_FALSE(bad_res.ok);
+    EXPECT_TRUE(bad_res.bundle_written);
+    EXPECT_EQ(bad_res.outcome, EditorSceneBundleExportOutcome::ExportedButVerifyFailed);
+    EXPECT_EQ(bad_res.error_code, "post_export_verify_failed");
+    ASSERT_TRUE(bad_res.has_verify_report);
+    EXPECT_FALSE(bad_res.verify_report.ok);
+    EXPECT_FALSE(bad_res.verify_report.stale);
+    EXPECT_EQ(bad_res.verify_report.error_code, "integrity_mismatch");
+    EXPECT_TRUE(std::filesystem::is_regular_file(bundle_corrupt / "manifest.json"));
+    EXPECT_TRUE(std::filesystem::is_regular_file(bundle_corrupt / "scene_descriptor.v1.json"));
+    EXPECT_TRUE(panel->IsLastStatusError());
+    EXPECT_NE(panel->GetLastStatusBanner().find("VERIFY FAILED"), std::string::npos)
+            << panel->GetLastStatusBanner();
+}
+
+TEST(TestEditorSceneBundleWorkflow, S44d_8_AsyncExportProgressPrePublishCancelAndPublishStageProtection) {
+    SceneBundleEditorFixture f("gobot_s44d_8_async_export_cancel_publish_guard");
+    const std::string tool_path = "res://assets/tool_v1.jscn";
+    BuildModularWorkstationInEditor(f, tool_path, /*leave_prop_missing_stable_id=*/false);
+
+    const std::string scene_path = "res://workstation.jscn";
+    ASSERT_TRUE(f.editor->SaveEditedScene(scene_path));
+    ASSERT_TRUE(f.editor->OpenSceneFromPath(scene_path));
+
+    SceneBundlePanel* panel = f.Panel();
+    ASSERT_NE(panel, nullptr);
+    if (!ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
+        panel->SetAllowF32PreviewExport(true);
+        panel->SetInspectF32PreviewBundles(true);
+    }
+
+    auto count_leftover_temp_dirs = [](const std::filesystem::path& parent) -> std::size_t {
+        std::size_t count = 0;
+        std::error_code ec;
+        for (const auto& entry : std::filesystem::directory_iterator(parent, ec)) {
+            const std::string name = entry.path().filename().string();
+            if (name.rfind(".gobot_bundle_stage", 0) == 0 || name.rfind(".gobot_bundle_backup", 0) == 0) {
+                ++count;
+            }
+        }
+        return count;
+    };
+
+    // Baseline v1 export via async export path.
+    const std::filesystem::path bundle_dir = f.temp_dir / "async_bundle_target";
+    panel->SetOutputBundleDir(bundle_dir.string());
+    const std::uint64_t v1_job = panel->TriggerExportAsync(false);
+    ASSERT_NE(v1_job, 0u);
+    ASSERT_TRUE(panel->WaitForAsyncIdleForTesting());
+    ASSERT_TRUE(panel->GetLastExportResult().ok) << panel->GetLastExportResult().error;
+    EXPECT_EQ(panel->GetLastExportResult().outcome, EditorSceneBundleExportOutcome::SucceededVerified);
+    const std::string v1_manifest_sha = ReadWholeFile(bundle_dir / "manifest.sha256");
+
+    // Mutate PhysicsSettings iterations 50 -> 90 and save so v2 has a distinct descriptor.
+    auto* ps = Object::PointerCastTo<PhysicsSettings>(
+            Editor::ResolveNodeByScenePath(f.Root(), "/Scene/PhysicsSettings"));
+    ASSERT_NE(ps, nullptr);
+    ps->SetIterations(90);
+    ASSERT_TRUE(f.editor->SaveCurrentScene());
+    panel->SetOverwriteExisting(true);
+
+    // 1. Pre-publish cancellation: pause worker right before staging, verify status is running &
+    //    cancellable, cancel from UI thread -> target bundle v1 MUST remain untouched, zero temp dirs!
+    {
+        std::promise<void> reached_pre_stage;
+        std::promise<void> allow_continue;
+        auto reached_future = reached_pre_stage.get_future();
+        auto continue_future = allow_continue.get_future().share();
+
+        struct ScopedPreStageHook {
+            explicit ScopedPreStageHook(std::function<void(const std::string&)> fn) {
+                SetSceneBundleExportBeforeStageHookForTesting(std::move(fn));
+            }
+            ~ScopedPreStageHook() {
+                SetSceneBundleExportBeforeStageHookForTesting({});
+            }
+        } pre_stage_guard([&](const std::string& /*out_dir*/) {
+            reached_pre_stage.set_value();
+            continue_future.wait();
+        });
+
+        const std::uint64_t cancel_job = panel->TriggerExportAsync(false);
+        ASSERT_NE(cancel_job, 0u);
+        ASSERT_EQ(reached_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+        const SceneBundleAsyncStatus mid_status = panel->GetAsyncStatus();
+        EXPECT_TRUE(mid_status.running);
+        EXPECT_EQ(mid_status.kind, SceneBundleAsyncJobKind::ExportBundle);
+        EXPECT_FALSE(mid_status.publish_in_progress);
+        EXPECT_TRUE(mid_status.cancellable);
+
+        // Submitting a duplicate export or audit job while export is running is refused safely
+        // (cannot silently cancel an in-flight export).
+        EXPECT_EQ(panel->TriggerExportAsync(false), 0u);
+        EXPECT_EQ(panel->TriggerVerifyBundleAsync(), 0u);
+        EXPECT_EQ(panel->TriggerPreviewOverwriteDiffAsync(), 0u);
+
+        panel->CancelBackgroundJob();
+        allow_continue.set_value();
+
+        ASSERT_TRUE(panel->WaitForAsyncIdleForTesting());
+        const EditorSceneBundleExportResult& cancelled_res = panel->GetLastExportResult();
+        EXPECT_FALSE(cancelled_res.ok);
+        EXPECT_FALSE(cancelled_res.bundle_written);
+        EXPECT_TRUE(cancelled_res.cancelled);
+        EXPECT_EQ(cancelled_res.outcome, EditorSceneBundleExportOutcome::Cancelled);
+        EXPECT_EQ(ReadWholeFile(bundle_dir / "manifest.sha256"), v1_manifest_sha);
+        EXPECT_EQ(count_leftover_temp_dirs(f.temp_dir), 0u);
+    }
+
+    // 2. Publish-stage protection: pause worker INSIDE the atomic publish critical section, verify
+    //    publish_in_progress=true and cancellable=false, request cancel during publish -> atomic
+    //    publish MUST finish cleanly with zero corruption, zero leftover temp dirs, and MUST NOT
+    //    falsely claim post-export verification succeeded!
+    {
+        std::promise<void> reached_publish;
+        std::promise<void> allow_publish;
+        auto reached_future = reached_publish.get_future();
+        auto continue_future = allow_publish.get_future().share();
+
+        struct ScopedInPublishHook {
+            explicit ScopedInPublishHook(ReadOnlySceneExtractor::WriteBundleInPublishHook fn) {
+                ReadOnlySceneExtractor::SetWriteBundleInPublishHookForTesting(std::move(fn));
+            }
+            ~ScopedInPublishHook() {
+                ReadOnlySceneExtractor::SetWriteBundleInPublishHookForTesting({});
+            }
+        } in_publish_guard([&](const std::string& /*target_dir*/) {
+            reached_publish.set_value();
+            continue_future.wait();
+        });
+
+        const std::uint64_t pub_job = panel->TriggerExportAsync(false);
+        ASSERT_NE(pub_job, 0u);
+        ASSERT_EQ(reached_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+        const SceneBundleAsyncStatus pub_status = panel->GetAsyncStatus();
+        EXPECT_TRUE(pub_status.running);
+        EXPECT_EQ(pub_status.kind, SceneBundleAsyncJobKind::ExportBundle);
+        EXPECT_TRUE(pub_status.publish_in_progress);
+        EXPECT_FALSE(pub_status.cancellable);
+
+        panel->CancelBackgroundJob();
+        allow_publish.set_value();
+
+        ASSERT_TRUE(panel->WaitForAsyncIdleForTesting());
+        const EditorSceneBundleExportResult& pub_res = panel->GetLastExportResult();
+        EXPECT_TRUE(pub_res.bundle_written);
+        EXPECT_FALSE(pub_res.ok);
+        EXPECT_EQ(pub_res.outcome, EditorSceneBundleExportOutcome::ExportedButVerifyFailed);
+        EXPECT_EQ(pub_res.error_code, "post_export_verify_cancelled");
+        EXPECT_NE(ReadWholeFile(bundle_dir / "manifest.sha256"), v1_manifest_sha);
+        EXPECT_EQ(count_leftover_temp_dirs(f.temp_dir), 0u);
+
+        // Independently verify the published bundle on disk is 100% cryptographically intact & has v2 iterations=90!
+        SceneBundleVerifyOptions verify_opts;
+        verify_opts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+        verify_opts.verify_sha256 = true;
+        verify_opts.against_project_dir = f.temp_dir.string();
+        const SceneBundleVerifyReport disk_verify =
+                SceneBundleWorkflow::VerifySceneBundle(bundle_dir.string(), verify_opts);
+        EXPECT_TRUE(disk_verify.ok) << disk_verify.error;
+        const Json v2_desc = Json::parse(ReadWholeFile(bundle_dir / "scene_descriptor.v1.json"));
+        EXPECT_EQ(v2_desc["physics_settings"]["mujoco_solver"]["iterations"].get<int>(), 90);
+    }
+
+    // 3. Full async export byte-for-byte parity with headless CLI SceneBundleWorkflow::ExportSceneBundleFromPath.
+    const std::filesystem::path async_parity_dir = f.temp_dir / "async_parity_bundle";
+    const std::filesystem::path cli_parity_dir = f.temp_dir / "cli_parity_bundle";
+    panel->SetOutputBundleDir(async_parity_dir.string());
+    panel->SetOverwriteExisting(false);
+    ASSERT_NE(panel->TriggerExportAsync(false), 0u);
+    ASSERT_TRUE(panel->WaitForAsyncIdleForTesting());
+    ASSERT_TRUE(panel->GetLastExportResult().ok) << panel->GetLastExportResult().error;
+
+    const SceneBundleExportReport cli_res = SceneBundleWorkflow::ExportSceneBundleFromPath(
+            scene_path, cli_parity_dir.string(), MakeNativePrecisionExportOptions(), {});
+    ASSERT_TRUE(cli_res.ok) << cli_res.error;
+    EXPECT_EQ(ReadWholeFile(async_parity_dir / "scene_descriptor.v1.json"),
+              ReadWholeFile(cli_parity_dir / "scene_descriptor.v1.json"));
+    EXPECT_EQ(ReadWholeFile(async_parity_dir / "manifest.json"),
+              ReadWholeFile(cli_parity_dir / "manifest.json"));
+    EXPECT_EQ(ReadWholeFile(async_parity_dir / "manifest.sha256"),
+              ReadWholeFile(cli_parity_dir / "manifest.sha256"));
 }
 
 } // namespace

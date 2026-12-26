@@ -297,6 +297,16 @@ public:
             const ReadOnlySceneExportOptions& export_options = {},
             bool allow_f32_existing_bundle = false) const;
 
+    // Main-thread preflight + SceneTree-safe extraction preparing a pure disk export job for
+    // asynchronous off-UI-thread execution via SceneBundleAsyncWorker.
+    bool PrepareSceneBundleDiskExportJob(
+            const EditorSceneBundleExportOptions& options,
+            SceneBundleExportDiskJob* out_job,
+            EditorSceneBundleExportResult* out_early_failure);
+
+    // Main-thread post-export UI/cache synchronization after disk export completes.
+    void FinalizeBundleExportMainThread(const EditorSceneBundleExportResult& result);
+
     EditorSceneBundleExportResult ExportEditedSceneBundle(
             const EditorSceneBundleExportOptions& options);
 

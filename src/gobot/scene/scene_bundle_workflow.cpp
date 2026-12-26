@@ -472,9 +472,12 @@ SceneBundleExportReport FinalizeExportReport(ReadOnlySceneExportResult extracted
 
     if (!output_dir.empty()) {
         std::string write_err;
-        if (!ReadOnlySceneExtractor::WriteBundle(extracted, output_dir, &write_err, write_options)) {
+        bool write_cancelled = false;
+        if (!ReadOnlySceneExtractor::WriteBundle(
+                    extracted, output_dir, &write_err, write_options, &write_cancelled)) {
             report.ok = false;
-            report.error_code = ReadOnlySceneExportErrorCode::IoError;
+            report.error_code = write_cancelled ? ReadOnlySceneExportErrorCode::Cancelled
+                                                : ReadOnlySceneExportErrorCode::IoError;
             report.error = std::move(write_err);
             report.extracted = std::move(extracted);
             return report;
@@ -2098,6 +2101,11 @@ SceneBundleDiffReport SceneBundleWorkflow::DiffSceneDescriptorSnapshots(
     SceneBundleDiffReport report;
     report.before_bundle_dir = before_snapshot.label;
     report.after_bundle_dir = after_snapshot.label;
+    report.before_source_scene_path = before_snapshot.source_scene_path;
+    report.after_source_scene_path = after_snapshot.source_scene_path;
+    report.source_scene_changed =
+            (before_snapshot.source_scene_path != after_snapshot.source_scene_path) &&
+            !(before_snapshot.source_scene_path.empty() && after_snapshot.source_scene_path.empty());
     report.before_descriptor_sha256 = before_snapshot.descriptor_sha256;
     report.after_descriptor_sha256 = after_snapshot.descriptor_sha256;
     auto fail = [&](std::string code, std::string msg) -> SceneBundleDiffReport {
@@ -2802,8 +2810,10 @@ Json SceneBundleWorkflow::ToJson(const SceneBundleDiffReport& r) {
             {"added_count", r.added_count},
             {"after_bundle_dir", r.after_bundle_dir},
             {"after_descriptor_sha256", r.after_descriptor_sha256},
+            {"after_source_scene_path", r.after_source_scene_path},
             {"before_bundle_dir", r.before_bundle_dir},
             {"before_descriptor_sha256", r.before_descriptor_sha256},
+            {"before_source_scene_path", r.before_source_scene_path},
             {"breaking_change_count", r.breaking_change_count},
             {"compiled_artifact_changed", r.compiled_artifact_changed},
             {"compiled_artifact_deltas", std::move(art_deltas)},
@@ -2826,6 +2836,7 @@ Json SceneBundleWorkflow::ToJson(const SceneBundleDiffReport& r) {
             {"removed_count", r.removed_count},
             {"renamed_count", r.renamed_count},
             {"schema_version", r.schema_version},
+            {"source_scene_changed", r.source_scene_changed},
     };
 }
 

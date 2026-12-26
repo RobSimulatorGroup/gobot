@@ -190,6 +190,9 @@ struct SceneBundleDiffReport {
     std::string error;
     std::string before_bundle_dir;
     std::string after_bundle_dir;
+    std::string before_source_scene_path;
+    std::string after_source_scene_path;
+    bool source_scene_changed{false};
     std::string before_descriptor_sha256;
     std::string after_descriptor_sha256;
     bool has_changes{false};

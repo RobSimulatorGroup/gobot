@@ -505,6 +505,13 @@ struct ReadOnlySceneBundleWriteOptions {
     // (with no untracked files), staging into a sibling temporary directory, verifying SHA-256
     // integrity on disk, and swapping safely with rollback.
     bool overwrite_existing{false};
+    // Optional background progress, cancellation, and atomic publish critical-section hooks.
+    // Cancellation is honored during pre-stage verification, staging writes, and staged SHA-256
+    // verification, and is deferred once atomic target publication begins so an existing bundle
+    // directory is never left half-replaced.
+    SceneBundleProgressCallback progress_callback;
+    SceneBundleCancelCheck is_cancelled;
+    std::function<void(bool)> on_publish_phase_changed;
 };
 
 struct ReadOnlySceneExportResult {
@@ -534,6 +541,13 @@ public:
     // Loads a .jscn file in read-only mode, verifies its recursive dependency closure and acyclicity,
     // instantiates it without mutating source files, and extracts the strict-f64 descriptor.
     static ReadOnlySceneExportResult LoadAndExtractFromPath(
+            const std::string& scene_path,
+            const ReadOnlySceneExportOptions& options = {});
+
+    // Main-thread scene loading and descriptor extraction WITHOUT hashing transitive external
+    // dependencies (allows off-UI-thread workers to execute CollectSceneDependencyClosureWithProgress
+    // separately with live progress and cancellation).
+    static ReadOnlySceneExportResult LoadAndExtractFromPathCore(
             const std::string& scene_path,
             const ReadOnlySceneExportOptions& options = {});
 
@@ -595,13 +609,19 @@ public:
             const ReadOnlySceneExportResult& extracted,
             const std::string& output_dir,
             std::string* out_error = nullptr,
-            const ReadOnlySceneBundleWriteOptions& write_options = {});
+            const ReadOnlySceneBundleWriteOptions& write_options = {},
+            bool* out_cancelled = nullptr);
 
     // Internal test-only thread-local hook invoked after staging verification succeeds and
     // immediately before publishing/swapping into output_dir (for deterministic TOCTOU tests).
     using WriteBundleStageHook =
             std::function<void(const std::string& stage_dir, const std::string& target_dir)>;
     static void SetWriteBundlePrePublishHookForTesting(WriteBundleStageHook hook);
+
+    // Internal test-only mutex-protected hook invoked strictly inside the non-cancellable atomic
+    // publish critical section (for deterministic async publish-stage protection tests).
+    using WriteBundleInPublishHook = std::function<void(const std::string& target_dir)>;
+    static void SetWriteBundleInPublishHookForTesting(WriteBundleInPublishHook hook);
 };
 
 } // namespace gobot
