@@ -532,19 +532,31 @@ void InspectorPanel::OnImGuiContent() {
         }
     }
 
-    filter_->Draw("###PropertyFilter", ImGui::GetContentRegionAvail().x);
-    DrawHoverTooltip("Filter visible properties by name");
-    editor_inspector_->SetPropertyFilter(filter_->InputBuf);
-
-    if(!filter_->IsActive()) {
-        ImGui::SameLine();
-        ImGui::SetCursorPosX(ImGui::GetFontSize() * 0.5f);
-        ImGui::TextUnformatted("Filter Properties");
-        ImGui::SameLine();
-        ImGui::SetCursorPosX(ImGui::GetContentRegionMax().x - icon_button_width);
-        ImGui::TextUnformatted(ICON_MDI_MAGNIFY);
+    const float filter_avail_w = std::max(40.0f, ImGui::GetContentRegionAvail().x);
+    const bool has_filter_text = filter_->InputBuf[0] != '\0';
+    const float clear_btn_w = has_filter_text
+            ? (ImGui::GetFrameHeight() + ImGui::GetStyle().ItemInnerSpacing.x)
+            : 0.0f;
+    ImGui::SetNextItemWidth(std::max(40.0f, filter_avail_w - clear_btn_w));
+    const char* filter_hint = (filter_avail_w >= 175.0f)
+            ? (ICON_MDI_MAGNIFY " Filter Properties...")
+            : (ICON_MDI_MAGNIFY " Filter...");
+    if (ImGui::InputTextWithHint("###PropertyFilter",
+                                 filter_hint,
+                                 filter_->InputBuf,
+                                 IM_ARRAYSIZE(filter_->InputBuf))) {
+        filter_->Build();
     }
-
+    DrawHoverTooltip("Filter visible properties by name");
+    if (has_filter_text) {
+        ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+        if (ImGui::Button(ICON_MDI_CLOSE "##ClearPropertyFilter",
+                          ImVec2(ImGui::GetFrameHeight(), ImGui::GetFrameHeight()))) {
+            filter_->Clear();
+        }
+        DrawHoverTooltip("Clear property filter");
+    }
+    editor_inspector_->SetPropertyFilter(filter_->InputBuf);
 }
 
 void InspectorPanel::RequestOpenReplaceInstanceDialog(Node* node) {

@@ -33,6 +33,17 @@ public:
 
     void ResetCamera();
 
+    // Compute world bounds of the primary scene subject (robots first; otherwise compact
+    // non-ground/non-terrain subjects), excluding infinite planes and large terrain geometry.
+    static bool ComputeDefaultSceneSubjectBounds(const Node* scene_root,
+                                                 Vector3* out_min,
+                                                 Vector3* out_max);
+
+    // Frame the default scene subject cleanly on initial scene open when no valid saved camera
+    // state exists. Returns true if a valid subject was framed; returns false without altering
+    // the camera if the scene has no frameable subject.
+    bool FrameDefaultSceneSubject(const Node* scene_root);
+
     [[nodiscard]] EditorSceneViewState GetSceneViewState() const;
 
     void ApplySceneViewState(const EditorSceneViewState& state);

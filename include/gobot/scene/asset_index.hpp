@@ -94,6 +94,7 @@ enum class AssetSortField : std::uint8_t {
     CategoryAsc = 2,
     SizeDesc = 3,
     ModifiedDesc = 4,
+    VisualFirst = 5,
 };
 
 GOBOT_EXPORT const char* ToString(AssetFileKind kind) noexcept;

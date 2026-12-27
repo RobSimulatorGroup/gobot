@@ -228,7 +228,7 @@ bool EditorInspectorGroup::Begin() {
     }
 
     ImGuiNode::Begin();
-    ImGui::Indent(ImGui::GetStyle().IndentSpacing * 0.5f);
+    ImGui::Indent(std::min(6.0f, ImGui::GetStyle().IndentSpacing * 0.3f));
     return true;
 }
 
@@ -236,7 +236,7 @@ void EditorInspectorGroup::End() {
     if (!tree_open_) {
         return;
     }
-    ImGui::Unindent(ImGui::GetStyle().IndentSpacing * 0.5f);
+    ImGui::Unindent(std::min(6.0f, ImGui::GetStyle().IndentSpacing * 0.3f));
     ImGui::TreePop();
     tree_open_ = false;
     ImGuiNode::End();
@@ -277,6 +277,7 @@ bool EditorInspectorSection::Begin() {
     if (!IsEffectivelyVisible()) {
         return false;
     }
+    ImGui::Spacing();
     const float header_height = ImGui::GetFrameHeight();
     const float header_width = ImGui::GetContentRegionAvail().x;
     ImGui::Dummy({header_width, header_height});
@@ -286,12 +287,12 @@ bool EditorInspectorSection::Begin() {
     ImGui::SetCursorScreenPos({header_min.x, header_max.y});
 
     ImGuiNode::Begin();
-    ImGui::Indent(ImGui::GetStyle().IndentSpacing);
+    ImGui::Indent(std::min(8.0f, ImGui::GetStyle().IndentSpacing * 0.4f));
     return true;
 }
 
 void EditorInspectorSection::End() {
-    ImGui::Unindent(ImGui::GetStyle().IndentSpacing);
+    ImGui::Unindent(std::min(8.0f, ImGui::GetStyle().IndentSpacing * 0.4f));
     ImGuiNode::End();
 }
 
@@ -813,20 +814,31 @@ void EditorInspector::DrawInstanceOverridesSection() {
             (context != nullptr && context->IsScenePlayActive());
 
     ImGui::PushID("InspectorActiveOverridesSection");
-    const std::string header = is_owner_root
-            ? fmt::format("{} Instance Overrides ({})###ActiveOverridesHeader",
-                          ICON_MDI_PENCIL_OUTLINE,
-                          overrides.size())
-            : fmt::format("{} Node Overrides ({})###ActiveOverridesHeader",
-                          ICON_MDI_PENCIL_OUTLINE,
-                          overrides.size());
+    const float overrides_avail_w = ImGui::GetContentRegionAvail().x;
+    const bool compact_overrides = overrides_avail_w < 175.0f;
+    const bool narrow_overrides = overrides_avail_w < 225.0f;
+    const std::string header = compact_overrides
+            ? fmt::format("Overrides ({})###ActiveOverridesHeader", overrides.size())
+            : (narrow_overrides
+                       ? fmt::format("{} Overrides ({})###ActiveOverridesHeader",
+                                     ICON_MDI_PENCIL_OUTLINE,
+                                     overrides.size())
+                       : (is_owner_root
+                                  ? fmt::format("{} Instance Overrides ({})###ActiveOverridesHeader",
+                                                ICON_MDI_PENCIL_OUTLINE,
+                                                overrides.size())
+                                  : fmt::format("{} Node Overrides ({})###ActiveOverridesHeader",
+                                                ICON_MDI_PENCIL_OUTLINE,
+                                                overrides.size())));
     if (ImGui::CollapsingHeader(header.c_str())) {
         if (play_active) {
             ImGui::BeginDisabled();
         }
-        const std::string revert_all_label = is_owner_root
-                ? fmt::format("{} Revert All Overrides ({})", ICON_MDI_BACKUP_RESTORE, overrides.size())
-                : fmt::format("{} Revert Node Overrides ({})", ICON_MDI_BACKUP_RESTORE, overrides.size());
+        const std::string revert_all_label = narrow_overrides
+                ? fmt::format("{} Revert All ({})", ICON_MDI_BACKUP_RESTORE, overrides.size())
+                : (is_owner_root
+                           ? fmt::format("{} Revert All Overrides ({})", ICON_MDI_BACKUP_RESTORE, overrides.size())
+                           : fmt::format("{} Revert Node Overrides ({})", ICON_MDI_BACKUP_RESTORE, overrides.size()));
         if (ImGui::SmallButton(revert_all_label.c_str())) {
             if (is_owner_root) {
                 RevertAllInstanceOverrides(node, context);
@@ -2593,10 +2605,12 @@ void EditorInspector::DrawGroupsSection() {
 
     if (summary.edit_scope.kind == InspectorEditScopeKind::InstanceRootOverride ||
         summary.edit_scope.kind == InspectorEditScopeKind::InheritedNodeOverride) {
+        ImGui::PushTextWrapPos(0.0f);
         ImGui::TextColored(ImVec4(0.38f, 0.74f, 1.0f, 1.0f),
                            "%s %s",
                            ICON_MDI_LINK_VARIANT,
                            summary.edit_scope.badge_text.c_str());
+        ImGui::PopTextWrapPos();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay)) {
             ImGui::BeginTooltip();
             ImGui::PushTextWrapPos(ImGui::GetFontSize() * 28.0f);
@@ -3170,7 +3184,9 @@ void EditorInspector::DrawIdentitySection() {
                 scope_icon = ICON_MDI_LOCK_OUTLINE;
                 break;
         }
+        ImGui::PushTextWrapPos(0.0f);
         ImGui::TextColored(scope_color, "%s %s", scope_icon, summary.edit_scope.badge_text.c_str());
+        ImGui::PopTextWrapPos();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay) &&
             !summary.edit_scope.detail_text.empty()) {
             ImGui::BeginTooltip();
@@ -3268,7 +3284,9 @@ void EditorInspector::DrawIdentitySection() {
         }
         ImGui::TextDisabled("Source:");
         ImGui::SameLine();
+        ImGui::PushTextWrapPos(0.0f);
         ImGui::TextColored(src_color, "%s", StableIdentitySourceLabel(summary.source));
+        ImGui::PopTextWrapPos();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_NoSharedDelay)) {
             ImGui::SetTooltip("%s", src_tip);
         }
@@ -3283,7 +3301,9 @@ void EditorInspector::DrawIdentitySection() {
             ImGui::SetTooltip("Copy resolved stable_key");
         }
         ImGui::SameLine();
+        ImGui::PushTextWrapPos(0.0f);
         ImGui::TextUnformatted(summary.resolved_stable_key.c_str());
+        ImGui::PopTextWrapPos();
 
         // Resolved u64 ID (hex) + Copy button.
         ImGui::TextDisabled("ID (u64):");
@@ -3296,7 +3316,9 @@ void EditorInspector::DrawIdentitySection() {
                               static_cast<unsigned long long>(summary.resolved_stable_id));
         }
         ImGui::SameLine();
+        ImGui::PushTextWrapPos(0.0f);
         ImGui::TextUnformatted(summary.resolved_stable_id_hex.c_str());
+        ImGui::PopTextWrapPos();
 
         if (summary.has_duplicate_resolved_id) {
             ImGui::TextColored(ImVec4(0.96f, 0.34f, 0.34f, 1.0f),
@@ -3314,7 +3336,11 @@ void EditorInspector::DrawIdentitySection() {
         }
 
         if (!summary.read_only && editor != nullptr && node != nullptr) {
-            if (SmallLiteralTextButton("AssignMissingIdsSubtree", ICON_MDI_FINGERPRINT " Assign Missing IDs")) {
+            const bool narrow_ids = ImGui::GetContentRegionAvail().x < 195.0f;
+            const char* assign_label = narrow_ids
+                    ? (ICON_MDI_FINGERPRINT " Assign IDs")
+                    : (ICON_MDI_FINGERPRINT " Assign Missing IDs");
+            if (SmallLiteralTextButton("AssignMissingIdsSubtree", assign_label)) {
                 editor->AssignMissingStableIds(node);
                 identity_input_node_id_ = ObjectID{};
             }
@@ -3587,7 +3613,10 @@ void EditorInspector::DrawSemanticLabelSection() {
     }
 
     ImGui::PushID("InspectorSemanticLabelSection");
-    if (!ImGui::CollapsingHeader("Semantic Label", ImGuiTreeNodeFlags_DefaultOpen)) {
+    const char* semantic_header = (ImGui::GetContentRegionAvail().x < 175.0f)
+            ? "Semantic###InspectorSemanticHeader"
+            : "Semantic Label###InspectorSemanticHeader";
+    if (!ImGui::CollapsingHeader(semantic_header, ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::PopID();
         return;
     }

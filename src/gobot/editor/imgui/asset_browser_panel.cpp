@@ -299,6 +299,9 @@ AssetBrowserPanel::AssetBrowserPanel()
     SetName("AssetBrowserPanel");
     SetImGuiWindow(ICON_MDI_VIEW_GRID " Asset Browser", "asset_browser");
     SetImGuiWindowSize(Vector2f(920, 320), ImGuiCond_FirstUseEver);
+    // Prioritize visual robotics assets (robots, tools, scenes, meshes) on the first screen
+    // while keeping scripts and config files fully accessible (S2.4.7e e2).
+    query_.sort_field = AssetSortField::VisualFirst;
     SyncProjectRootFromSettings();
 }
 
@@ -409,6 +412,13 @@ void AssetBrowserPanel::SetCategoryFilter(RoboticsAssetCategory category) {
     if (query_.category == category && !favorites_only_) return;
     query_.category = category;
     favorites_only_ = false;
+    filter_dirty_ = true;
+    force_epoch_refresh_ = true;
+}
+
+void AssetBrowserPanel::SetSortField(AssetSortField sort_field) {
+    if (query_.sort_field == sort_field) return;
+    query_.sort_field = sort_field;
     filter_dirty_ = true;
     force_epoch_refresh_ = true;
 }
@@ -783,7 +793,10 @@ void AssetBrowserPanel::DrawToolbar(AssetBrowserResponsiveTier tier, bool effect
                                    ? std::clamp(avail_row_w * 0.42f, 96.0f, 180.0f)
                                    : std::clamp(avail_row_w * 0.26f, 120.0f, 240.0f);
     ImGui::SetNextItemWidth(search_w);
-    if (ImGui::InputTextWithHint("##AssetSearch", "Search name, label, group, tag...", &search_buffer_)) {
+    const char* search_hint = (search_w >= 215.0f)
+            ? "Search name, label, group, tag..."
+            : "Search assets...";
+    if (ImGui::InputTextWithHint("##AssetSearch", search_hint, &search_buffer_)) {
         if (query_.search_text != search_buffer_) {
             query_.search_text = search_buffer_;
             filter_dirty_ = true;
@@ -865,12 +878,32 @@ void AssetBrowserPanel::DrawToolbar(AssetBrowserResponsiveTier tier, bool effect
 
         ImGui::Separator();
         ImGui::TextDisabled("Sort Order");
-        const char* sort_labels[] = {"Name (A-Z)", "Name (Z-A)", "Category", "Size", "Modified"};
-        int sort_idx = static_cast<int>(query_.sort_field);
-        ImGui::SetNextItemWidth(160.0f);
-        if (ImGui::Combo("##AssetSort", &sort_idx, sort_labels, 5)) {
-            query_.sort_field = static_cast<AssetSortField>(sort_idx);
-            filter_dirty_ = true;
+        static constexpr const char* kSortLabels[] = {
+                "Visual Assets First",
+                "Name (A-Z)",
+                "Name (Z-A)",
+                "Category",
+                "Size",
+                "Modified",
+        };
+        static constexpr AssetSortField kSortValues[] = {
+                AssetSortField::VisualFirst,
+                AssetSortField::NameAsc,
+                AssetSortField::NameDesc,
+                AssetSortField::CategoryAsc,
+                AssetSortField::SizeDesc,
+                AssetSortField::ModifiedDesc,
+        };
+        int sort_idx = 0;
+        for (int si = 0; si < 6; ++si) {
+            if (kSortValues[si] == query_.sort_field) {
+                sort_idx = si;
+                break;
+            }
+        }
+        ImGui::SetNextItemWidth(175.0f);
+        if (ImGui::Combo("##AssetSort", &sort_idx, kSortLabels, 6)) {
+            SetSortField(kSortValues[std::clamp(sort_idx, 0, 5)]);
         }
 
         ImGui::Separator();
@@ -880,7 +913,7 @@ void AssetBrowserPanel::DrawToolbar(AssetBrowserResponsiveTier tier, bool effect
             query_.only_mountable_tools = false;
             query_.only_with_open_mount_sockets = false;
             query_.include_internal_sidecars = false;
-            query_.sort_field = AssetSortField::NameAsc;
+            query_.sort_field = AssetSortField::VisualFirst;
             filter_dirty_ = true;
             force_epoch_refresh_ = true;
         }
@@ -1308,23 +1341,43 @@ void AssetBrowserPanel::DrawGridView() {
                     }
                 }
 
-                // Category badge pill (top-left of thumbnail)
+                // Category badge pill (top-left of thumbnail), clamped clear of top-right star /
+                // compatibility dot so HiDPI scaled badge text never collides on compact cards.
+                const bool is_favorite = IsFavorite(entry.res_path);
+                const bool has_compat_dot =
+                        !is_favorite && compat.compatible &&
+                        (compat.kind == AssetMountCompatibilityKind::MountableOnJoint ||
+                         compat.kind == AssetMountCompatibilityKind::ReplaceExistingInstance);
+                const float right_corner_reserve = is_favorite
+                        ? (ImGui::CalcTextSize(ICON_MDI_STAR).x + 8.0f)
+                        : (has_compat_dot ? 17.0f : 4.0f);
                 const char* tag = CategoryShortTag(entry);
-                const ImVec2 tag_sz = ImGui::CalcTextSize(tag);
-                const ImVec2 pill_min(thumb_min.x + 4.0f, thumb_min.y + 4.0f);
-                const ImVec2 pill_max(pill_min.x + tag_sz.x + 8.0f, pill_min.y + tag_sz.y + 2.0f);
-                draw_list->AddRectFilled(pill_min, pill_max, IM_COL32(14, 18, 24, 210), 3.0f);
-                draw_list->AddText(ImVec2(pill_min.x + 4.0f, pill_min.y + 1.0f), accent, tag);
+                const float max_pill_w = std::max(
+                        0.0f, (thumb_max.x - right_corner_reserve) - (thumb_min.x + 4.0f));
+                if (max_pill_w >= 16.0f) {
+                    const std::string fitted_tag =
+                            TruncateLabelForWidth(tag, std::max(0.0f, max_pill_w - 8.0f));
+                    if (!fitted_tag.empty()) {
+                        const ImVec2 tag_sz = ImGui::CalcTextSize(fitted_tag.c_str());
+                        const ImVec2 pill_min(thumb_min.x + 4.0f, thumb_min.y + 4.0f);
+                        const ImVec2 pill_max(
+                                std::min(pill_min.x + tag_sz.x + 8.0f,
+                                         thumb_max.x - right_corner_reserve),
+                                pill_min.y + tag_sz.y + 2.0f);
+                        draw_list->AddRectFilled(pill_min, pill_max, IM_COL32(14, 18, 24, 210), 3.0f);
+                        draw_list->AddText(
+                                ImVec2(pill_min.x + 4.0f, pill_min.y + 1.0f),
+                                accent, fitted_tag.c_str());
+                    }
+                }
 
                 // Favorite star / compatibility indicator (top-right of thumbnail)
-                if (IsFavorite(entry.res_path)) {
+                if (is_favorite) {
                     const ImVec2 ssz = ImGui::CalcTextSize(ICON_MDI_STAR);
                     draw_list->AddText(
                             ImVec2(thumb_max.x - ssz.x - 4.0f, thumb_min.y + 3.0f),
                             IM_COL32(250, 204, 58, 255), ICON_MDI_STAR);
-                } else if (compat.compatible &&
-                           (compat.kind == AssetMountCompatibilityKind::MountableOnJoint ||
-                            compat.kind == AssetMountCompatibilityKind::ReplaceExistingInstance)) {
+                } else if (has_compat_dot) {
                     draw_list->AddCircleFilled(
                             ImVec2(thumb_max.x - 8.0f, thumb_min.y + 8.0f),
                             4.5f, IM_COL32(52, 224, 148, 255));

@@ -3368,20 +3368,24 @@ void Editor::RestoreCurrentSceneViewState() {
     }
 
     if (current_scene_path_.empty()) {
-        node3d_editor_->ResetCamera();
+        if (!node3d_editor_->FrameDefaultSceneSubject(GetEditedSceneRoot())) {
+            node3d_editor_->ResetCamera();
+        }
         return;
     }
 
     ProjectSettings* settings = ProjectSettings::GetInstance();
     if (settings == nullptr) {
-        node3d_editor_->ResetCamera();
+        if (!node3d_editor_->FrameDefaultSceneSubject(GetEditedSceneRoot())) {
+            node3d_editor_->ResetCamera();
+        }
         return;
     }
 
     std::optional<EditorSceneViewState> state = settings->GetEditorSceneViewState(current_scene_path_);
     if (state) {
         node3d_editor_->ApplySceneViewState(*state);
-    } else {
+    } else if (!node3d_editor_->FrameDefaultSceneSubject(GetEditedSceneRoot())) {
         node3d_editor_->ResetCamera();
     }
 }

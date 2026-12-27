@@ -2127,6 +2127,30 @@ bool SceneEditorPanel::DrawNode(Node* node)
                 ? (tree_window->Pos.x - tree_window->Scroll.x + row_end_x)
                 : (ImGui::GetWindowPos().x + row_end_x);
 
+        // In ultra-narrow SceneTree widths (~100-140px), yield right-hand action icons before
+        // starving the node label down to zero so rows remain readable without overlapping icons.
+        const float raw_avail_w = std::max(0.0f, row_end_x - name_start_x);
+        const float min_readable_name = std::min(name_size.x, std::max(ImGui::GetFontSize() * 2.2f, 28.0f));
+        bool show_visibility_btn = has_visibility_toggle;
+        bool show_open_instance_btn = is_scene_instance;
+        bool show_script_btn = has_script;
+        float reserved_actions_w = 0.0f;
+        auto try_reserve_action = [&](bool& flag) {
+            if (!flag) {
+                return;
+            }
+            const float next_w = reserved_actions_w + icon_button_width +
+                                 (reserved_actions_w > 0.0f ? button_spacing : style.ItemSpacing.x);
+            if (raw_avail_w - next_w >= min_readable_name) {
+                reserved_actions_w = next_w;
+            } else {
+                flag = false;
+            }
+        };
+        try_reserve_action(show_visibility_btn);
+        try_reserve_action(show_open_instance_btn);
+        try_reserve_action(show_script_btn);
+
         SceneTreeRowLayoutInput layout_input;
         layout_input.name_start_x = name_start_x;
         layout_input.row_end_x = row_end_x;
@@ -2136,9 +2160,9 @@ bool SceneEditorPanel::DrawNode(Node* node)
         layout_input.badge_spacing_x = style.ItemInnerSpacing.x;
         layout_input.button_width = icon_button_width;
         layout_input.button_spacing_x = button_spacing;
-        layout_input.has_script_button = has_script;
-        layout_input.has_open_instance_button = is_scene_instance;
-        layout_input.has_visibility_button = has_visibility_toggle;
+        layout_input.has_script_button = show_script_btn;
+        layout_input.has_open_instance_button = show_open_instance_btn;
+        layout_input.has_visibility_button = show_visibility_btn;
         layout_input.badge_kinds.reserve(row_badges.size());
         layout_input.badge_widths.reserve(row_badges.size());
         for (const auto& badge : row_badges) {
@@ -2308,7 +2332,7 @@ bool SceneEditorPanel::DrawNode(Node* node)
             ImGui::SameLine(std::max(1.0f, centered_x));
         };
 
-        if (has_script) {
+        if (show_script_btn && row_layout.script_button_x >= name_start_x + 2.0f) {
             place_right_action_slot(row_layout.script_button_x, ICON_MDI_LANGUAGE_PYTHON);
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_HeaderHovered));
@@ -2333,7 +2357,7 @@ bool SceneEditorPanel::DrawNode(Node* node)
             }
         }
 
-        if (is_scene_instance) {
+        if (show_open_instance_btn && row_layout.open_instance_button_x >= name_start_x + 2.0f) {
             place_right_action_slot(row_layout.open_instance_button_x, ICON_MDI_OPEN_IN_NEW);
 
             if (!can_open_scene_instance) {
@@ -2374,7 +2398,7 @@ bool SceneEditorPanel::DrawNode(Node* node)
             }
         }
 
-        if (has_visibility_toggle) {
+        if (show_visibility_btn && row_layout.visibility_button_x >= name_start_x + 2.0f) {
             const char* visibility_icon = ICON_MDI_EYE;
             if (!node_visible) {
                 visibility_icon = ICON_MDI_EYE_OFF;

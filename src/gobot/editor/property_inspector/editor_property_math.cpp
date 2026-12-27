@@ -147,30 +147,50 @@ void DrawFixedVectorEditor(PropertyDataModel* model,
                            std::array<std::string, Dim>& mixed_bufs) {
     const PropertyInfo& info = model->GetPropertyInfo();
     const PropertyDisplayUnit display_unit = model->GetDisplayUnit();
-    const float spacing = ImGui::GetStyle().ItemInnerSpacing.x;
+    const ImGuiStyle& imgui_style = ImGui::GetStyle();
+    const float avail_x = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    const float spacing = std::max(2.0f, imgui_style.ItemInnerSpacing.x);
+    const float axis_gap = (avail_x < 190.0f) ? 2.0f : spacing;
     const float unit_width = display_unit.unit.empty()
             ? 0.0f
-            : (ImGui::CalcTextSize(display_unit.unit.c_str()).x + spacing);
-    const float total_width = std::max(1.0f, ImGui::GetContentRegionAvail().x - unit_width);
-    const float divided_width = total_width / static_cast<float>(Dim);
+            : (ImGui::CalcTextSize(display_unit.unit.c_str()).x + axis_gap);
     const float frame_height = ImGui::GetFrameHeight();
-    const ImVec2 button_size = {frame_height + 3.0f, frame_height};
+    // Sleek compact axis chip (e.g. 16-20px) frees horizontal budget for 3-decimal values.
+    const float axis_btn_w = std::clamp(frame_height * 0.76f, 16.0f, 20.0f);
+    const ImVec2 button_size = {axis_btn_w, frame_height};
 
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImGui::GetStyle().ItemInnerSpacing);
+    // Subtract inter-axis gaps BEFORE dividing so the final component never overflows/clips!
+    const float single_row_budget = std::max(
+            1.0f, avail_x - unit_width - axis_gap * static_cast<float>(Dim - 1));
+    const float single_row_input_w = (single_row_budget / static_cast<float>(Dim)) - axis_btn_w;
+    const float min_single_row_input_w = ImGui::CalcTextSize("0.000").x + 6.0f;
+    const bool stack_vertical = (Dim >= 3 && single_row_input_w < min_single_row_input_w);
+    const float field_input_w = stack_vertical
+            ? std::max(24.0f, avail_x - unit_width - axis_btn_w)
+            : std::max(16.0f, single_row_input_w);
+    const bool tight_padding = (!stack_vertical && field_input_w < 58.0f);
+
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
+                        ImVec2(axis_gap, imgui_style.ItemInnerSpacing.y));
+    if (tight_padding) {
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                            ImVec2(std::min(3.0f, imgui_style.FramePadding.x),
+                                   imgui_style.FramePadding.y));
+    }
     for (int axis = 0; axis < Dim; ++axis) {
-        if (axis > 0) {
-            ImGui::SameLine();
+        if (axis > 0 && !stack_vertical) {
+            ImGui::SameLine(0.0f, axis_gap);
         }
         const auto& style = kAxisStyles[static_cast<std::size_t>(axis)];
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0.0f, imgui_style.ItemInnerSpacing.y});
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{1.0f, 1.0f, 1.0f, 1.0f});
         ImGui::PushStyleColor(ImGuiCol_Button, style.normal);
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, style.hovered);
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, style.active);
         ImGui::Button(style.label, button_size);
         ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(std::max(1.0f, divided_width - button_size.x));
+        ImGui::SameLine(0.0f, 0.0f);
+        ImGui::SetNextItemWidth(field_input_w);
 
         const std::size_t idx = static_cast<std::size_t>(axis);
         if (model->IsMultiTarget() && gesture_ids[idx] == 0 && model->HasMixedVectorComponent(axis)) {
@@ -216,10 +236,17 @@ void DrawFixedVectorEditor(PropertyDataModel* model,
             }
         }
         ImGui::PopStyleVar();
+        if (stack_vertical && axis == 0 && !display_unit.unit.empty()) {
+            ImGui::SameLine(0.0f, axis_gap);
+            ImGui::TextDisabled("%s", display_unit.unit.c_str());
+        }
     }
-    if (!display_unit.unit.empty()) {
-        ImGui::SameLine(0.0f, spacing);
+    if (!stack_vertical && !display_unit.unit.empty()) {
+        ImGui::SameLine(0.0f, axis_gap);
         ImGui::TextDisabled("%s", display_unit.unit.c_str());
+    }
+    if (tight_padding) {
+        ImGui::PopStyleVar();
     }
     ImGui::PopStyleVar();
 }

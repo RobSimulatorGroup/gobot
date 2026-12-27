@@ -1537,6 +1537,36 @@ std::vector<std::size_t> AssetIndexSnapshot::Query(const AssetIndexQuery& query)
                 return ea.res_path < eb.res_path;
             });
             break;
+        case AssetSortField::VisualFirst: {
+            auto visual_rank = [](RoboticsAssetCategory cat) noexcept -> int {
+                switch (cat) {
+                    case RoboticsAssetCategory::Robot: return 0;
+                    case RoboticsAssetCategory::EndEffectorTool: return 1;
+                    case RoboticsAssetCategory::SensorAssembly: return 2;
+                    case RoboticsAssetCategory::WorkstationScene: return 3;
+                    case RoboticsAssetCategory::WorkpieceOrProp: return 4;
+                    case RoboticsAssetCategory::RobotModelSource: return 5;
+                    case RoboticsAssetCategory::Mesh: return 6;
+                    case RoboticsAssetCategory::Material: return 7;
+                    case RoboticsAssetCategory::Script: return 8;
+                    case RoboticsAssetCategory::Other:
+                    case RoboticsAssetCategory::All:
+                    default: return 9;
+                }
+            };
+            std::sort(matches.begin(), matches.end(), [&](std::size_t a, std::size_t b) {
+                const auto& ea = entries[a];
+                const auto& eb = entries[b];
+                const int ra = visual_rank(ea.category);
+                const int rb = visual_rank(eb.category);
+                if (ra != rb) return ra < rb;
+                const std::string la = ToLowerAscii(ea.file_name);
+                const std::string lb = ToLowerAscii(eb.file_name);
+                if (la != lb) return la < lb;
+                return ea.res_path < eb.res_path;
+            });
+            break;
+        }
     }
 
     return matches;
