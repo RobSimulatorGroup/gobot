@@ -399,6 +399,28 @@ public:
         return last_topbar_metrics_;
     }
 
+    [[nodiscard]] const EditorStatusBarMetrics& GetLastStatusBarMetrics() const {
+        return last_status_bar_metrics_;
+    }
+
+    [[nodiscard]] const EditorDockRescaleReport& GetLastDockRescaleReport() const {
+        return last_dock_rescale_report_;
+    }
+
+    // S2.4.7c transient layout modes (never persisted or destructive to workspace files).
+    bool ToggleMaximizePanel(std::string_view panel_id = {});
+    bool ToggleMaximizeViewport();
+    bool ExitMaximizePanel();
+    [[nodiscard]] bool IsPanelMaximized() const { return !maximized_panel_id_.empty(); }
+    [[nodiscard]] const std::string& GetMaximizedPanelId() const { return maximized_panel_id_; }
+
+    bool ToggleBottomDrawer();
+    bool SetBottomDrawerCollapsed(bool collapsed);
+    [[nodiscard]] bool IsBottomDrawerCollapsed() const { return bottom_drawer_collapsed_; }
+
+    void SetUIScaleOverrideForTesting(float scale);
+    [[nodiscard]] float GetEffectiveUIScale() const;
+
     [[nodiscard]] bool IsDockLayoutLocked() const { return dock_layout_locked_; }
 
     void SetDockLayoutLocked(bool locked);
@@ -695,6 +717,20 @@ private:
 
     void EndDockSpace();
 
+    void DrawStatusBar();
+
+    [[nodiscard]] float GetStatusBarHeight() const;
+
+    void ProcessPendingTransientLayoutActionBeforeFrame();
+
+    void ClearTransientLayoutStateForWorkspaceTransition();
+
+    void UpdateLastFocusedEditorPanel();
+
+    [[nodiscard]] std::string CaptureBaseSanitizedIniForPersistence() const;
+
+    void EnsureTransientStateAllowsPanel(std::string_view canonical_id);
+
 private:
     static Editor* s_singleton;
 
@@ -726,6 +762,14 @@ private:
         ReloadFromDisk,
     };
 
+    enum class PendingTransientLayoutAction {
+        None,
+        EnterMaximize,
+        ExitMaximize,
+        CollapseBottomDrawer,
+        RestoreBottomDrawer,
+    };
+
     SceneFileDialogMode scene_file_dialog_mode_{SceneFileDialogMode::None};
     std::string current_scene_path_;
     bool scene_dirty_{false};
@@ -755,8 +799,29 @@ private:
     std::string workspace_save_error_message_;
     float last_dockspace_width_{0.0f};
     float last_dockspace_height_{0.0f};
+    float dock_rescale_ref_width_{0.0f};
+    float dock_rescale_ref_height_{0.0f};
+    float dock_rescale_ref_scale_{1.0f};
+    float ui_scale_override_for_testing_{0.0f};
     float workspace_autosave_timer_seconds_{0.0f};
     EditorWorkspaceTopBarMetrics last_topbar_metrics_{};
+    EditorStatusBarMetrics last_status_bar_metrics_{};
+    EditorDockRescaleReport last_dock_rescale_report_{};
+    PendingTransientLayoutAction pending_transient_layout_action_{PendingTransientLayoutAction::None};
+    std::string pending_maximize_target_id_;
+    std::string maximized_panel_id_;
+    std::string last_focused_editor_panel_id_{"###scene_view3d"};
+    bool maximize_rebuild_requested_{false};
+    bool bottom_drawer_collapsed_{false};
+    bool restore_bottom_collapsed_after_maximize_{false};
+    std::vector<std::string> collapsed_bottom_panel_ids_;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> pre_maximize_selected_tabs_;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> pre_collapse_bottom_selected_tabs_;
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> pending_restore_selected_tabs_;
+    int pending_restore_selected_tabs_frames_{0};
+    std::string pre_transient_layout_ini_;
+    bool maximize_shortcut_down_{false};
+    bool bottom_drawer_shortcut_down_{false};
     bool open_save_layout_as_modal_{false};
     std::array<char, 128> save_layout_name_buf_{};
     std::string save_layout_error_;

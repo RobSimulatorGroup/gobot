@@ -16,6 +16,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "gobot/editor/imgui/editor_layout_types.hpp"
 #include "gobot/rendering/asset_thumbnail_service.hpp"
 #include "gobot/scene/asset_index.hpp"
 #include "gobot/scene/imgui_window.hpp"
@@ -97,8 +98,21 @@ public:
     void SetTileSize(float size_px) noexcept;
     [[nodiscard]] float GetTileSize() const noexcept { return tile_size_; }
 
-    void SetShowDetailsDrawer(bool show) noexcept { show_details_drawer_ = show; }
+    void SetShowDetailsDrawer(bool show) noexcept {
+        show_details_drawer_ = show;
+        narrow_details_drawer_open_ = show;
+    }
     [[nodiscard]] bool IsShowDetailsDrawer() const noexcept { return show_details_drawer_; }
+
+    [[nodiscard]] AssetBrowserResponsiveTier GetLastResponsiveTier() const noexcept {
+        return last_responsive_tier_;
+    }
+    [[nodiscard]] bool IsEffectiveDetailsDrawerVisible() const noexcept {
+        return last_effective_details_visible_;
+    }
+    [[nodiscard]] bool IsEffectiveLeftPaneVisible() const noexcept {
+        return last_effective_left_pane_visible_;
+    }
 
     void SetSelectedAssetPath(const std::string& res_path);
     [[nodiscard]] const std::string& GetSelectedAssetPath() const noexcept { return selected_res_path_; }
@@ -153,7 +167,7 @@ private:
     void SyncProjectRootFromSettings();
     void RefreshSelectionContextAndQuery();
     void RebuildFilteredEntries();
-    void DrawToolbar();
+    void DrawToolbar(AssetBrowserResponsiveTier tier, bool effective_details_open);
     void DrawCategoryAndDirectoryPane(float pane_width);
     void DrawDirectoryNodeRecursive(const AssetIndexSnapshot& snap, int dir_index);
     void DrawAssetContentPane(float pane_width);
@@ -180,6 +194,10 @@ private:
     ViewMode view_mode_{ViewMode::Grid};
     float tile_size_{80.0f};
     bool show_details_drawer_{true};
+    bool narrow_details_drawer_open_{false};
+    AssetBrowserResponsiveTier last_responsive_tier_{AssetBrowserResponsiveTier::Wide};
+    bool last_effective_details_visible_{true};
+    bool last_effective_left_pane_visible_{true};
     std::string selected_res_path_;
 
     AssetSelectionContext selection_context_;

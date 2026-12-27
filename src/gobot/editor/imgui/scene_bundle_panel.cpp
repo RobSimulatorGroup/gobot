@@ -68,6 +68,33 @@ std::string FormatCompactScenePath(const std::string& path) {
     return leaf + "  (" + path + ")";
 }
 
+void SameLineIfFits(float row_start_x, float row_right_x, float next_item_w) {
+    const float spacing_x = ImGui::GetStyle().ItemSpacing.x;
+    const float cur_right = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+    if (cur_right > row_start_x && cur_right + spacing_x + next_item_w <= row_right_x) {
+        ImGui::SameLine();
+    }
+}
+
+std::string TruncateLabelToWidth(const std::string& text, float max_w) {
+    if (max_w <= 12.0f || text.empty()) {
+        return {};
+    }
+    if (ImGui::CalcTextSize(text.c_str()).x <= max_w) {
+        return text;
+    }
+    const std::string ell = "...";
+    const float ell_w = ImGui::CalcTextSize(ell.c_str()).x;
+    if (max_w <= ell_w) {
+        return ell;
+    }
+    std::size_t len = text.size();
+    while (len > 1 && ImGui::CalcTextSize(text.c_str(), text.c_str() + len).x + ell_w > max_w) {
+        --len;
+    }
+    return text.substr(0, len) + ell;
+}
+
 } // namespace
 
 SceneBundlePanel::SceneBundlePanel()
@@ -852,11 +879,15 @@ void SceneBundlePanel::DrawValidateTab() {
         return;
     }
 
-    // Compact row 1: primary actions + inline quick-fix + precision badge.
+    // Compact row 1: primary actions + inline quick-fix + precision badge (wraps cleanly on narrow widths).
+    const float row_start_x = ImGui::GetCursorPosX();
+    const float avail_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    const float row_right_x = row_start_x + avail_w;
+
     if (ImGui::Button("Validate Live Scene##BtnValidateLive")) {
         TriggerValidate(SceneBundleValidationSource::LiveScene);
     }
-    ImGui::SameLine();
+    SameLineIfFits(row_start_x, row_right_x, 185.0f);
     const bool has_saved_path = editor->HasCurrentScenePath();
     if (!has_saved_path) ImGui::BeginDisabled();
     if (ImGui::Button("Validate Saved Scene (.jscn)##BtnValidateSaved")) {
@@ -866,11 +897,13 @@ void SceneBundlePanel::DrawValidateTab() {
 
     if (has_validation_result_ && !last_validation_.report.path_fallback_entity_paths.empty() &&
         !editor->IsPlayActiveOrResetPending()) {
-        ImGui::SameLine();
-        const std::string btn_label =
+        const std::string full_btn_label =
                 "Assign Missing Stable IDs (" +
                 std::to_string(last_validation_.report.path_fallback_entity_paths.size()) + ")";
-        if (ImGui::Button(btn_label.c_str())) {
+        const float max_btn_w = std::max(110.0f, avail_w - 24.0f);
+        const std::string display_btn = TruncateLabelToWidth(full_btn_label, max_btn_w);
+        SameLineIfFits(row_start_x, row_right_x, ImGui::CalcTextSize(display_btn.c_str()).x + 18.0f);
+        if (ImGui::Button((display_btn + "##BtnAssignMissingIds").c_str())) {
             std::size_t assigned = 0;
             std::string err;
             if (editor->AssignMissingStableIds(
@@ -884,12 +917,15 @@ void SceneBundlePanel::DrawValidateTab() {
                 last_status_banner_ = err;
             }
         }
+        if (display_btn != full_btn_label && ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", full_btn_label.c_str());
+        }
     }
 
-    ImGui::SameLine();
+    SameLineIfFits(row_start_x, row_right_x, 120.0f);
     DrawPrecisionBanner(/*compact=*/true);
 
-    // Compact row 2: validation gates.
+    // Compact row 2: validation gates (wrap cleanly on narrow widths).
     const bool mujoco_available = ReadOnlySceneExtractor::IsMuJoCoArtifactSupported();
     if (!mujoco_available) {
         ImGui::BeginDisabled();
@@ -899,9 +935,9 @@ void SceneBundlePanel::DrawValidateTab() {
     } else {
         ImGui::Checkbox("Include compiled MuJoCo artifact", &include_compiled_mujoco_artifact_);
     }
-    ImGui::SameLine();
+    SameLineIfFits(row_start_x, row_right_x, 185.0f);
     ImGui::Checkbox("Require authored stable IDs", &require_authored_stable_ids_);
-    ImGui::SameLine();
+    SameLineIfFits(row_start_x, row_right_x, 165.0f);
     ImGui::Checkbox("Fail on compile warnings", &fail_on_compile_warnings_);
 
     // Compact row 3: t=0 initial self-contact preflight controls.
@@ -923,15 +959,22 @@ void SceneBundlePanel::DrawValidateTab() {
     if (!check_initial_self_contacts_) ImGui::EndDisabled();
 
     if (!has_validation_result_) {
-        ImGui::TextDisabled("Click 'Validate Live Scene' (in-memory) or 'Validate Saved Scene' (on-disk .jscn) to run preflight checks.");
+        ImGui::TextWrapped("Click 'Validate Live Scene' (in-memory) or 'Validate Saved Scene' (on-disk .jscn) to run preflight checks.");
         return;
     }
 
     ImGui::Separator();
     const SceneValidationReport& r = last_validation_.report;
-    if (ImGui::BeginTable("ValidateSplit", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoSavedSettings)) {
-        ImGui::TableSetupColumn("Summary", ImGuiTableColumnFlags_WidthStretch, 0.50f);
-        ImGui::TableSetupColumn("Diagnostics", ImGuiTableColumnFlags_WidthStretch, 0.50f);
+    const bool stacked_validate = (avail_w < 540.0f);
+    const int validate_cols = stacked_validate ? 1 : 2;
+    const ImGuiTableFlags validate_table_flags =
+            (stacked_validate ? ImGuiTableFlags_None : (ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) |
+            ImGuiTableFlags_NoSavedSettings;
+    if (ImGui::BeginTable("ValidateSplit", validate_cols, validate_table_flags)) {
+        if (!stacked_validate) {
+            ImGui::TableSetupColumn("Summary", ImGuiTableColumnFlags_WidthStretch, 0.50f);
+            ImGui::TableSetupColumn("Diagnostics", ImGuiTableColumnFlags_WidthStretch, 0.50f);
+        }
         ImGui::TableNextRow();
 
         ImGui::TableSetColumnIndex(0);
@@ -1012,7 +1055,13 @@ void SceneBundlePanel::DrawValidateTab() {
         }
         ImGui::PopTextWrapPos();
 
-        ImGui::TableSetColumnIndex(1);
+        if (stacked_validate) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::Separator();
+        } else {
+            ImGui::TableSetColumnIndex(1);
+        }
         if (r.diagnostics.empty() && r.path_fallback_entity_paths.empty() && isc.pairs.empty()) {
             ImGui::TextColored(ImVec4(0.45f, 0.85f, 0.50f, 1.0f), "No diagnostics or PathFallback identities.");
         }
@@ -1118,8 +1167,13 @@ void SceneBundlePanel::DrawValidateTab() {
                 if (ImGui::SmallButton("Focus")) {
                     JumpToScenePath(p, true);
                 }
+                if (ImGui::IsItemHovered()) {
+                    ImGui::SetTooltip("Focus in 3D Viewport: %s", p.c_str());
+                }
                 ImGui::SameLine();
-                if (ImGui::Selectable(compact.c_str(), false)) {
+                const float label_max_w = std::max(40.0f, ImGui::GetContentRegionAvail().x);
+                const std::string truncated = TruncateLabelToWidth(compact, label_max_w);
+                if (ImGui::Selectable((truncated + "##PathFallbackRow").c_str(), false)) {
                     JumpToScenePath(p, false);
                 }
                 if (ImGui::IsItemHovered()) {
@@ -1162,11 +1216,15 @@ void SceneBundlePanel::DrawExportTab() {
                                      !output_bundle_dir_.empty() && dirty.HasBlockingDirtyAssets() &&
                                      dirty.CanAutoSaveAllBlocking();
 
+    const float exp_row_start_x = ImGui::GetCursorPosX();
+    const float exp_avail_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    const float exp_row_right_x = exp_row_start_x + exp_avail_w;
+
     if (dirty.root_scene_unsaved) {
         if (ImGui::Button("Save Scene As...##BtnExportSaveAs")) {
             editor->SaveCurrentScene();
         }
-        ImGui::SameLine();
+        SameLineIfFits(exp_row_start_x, exp_row_right_x, 210.0f);
     }
     if (can_save_and_export) {
         const char* save_export_label =
@@ -1185,14 +1243,14 @@ void SceneBundlePanel::DrawExportTab() {
         if (!can_export_directly) ImGui::EndDisabled();
     }
     if (target_dir_exists) {
-        ImGui::SameLine();
+        SameLineIfFits(exp_row_start_x, exp_row_right_x, 165.0f);
         if (export_running) ImGui::BeginDisabled();
         if (ImGui::Button("Preview Overwrite Diff##BtnPreOverwriteDiff")) {
             TriggerPreviewOverwriteDiffAsync();
         }
         if (export_running) ImGui::EndDisabled();
     }
-    ImGui::SameLine();
+    SameLineIfFits(exp_row_start_x, exp_row_right_x, 100.0f);
     if (ImGui::Button("Copy f64 CLI##BtnCopyCli")) {
         const std::string cli_cmd = editor->FormatCliExportCommand(
                 output_bundle_dir_, cli_export_opts, cli_write_opts, /*force_production_f64=*/true);
@@ -1201,11 +1259,11 @@ void SceneBundlePanel::DrawExportTab() {
         last_status_is_warning_ = false;
         last_status_banner_ = "Copied production f64 CLI export command to clipboard.";
     }
-    ImGui::SameLine();
+    SameLineIfFits(exp_row_start_x, exp_row_right_x, 120.0f);
     DrawPrecisionBanner(/*compact=*/true);
 
-    // Row 2: Output directory + Browse + compact checkboxes on a single row when space permits.
-    ImGui::SetNextItemWidth(std::max(260.0f, ImGui::GetContentRegionAvail().x * 0.44f));
+    // Row 2: Output directory + Browse + compact checkboxes (wraps cleanly on narrow widths).
+    ImGui::SetNextItemWidth(std::clamp(exp_avail_w * 0.44f, 150.0f, std::max(160.0f, exp_avail_w - 95.0f)));
     if (ImGui::InputTextWithHint("##OutputBundleDir", "Output Scene Bundle directory...", &output_bundle_dir_)) {
         InvalidatePreOverwritePreviewAndCrossSourceConfirmation();
     }
@@ -1213,7 +1271,7 @@ void SceneBundlePanel::DrawExportTab() {
     if (ImGui::Button("Browse...##BrowseExportDir")) {
         editor->OpenExportSceneBundleDirDialog();
     }
-    ImGui::SameLine();
+    SameLineIfFits(exp_row_start_x, exp_row_right_x, 115.0f);
     const bool mujoco_available = ReadOnlySceneExtractor::IsMuJoCoArtifactSupported();
     if (!mujoco_available) {
         ImGui::BeginDisabled();
@@ -1223,11 +1281,11 @@ void SceneBundlePanel::DrawExportTab() {
     } else {
         ImGui::Checkbox("MuJoCo XML##ExpMj", &include_compiled_mujoco_artifact_);
     }
-    ImGui::SameLine();
+    SameLineIfFits(exp_row_start_x, exp_row_right_x, 110.0f);
     ImGui::Checkbox("Authored IDs##ExpIds", &require_authored_stable_ids_);
-    ImGui::SameLine();
+    SameLineIfFits(exp_row_start_x, exp_row_right_x, 90.0f);
     ImGui::Checkbox("Fail Warn##ExpWarn", &fail_on_compile_warnings_);
-    ImGui::SameLine();
+    SameLineIfFits(exp_row_start_x, exp_row_right_x, 96.0f);
     if (ImGui::Checkbox("Overwrite##ExpOverwrite", &overwrite_existing_) && !overwrite_existing_) {
         confirm_cross_source_overwrite_ = false;
     }
@@ -1273,10 +1331,17 @@ void SceneBundlePanel::DrawExportTab() {
     }
 
     ImGui::Separator();
-    // Row 3: 2-column body -> Left: Dirty Dependencies & Status; Right: Pre-Overwrite Diff Preview (Constraint 3).
-    if (ImGui::BeginTable("ExportSplit", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoSavedSettings)) {
-        ImGui::TableSetupColumn("SaveState", ImGuiTableColumnFlags_WidthStretch, 0.44f);
-        ImGui::TableSetupColumn("PreOverwrite", ImGuiTableColumnFlags_WidthStretch, 0.56f);
+    // Row 3: 2-column body (stacks cleanly to 1 column when panel width < 540px).
+    const bool stacked_export = (exp_avail_w < 540.0f);
+    const int export_cols = stacked_export ? 1 : 2;
+    const ImGuiTableFlags export_table_flags =
+            (stacked_export ? ImGuiTableFlags_None : (ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) |
+            ImGuiTableFlags_NoSavedSettings;
+    if (ImGui::BeginTable("ExportSplit", export_cols, export_table_flags)) {
+        if (!stacked_export) {
+            ImGui::TableSetupColumn("SaveState", ImGuiTableColumnFlags_WidthStretch, 0.44f);
+            ImGui::TableSetupColumn("PreOverwrite", ImGuiTableColumnFlags_WidthStretch, 0.56f);
+        }
         ImGui::TableNextRow();
 
         ImGui::TableSetColumnIndex(0);
@@ -1298,7 +1363,13 @@ void SceneBundlePanel::DrawExportTab() {
                                last_export_.error_code.c_str(), last_export_.error.c_str());
         }
 
-        ImGui::TableSetColumnIndex(1);
+        if (stacked_export) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::Separator();
+        } else {
+            ImGui::TableSetColumnIndex(1);
+        }
         if (!target_dir_exists) {
             ImGui::TextDisabled("Pre-Overwrite Diff Preview: target directory does not exist yet (fresh export).");
         } else if (!has_pre_overwrite_preview_) {
@@ -1334,10 +1405,18 @@ void SceneBundlePanel::DrawAuditTab() {
         TriggerVerifyBundleAsync();
     }
 
-    // 2-column horizontal layout fits both Verify/Stale AND Semantic Diff cleanly above the fold at 1080p.
-    if (ImGui::BeginTable("AuditSplit", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoSavedSettings)) {
-        ImGui::TableSetupColumn("VerifyBundle", ImGuiTableColumnFlags_WidthStretch, 0.48f);
-        ImGui::TableSetupColumn("DiffBundles", ImGuiTableColumnFlags_WidthStretch, 0.52f);
+    // 2-column horizontal layout above 540px; stacks cleanly to 1 column on narrow panes.
+    const float audit_avail_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    const bool stacked_audit = (audit_avail_w < 540.0f);
+    const int audit_cols = stacked_audit ? 1 : 2;
+    const ImGuiTableFlags audit_table_flags =
+            (stacked_audit ? ImGuiTableFlags_None : (ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) |
+            ImGuiTableFlags_NoSavedSettings;
+    if (ImGui::BeginTable("AuditSplit", audit_cols, audit_table_flags)) {
+        if (!stacked_audit) {
+            ImGui::TableSetupColumn("VerifyBundle", ImGuiTableColumnFlags_WidthStretch, 0.48f);
+            ImGui::TableSetupColumn("DiffBundles", ImGuiTableColumnFlags_WidthStretch, 0.52f);
+        }
         ImGui::TableNextRow();
 
         // Left column: Verify Exported Bundle + Stale Dependencies
@@ -1428,7 +1507,13 @@ void SceneBundlePanel::DrawAuditTab() {
         }
 
         // Right column: Semantic & Physics Diff + always-visible Diff Two Bundles toggle.
-        ImGui::TableSetColumnIndex(1);
+        if (stacked_audit) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::Separator();
+        } else {
+            ImGui::TableSetColumnIndex(1);
+        }
         if (!last_diff_heading_.empty() && has_diff_report_) {
             ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f), "%s", last_diff_heading_.c_str());
         } else {

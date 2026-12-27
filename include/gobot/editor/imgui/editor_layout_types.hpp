@@ -118,4 +118,27 @@ struct EditorWorkspaceTopBarMetrics {
     float play_toolbar_end_x{0.0f};
 };
 
+struct EditorStatusBarMetrics {
+    bool visible{false};
+    float height{0.0f};
+    float width{0.0f};
+    float left_end_x{0.0f};
+    float right_start_x{0.0f};
+};
+
+struct EditorDockRescaleReport {
+    bool rescaled{false};
+    bool viewport_floor_enforced{false};
+    std::size_t scaled_node_count{0};
+    std::size_t clamped_floating_count{0};
+    float scale_x{1.0f};
+    float scale_y{1.0f};
+};
+
+enum class AssetBrowserResponsiveTier {
+    Wide,     // >= 1000dp: 3-pane (Categories/Dirs + Grid/List + Details Drawer)
+    Medium,   // 650..1000dp: 2-pane (Categories/Dirs + Grid/List, collapsible Details)
+    Compact,  // < 650dp: Grid-first single pane (Category/Folder dropdown + collapsible Details)
+};
+
 } // namespace gobot

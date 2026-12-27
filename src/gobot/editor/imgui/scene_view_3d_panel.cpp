@@ -1858,10 +1858,17 @@ ImVec2 SceneView3DPanel::GetToolBarSize(const ImVec2& screen_position) const {
     const float button_extent = std::max(30.0f, base_font_size * 1.32f);
     const float spacing = 4.0f;
     const float separator_width = 9.0f;
-    const float right_limit = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x - 8.0f;
+    const float content_right = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x - 8.0f;
+    // Reserve the top-right ViewCube band (128px + 8px margin) so narrow viewports (e.g. Scripting)
+    // wrap toolbar icons cleanly to the left of the orientation cube instead of colliding with it.
+    const float view_cube_reserved_w =
+            (ImGui::GetWindowWidth() >= 300.0f) ? 136.0f : 0.0f;
+    const float min_row_width = button_extent * 3.0f + spacing * 2.0f;
+    const float right_limit = std::max(screen_position.x + min_row_width,
+                                       content_right - view_cube_reserved_w);
 
-    constexpr int button_count = 14;
-    constexpr int separator_count = 6;
+    constexpr int button_count = 15;
+    constexpr int separator_count = 7;
     const float toolbar_width = button_count * button_extent +
                                 separator_count * separator_width +
                                 (button_count + separator_count - 1) * spacing;
@@ -1906,6 +1913,8 @@ ImVec2 SceneView3DPanel::GetToolBarSize(const ImVec2& screen_position) const {
     add_item(separator_width);
     add_item(button_extent); // renderer_mode
     add_item(button_extent); // assembly_diagnostics
+    add_item(separator_width);
+    add_item(button_extent); // maximize_viewport
     max_row_width = std::max(max_row_width, row_width);
 
     return {std::min(max_row_width, available_width), row_count * button_extent + (row_count - 1) * spacing};
@@ -1922,7 +1931,12 @@ void SceneView3DPanel::ToolBar(const ImVec2& screen_position)
     const float icon_font_size = std::max(18.0f, base_font_size * 1.08f);
     const float separator_height = button_extent * 0.68f;
     const float rounding = 4.0f;
-    const float right_limit = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x - 8.0f;
+    const float content_right = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x - 8.0f;
+    const float view_cube_reserved_w =
+            (ImGui::GetWindowWidth() >= 300.0f) ? 136.0f : 0.0f;
+    const float min_row_width = button_extent * 3.0f + 8.0f;
+    const float right_limit = std::max(screen_position.x + min_row_width,
+                                       content_right - view_cube_reserved_w);
     const float row_start_x = screen_position.x;
 
     ImGui::SetCursorScreenPos(screen_position);
@@ -2287,6 +2301,25 @@ void SceneView3DPanel::ToolBar(const ImVec2& screen_position)
             }
         }
         ImGui::EndPopup();
+    }
+
+    draw_separator();
+    {
+        auto* editor_inst = Editor::GetInstanceOrNull();
+        const bool viewport_maximized =
+                editor_inst != nullptr && editor_inst->IsPanelMaximized() &&
+                editor_inst->GetMaximizedPanelId() == "###scene_view3d";
+        draw_toolbar_button("maximize_viewport",
+                            viewport_maximized ? ICON_MDI_FULLSCREEN_EXIT : ICON_MDI_FULLSCREEN,
+                            viewport_maximized ? "Restore Layout (Shift+Space)"
+                                               : "Maximize 3D Viewport (Shift+Space)",
+                            viewport_maximized,
+                            editor_inst != nullptr,
+                            [&]() {
+                                if (editor_inst != nullptr) {
+                                    editor_inst->ToggleMaximizeViewport();
+                                }
+                            });
     }
 
     ImGui::PopStyleVar();

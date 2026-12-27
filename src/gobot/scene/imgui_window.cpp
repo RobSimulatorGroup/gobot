@@ -57,7 +57,7 @@ bool ImGuiWindow::Begin() {
     if (!closable_) {
         open_ = true;
     }
-    if (!open_) {
+    if (render_suppressed_ || !open_) {
         return false;
     }
 

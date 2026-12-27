@@ -746,13 +746,43 @@ void AssetBrowserPanel::RebuildFilteredEntries() {
     }
 }
 
-void AssetBrowserPanel::DrawToolbar() {
+void AssetBrowserPanel::DrawToolbar(AssetBrowserResponsiveTier tier, bool effective_details_open) {
     const auto worker_status = index_worker_.GetStatus();
+    const float avail_row_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    const float row_start_x = ImGui::GetCursorPosX();
+    const float row_right_x = row_start_x + avail_row_w;
+    auto same_line_or_wrap = [&](float next_item_w) {
+        const float spacing_x = ImGui::GetStyle().ItemSpacing.x;
+        const float cur_right = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+        if (cur_right > row_start_x && cur_right + spacing_x + next_item_w <= row_right_x) {
+            ImGui::SameLine();
+        }
+    };
+
+    if (tier == AssetBrowserResponsiveTier::Compact) {
+        if (ImGui::Button(ICON_MDI_FOLDER_OUTLINE " Folders##CompactFoldersBtn")) {
+            ImGui::OpenPopup("##CompactFoldersPopup");
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Browse asset categories and project folders");
+        }
+        if (ImGui::BeginPopup("##CompactFoldersPopup")) {
+            ImGui::BeginChild("##CompactFoldersPopupChild", ImVec2(230.0f, 300.0f), false);
+            DrawCategoryAndDirectoryPane(220.0f);
+            ImGui::EndChild();
+            ImGui::EndPopup();
+        }
+        ImGui::SameLine();
+    }
+
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(ICON_MDI_MAGNIFY);
     ImGui::SameLine(0.0f, 4.0f);
 
-    ImGui::SetNextItemWidth(std::clamp(ImGui::GetContentRegionAvail().x * 0.26f, 120.0f, 240.0f));
+    const float search_w = (tier == AssetBrowserResponsiveTier::Compact)
+                                   ? std::clamp(avail_row_w * 0.42f, 96.0f, 180.0f)
+                                   : std::clamp(avail_row_w * 0.26f, 120.0f, 240.0f);
+    ImGui::SetNextItemWidth(search_w);
     if (ImGui::InputTextWithHint("##AssetSearch", "Search name, label, group, tag...", &search_buffer_)) {
         if (query_.search_text != search_buffer_) {
             query_.search_text = search_buffer_;
@@ -767,7 +797,7 @@ void AssetBrowserPanel::DrawToolbar() {
         }
     }
 
-    ImGui::SameLine();
+    same_line_or_wrap(72.0f);
     const bool has_advanced_filter =
             query_.required_tool_mechanism_mask != ToolMechanism_None ||
             query_.required_sensor_mask != SensorCapability_None ||
@@ -857,7 +887,7 @@ void AssetBrowserPanel::DrawToolbar() {
         ImGui::EndPopup();
     }
 
-    ImGui::SameLine();
+    same_line_or_wrap(95.0f);
     bool compat = query_.only_compatible_with_selection;
     if (ImGui::Checkbox("Compatible", &compat)) {
         SetOnlyCompatibleWithSelection(compat);
@@ -874,20 +904,20 @@ void AssetBrowserPanel::DrawToolbar() {
         }
     }
 
-    ImGui::SameLine();
+    same_line_or_wrap(68.0f);
     if (ImGui::Button(view_mode_ == ViewMode::Grid
                               ? (ICON_MDI_VIEW_GRID " Grid##AssetViewToggle")
                               : (ICON_MDI_VIEW_LIST " List##AssetViewToggle"))) {
         view_mode_ = (view_mode_ == ViewMode::Grid) ? ViewMode::List : ViewMode::Grid;
     }
 
-    if (view_mode_ == ViewMode::Grid && ImGui::GetContentRegionAvail().x > 220.0f) {
-        ImGui::SameLine();
+    if (view_mode_ == ViewMode::Grid && tier != AssetBrowserResponsiveTier::Compact) {
+        same_line_or_wrap(82.0f);
         ImGui::SetNextItemWidth(76.0f);
         ImGui::SliderFloat("##AssetTileSize", &tile_size_, 64.0f, 160.0f, "%.0fpx");
     }
 
-    ImGui::SameLine();
+    same_line_or_wrap(32.0f);
     if (ImGui::Button(ICON_MDI_REFRESH "##AssetRefreshBtn")) {
         RefreshIndex(/*force_reparse=*/ImGui::GetIO().KeyShift);
     }
@@ -895,13 +925,17 @@ void AssetBrowserPanel::DrawToolbar() {
         ImGui::SetTooltip("Refresh project asset index & invalidate changed thumbnails\n(Shift+Click to force full reparse)");
     }
 
-    ImGui::SameLine();
-    if (ImGui::Button(show_details_drawer_ ? (ICON_MDI_CHEVRON_RIGHT " Details##ToggleDetails")
-                                           : (ICON_MDI_CHEVRON_LEFT " Details##ToggleDetails"))) {
-        show_details_drawer_ = !show_details_drawer_;
+    same_line_or_wrap(86.0f);
+    if (ImGui::Button(effective_details_open ? (ICON_MDI_CHEVRON_RIGHT " Details##ToggleDetails")
+                                             : (ICON_MDI_CHEVRON_LEFT " Details##ToggleDetails"))) {
+        if (tier == AssetBrowserResponsiveTier::Wide) {
+            show_details_drawer_ = !show_details_drawer_;
+        } else {
+            narrow_details_drawer_open_ = !narrow_details_drawer_open_;
+        }
     }
 
-    ImGui::SameLine();
+    same_line_or_wrap(64.0f);
     if (worker_status.running) {
         ImGui::TextDisabled("Indexing %zu/%zu...", worker_status.scanned_count, worker_status.total_count);
     } else if (snapshot_) {
@@ -1715,21 +1749,57 @@ void AssetBrowserPanel::OnImGuiContent() {
     PollIndexSnapshot();
     RefreshSelectionContextAndQuery();
 
-    DrawToolbar();
+    const float total_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    const Editor* editor = Editor::GetInstanceOrNull();
+    const float ui_scale = editor != nullptr
+                                   ? editor->GetEffectiveUIScale()
+                                   : std::clamp(ImGui::GetFontSize() / 18.0f, 0.75f, 4.0f);
+    const float dp_w = total_w / std::max(0.75f, ui_scale);
+
+    // P2-2 responsive 3-tier layout:
+    //   Wide   (>=1000dp): 3-pane (Categories/Dirs + Grid/List + Details Drawer)
+    //   Medium (650..1000dp): 2-pane (Categories/Dirs + Grid/List; Details collapses to toggle)
+    //   Compact (<650dp): Grid-first single pane (Folders popup + toggleable Details drawer)
+    AssetBrowserResponsiveTier tier = AssetBrowserResponsiveTier::Wide;
+    if (dp_w < 650.0f) {
+        tier = AssetBrowserResponsiveTier::Compact;
+    } else if (dp_w < 1000.0f) {
+        tier = AssetBrowserResponsiveTier::Medium;
+    }
+
+    const bool show_left = (tier != AssetBrowserResponsiveTier::Compact);
+    const bool show_details = (tier == AssetBrowserResponsiveTier::Wide)
+                                      ? show_details_drawer_
+                                      : narrow_details_drawer_open_;
+    last_responsive_tier_ = tier;
+    last_effective_left_pane_visible_ = show_left;
+    last_effective_details_visible_ = show_details;
+
+    DrawToolbar(tier, show_details);
     ImGui::Separator();
 
-    const float total_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-    const float left_w = std::clamp(total_w * 0.17f, 140.0f, 195.0f);
-    const float details_w = show_details_drawer_ ? std::clamp(total_w * 0.30f, 220.0f, 320.0f) : 0.0f;
+    const float content_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
     const float spacing = ImGui::GetStyle().ItemSpacing.x;
-    const float center_w = std::max(
-            120.0f,
-            total_w - left_w - (show_details_drawer_ ? (details_w + spacing * 2.0f) : spacing));
+    const float left_w = show_left
+                                 ? (tier == AssetBrowserResponsiveTier::Wide
+                                            ? std::clamp(content_w * 0.17f, 140.0f * ui_scale, 195.0f * ui_scale)
+                                            : std::clamp(content_w * 0.22f, 128.0f * ui_scale, 172.0f * ui_scale))
+                                 : 0.0f;
+    const float details_w = show_details
+                                    ? (tier == AssetBrowserResponsiveTier::Wide
+                                               ? std::clamp(content_w * 0.30f, 220.0f * ui_scale, 320.0f * ui_scale)
+                                               : std::clamp(content_w * 0.36f, 180.0f * ui_scale, 260.0f * ui_scale))
+                                    : 0.0f;
+    const float used_extra = (show_left ? (left_w + spacing) : 0.0f) +
+                             (show_details ? (details_w + spacing) : 0.0f);
+    const float center_w = std::max(120.0f, content_w - used_extra);
 
-    DrawCategoryAndDirectoryPane(left_w);
-    ImGui::SameLine();
+    if (show_left) {
+        DrawCategoryAndDirectoryPane(left_w);
+        ImGui::SameLine();
+    }
     DrawAssetContentPane(center_w);
-    if (show_details_drawer_) {
+    if (show_details) {
         ImGui::SameLine();
         DrawDetailsDrawer(details_w);
     }

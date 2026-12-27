@@ -656,7 +656,26 @@ void ResourcePanel::DrawResourceTree(DirectoryInformation* dir_info, bool root)
     DrawInlineResourceIcon(dir_info);
     row_rect.Add(ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
     ImGui::SameLine();
-    ImGui::TextUnformatted(dir_info->this_path.c_str());
+    const float avail_name_w = std::max(24.0f, ImGui::GetContentRegionAvail().x);
+    std::string display_name = dir_info->this_path;
+    bool was_truncated = false;
+    if (ImGui::CalcTextSize(display_name.c_str()).x > avail_name_w) {
+        const std::string ell = "...";
+        const float ell_w = ImGui::CalcTextSize(ell.c_str()).x;
+        if (avail_name_w <= ell_w) {
+            display_name = ell;
+        } else {
+            std::size_t keep = display_name.size();
+            while (keep > 1 &&
+                   ImGui::CalcTextSize(display_name.c_str(), display_name.c_str() + keep).x + ell_w >
+                           avail_name_w) {
+                --keep;
+            }
+            display_name = display_name.substr(0, keep) + ell;
+        }
+        was_truncated = true;
+    }
+    ImGui::TextUnformatted(display_name.c_str());
     row_rect.Add(ImRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax()));
     if (dir_info == selected_resource_ && pending_scroll_resource_path_ == dir_info->global_path) {
         ImGui::SetScrollHereY(0.5f);
@@ -664,6 +683,9 @@ void ResourcePanel::DrawResourceTree(DirectoryInformation* dir_info, bool root)
     }
     const bool row_hovered = ImGui::IsMouseHoveringRect(row_rect.Min, row_rect.Max, false) &&
                              ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByPopup);
+    if ((row_hovered || tree_item_hovered) && was_truncated && !ImGui::IsDragDropActive()) {
+        ImGui::SetTooltip("%s", dir_info->local_path.c_str());
+    }
     if ((row_hovered || tree_item_hovered) && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
         selected_resource_ = dir_info;
         if (dir_info->is_directory) {

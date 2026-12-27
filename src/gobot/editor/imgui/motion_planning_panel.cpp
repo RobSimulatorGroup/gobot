@@ -987,11 +987,20 @@ void MotionPlanningPanel::OnImGuiContent() {
         execution_ui_state_.observed_state = exec_session->GetState();
     }
 
-    // Status Banner
+    // Status Banner (measure remaining width AFTER "Status: <label>" and always wrap safely)
     ImGui::TextColored(StatusColor(diag.status), "Status: %s", StatusLabel(diag.status));
     if (!diag.status_message.empty() && diag.status != MotionPlanningStatus::Ready) {
-        ImGui::SameLine();
-        ImGui::TextDisabled("- %s", diag.status_message.c_str());
+        const float used_w = ImGui::GetItemRectSize().x + ImGui::GetStyle().ItemSpacing.x;
+        const float remaining_w = ImGui::GetContentRegionAvail().x - used_w;
+        const float msg_w = ImGui::CalcTextSize(diag.status_message.c_str()).x + 18.0f;
+        if (remaining_w >= msg_w) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("- %s", diag.status_message.c_str());
+        } else {
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextDisabled("%s", diag.status_message.c_str());
+            ImGui::PopTextWrapPos();
+        }
     }
     if (is_play_mode) {
         if (exec_session != nullptr && exec_session->IsActive()) {
