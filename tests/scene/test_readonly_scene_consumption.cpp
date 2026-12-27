@@ -685,6 +685,255 @@ TEST(TestReadOnlySceneConsumption, modular_scene_extraction_precision_gate_deter
 #endif
 }
 
+TEST(TestReadOnlySceneConsumption, compiled_mjcf_initial_state_keyframe_matches_descriptor_authoritative_state) {
+#ifdef GOBOT_HAS_MUJOCO
+    TempProject project("s45c_keyframe_equiv");
+    ProjectSettings::Scope scope(&project.settings);
+
+    // Author a scene combining:
+    //  - articulated robot with non-zero joint_reference_position != initial_position, non-zero initial_velocity,
+    //    position-driven joint, velocity-driven joint, and passive joint;
+    //  - rotated standalone RigidBody3D with non-zero initial linear & world angular velocities;
+    //  - second fixed-base 0-DOF robot checked separately below.
+    auto* root = Object::New<Node3D>();
+    root->SetName("KeyframeWorld");
+
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetFixedTimeStep(static_cast<RealType>(0.002));
+    ps->SetGravity(Vector3(0.0, 0.0, -9.81));
+    root->AddChild(ps);
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("arm_bot");
+    robot->SetStableId("arm_bot");
+    root->AddChild(robot);
+
+    auto* base = Object::New<Link3D>();
+    base->SetName("base_link");
+    base->SetStableId("base_link");
+    base->SetHasInertial(true);
+    base->SetMass(static_cast<RealType>(4.0));
+    base->SetInertiaDiagonal(Vector3(0.04, 0.04, 0.04));
+    robot->AddChild(base);
+
+    // Joint 1: Revolute with reference_position=0.20, initial_position=0.65, initial_velocity=-0.30, Position drive
+    auto* j1 = Object::New<Joint3D>();
+    j1->SetName("shoulder_joint");
+    j1->SetStableId("shoulder_joint");
+    j1->SetJointType(JointType::Revolute);
+    j1->SetParentLink("base_link");
+    j1->SetChildLink("upper_link");
+    j1->SetPosition(Vector3(0.0, 0.0, 0.50));
+    j1->SetAxis(Vector3(0.0, 1.0, 0.0));
+    j1->SetLowerLimit(static_cast<RealType>(-2.0));
+    j1->SetUpperLimit(static_cast<RealType>(2.0));
+    j1->SetJointReferencePosition(static_cast<RealType>(0.20));
+    j1->SetInitialPosition(static_cast<RealType>(0.65));
+    j1->SetInitialVelocity(static_cast<RealType>(-0.30));
+    j1->SetDriveMode(JointDriveMode::Position);
+    j1->SetDriveStiffness(static_cast<RealType>(60.0));
+    j1->SetDriveDamping(static_cast<RealType>(4.0));
+    base->AddChild(j1);
+
+    auto* upper = Object::New<Link3D>();
+    upper->SetName("upper_link");
+    upper->SetStableId("upper_link");
+    upper->SetHasInertial(true);
+    upper->SetMass(static_cast<RealType>(1.2));
+    upper->SetInertiaDiagonal(Vector3(0.01, 0.02, 0.02));
+    j1->AddChild(upper);
+
+    // Joint 2: Prismatic with reference_position=0.0, initial_position=0.12, initial_velocity=0.40, Velocity drive
+    auto* j2 = Object::New<Joint3D>();
+    j2->SetName("slide_joint");
+    j2->SetStableId("slide_joint");
+    j2->SetJointType(JointType::Prismatic);
+    j2->SetParentLink("upper_link");
+    j2->SetChildLink("tip_link");
+    j2->SetPosition(Vector3(0.30, 0.0, 0.0));
+    j2->SetAxis(Vector3(1.0, 0.0, 0.0));
+    j2->SetLowerLimit(static_cast<RealType>(-0.5));
+    j2->SetUpperLimit(static_cast<RealType>(0.5));
+    j2->SetJointReferencePosition(static_cast<RealType>(0.0));
+    j2->SetInitialPosition(static_cast<RealType>(0.12));
+    j2->SetInitialVelocity(static_cast<RealType>(0.40));
+    j2->SetDriveMode(JointDriveMode::Velocity);
+    j2->SetDriveDamping(static_cast<RealType>(8.0));
+    upper->AddChild(j2);
+
+    auto* tip = Object::New<Link3D>();
+    tip->SetName("tip_link");
+    tip->SetStableId("tip_link");
+    tip->SetHasInertial(true);
+    tip->SetMass(static_cast<RealType>(0.5));
+    tip->SetInertiaDiagonal(Vector3(0.002, 0.002, 0.002));
+    j2->AddChild(tip);
+
+    // Rotated standalone RigidBody3D with non-zero linear & world angular velocities
+    auto* rb = Object::New<RigidBody3D>();
+    rb->SetName("payload_rb");
+    rb->SetStableId("payload_rb");
+    rb->SetPosition(Vector3(1.2, -0.4, 0.85));
+    rb->SetQuaternion(Quaternion(Eigen::AngleAxis<RealType>(
+            static_cast<RealType>(0.65), Vector3(0.3, -0.5, 0.8).normalized())));
+    rb->SetHasInertial(true);
+    rb->SetMass(static_cast<RealType>(1.5));
+    rb->SetInertiaDiagonal(Vector3(0.02, 0.03, 0.04));
+    rb->SetInitialLinearVelocity(Vector3(0.15, -0.25, 0.05));
+    rb->SetInitialAngularVelocity(Vector3(0.4, -0.6, 0.8));
+    auto* rb_col = Object::New<CollisionShape3D>();
+    rb_col->SetName("payload_col");
+    rb_col->SetStableId("payload_col");
+    auto rb_box = MakeRef<BoxShape3D>();
+    rb_box->SetSize(Vector3(0.2, 0.2, 0.2));
+    rb_col->SetShape(rb_box);
+    rb->AddChild(rb_col);
+    root->AddChild(rb);
+
+    const std::string scene_path = "res://keyframe_equiv.jscn";
+    {
+        Ref<PackedScene> packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        ASSERT_TRUE(ResourceSaver::Save(packed, scene_path, ResourceSaverFlags::None));
+    }
+    Object::Delete(root);
+
+    ReadOnlySceneExportOptions opts;
+    opts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    opts.include_compiled_mujoco_artifact = true;
+    const ReadOnlySceneExportResult extracted =
+            ReadOnlySceneExtractor::LoadAndExtractFromPath(scene_path, opts);
+    ASSERT_TRUE(extracted.ok) << extracted.error;
+    ASSERT_TRUE(extracted.mujoco_artifact.has_value());
+
+    const std::string& xml = extracted.mujoco_artifact->content;
+    EXPECT_NE(xml.find("<keyframe>"), std::string::npos);
+    EXPECT_NE(xml.find("name=\"initial_state\""), std::string::npos);
+
+    const std::filesystem::path bundle_dir = project.dir / "keyframe_bundle";
+    std::string write_err;
+    ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(extracted, bundle_dir.string(), &write_err)) << write_err;
+
+    char mj_err[1024] = {};
+    const std::string xml_path = (bundle_dir / "compiled_model.xml").string();
+    std::unique_ptr<mjModel, decltype(&mj_deleteModel)> m(
+            mj_loadXML(xml_path.c_str(), nullptr, mj_err, sizeof(mj_err)), mj_deleteModel);
+    ASSERT_NE(m, nullptr) << mj_err;
+    ASSERT_EQ(m->nkey, 1);
+    const int key_id = mj_name2id(m.get(), mjOBJ_KEY, "initial_state");
+    ASSERT_EQ(key_id, 0);
+
+    // Verify qpos0 was NOT mutated to initial_position and default mj_makeData does NOT auto-apply keyframe!
+    const ReadOnlySceneDescriptor& d = extracted.descriptor;
+    const double tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 1e-12 : 1e-5;
+    std::unique_ptr<mjData, decltype(&mj_deleteData)> d_default(mj_makeData(m.get()), mj_deleteData);
+    ASSERT_NE(d_default, nullptr);
+    for (const auto& ij : d.initial_state.joints) {
+        const int jid = mj_name2id(m.get(), mjOBJ_JOINT, ij.runtime_joint_name.c_str());
+        ASSERT_GE(jid, 0);
+        const int qadr = m->jnt_qposadr[jid];
+        EXPECT_NEAR(m->qpos0[qadr], ij.reference_position, tol);
+        EXPECT_NEAR(d_default->qpos[qadr], ij.reference_position, tol);
+    }
+
+    // Path A: Restore from authoritative scene_descriptor.v1.json initial_state.
+    std::unique_ptr<mjData, decltype(&mj_deleteData)> d_desc(mj_makeData(m.get()), mj_deleteData);
+    ASSERT_NE(d_desc, nullptr);
+    for (const auto& ij : d.initial_state.joints) {
+        const int jid = mj_name2id(m.get(), mjOBJ_JOINT, ij.runtime_joint_name.c_str());
+        ASSERT_GE(jid, 0);
+        d_desc->qpos[m->jnt_qposadr[jid]] = ij.initial_position;
+        d_desc->qvel[m->jnt_dofadr[jid]] = ij.initial_velocity;
+    }
+    for (const auto& fb : d.initial_state.floating_bases) {
+        const int jid = mj_name2id(m.get(), mjOBJ_JOINT, fb.runtime_joint_name.c_str());
+        ASSERT_GE(jid, 0);
+        const int qadr = m->jnt_qposadr[jid];
+        const int dadr = m->jnt_dofadr[jid];
+        for (int k = 0; k < 3; ++k) d_desc->qpos[qadr + k] = fb.position_m[static_cast<std::size_t>(k)];
+        for (int k = 0; k < 4; ++k) d_desc->qpos[qadr + 3 + k] = fb.quaternion_wxyz[static_cast<std::size_t>(k)];
+        for (int k = 0; k < 3; ++k) d_desc->qvel[dadr + k] = fb.linear_velocity_world_mps[static_cast<std::size_t>(k)];
+        Quaterniond q(fb.quaternion_wxyz[0], fb.quaternion_wxyz[1], fb.quaternion_wxyz[2], fb.quaternion_wxyz[3]);
+        q.normalize();
+        const Vector3d w_body = q.conjugate() * Vector3d(
+                fb.angular_velocity_world_radps[0],
+                fb.angular_velocity_world_radps[1],
+                fb.angular_velocity_world_radps[2]);
+        d_desc->qvel[dadr + 3] = w_body.x();
+        d_desc->qvel[dadr + 4] = w_body.y();
+        d_desc->qvel[dadr + 5] = w_body.z();
+    }
+    for (const auto& act : d.initial_state.actuators) {
+        ASSERT_GE(act.control_index, 0);
+        ASSERT_LT(act.control_index, m->nu);
+        d_desc->ctrl[act.control_index] = act.initial_ctrl;
+    }
+
+    // Path B: Restore explicitly via mj_resetDataKeyframe(m, d_key, key_id).
+    std::unique_ptr<mjData, decltype(&mj_deleteData)> d_key(mj_makeData(m.get()), mj_deleteData);
+    ASSERT_NE(d_key, nullptr);
+    mj_resetDataKeyframe(m.get(), d_key.get(), key_id);
+
+    // Exact equivalence across qpos, qvel, ctrl immediately after restore!
+    // Note: mj_saveXMLString serializes XML numeric attributes to 6 significant digits (~5e-7 rel),
+    // while scene_descriptor.v1.json preserves full IEEE-754 f64 precision (authoritative source).
+    const double xml_tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 2e-6 : 1e-5;
+    for (int i = 0; i < m->nq; ++i) {
+        EXPECT_NEAR(d_key->qpos[i], d_desc->qpos[i], xml_tol) << "qpos[" << i << "]";
+    }
+    for (int i = 0; i < m->nv; ++i) {
+        EXPECT_NEAR(d_key->qvel[i], d_desc->qvel[i], xml_tol) << "qvel[" << i << "]";
+    }
+    for (int i = 0; i < m->nu; ++i) {
+        EXPECT_NEAR(d_key->ctrl[i], d_desc->ctrl[i], xml_tol) << "ctrl[" << i << "]";
+    }
+
+    // Step both paths 25 ticks and prove dynamic trajectory equivalence!
+    mj_forward(m.get(), d_desc.get());
+    mj_forward(m.get(), d_key.get());
+    for (int step = 0; step < 25; ++step) {
+        mj_step(m.get(), d_desc.get());
+        mj_step(m.get(), d_key.get());
+    }
+    const double post_step_tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 5e-6 : 2e-5;
+    for (int i = 0; i < m->nq; ++i) {
+        EXPECT_NEAR(d_key->qpos[i], d_desc->qpos[i], post_step_tol) << "post-step qpos[" << i << "]";
+    }
+    for (int i = 0; i < m->nv; ++i) {
+        EXPECT_NEAR(d_key->qvel[i], d_desc->qvel[i], post_step_tol) << "post-step qvel[" << i << "]";
+    }
+    for (int b = 0; b < m->nbody; ++b) {
+        for (int k = 0; k < 3; ++k) {
+            EXPECT_NEAR(d_key->xpos[3 * b + k], d_desc->xpos[3 * b + k], post_step_tol) << "body " << b;
+        }
+    }
+
+    // Edge case: 0-DOF fixed-base robot still compiles cleanly with named initial_state keyframe.
+    auto* static_root = Object::New<Node3D>();
+    static_root->SetName("StaticWorld");
+    auto* static_bot = Object::New<Robot3D>();
+    static_bot->SetName("fixed_bot");
+    static_bot->SetStableId("fixed_bot");
+    auto* static_link = Object::New<Link3D>();
+    static_link->SetName("fixed_base");
+    static_link->SetStableId("fixed_base");
+    static_link->SetHasInertial(true);
+    static_link->SetMass(static_cast<RealType>(1.0));
+    static_link->SetInertiaDiagonal(Vector3(0.01, 0.01, 0.01));
+    static_bot->AddChild(static_link);
+    static_root->AddChild(static_bot);
+    const ReadOnlySceneExportResult static_res =
+            ReadOnlySceneExtractor::Extract(static_root, "res://static_world.jscn", opts);
+    Object::Delete(static_root);
+    ASSERT_TRUE(static_res.ok) << static_res.error;
+    ASSERT_TRUE(static_res.mujoco_artifact.has_value());
+    EXPECT_NE(static_res.mujoco_artifact->content.find("name=\"initial_state\""), std::string::npos);
+#else
+    GTEST_SKIP() << "MuJoCo backend disabled in this build.";
+#endif
+}
+
 TEST(TestReadOnlySceneConsumption, stable_identity_survives_rename_remount_and_shared_tool_instantiation) {
     TempProject project("identity_stability");
     ProjectSettings::Scope scope(&project.settings);

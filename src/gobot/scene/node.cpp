@@ -481,11 +481,16 @@ void Node::SetStableId(const std::string& stable_id) {
         LOG_WARN("Ignoring invalid Node stable_id '{}'.", stable_id);
         return;
     }
+    resolved_stable_key_override_.clear();
     stable_id_ = stable_id;
 }
 
 const std::string& Node::GetStableId() const {
     return stable_id_;
+}
+
+void Node::SetResolvedStableKeyOverride(std::string stable_key) {
+    resolved_stable_key_override_ = std::move(stable_key);
 }
 
 void Node::ValidateChildName(Node* child, bool force_human_readable) {

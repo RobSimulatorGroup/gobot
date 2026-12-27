@@ -45,6 +45,7 @@ enum class ReadOnlySceneExportErrorCode : std::uint8_t {
     UnsupportedJointType = 12,
     PathFallbackIdentityNotAllowed = 13,
     Cancelled = 14,
+    InitialSelfContactDetected = 15,
 };
 
 struct SceneBundleProgressInfo {
@@ -497,6 +498,64 @@ struct ReadOnlySceneExportOptions {
     bool fail_on_compile_warnings{false};
     // Optional strict gate: reject scenes containing any exported entity with PathFallback identity.
     bool require_authored_stable_ids{false};
+    // Run t=0 robot internal self-contact preflight via forward kinematics (without advancing
+    // simulation time) after applying the complete authored initial state.
+    bool check_initial_self_contacts{true};
+    // Penetration depth threshold in meters above which robot internal self-contacts are reported (default 1 mm).
+    double initial_self_contact_penetration_threshold_m{0.001};
+    // Strict production gate: promote exceeding initial robot self-contacts from Warning to hard Error.
+    bool fail_on_initial_self_contact{false};
+};
+
+struct InitialSelfContactJointInfo {
+    std::string joint_name;
+    std::uint64_t stable_id{0};
+    std::string stable_key;
+    std::string scene_path;
+    std::string joint_type;
+    double initial_position{0.0};
+    double reference_position{0.0};
+};
+
+struct InitialSelfContactPair {
+    std::string robot_name;
+    std::uint64_t robot_stable_id{0};
+    std::string robot_stable_key;
+    std::string robot_scene_path;
+    std::string link_a_name;
+    std::uint64_t link_a_stable_id{0};
+    std::string link_a_stable_key;
+    std::string link_a_scene_path;
+    std::string shape_a_name;
+    std::uint64_t shape_a_stable_id{0};
+    std::string shape_a_stable_key;
+    std::string shape_a_scene_path;
+    std::string link_b_name;
+    std::uint64_t link_b_stable_id{0};
+    std::string link_b_stable_key;
+    std::string link_b_scene_path;
+    std::string shape_b_name;
+    std::uint64_t shape_b_stable_id{0};
+    std::string shape_b_stable_key;
+    std::string shape_b_scene_path;
+    double max_penetration_m{0.0};
+    std::uint64_t contact_point_count{0};
+    std::array<double, 3> contact_position_m{0.0, 0.0, 0.0};
+    std::vector<InitialSelfContactJointInfo> relevant_joints;
+};
+
+struct InitialSelfContactCheckReport {
+    bool enabled{true};
+    bool executed{false};
+    // "passed" | "warning" | "failed" | "disabled" | "skipped_backend_unavailable" | "error"
+    std::string status{"disabled"};
+    std::string backend;
+    std::string reason;
+    double penetration_threshold_m{0.001};
+    std::uint64_t checked_robot_count{0};
+    std::uint64_t total_self_contact_points{0};
+    double max_penetration_m{0.0};
+    std::vector<InitialSelfContactPair> pairs;
 };
 
 enum class SceneBundleTargetStateKind : std::uint8_t {
@@ -559,6 +618,7 @@ struct ReadOnlySceneExportResult {
     // Relative path inside bundle -> exact serialized file bytes (e.g. "assets/meshes/<sha256>.json").
     std::map<std::string, std::string> staged_asset_payloads;
     std::vector<PhysicsSceneCompileDiagnostic> diagnostics;
+    InitialSelfContactCheckReport initial_self_contact_check;
 };
 
 class GOBOT_EXPORT ReadOnlySceneExtractor {
@@ -643,6 +703,9 @@ public:
 
     // Converts a ReadOnlySceneDescriptor to canonical deterministic JSON.
     static Json ToJson(const ReadOnlySceneDescriptor& descriptor);
+
+    // Converts an InitialSelfContactCheckReport to canonical deterministic JSON.
+    static Json ToJson(const InitialSelfContactCheckReport& report);
 
     // Serializes an extracted scene result to a self-contained content-addressed bundle directory:
     //   - scene_descriptor.v1.json

@@ -3778,17 +3778,21 @@ bool Editor::ExtractCandidateDescriptorSnapshot(
         actual = SceneBundleValidationSource::LiveScene;
     }
 
+    ReadOnlySceneExportOptions preview_options = options;
+    preview_options.check_initial_self_contacts = false;
+    preview_options.fail_on_initial_self_contact = false;
+
     ReadOnlySceneExportResult extracted;
     std::string label;
     if (actual == SceneBundleValidationSource::SavedScene) {
-        extracted = ReadOnlySceneExtractor::LoadAndExtractFromPath(current_scene_path_, options);
+        extracted = ReadOnlySceneExtractor::LoadAndExtractFromPath(current_scene_path_, preview_options);
         label = "Saved Scene (" + current_scene_path_ + ")";
     } else {
         Node* root = GetEditedSceneRoot();
         if (root == nullptr) {
             return fail("Edited scene root is null.");
         }
-        extracted = ReadOnlySceneExtractor::Extract(root, current_scene_path_, options);
+        extracted = ReadOnlySceneExtractor::Extract(root, current_scene_path_, preview_options);
         if (extracted.ok && HasCurrentScenePath()) {
             const std::filesystem::path fs_path = ResolveAbsoluteResourcePath(current_scene_path_);
             std::error_code ec;
@@ -3964,6 +3968,7 @@ bool Editor::PrepareSceneBundleDiskExportJob(
         result.export_report.error_code = extracted.error_code;
         result.export_report.error = extracted.error;
         result.export_report.output_dir = options.output_dir;
+        result.export_report.initial_self_contact_check = extracted.initial_self_contact_check;
         result.export_report.extracted = extracted;
         return fail(ToString(extracted.error_code),
                     extracted.error.empty() ? "Scene Bundle extraction failed." : extracted.error);
@@ -4579,6 +4584,24 @@ bool Editor::PlayScene(ScenePlayStartOptions options) {
             RequestPlayError(error.empty() ? "Failed to build the runtime physics world." : error);
             return false;
         }
+        // Enable Motion mode on top-level runtime Robot3D clones strictly AFTER compiling the
+        // physics world (so q=0 assembly geometry compiles cleanly while SyncRuntimeSceneFromSimulation
+        // animates authored initial_position and live physics motion in the 3D viewport without
+        // mutating the authored edited scene).
+        auto enable_runtime_robot_motion = [](Node* node, auto&& self_ref) -> void {
+            if (node == nullptr) {
+                return;
+            }
+            if (auto* robot = Object::PointerCastTo<Robot3D>(node);
+                robot != nullptr && !robot->IsMountedSubRobot() &&
+                robot->GetMode() != RobotMode::Motion) {
+                robot->SetMode(RobotMode::Motion);
+            }
+            for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+                self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+            }
+        };
+        enable_runtime_robot_motion(play_root, enable_runtime_robot_motion);
     } else {
         simulation->SetSyncSceneOnFixedStep(false);
     }
