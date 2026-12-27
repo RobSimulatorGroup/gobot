@@ -15,27 +15,27 @@ namespace gobot {
 
 CapsuleShape3D::CapsuleShape3D() = default;
 
-void CapsuleShape3D::SetRadius(float radius) {
-    if (radius < 0.0f) {
+void CapsuleShape3D::SetRadius(RealType radius) {
+    if (radius < static_cast<RealType>(0.0)) {
         LOG_ERROR("CapsuleShape3D radius cannot be negative.");
         return;
     }
     radius_ = radius;
 }
 
-float CapsuleShape3D::GetRadius() const {
+RealType CapsuleShape3D::GetRadius() const {
     return radius_;
 }
 
-void CapsuleShape3D::SetHeight(float height) {
-    if (height < 0.0f) {
+void CapsuleShape3D::SetHeight(RealType height) {
+    if (height < static_cast<RealType>(0.0)) {
         LOG_ERROR("CapsuleShape3D height cannot be negative.");
         return;
     }
     height_ = height;
 }
 
-float CapsuleShape3D::GetHeight() const {
+RealType CapsuleShape3D::GetHeight() const {
     return height_;
 }
 
@@ -48,8 +48,8 @@ bool CapsuleShape3D::ValidatePropertyValue(
     }
     if (property_name == "radius" || property_name == "height") {
         bool ok = false;
-        const float number = value.convert<float>(&ok);
-        if (!ok || !std::isfinite(number) || number < 0.0f) {
+        const RealType number = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(number) || number < static_cast<RealType>(0.0)) {
             return false;
         }
         if (out_accepted_value != nullptr) {

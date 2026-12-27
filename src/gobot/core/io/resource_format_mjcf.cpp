@@ -1640,19 +1640,19 @@ Ref<Shape3D> MakeGeomShape(const mjModel* model, int geom_id) {
         }
         case mjGEOM_SPHERE: {
             Ref<SphereShape3D> shape = MakeRef<SphereShape3D>();
-            shape->SetRadius(static_cast<float>(size[0]));
+            shape->SetRadius(static_cast<RealType>(size[0]));
             return dynamic_pointer_cast<Shape3D>(shape);
         }
         case mjGEOM_CYLINDER: {
             Ref<CylinderShape3D> shape = MakeRef<CylinderShape3D>();
-            shape->SetRadius(static_cast<float>(size[0]));
-            shape->SetHeight(static_cast<float>(size[1] * 2.0));
+            shape->SetRadius(static_cast<RealType>(size[0]));
+            shape->SetHeight(static_cast<RealType>(size[1] * 2.0));
             return dynamic_pointer_cast<Shape3D>(shape);
         }
         case mjGEOM_CAPSULE: {
             Ref<CapsuleShape3D> shape = MakeRef<CapsuleShape3D>();
-            shape->SetRadius(static_cast<float>(size[0]));
-            shape->SetHeight(static_cast<float>(size[1] * 2.0));
+            shape->SetRadius(static_cast<RealType>(size[0]));
+            shape->SetHeight(static_cast<RealType>(size[1] * 2.0));
             return dynamic_pointer_cast<Shape3D>(shape);
         }
         default:
