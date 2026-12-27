@@ -89,8 +89,8 @@ public:
     // losing local state of other workspaces.
     bool RefreshWorkspaceFromDisk(std::string_view workspace_id);
 
-    // Save workspace layout (sanitized INI + panel visibility + dock size/scale) with atomic
-    // temp-file publish and multi-instance external-modification conflict protection.
+    // Save workspace layout (versioned sanitized INI + atomic workspace_state.json index switch)
+    // with multi-instance external-modification conflict protection.
     EditorWorkspaceSaveResult SaveWorkspaceState(
             std::string_view workspace_id,
             std::string_view sanitized_ini,
@@ -100,6 +100,19 @@ public:
             float ui_scale,
             bool modified_from_factory,
             EditorWorkspaceSaveReason reason);
+
+    // Strictly conflict-bound overwrite: refuses if expected_workspace_id does not match the
+    // unresolved conflict's workspace ID, and re-prompts if the disk state changed again after
+    // expected_conflict was observed.
+    EditorWorkspaceSaveResult ForceOverwriteConflictingWorkspace(
+            std::string_view expected_workspace_id,
+            const EditorWorkspaceConflictInfo& expected_conflict,
+            std::string_view sanitized_ini,
+            const std::map<std::string, bool>& panel_open,
+            float dock_width,
+            float dock_height,
+            float ui_scale,
+            bool modified_from_factory);
 
     // Update active_workspace_id in memory and optionally persist to workspace_state.json.
     EditorWorkspaceSaveResult SetActiveWorkspace(std::string_view workspace_id,
@@ -170,6 +183,23 @@ private:
     bool WriteStateSnapshotUnlocked(const DiskSnapshot& snap,
                                     std::string* out_written_sha256,
                                     std::string* out_error = nullptr) const;
+    EditorWorkspaceSaveResult CommitWorkspaceStateUnlocked(
+            const std::string& ws_key,
+            const EditorWorkspaceRecord& local_record_copy,
+            const std::string& clean_ini,
+            const std::string& clean_ini_sha,
+            const std::map<std::string, bool>& normalized_open,
+            float dock_width,
+            float dock_height,
+            float ui_scale,
+            bool modified_from_factory,
+            bool initialized_fresh_disk_snapshot,
+            bool merged_external_changes,
+            const std::string& old_ini_filename,
+            bool existing_ini_ok,
+            const std::string& disk_ini_sha,
+            DiskSnapshot& target_snap);
+    void SweepOrphanVersionedInisUnlocked(const DiskSnapshot& committed_snap) const;
     bool RunLegacyMigrationUnlocked();
     void RefreshAllIniBaselineHashesUnlocked();
     std::uint64_t GetBaselineRevisionForWorkspace(std::string_view workspace_id) const;

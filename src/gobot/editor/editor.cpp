@@ -3758,8 +3758,148 @@ bool Editor::ReloadWorkspacesFromDisk(std::string* out_error) {
     if (!workspace_manager_->ReloadFromDisk(out_error)) {
         return false;
     }
+    active_workspace_conflict_ = {};
+    pending_conflict_switch_target_id_.clear();
+    workspace_conflict_error_.clear();
+    open_workspace_conflict_modal_ = false;
+    save_layout_as_for_conflict_resolution_ = false;
     pending_workspace_action_ = PendingWorkspaceAction::ReloadFromDisk;
     return true;
+}
+
+bool Editor::HasPendingWorkspaceConflict() const {
+    if (active_workspace_conflict_.detected) {
+        return true;
+    }
+    return workspace_manager_ != nullptr && workspace_manager_->GetLastConflict().detected;
+}
+
+EditorWorkspaceConflictInfo Editor::GetActiveWorkspaceConflict() const {
+    if (active_workspace_conflict_.detected) {
+        return active_workspace_conflict_;
+    }
+    if (workspace_manager_ != nullptr) {
+        return workspace_manager_->GetLastConflict();
+    }
+    return {};
+}
+
+bool Editor::ResolveWorkspaceConflictReload(std::string* out_error) {
+    if (!workspace_persistence_enabled_ || workspace_manager_ == nullptr) {
+        if (out_error != nullptr) {
+            *out_error = "Workspace persistence is disabled.";
+        }
+        return false;
+    }
+    if (!workspace_manager_->ReloadFromDisk(out_error)) {
+        if (out_error != nullptr) {
+            workspace_conflict_error_ = *out_error;
+        }
+        return false;
+    }
+    const std::string paused_target = pending_conflict_switch_target_id_;
+    pending_conflict_switch_target_id_.clear();
+    active_workspace_conflict_ = {};
+    workspace_conflict_error_.clear();
+    open_workspace_conflict_modal_ = false;
+    save_layout_as_for_conflict_resolution_ = false;
+
+    if (!paused_target.empty() && workspace_manager_->FindWorkspace(paused_target) != nullptr) {
+        skip_outgoing_save_on_next_switch_ = true;
+        pending_workspace_action_ = PendingWorkspaceAction::SwitchWorkspace;
+        pending_workspace_target_id_ = paused_target;
+    } else {
+        pending_workspace_action_ = PendingWorkspaceAction::ReloadFromDisk;
+    }
+    SetAuthoringStatusNotice(false, "Reloaded workspace configuration from disk.");
+    return true;
+}
+
+bool Editor::ResolveWorkspaceConflictSaveAs(std::string_view display_name,
+                                            std::string* out_workspace_id,
+                                            std::string* out_error) {
+    if (!SaveCurrentLayoutAs(display_name, out_workspace_id, out_error)) {
+        return false;
+    }
+    if (workspace_manager_ != nullptr) {
+        workspace_manager_->ClearLastConflict();
+    }
+    pending_conflict_switch_target_id_.clear();
+    active_workspace_conflict_ = {};
+    workspace_conflict_error_.clear();
+    open_workspace_conflict_modal_ = false;
+    save_layout_as_for_conflict_resolution_ = false;
+    return true;
+}
+
+bool Editor::ResolveWorkspaceConflictOverwrite(std::string* out_error) {
+    if (!workspace_persistence_enabled_ || workspace_manager_ == nullptr) {
+        if (out_error != nullptr) {
+            *out_error = "Workspace persistence is disabled.";
+        }
+        return false;
+    }
+    const EditorWorkspaceConflictInfo conflict = GetActiveWorkspaceConflict();
+    if (!conflict.detected || conflict.conflicting_workspace_id.empty()) {
+        if (out_error != nullptr) {
+            *out_error = "No active workspace conflict to overwrite.";
+        }
+        return false;
+    }
+    if (active_workspace_id_ != conflict.conflicting_workspace_id) {
+        const std::string msg =
+                "Refusing to overwrite workspace '" + active_workspace_id_ +
+                "': active conflict belongs to workspace '" + conflict.conflicting_workspace_id + "'.";
+        workspace_conflict_error_ = msg;
+        if (out_error != nullptr) {
+            *out_error = msg;
+        }
+        return false;
+    }
+
+    const std::string sanitized_ini = CaptureCurrentSanitizedIni();
+    const auto open_map = CaptureCurrentPanelOpenMap();
+    const float ui_scale = imgui_manager_ != nullptr ? imgui_manager_->GetUIScale() : 1.0f;
+    const auto res = workspace_manager_->ForceOverwriteConflictingWorkspace(
+            active_workspace_id_, conflict, sanitized_ini, open_map,
+            last_dockspace_width_, last_dockspace_height_, ui_scale,
+            IsActiveWorkspaceModified() || IsActiveWorkspaceCustom());
+    if (!res.ok) {
+        if (res.conflict_detected) {
+            // Disk changed again during confirmation — refresh conflict state and re-prompt!
+            active_workspace_conflict_ = res.conflict;
+            workspace_conflict_error_ = res.error;
+            open_workspace_conflict_modal_ = true;
+            SetAuthoringStatusNotice(true, res.conflict.message);
+        } else {
+            workspace_conflict_error_ = res.error;
+        }
+        if (out_error != nullptr) {
+            *out_error = res.error;
+        }
+        return false;
+    }
+
+    const std::string paused_target = pending_conflict_switch_target_id_;
+    pending_conflict_switch_target_id_.clear();
+    active_workspace_conflict_ = {};
+    workspace_conflict_error_.clear();
+    open_workspace_conflict_modal_ = false;
+    save_layout_as_for_conflict_resolution_ = false;
+    if (!paused_target.empty() && workspace_manager_->FindWorkspace(paused_target) != nullptr) {
+        skip_outgoing_save_on_next_switch_ = true;
+        pending_workspace_action_ = PendingWorkspaceAction::SwitchWorkspace;
+        pending_workspace_target_id_ = paused_target;
+    }
+    SetAuthoringStatusNotice(false, "Saved workspace '" + GetActiveWorkspaceDisplayName() + "' to disk.");
+    return true;
+}
+
+void Editor::ResolveWorkspaceConflictCancel() {
+    pending_conflict_switch_target_id_.clear();
+    workspace_conflict_error_.clear();
+    open_workspace_conflict_modal_ = false;
+    save_layout_as_for_conflict_resolution_ = false;
 }
 
 bool Editor::ForceSaveActiveWorkspace(std::string* out_error) {
@@ -3769,6 +3909,9 @@ bool Editor::ForceSaveActiveWorkspace(std::string* out_error) {
         }
         return false;
     }
+    if (HasPendingWorkspaceConflict()) {
+        return ResolveWorkspaceConflictOverwrite(out_error);
+    }
     const std::string sanitized_ini = CaptureCurrentSanitizedIni();
     const auto open_map = CaptureCurrentPanelOpenMap();
     const float ui_scale = imgui_manager_ != nullptr ? imgui_manager_->GetUIScale() : 1.0f;
@@ -3776,8 +3919,14 @@ bool Editor::ForceSaveActiveWorkspace(std::string* out_error) {
             active_workspace_id_, sanitized_ini, open_map,
             last_dockspace_width_, last_dockspace_height_, ui_scale,
             IsActiveWorkspaceModified() || IsActiveWorkspaceCustom(),
-            EditorWorkspaceSaveReason::ForceOverwrite);
+            EditorWorkspaceSaveReason::ExplicitUserSave);
     if (!res.ok) {
+        if (res.conflict_detected) {
+            active_workspace_conflict_ = res.conflict;
+            workspace_conflict_error_ = res.error;
+            open_workspace_conflict_modal_ = true;
+            SetAuthoringStatusNotice(true, res.conflict.message);
+        }
         if (out_error != nullptr) {
             *out_error = res.error;
         }
@@ -3791,28 +3940,35 @@ bool Editor::FlushWorkspacePersistenceNow(EditorWorkspaceSaveReason reason) {
     if (!workspace_persistence_enabled_ || !has_rendered_dock_frame_ || workspace_manager_ == nullptr) {
         return false;
     }
-    PersistActiveWorkspace(reason);
-    return !workspace_manager_->GetLastConflict().detected;
+    const auto res = PersistActiveWorkspace(reason);
+    return res.ok && !res.conflict_detected;
 }
 
-void Editor::PersistActiveWorkspace(EditorWorkspaceSaveReason reason) {
+EditorWorkspaceSaveResult Editor::PersistActiveWorkspace(EditorWorkspaceSaveReason reason) {
+    EditorWorkspaceSaveResult res;
     if (!workspace_persistence_enabled_ || workspace_manager_ == nullptr || !has_rendered_dock_frame_) {
-        return;
+        return res;
     }
     const auto open_map = CaptureCurrentPanelOpenMap();
     const bool modified = IsActiveWorkspaceCustom() || IsActiveWorkspaceModified();
     const std::string sanitized_ini = modified ? CaptureCurrentSanitizedIni() : std::string{};
     const float ui_scale = imgui_manager_ != nullptr ? imgui_manager_->GetUIScale() : 1.0f;
-    const auto res = workspace_manager_->SaveWorkspaceState(
+    res = workspace_manager_->SaveWorkspaceState(
             active_workspace_id_, sanitized_ini, open_map,
             last_dockspace_width_, last_dockspace_height_, ui_scale,
             modified, reason);
     if (res.conflict_detected) {
+        active_workspace_conflict_ = res.conflict;
         LOG_WARN("{}", res.conflict.message);
         SetAuthoringStatusNotice(true, res.conflict.message);
     } else if (!res.ok && !res.error.empty()) {
         LOG_WARN("Failed persisting workspace '{}': {}", active_workspace_id_, res.error);
+    } else if (res.ok && active_workspace_conflict_.detected &&
+               active_workspace_conflict_.conflicting_workspace_id == active_workspace_id_) {
+        active_workspace_conflict_ = {};
+        workspace_conflict_error_.clear();
     }
+    return res;
 }
 
 void Editor::MaybeAutoSaveWorkspace(float dt_seconds) {
@@ -3937,8 +4093,20 @@ void Editor::ProcessPendingWorkspaceActionBeforeFrame() {
     }
 
     if (action == PendingWorkspaceAction::SwitchWorkspace) {
-        if (has_rendered_dock_frame_ && workspace_persistence_enabled_) {
-            PersistActiveWorkspace(EditorWorkspaceSaveReason::WorkspaceSwitch);
+        const bool skip_outgoing_save = skip_outgoing_save_on_next_switch_;
+        skip_outgoing_save_on_next_switch_ = false;
+        if (!skip_outgoing_save && has_rendered_dock_frame_ && workspace_persistence_enabled_) {
+            const EditorWorkspaceSaveResult save_res =
+                    PersistActiveWorkspace(EditorWorkspaceSaveReason::WorkspaceSwitch);
+            if (save_res.conflict_detected) {
+                // P1-1: Pause workspace switch on conflict so the user resolves the outgoing
+                // workspace explicitly instead of silently switching and misbinding overwrite.
+                pending_conflict_switch_target_id_ = target_id_req;
+                active_workspace_conflict_ = save_res.conflict;
+                workspace_conflict_error_.clear();
+                open_workspace_conflict_modal_ = true;
+                return;
+            }
         }
         workspace_manager_->RefreshWorkspaceFromDisk(target_id_req);
         load_workspace_into_imgui(target_id_req);
@@ -3946,6 +4114,7 @@ void Editor::ProcessPendingWorkspaceActionBeforeFrame() {
             const auto res = workspace_manager_->SetActiveWorkspace(
                     active_workspace_id_, true, EditorWorkspaceSaveReason::WorkspaceSwitch);
             if (res.conflict_detected) {
+                active_workspace_conflict_ = res.conflict;
                 SetAuthoringStatusNotice(true, res.conflict.message);
             }
         }
@@ -3953,6 +4122,10 @@ void Editor::ProcessPendingWorkspaceActionBeforeFrame() {
     }
 
     if (action == PendingWorkspaceAction::ResetCurrent) {
+        active_workspace_conflict_ = {};
+        pending_conflict_switch_target_id_.clear();
+        workspace_conflict_error_.clear();
+        open_workspace_conflict_modal_ = false;
         if (IsActiveWorkspaceCustom()) {
             workspace_manager_->RefreshWorkspaceFromDisk(active_workspace_id_);
             load_workspace_into_imgui(active_workspace_id_);
@@ -3975,6 +4148,10 @@ void Editor::ProcessPendingWorkspaceActionBeforeFrame() {
     }
 
     if (action == PendingWorkspaceAction::RestoreFactory) {
+        active_workspace_conflict_ = {};
+        pending_conflict_switch_target_id_.clear();
+        workspace_conflict_error_.clear();
+        open_workspace_conflict_modal_ = false;
         if (workspace_persistence_enabled_) {
             workspace_manager_->RestoreFactoryBuiltins();
         }
@@ -5819,6 +5996,7 @@ void Editor::OnImGuiContent() {
     DrawSceneReferencesDialog();
     DrawSaveLayoutAsDialog();
     DrawManageLayoutsDialog();
+    DrawWorkspaceConflictDialog();
 }
 
 void Editor::DrawMenuBar() {
@@ -6271,8 +6449,12 @@ void Editor::DrawSaveLayoutAsDialog() {
         }
         if (ImGui::Button("Save") || enter_pressed) {
             std::string err;
-            if (SaveCurrentLayoutAs(save_layout_name_buf_.data(), nullptr, &err)) {
+            const bool ok = save_layout_as_for_conflict_resolution_
+                                    ? ResolveWorkspaceConflictSaveAs(save_layout_name_buf_.data(), nullptr, &err)
+                                    : SaveCurrentLayoutAs(save_layout_name_buf_.data(), nullptr, &err);
+            if (ok) {
                 save_layout_error_.clear();
+                save_layout_as_for_conflict_resolution_ = false;
                 ImGui::CloseCurrentPopup();
             } else {
                 save_layout_error_ = err;
@@ -6281,6 +6463,88 @@ void Editor::DrawSaveLayoutAsDialog() {
         ImGui::SameLine();
         if (ImGui::Button("Cancel")) {
             save_layout_error_.clear();
+            const bool reopen_conflict =
+                    save_layout_as_for_conflict_resolution_ && HasPendingWorkspaceConflict() &&
+                    !pending_conflict_switch_target_id_.empty();
+            save_layout_as_for_conflict_resolution_ = false;
+            ImGui::CloseCurrentPopup();
+            if (reopen_conflict) {
+                open_workspace_conflict_modal_ = true;
+            }
+        }
+        ImGui::EndPopup();
+    }
+}
+
+void Editor::DrawWorkspaceConflictDialog() {
+    if (open_workspace_conflict_modal_) {
+        ImGui::OpenPopup("Workspace Save Conflict");
+        open_workspace_conflict_modal_ = false;
+    }
+    if (ImGui::BeginPopupModal("Workspace Save Conflict", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+        const EditorWorkspaceConflictInfo conflict = GetActiveWorkspaceConflict();
+        if (!conflict.detected) {
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+            return;
+        }
+        std::string conflict_name = conflict.conflicting_workspace_id;
+        if (workspace_manager_ != nullptr) {
+            if (const auto* rec = workspace_manager_->FindWorkspace(conflict.conflicting_workspace_id)) {
+                conflict_name = rec->display_name;
+            }
+        }
+        ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f),
+                           "Workspace '%s' was modified on disk by another instance.",
+                           conflict_name.c_str());
+        ImGui::PushTextWrapPos(480.0f);
+        ImGui::TextUnformatted(conflict.message.c_str());
+        if (!pending_conflict_switch_target_id_.empty()) {
+            std::string target_name = pending_conflict_switch_target_id_;
+            if (workspace_manager_ != nullptr) {
+                if (const auto* rec = workspace_manager_->FindWorkspace(pending_conflict_switch_target_id_)) {
+                    target_name = rec->display_name;
+                }
+            }
+            ImGui::TextDisabled("Workspace switch to '%s' is paused until this conflict is resolved.",
+                                target_name.c_str());
+        }
+        if (!workspace_conflict_error_.empty() && workspace_conflict_error_ != conflict.message) {
+            ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "%s",
+                               workspace_conflict_error_.c_str());
+        }
+        ImGui::PopTextWrapPos();
+        ImGui::Separator();
+
+        if (ImGui::Button("Reload From Disk")) {
+            std::string err;
+            if (ResolveWorkspaceConflictReload(&err)) {
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Save As New Preset...")) {
+            save_layout_name_buf_.fill('\0');
+            save_layout_error_.clear();
+            save_layout_as_for_conflict_resolution_ = true;
+            open_save_layout_as_modal_ = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        const bool ws_matches = (active_workspace_id_ == conflict.conflicting_workspace_id);
+        ImGui::BeginDisabled(!ws_matches);
+        const std::string overwrite_label = "Overwrite '" + conflict_name + "'##conflict_overwrite";
+        if (ImGui::Button(overwrite_label.c_str())) {
+            std::string err;
+            if (ResolveWorkspaceConflictOverwrite(&err)) {
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) {
+            ResolveWorkspaceConflictCancel();
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
@@ -6294,30 +6558,54 @@ void Editor::DrawManageLayoutsDialog() {
     }
     if (ImGui::BeginPopupModal("Manage Layouts", nullptr,
                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
-        if (workspace_manager_ != nullptr && workspace_manager_->GetLastConflict().detected) {
-            const auto& conflict = workspace_manager_->GetLastConflict();
+        const EditorWorkspaceConflictInfo conflict = GetActiveWorkspaceConflict();
+        if (workspace_manager_ != nullptr && conflict.detected) {
+            std::string conflict_name = conflict.conflicting_workspace_id;
+            if (const auto* rec = workspace_manager_->FindWorkspace(conflict.conflicting_workspace_id)) {
+                conflict_name = rec->display_name;
+            }
+            const bool ws_matches = (active_workspace_id_ == conflict.conflicting_workspace_id);
             ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f),
-                               "External workspace modification detected:");
+                               "External workspace modification detected (%s):",
+                               conflict_name.c_str());
             ImGui::PushTextWrapPos(460.0f);
             ImGui::TextUnformatted(conflict.message.c_str());
+            if (!ws_matches) {
+                ImGui::TextColored(
+                        ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
+                        "Active workspace '%s' does not match conflicting workspace '%s'; "
+                        "direct overwrite is blocked.",
+                        active_workspace_id_.c_str(), conflict.conflicting_workspace_id.c_str());
+            }
             ImGui::PopTextWrapPos();
             if (ImGui::Button("Reload From Disk")) {
                 std::string err;
-                if (!ReloadWorkspacesFromDisk(&err)) {
+                if (!ResolveWorkspaceConflictReload(&err)) {
                     manage_layouts_error_ = err;
                 } else {
                     manage_layouts_error_.clear();
                 }
             }
             ImGui::SameLine();
-            if (ImGui::Button("Overwrite Disk With Current")) {
+            if (ImGui::Button("Save As New Preset...")) {
+                save_layout_name_buf_.fill('\0');
+                save_layout_error_.clear();
+                save_layout_as_for_conflict_resolution_ = true;
+                open_save_layout_as_modal_ = true;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!ws_matches);
+            const std::string overwrite_btn = "Overwrite '" + conflict_name + "'##manage_overwrite";
+            if (ImGui::Button(overwrite_btn.c_str())) {
                 std::string err;
-                if (!ForceSaveActiveWorkspace(&err)) {
+                if (!ResolveWorkspaceConflictOverwrite(&err)) {
                     manage_layouts_error_ = err;
                 } else {
                     manage_layouts_error_.clear();
                 }
             }
+            ImGui::EndDisabled();
             ImGui::Separator();
         }
 

@@ -86,6 +86,8 @@ struct EditorWorkspaceConflictInfo {
     std::uint64_t disk_revision{0};
     std::string disk_writer_instance_id;
     std::string conflicting_workspace_id;
+    std::string observed_disk_state_sha256;
+    std::string observed_disk_ini_sha256;
 };
 
 struct EditorWorkspaceMigrationReport {

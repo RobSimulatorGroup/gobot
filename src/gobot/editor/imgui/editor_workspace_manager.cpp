@@ -12,6 +12,7 @@
 #include <fstream>
 #include <sstream>
 #include <system_error>
+#include <unordered_set>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -105,7 +106,163 @@ bool ReadFileBytes(const std::filesystem::path& path, std::string* out_bytes, st
 
 bool WriteFileAtomic(const std::filesystem::path& target,
                      std::string_view bytes,
-                     std::string* out_error = nullptr) {
+                     std::string* out_error = nullptr);
+
+void FsyncDirectoryBestEffort(const std::filesystem::path& dir) {
+#ifndef _WIN32
+    if (dir.empty()) {
+        return;
+    }
+    const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY);
+    if (fd >= 0) {
+        (void)::fsync(fd);
+        ::close(fd);
+    }
+#else
+    (void)dir;
+#endif
+}
+
+bool WriteAndVerifyVersionedIniFile(const std::filesystem::path& ini_path,
+                                    std::string_view bytes,
+                                    std::string_view expected_sha256,
+                                    std::string* out_error = nullptr) {
+    if (!WriteFileAtomic(ini_path, bytes, out_error)) {
+        return false;
+    }
+    std::string read_back;
+    std::string verify_err;
+    if (!ReadFileBytes(ini_path, &read_back, &verify_err) ||
+        read_back != bytes ||
+        Sha256Hex(read_back) != expected_sha256) {
+        std::error_code rm_ec;
+        std::filesystem::remove(ini_path, rm_ec);
+        if (out_error != nullptr) {
+            *out_error = "Written layout INI verification failed for '" + ini_path.string() +
+                         "'" + (verify_err.empty() ? "." : (": " + verify_err));
+        }
+        return false;
+    }
+    return true;
+}
+
+bool IsLowerHexString(std::string_view s) {
+    if (s.empty()) {
+        return false;
+    }
+    for (unsigned char c : s) {
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsDigitsString(std::string_view s) {
+    if (s.empty()) {
+        return false;
+    }
+    for (unsigned char c : s) {
+        if (!(c >= '0' && c <= '9')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Strict matcher for versioned INI filenames created by EditorWorkspaceManager:
+//   (builtin_<slug> | custom_<slug>).r<digits>_<12hex>[_<digits>].ini
+bool IsManagedVersionedLayoutFilename(std::string_view filename) {
+    if (!EditorWorkspaceManager::IsSafeLayoutFilename(filename)) {
+        return false;
+    }
+    if (filename.substr(0, 8) != "builtin_" && filename.substr(0, 7) != "custom_") {
+        return false;
+    }
+    const std::size_t dot_r = filename.find(".r");
+    if (dot_r == std::string_view::npos || dot_r < 8) {
+        return false;
+    }
+    const std::string_view rest = filename.substr(dot_r + 2, filename.size() - (dot_r + 2) - 4);
+    const std::size_t under1 = rest.find('_');
+    if (under1 == std::string_view::npos) {
+        return false;
+    }
+    const std::string_view rev_part = rest.substr(0, under1);
+    if (!IsDigitsString(rev_part)) {
+        return false;
+    }
+    const std::string_view after_rev = rest.substr(under1 + 1);
+    const std::size_t under2 = after_rev.find('_');
+    if (under2 == std::string_view::npos) {
+        return after_rev.size() == 12 && IsLowerHexString(after_rev);
+    }
+    const std::string_view hash_part = after_rev.substr(0, under2);
+    const std::string_view suffix_part = after_rev.substr(under2 + 1);
+    return hash_part.size() == 12 && IsLowerHexString(hash_part) && IsDigitsString(suffix_part);
+}
+
+std::string MakeVersionedLayoutFilename(std::string_view workspace_id,
+                                        bool is_builtin,
+                                        std::uint64_t target_revision,
+                                        std::string_view content_sha256,
+                                        const std::filesystem::path& layouts_dir) {
+    std::string base;
+    if (is_builtin) {
+        base = "builtin_" + std::string(workspace_id);
+    } else if (workspace_id == "migrated_previous") {
+        base = "custom_migrated_previous";
+    } else {
+        base = std::string(workspace_id);
+    }
+    const std::string short_hash =
+            content_sha256.size() >= 12 ? std::string(content_sha256.substr(0, 12))
+                                        : std::string(content_sha256);
+    const std::string stem = base + ".r" + std::to_string(target_revision) + "_" + short_hash;
+    std::string candidate = stem + ".ini";
+    std::error_code ec;
+    int collision_suffix = 2;
+    while (std::filesystem::exists(layouts_dir / candidate, ec)) {
+        candidate = stem + "_" + std::to_string(collision_suffix++) + ".ini";
+    }
+    return candidate;
+}
+
+bool IsFilenameReferencedBySnapshot(
+        std::string_view filename,
+        const std::map<std::string, EditorWorkspaceRecord>& workspaces) {
+    if (filename.empty()) {
+        return false;
+    }
+    for (const auto& [_, rec] : workspaces) {
+        if (rec.ini_filename == filename) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void RemoveUnreferencedIniBestEffort(
+        const std::filesystem::path& layouts_dir,
+        std::string_view filename,
+        const std::map<std::string, EditorWorkspaceRecord>& committed_workspaces) {
+    if (filename.empty() || !EditorWorkspaceManager::IsSafeLayoutFilename(filename)) {
+        return;
+    }
+    if (IsFilenameReferencedBySnapshot(filename, committed_workspaces)) {
+        return;
+    }
+    const std::filesystem::path ini_path = layouts_dir / std::string(filename);
+    if (!IsRegularNonSymlinkFile(ini_path)) {
+        return;
+    }
+    std::error_code rm_ec;
+    std::filesystem::remove(ini_path, rm_ec);
+}
+
+bool WriteFileAtomic(const std::filesystem::path& target,
+                     std::string_view bytes,
+                     std::string* out_error) {
     std::error_code ec;
     const std::filesystem::path parent = target.parent_path();
     if (!parent.empty()) {
@@ -216,6 +373,7 @@ bool WriteFileAtomic(const std::filesystem::path& target,
         }
         return false;
     }
+    FsyncDirectoryBestEffort(parent);
     return true;
 #endif
 }
@@ -342,6 +500,93 @@ bool WorkspaceRecordContentEquals(const EditorWorkspaceRecord& a, const EditorWo
            a.panel_open == b.panel_open;
 }
 
+// Dear ImGui's DockContextBuildAddWindowsToNodes() asserts `node != NULL` and dereferences it in
+// Release builds if a [Window] references a DockId that does not exist in [Docking][Data]. Strip
+// any dangling DockId lines before feeding INI text to ImGui::LoadIniSettingsFromMemory() so
+// hand-edited or partial INI files can never crash the Editor (SanitizeEditorDockLayout then
+// re-docks those panels cleanly into their canonical slots).
+std::string StripDanglingWindowDockIds(std::string_view sanitized_ini) {
+    std::unordered_set<std::uint32_t> declared_dock_ids;
+    {
+        bool in_docking_data = false;
+        std::size_t pos = 0;
+        while (pos < sanitized_ini.size()) {
+            std::size_t line_end = sanitized_ini.find('\n', pos);
+            const bool has_nl = (line_end != std::string_view::npos);
+            if (!has_nl) {
+                line_end = sanitized_ini.size();
+            }
+            std::string_view line = sanitized_ini.substr(pos, line_end - pos);
+            if (!line.empty() && line.back() == '\r') {
+                line.remove_suffix(1);
+            }
+            pos = has_nl ? (line_end + 1) : sanitized_ini.size();
+
+            if (line.size() >= 4 && line.front() == '[' && line.back() == ']') {
+                in_docking_data = (line == "[Docking][Data]");
+                continue;
+            }
+            if (!in_docking_data) {
+                continue;
+            }
+            std::string line_str(line);
+            const char* p = line_str.c_str();
+            while (*p == ' ' || *p == '\t') {
+                ++p;
+            }
+            if (std::strncmp(p, "DockNode", 8) == 0) {
+                p += 8;
+            } else if (std::strncmp(p, "DockSpace", 9) == 0) {
+                p += 9;
+            } else {
+                continue;
+            }
+            while (*p == ' ' || *p == '\t') {
+                ++p;
+            }
+            unsigned int node_id = 0;
+            int consumed = 0;
+            if (std::sscanf(p, "ID=0x%08X%n", &node_id, &consumed) == 1 && node_id != 0) {
+                declared_dock_ids.insert(static_cast<std::uint32_t>(node_id));
+            }
+        }
+    }
+
+    std::string out;
+    out.reserve(sanitized_ini.size());
+    bool in_window_section = false;
+    std::size_t pos = 0;
+    while (pos < sanitized_ini.size()) {
+        std::size_t line_end = sanitized_ini.find('\n', pos);
+        const bool has_nl = (line_end != std::string_view::npos);
+        if (!has_nl) {
+            line_end = sanitized_ini.size();
+        }
+        std::string_view line = sanitized_ini.substr(pos, line_end - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
+        }
+        pos = has_nl ? (line_end + 1) : sanitized_ini.size();
+
+        if (line.size() >= 4 && line.front() == '[' && line.back() == ']') {
+            in_window_section = (line.substr(0, 9) == "[Window][");
+        } else if (in_window_section && line.substr(0, 9) == "DockId=0x") {
+            unsigned int dock_id = 0;
+            const std::string line_str(line);
+            if (std::sscanf(line_str.c_str(), "DockId=0x%08X", &dock_id) == 1 &&
+                dock_id != 0 &&
+                !declared_dock_ids.contains(static_cast<std::uint32_t>(dock_id))) {
+                continue;
+            }
+        }
+        out.append(line.data(), line.size());
+        if (has_nl) {
+            out.push_back('\n');
+        }
+    }
+    return out;
+}
+
 std::map<std::string, bool> InferPanelOpenFromSanitizedIni(std::string_view sanitized_ini) {
     std::map<std::string, bool> open_map =
             EditorWorkspaceManager::MakeFactoryPanelOpenMap(EditorWorkspacePreset::Default);
@@ -375,7 +620,7 @@ std::map<std::string, bool> EditorWorkspaceManager::MakeFactoryPanelOpenMap(Edit
 }
 
 bool EditorWorkspaceManager::IsSafeLayoutFilename(std::string_view filename) {
-    if (filename.size() < 5 || filename.size() > 96) {
+    if (filename.size() < 5 || filename.size() > 128) {
         return false;
     }
     if (filename.front() == '.' || filename.substr(filename.size() - 4) != ".ini") {
@@ -414,6 +659,67 @@ bool EditorWorkspaceManager::ValidateSanitizedLayoutIni(std::string_view sanitiz
             *out_error = "Layout INI contains no valid docking or registered panel sections.";
         }
         return false;
+    }
+
+    // Validate [Docking][Data] structural integrity: every Split=X/Y node must have 2 children so
+    // Dear ImGui's DockNodeTreeUpdatePosSize() never dereferences a null ChildNodes[1] on load.
+    std::unordered_map<std::uint32_t, int> split_child_counts;
+    bool in_docking = false;
+    std::size_t pos = 0;
+    while (pos < resanitized.size()) {
+        std::size_t line_end = resanitized.find('\n', pos);
+        if (line_end == std::string::npos) {
+            line_end = resanitized.size();
+        }
+        std::string_view line(resanitized.data() + pos, line_end - pos);
+        pos = (line_end < resanitized.size()) ? (line_end + 1) : resanitized.size();
+        if (line.size() >= 4 && line.front() == '[' && line.back() == ']') {
+            in_docking = (line == "[Docking][Data]");
+            continue;
+        }
+        if (!in_docking) {
+            continue;
+        }
+        std::string line_str(line);
+        const char* p = line_str.c_str();
+        while (*p == ' ' || *p == '\t') {
+            ++p;
+        }
+        if (std::strncmp(p, "DockNode", 8) == 0) {
+            p += 8;
+        } else if (std::strncmp(p, "DockSpace", 9) == 0) {
+            p += 9;
+        } else {
+            continue;
+        }
+        while (*p == ' ' || *p == '\t') {
+            ++p;
+        }
+        unsigned int node_id = 0;
+        int r = 0;
+        if (std::sscanf(p, "ID=0x%08X%n", &node_id, &r) != 1 || node_id == 0) {
+            continue;
+        }
+        p += r;
+        unsigned int parent_id = 0;
+        if (std::sscanf(p, " Parent=0x%08X%n", &parent_id, &r) == 1 && parent_id != 0) {
+            auto pit = split_child_counts.find(static_cast<std::uint32_t>(parent_id));
+            if (pit != split_child_counts.end()) {
+                ++pit->second;
+            }
+        }
+        if (line.find("Split=X") != std::string_view::npos ||
+            line.find("Split=Y") != std::string_view::npos) {
+            split_child_counts[static_cast<std::uint32_t>(node_id)] = 0;
+        }
+    }
+    for (const auto& [nid, child_count] : split_child_counts) {
+        if (child_count != 2) {
+            if (out_error != nullptr) {
+                *out_error = "Layout INI has malformed split DockNode without two children.";
+            }
+            return false;
+        }
     }
     return true;
 }
@@ -684,6 +990,14 @@ bool EditorWorkspaceManager::ReadDiskSnapshotUnlocked(DiskSnapshot* out_snapshot
             EditorWorkspaceRecord rec;
             if (is_builtin_entry) {
                 rec = out_snapshot->workspaces[ws_id];
+                if (ws_json.contains("ini_file") && ws_json["ini_file"].is_string()) {
+                    const std::string cand = ws_json["ini_file"].get<std::string>();
+                    if (cand.empty()) {
+                        rec.ini_filename.clear();
+                    } else if (IsSafeLayoutFilename(cand)) {
+                        rec.ini_filename = cand;
+                    }
+                }
             } else {
                 rec.id = ws_id;
                 rec.is_builtin = false;
@@ -807,10 +1121,37 @@ bool EditorWorkspaceManager::WriteStateSnapshotUnlocked(const DiskSnapshot& snap
     return true;
 }
 
+void EditorWorkspaceManager::SweepOrphanVersionedInisUnlocked(
+        const DiskSnapshot& committed_snap) const {
+    std::error_code ec;
+    if (layouts_dir_.empty() || !std::filesystem::exists(layouts_dir_, ec) ||
+        !std::filesystem::is_directory(layouts_dir_, ec)) {
+        return;
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(layouts_dir_, ec)) {
+        if (ec) {
+            break;
+        }
+        const std::filesystem::path entry_path = entry.path();
+        const std::string name = entry_path.filename().string();
+        if (!IsManagedVersionedLayoutFilename(name)) {
+            continue;
+        }
+        if (IsFilenameReferencedBySnapshot(name, committed_snap.workspaces)) {
+            continue;
+        }
+        if (!IsRegularNonSymlinkFile(entry_path)) {
+            continue;
+        }
+        std::error_code rm_ec;
+        std::filesystem::remove(entry_path, rm_ec);
+    }
+}
+
 void EditorWorkspaceManager::RefreshAllIniBaselineHashesUnlocked() {
     loaded_ini_sha256_.clear();
     for (const auto& [id, rec] : workspaces_) {
-        if (!IsSafeLayoutFilename(rec.ini_filename)) {
+        if (rec.ini_filename.empty() || !IsSafeLayoutFilename(rec.ini_filename)) {
             loaded_ini_sha256_[id] = "";
             continue;
         }
@@ -866,11 +1207,13 @@ bool EditorWorkspaceManager::RunLegacyMigrationUnlocked() {
         return false;
     }
 
-    // Step 3: Write sanitized legacy layout to layouts/custom_migrated_previous.ini atomically.
+    // Step 3: Write and verify versioned sanitized legacy layout before committing workspace_state.json.
     const std::string migrated_id = "migrated_previous";
-    const std::string migrated_ini_file = "custom_migrated_previous.ini";
+    const std::string sanitized_sha = Sha256Hex(sanitized);
+    const std::string migrated_ini_file =
+            MakeVersionedLayoutFilename(migrated_id, false, 1, sanitized_sha, layouts_dir_);
     const std::filesystem::path migrated_ini_path = layouts_dir_ / migrated_ini_file;
-    if (!WriteFileAtomic(migrated_ini_path, sanitized, &io_err)) {
+    if (!WriteAndVerifyVersionedIniFile(migrated_ini_path, sanitized, sanitized_sha, &io_err)) {
         migration_report_.error = "Failed writing migrated layout file: " + io_err;
         LOG_WARN("{}", migration_report_.error);
         return false;
@@ -883,7 +1226,7 @@ bool EditorWorkspaceManager::RunLegacyMigrationUnlocked() {
     migrated_rec.is_migrated = true;
     migrated_rec.fallback_preset = EditorWorkspacePreset::Default;
     migrated_rec.ini_filename = migrated_ini_file;
-    migrated_rec.ini_sha256 = Sha256Hex(sanitized);
+    migrated_rec.ini_sha256 = sanitized_sha;
     migrated_rec.modified_from_factory = true;
     migrated_rec.panel_open = InferPanelOpenFromSanitizedIni(sanitized);
 
@@ -897,6 +1240,8 @@ bool EditorWorkspaceManager::RunLegacyMigrationUnlocked() {
     snap.revision = 1;
     std::string written_sha;
     if (!WriteStateSnapshotUnlocked(snap, &written_sha, &io_err)) {
+        std::error_code rm_ec;
+        std::filesystem::remove(migrated_ini_path, rm_ec);
         migration_report_.error = "Failed persisting migrated workspace_state.json: " + io_err;
         LOG_WARN("{}", migration_report_.error);
         ResetToFactoryInMemory();
@@ -968,6 +1313,7 @@ bool EditorWorkspaceManager::Initialize(const std::filesystem::path& config_dir)
     if (snap.exists) {
         ApplyFullDiskReloadToInMemory(snap);
         RefreshAllIniBaselineHashesUnlocked();
+        SweepOrphanVersionedInisUnlocked(snap);
         initialized_ = true;
         return true;
     }
@@ -1053,9 +1399,19 @@ bool EditorWorkspaceManager::LoadWorkspaceIni(std::string_view workspace_id,
         return false;
     }
     const EditorWorkspaceRecord* rec = FindWorkspace(workspace_id);
-    if (rec == nullptr || !IsSafeLayoutFilename(rec->ini_filename)) {
+    if (rec == nullptr) {
         if (out_error != nullptr) {
-            *out_error = "Unknown workspace or invalid INI filename.";
+            *out_error = "Unknown workspace id.";
+        }
+        return false;
+    }
+    if (rec->ini_filename.empty()) {
+        loaded_ini_sha256_[rec->id] = "";
+        return false;
+    }
+    if (!IsSafeLayoutFilename(rec->ini_filename)) {
+        if (out_error != nullptr) {
+            *out_error = "Invalid INI filename.";
         }
         return false;
     }
@@ -1089,7 +1445,7 @@ bool EditorWorkspaceManager::LoadWorkspaceIni(std::string_view workspace_id,
 
     loaded_ini_sha256_[rec->id] = raw_sha;
     if (out_sanitized_ini != nullptr) {
-        *out_sanitized_ini = sanitized;
+        *out_sanitized_ini = StripDanglingWindowDockIds(sanitized);
     }
     return true;
 }
@@ -1111,11 +1467,119 @@ bool EditorWorkspaceManager::RefreshWorkspaceFromDisk(std::string_view workspace
     workspaces_[ws_key] = it->second;
     baseline_workspaces_[ws_key] = it->second;
     baseline_workspace_revision_[ws_key] = disk.revision;
+    if (!it->second.ini_filename.empty() && IsSafeLayoutFilename(it->second.ini_filename)) {
+        std::string raw_ini;
+        if (ReadFileBytes(layouts_dir_ / it->second.ini_filename, &raw_ini)) {
+            loaded_ini_sha256_[ws_key] = Sha256Hex(raw_ini);
+        } else {
+            loaded_ini_sha256_[ws_key] = "";
+        }
+    } else {
+        loaded_ini_sha256_[ws_key] = "";
+    }
     if (!it->second.is_builtin &&
         std::find(custom_order_.begin(), custom_order_.end(), ws_key) == custom_order_.end()) {
         custom_order_.push_back(ws_key);
     }
     return true;
+}
+
+EditorWorkspaceSaveResult EditorWorkspaceManager::CommitWorkspaceStateUnlocked(
+        const std::string& ws_key,
+        const EditorWorkspaceRecord& local_record_copy,
+        const std::string& clean_ini,
+        const std::string& clean_ini_sha,
+        const std::map<std::string, bool>& normalized_open,
+        float dock_width,
+        float dock_height,
+        float ui_scale,
+        bool modified_from_factory,
+        bool initialized_fresh_disk_snapshot,
+        bool merged_external_changes,
+        const std::string& old_ini_filename,
+        bool existing_ini_ok,
+        const std::string& disk_ini_sha,
+        DiskSnapshot& target_snap) {
+    EditorWorkspaceSaveResult result;
+    result.merged_external_changes = merged_external_changes;
+
+    std::string io_err;
+    auto& rec_out = target_snap.workspaces[ws_key];
+    std::string effective_ini_filename = rec_out.ini_filename;
+    std::string effective_ini_sha = disk_ini_sha;
+    std::string newly_written_ini_filename;
+
+    // Step 1 & 2 (P1-2): When writing layout INI bytes, write and verify a NEW versioned INI file
+    // without touching the previously committed INI file. Only atomically switch the JSON index
+    // afterward, then delete the obsolete INI file once JSON commit succeeds.
+    if (!clean_ini.empty()) {
+        const bool need_new_file =
+                !existing_ini_ok || clean_ini_sha != disk_ini_sha ||
+                effective_ini_filename.empty() || !IsSafeLayoutFilename(effective_ini_filename);
+        if (need_new_file) {
+            newly_written_ini_filename = MakeVersionedLayoutFilename(
+                    ws_key, local_record_copy.is_builtin, target_snap.revision, clean_ini_sha,
+                    layouts_dir_);
+            if (!WriteAndVerifyVersionedIniFile(layouts_dir_ / newly_written_ini_filename,
+                                                clean_ini, clean_ini_sha, &io_err)) {
+                result.error = io_err;
+                return result;
+            }
+            effective_ini_filename = newly_written_ini_filename;
+            effective_ini_sha = clean_ini_sha;
+        }
+    }
+
+    rec_out.ini_filename = effective_ini_filename;
+    rec_out.panel_open = normalized_open;
+    rec_out.modified_from_factory = modified_from_factory;
+    if (!effective_ini_sha.empty()) {
+        rec_out.ini_sha256 = effective_ini_sha;
+    }
+    if (dock_width > 64.0f && dock_height > 64.0f) {
+        target_snap.last_dock_width = dock_width;
+        target_snap.last_dock_height = dock_height;
+    }
+    if (ui_scale >= 0.75f && ui_scale <= 4.0f) {
+        target_snap.last_ui_scale = ui_scale;
+    }
+
+    // Step 3: Atomically switch workspace_state.json to point at the verified versioned INI.
+    std::string written_sha;
+    if (!WriteStateSnapshotUnlocked(target_snap, &written_sha, &io_err)) {
+        // Roll back the unreferenced versioned INI best-effort; previous INI & JSON remain untouched.
+        if (!newly_written_ini_filename.empty()) {
+            std::error_code rm_ec;
+            std::filesystem::remove(layouts_dir_ / newly_written_ini_filename, rm_ec);
+        }
+        result.error = io_err;
+        return result;
+    }
+
+    // Step 4: JSON commit succeeded — clean up replaced INI and any orphaned versioned INIs.
+    if (!newly_written_ini_filename.empty() && !old_ini_filename.empty() &&
+        old_ini_filename != newly_written_ini_filename) {
+        RemoveUnreferencedIniBestEffort(layouts_dir_, old_ini_filename, target_snap.workspaces);
+    }
+    SweepOrphanVersionedInisUnlocked(target_snap);
+
+    target_snap.sha256 = written_sha;
+    SyncDiskViewPreservingBaselines(target_snap);
+    // Update baseline ONLY for ws_key (never for unreloaded sibling workspaces).
+    baseline_workspaces_[ws_key] = target_snap.workspaces.at(ws_key);
+    loaded_ini_sha256_[ws_key] = effective_ini_sha;
+    baseline_workspace_revision_[ws_key] = target_snap.revision;
+    if (initialized_fresh_disk_snapshot) {
+        baseline_active_workspace_id_ = target_snap.active_workspace_id;
+        baseline_lock_layout_ = target_snap.lock_layout;
+        baseline_os_viewports_ = target_snap.allow_os_floating_viewports;
+    }
+    loaded_from_corrupt_fallback_ = false;
+    if (!last_conflict_.detected || last_conflict_.conflicting_workspace_id == ws_key) {
+        last_conflict_ = {};
+    }
+    result.ok = true;
+    return result;
 }
 
 EditorWorkspaceSaveResult EditorWorkspaceManager::SaveWorkspaceState(
@@ -1133,6 +1597,19 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SaveWorkspaceState(
         return result;
     }
     const std::string ws_key(workspace_id);
+    if (reason == EditorWorkspaceSaveReason::ForceOverwrite &&
+        last_conflict_.detected &&
+        !last_conflict_.conflicting_workspace_id.empty() &&
+        last_conflict_.conflicting_workspace_id != ws_key) {
+        result.ok = false;
+        result.conflict_detected = true;
+        result.conflict = last_conflict_;
+        result.error = "Refusing to overwrite workspace '" + ws_key +
+                       "': unresolved conflict is bound to workspace '" +
+                       last_conflict_.conflicting_workspace_id + "'.";
+        return result;
+    }
+
     EditorWorkspaceRecord local_record_copy;
     if (auto local_it = workspaces_.find(ws_key); local_it != workspaces_.end()) {
         local_record_copy = local_it->second;
@@ -1162,9 +1639,19 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SaveWorkspaceState(
             (!disk_ok || loaded_state_sha256_.empty() ||
              disk.sha256 != loaded_state_sha256_ || disk.revision != loaded_revision_);
 
-    const std::filesystem::path ini_path = layouts_dir_ / local_record_copy.ini_filename;
+    std::string disk_ini_filename = local_record_copy.ini_filename;
+    if (disk.exists && disk_ok && disk.valid_json) {
+        if (const auto disk_ws_it = disk.workspaces.find(ws_key); disk_ws_it != disk.workspaces.end()) {
+            disk_ini_filename = disk_ws_it->second.ini_filename;
+        } else {
+            disk_ini_filename.clear();
+        }
+    }
+
     std::string existing_ini_raw;
-    const bool existing_ini_ok = ReadFileBytes(ini_path, &existing_ini_raw);
+    const bool existing_ini_ok =
+            !disk_ini_filename.empty() && IsSafeLayoutFilename(disk_ini_filename) &&
+            ReadFileBytes(layouts_dir_ / disk_ini_filename, &existing_ini_raw);
     const std::string disk_ini_sha = existing_ini_ok ? Sha256Hex(existing_ini_raw) : std::string{};
     const std::string baseline_ini_sha =
             loaded_ini_sha256_.contains(ws_key) ? loaded_ini_sha256_[ws_key] : std::string{};
@@ -1179,6 +1666,8 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SaveWorkspaceState(
         info.disk_revision = disk.revision;
         info.disk_writer_instance_id = disk.last_writer_instance_id;
         info.conflicting_workspace_id = ws_key;
+        info.observed_disk_state_sha256 = disk.exists ? disk.sha256 : std::string{};
+        info.observed_disk_ini_sha256 = disk_ini_sha;
         last_conflict_ = info;
         result.ok = false;
         result.conflict_detected = true;
@@ -1188,6 +1677,7 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SaveWorkspaceState(
 
     DiskSnapshot target_snap;
     bool initialized_fresh_disk_snapshot = false;
+    bool merged_external_changes = false;
     if (reason == EditorWorkspaceSaveReason::ForceOverwrite) {
         // Explicit overwrite is strictly scoped to ws_key: read the latest valid disk snapshot
         // under lock so other workspaces, external custom presets, and global preferences stay intact.
@@ -1201,7 +1691,7 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SaveWorkspaceState(
                     target_snap.custom_order.push_back(ws_key);
                 }
             }
-            result.merged_external_changes = state_changed_externally;
+            merged_external_changes = state_changed_externally;
         } else {
             if (disk.exists && !disk.raw_bytes.empty()) {
                 std::string bak_err;
@@ -1264,59 +1754,137 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SaveWorkspaceState(
                 target_snap.allow_os_floating_viewports = allow_os_floating_viewports_;
             }
         }
-        result.merged_external_changes = state_changed_externally;
+        merged_external_changes = state_changed_externally;
     }
 
-    // Write target workspace's sanitized INI atomically if provided.
-    std::string io_err;
-    std::string effective_ini_sha = disk_ini_sha;
-    if (!clean_ini.empty()) {
-        if (clean_ini_sha != disk_ini_sha || !existing_ini_ok) {
-            if (!WriteFileAtomic(ini_path, clean_ini, &io_err)) {
-                result.error = io_err;
-                return result;
-            }
-            effective_ini_sha = clean_ini_sha;
-        }
-    }
+    return CommitWorkspaceStateUnlocked(
+            ws_key, local_record_copy, clean_ini, clean_ini_sha, normalized_open,
+            dock_width, dock_height, ui_scale, modified_from_factory,
+            initialized_fresh_disk_snapshot, merged_external_changes,
+            disk_ini_filename, existing_ini_ok, disk_ini_sha, target_snap);
+}
 
-    auto& rec_out = target_snap.workspaces[ws_key];
-    rec_out.panel_open = normalized_open;
-    rec_out.modified_from_factory = modified_from_factory;
-    if (!effective_ini_sha.empty()) {
-        rec_out.ini_sha256 = effective_ini_sha;
+EditorWorkspaceSaveResult EditorWorkspaceManager::ForceOverwriteConflictingWorkspace(
+        std::string_view expected_workspace_id,
+        const EditorWorkspaceConflictInfo& expected_conflict,
+        std::string_view sanitized_ini,
+        const std::map<std::string, bool>& panel_open,
+        float dock_width,
+        float dock_height,
+        float ui_scale,
+        bool modified_from_factory) {
+    EditorWorkspaceSaveResult result;
+    if (!initialized_) {
+        result.error = "Workspace manager is not initialized.";
+        return result;
     }
-    if (dock_width > 64.0f && dock_height > 64.0f) {
-        target_snap.last_dock_width = dock_width;
-        target_snap.last_dock_height = dock_height;
+    const std::string ws_key(expected_workspace_id);
+    if (!last_conflict_.detected || !expected_conflict.detected ||
+        expected_conflict.conflicting_workspace_id.empty()) {
+        result.error = "No active workspace conflict to overwrite.";
+        return result;
     }
-    if (ui_scale >= 0.75f && ui_scale <= 4.0f) {
-        target_snap.last_ui_scale = ui_scale;
-    }
-
-    std::string written_sha;
-    if (!WriteStateSnapshotUnlocked(target_snap, &written_sha, &io_err)) {
-        result.error = io_err;
+    if (ws_key != expected_conflict.conflicting_workspace_id ||
+        ws_key != last_conflict_.conflicting_workspace_id) {
+        result.conflict_detected = true;
+        result.conflict = last_conflict_;
+        result.error = "Refusing conflict overwrite for workspace '" + ws_key +
+                       "': conflict is bound to workspace '" +
+                       last_conflict_.conflicting_workspace_id + "'.";
         return result;
     }
 
-    target_snap.sha256 = written_sha;
-    SyncDiskViewPreservingBaselines(target_snap);
-    // Update baseline ONLY for ws_key (never for unreloaded sibling workspaces).
-    baseline_workspaces_[ws_key] = target_snap.workspaces.at(ws_key);
-    loaded_ini_sha256_[ws_key] = effective_ini_sha;
-    baseline_workspace_revision_[ws_key] = target_snap.revision;
-    if (initialized_fresh_disk_snapshot) {
-        baseline_active_workspace_id_ = target_snap.active_workspace_id;
-        baseline_lock_layout_ = target_snap.lock_layout;
-        baseline_os_viewports_ = target_snap.allow_os_floating_viewports;
+    EditorWorkspaceRecord local_record_copy;
+    if (auto local_it = workspaces_.find(ws_key); local_it != workspaces_.end()) {
+        local_record_copy = local_it->second;
+    } else if (auto base_it = baseline_workspaces_.find(ws_key); base_it != baseline_workspaces_.end()) {
+        local_record_copy = base_it->second;
+    } else {
+        result.error = "Unknown workspace id: " + ws_key;
+        return result;
     }
-    loaded_from_corrupt_fallback_ = false;
-    if (!last_conflict_.detected || last_conflict_.conflicting_workspace_id == ws_key) {
-        last_conflict_ = {};
+
+    const std::string clean_ini = sanitized_ini.empty() ? std::string{} : SanitizeEditorIniSettings(sanitized_ini);
+    const std::string clean_ini_sha = clean_ini.empty() ? std::string{} : Sha256Hex(clean_ini);
+    const auto normalized_open = NormalizePanelOpenMap(panel_open, local_record_copy.fallback_preset);
+
+    ScopedConfigLock lock(lock_path_);
+
+    DiskSnapshot disk;
+    std::string disk_err;
+    const bool disk_ok = ReadDiskSnapshotUnlocked(&disk, &disk_err);
+    const std::string cur_state_sha = disk.exists ? disk.sha256 : std::string{};
+
+    std::string disk_ini_filename = local_record_copy.ini_filename;
+    if (disk.exists && disk_ok && disk.valid_json) {
+        if (const auto disk_ws_it = disk.workspaces.find(ws_key); disk_ws_it != disk.workspaces.end()) {
+            disk_ini_filename = disk_ws_it->second.ini_filename;
+        } else {
+            disk_ini_filename.clear();
+        }
     }
-    result.ok = true;
-    return result;
+    std::string existing_ini_raw;
+    const bool existing_ini_ok =
+            !disk_ini_filename.empty() && IsSafeLayoutFilename(disk_ini_filename) &&
+            ReadFileBytes(layouts_dir_ / disk_ini_filename, &existing_ini_raw);
+    const std::string disk_ini_sha = existing_ini_ok ? Sha256Hex(existing_ini_raw) : std::string{};
+
+    const bool disk_changed_during_confirm =
+            (disk.revision != expected_conflict.disk_revision) ||
+            (cur_state_sha != expected_conflict.observed_disk_state_sha256) ||
+            (disk_ini_sha != expected_conflict.observed_disk_ini_sha256);
+    if (disk_changed_during_confirm) {
+        EditorWorkspaceConflictInfo refreshed;
+        refreshed.detected = true;
+        refreshed.local_revision = GetBaselineRevisionForWorkspace(ws_key);
+        refreshed.disk_revision = disk.revision;
+        refreshed.disk_writer_instance_id = disk.last_writer_instance_id;
+        refreshed.conflicting_workspace_id = ws_key;
+        refreshed.observed_disk_state_sha256 = cur_state_sha;
+        refreshed.observed_disk_ini_sha256 = disk_ini_sha;
+        refreshed.message = "Disk state for workspace '" + local_record_copy.display_name +
+                            "' changed again during confirmation (disk rev " +
+                            std::to_string(expected_conflict.disk_revision) + " -> " +
+                            std::to_string(disk.revision) +
+                            "); please review and confirm again.";
+        last_conflict_ = refreshed;
+        result.ok = false;
+        result.conflict_detected = true;
+        result.conflict = refreshed;
+        result.error = refreshed.message;
+        return result;
+    }
+
+    DiskSnapshot target_snap;
+    bool initialized_fresh_disk_snapshot = false;
+    bool merged_external_changes = false;
+    if (disk.exists && disk_ok && disk.valid_json) {
+        target_snap = disk;
+        if (!target_snap.workspaces.contains(ws_key)) {
+            target_snap.workspaces[ws_key] = local_record_copy;
+            if (!local_record_copy.is_builtin &&
+                std::find(target_snap.custom_order.begin(), target_snap.custom_order.end(), ws_key) ==
+                        target_snap.custom_order.end()) {
+                target_snap.custom_order.push_back(ws_key);
+            }
+        }
+        merged_external_changes =
+                (disk.sha256 != loaded_state_sha256_ || disk.revision != loaded_revision_);
+    } else {
+        if (disk.exists && !disk.raw_bytes.empty()) {
+            std::string bak_err;
+            WriteFileAtomic(config_dir_ / "workspace_state.json.corrupt", disk.raw_bytes, &bak_err);
+        }
+        target_snap = BuildSnapshotFromInMemory();
+        initialized_fresh_disk_snapshot = true;
+    }
+    target_snap.revision = std::max(loaded_revision_, disk.revision) + 1;
+
+    return CommitWorkspaceStateUnlocked(
+            ws_key, local_record_copy, clean_ini, clean_ini_sha, normalized_open,
+            dock_width, dock_height, ui_scale, modified_from_factory,
+            initialized_fresh_disk_snapshot, merged_external_changes,
+            disk_ini_filename, existing_ini_ok, disk_ini_sha, target_snap);
 }
 
 EditorWorkspaceSaveResult EditorWorkspaceManager::SetActiveWorkspace(
@@ -1357,6 +1925,8 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SetActiveWorkspace(
                     disk.revision,
                     disk.last_writer_instance_id,
                     ws_key,
+                    disk.sha256,
+                    "",
             };
             result.conflict_detected = true;
             result.conflict = last_conflict_;
@@ -1379,6 +1949,8 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SetActiveWorkspace(
                 disk.revision,
                 disk.last_writer_instance_id,
                 ws_key,
+                disk.exists ? disk.sha256 : "",
+                "",
         };
         result.conflict_detected = true;
         result.conflict = last_conflict_;
@@ -1444,6 +2016,8 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SetGlobalPreferences(
                 disk.revision,
                 disk.last_writer_instance_id,
                 active_workspace_id_,
+                disk.exists ? disk.sha256 : "",
+                "",
         };
         result.conflict_detected = true;
         result.conflict = last_conflict_;
@@ -1538,6 +2112,8 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SaveCurrentLayoutAs(
                 disk.revision,
                 disk.last_writer_instance_id,
                 active_workspace_id_,
+                disk.exists ? disk.sha256 : "",
+                "",
         };
         result.conflict_detected = true;
         result.conflict = last_conflict_;
@@ -1558,9 +2134,12 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SaveCurrentLayoutAs(
     }
 
     const std::string new_id = GenerateUniqueCustomId(trimmed, target_snap.workspaces);
-    const std::string ini_file = new_id + ".ini";
+    const std::uint64_t next_rev = std::max(loaded_revision_, target_snap.revision) + 1;
+    const std::string clean_ini_sha = Sha256Hex(clean_ini);
+    const std::string ini_file =
+            MakeVersionedLayoutFilename(new_id, false, next_rev, clean_ini_sha, layouts_dir_);
     std::string io_err;
-    if (!WriteFileAtomic(layouts_dir_ / ini_file, clean_ini, &io_err)) {
+    if (!WriteAndVerifyVersionedIniFile(layouts_dir_ / ini_file, clean_ini, clean_ini_sha, &io_err)) {
         result.error = io_err;
         return result;
     }
@@ -1572,7 +2151,7 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SaveCurrentLayoutAs(
     rec.is_migrated = false;
     rec.fallback_preset = EditorWorkspacePreset::Default;
     rec.ini_filename = ini_file;
-    rec.ini_sha256 = Sha256Hex(clean_ini);
+    rec.ini_sha256 = clean_ini_sha;
     rec.modified_from_factory = true;
     rec.panel_open = NormalizePanelOpenMap(panel_open, EditorWorkspacePreset::Default);
 
@@ -1586,7 +2165,7 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SaveCurrentLayoutAs(
     if (ui_scale >= 0.75f && ui_scale <= 4.0f) {
         target_snap.last_ui_scale = ui_scale;
     }
-    target_snap.revision = std::max(loaded_revision_, target_snap.revision) + 1;
+    target_snap.revision = next_rev;
 
     std::string written_sha;
     if (!WriteStateSnapshotUnlocked(target_snap, &written_sha, &io_err)) {
@@ -1596,6 +2175,7 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SaveCurrentLayoutAs(
         return result;
     }
 
+    SweepOrphanVersionedInisUnlocked(target_snap);
     target_snap.sha256 = written_sha;
     SyncDiskViewPreservingBaselines(target_snap);
     active_workspace_id_ = new_id;
@@ -1741,13 +2321,8 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::DeleteCustomWorkspace(std::str
         return result;
     }
 
-    if (IsSafeLayoutFilename(ini_file)) {
-        std::error_code rm_ec;
-        const auto ini_path = layouts_dir_ / ini_file;
-        if (IsRegularNonSymlinkFile(ini_path)) {
-            std::filesystem::remove(ini_path, rm_ec);
-        }
-    }
+    RemoveUnreferencedIniBestEffort(layouts_dir_, ini_file, target_snap.workspaces);
+    SweepOrphanVersionedInisUnlocked(target_snap);
 
     target_snap.sha256 = written_sha;
     SyncDiskViewPreservingBaselines(target_snap);
@@ -1801,16 +2376,11 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::ResetBuiltinWorkspaceToFactory
                                        : BuildSnapshotFromInMemory();
 
     auto& rec = target_snap.workspaces[ws_key];
+    const std::string old_ini_file = rec.ini_filename;
+    rec.ini_filename.clear();
     rec.ini_sha256.clear();
     rec.modified_from_factory = false;
     rec.panel_open = MakeFactoryPanelOpenMap(preset);
-    if (IsSafeLayoutFilename(rec.ini_filename)) {
-        std::error_code rm_ec;
-        const auto ini_path = layouts_dir_ / rec.ini_filename;
-        if (IsRegularNonSymlinkFile(ini_path)) {
-            std::filesystem::remove(ini_path, rm_ec);
-        }
-    }
     target_snap.revision = std::max(loaded_revision_, target_snap.revision) + 1;
 
     std::string written_sha;
@@ -1819,6 +2389,10 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::ResetBuiltinWorkspaceToFactory
         result.error = io_err;
         return result;
     }
+
+    // Delete obsolete INI ONLY AFTER workspace_state.json commit succeeds (P1-2).
+    RemoveUnreferencedIniBestEffort(layouts_dir_, old_ini_file, target_snap.workspaces);
+    SweepOrphanVersionedInisUnlocked(target_snap);
 
     target_snap.sha256 = written_sha;
     SyncDiskViewPreservingBaselines(target_snap);
@@ -1861,23 +2435,21 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::RestoreFactoryBuiltins() {
                                        ? disk
                                        : BuildSnapshotFromInMemory();
 
+    std::vector<std::string> old_ini_files;
     for (const auto& spec : GetAllEditorWorkspaceLayoutSpecs()) {
         auto& rec = target_snap.workspaces[spec.id];
+        if (!rec.ini_filename.empty()) {
+            old_ini_files.push_back(rec.ini_filename);
+        }
         rec.id = spec.id;
         rec.display_name = spec.display_name;
         rec.is_builtin = true;
         rec.is_migrated = false;
         rec.fallback_preset = spec.preset;
-        rec.ini_filename = std::string("builtin_") + spec.id + ".ini";
+        rec.ini_filename.clear();
         rec.ini_sha256.clear();
         rec.modified_from_factory = false;
         rec.panel_open = MakeFactoryPanelOpenMap(spec.preset);
-
-        std::error_code rm_ec;
-        const auto ini_path = layouts_dir_ / rec.ini_filename;
-        if (IsRegularNonSymlinkFile(ini_path)) {
-            std::filesystem::remove(ini_path, rm_ec);
-        }
     }
 
     target_snap.lock_layout = false;
@@ -1890,6 +2462,12 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::RestoreFactoryBuiltins() {
         result.error = io_err;
         return result;
     }
+
+    // Delete obsolete built-in INI files ONLY AFTER workspace_state.json commit succeeds (P1-2).
+    for (const std::string& old_file : old_ini_files) {
+        RemoveUnreferencedIniBestEffort(layouts_dir_, old_file, target_snap.workspaces);
+    }
+    SweepOrphanVersionedInisUnlocked(target_snap);
 
     target_snap.sha256 = written_sha;
     SyncDiskViewPreservingBaselines(target_snap);

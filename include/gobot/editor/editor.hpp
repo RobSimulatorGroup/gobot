@@ -340,6 +340,26 @@ public:
 
     bool ForceSaveActiveWorkspace(std::string* out_error = nullptr);
 
+    // Conflict resolution actions (P1-1): bound strictly to the conflicting workspace ID and
+    // observed disk snapshot, supporting Reload, Save As New Preset, Explicit Overwrite, and Cancel.
+    [[nodiscard]] bool HasPendingWorkspaceConflict() const;
+
+    [[nodiscard]] const std::string& GetPendingConflictSwitchTargetId() const {
+        return pending_conflict_switch_target_id_;
+    }
+
+    [[nodiscard]] EditorWorkspaceConflictInfo GetActiveWorkspaceConflict() const;
+
+    bool ResolveWorkspaceConflictReload(std::string* out_error = nullptr);
+
+    bool ResolveWorkspaceConflictSaveAs(std::string_view display_name,
+                                        std::string* out_workspace_id = nullptr,
+                                        std::string* out_error = nullptr);
+
+    bool ResolveWorkspaceConflictOverwrite(std::string* out_error = nullptr);
+
+    void ResolveWorkspaceConflictCancel();
+
     bool FlushWorkspacePersistenceNow(
             EditorWorkspaceSaveReason reason = EditorWorkspaceSaveReason::ExplicitUserSave);
 
@@ -545,6 +565,8 @@ private:
 
     void DrawManageLayoutsDialog();
 
+    void DrawWorkspaceConflictDialog();
+
     bool SelectRuntimePoseControl();
 
     void DrawViewMenu();
@@ -561,7 +583,7 @@ private:
 
     void ProcessPendingWorkspaceActionBeforeFrame();
 
-    void PersistActiveWorkspace(EditorWorkspaceSaveReason reason);
+    EditorWorkspaceSaveResult PersistActiveWorkspace(EditorWorkspaceSaveReason reason);
 
     void MaybeAutoSaveWorkspace(float dt_seconds);
 
@@ -700,6 +722,12 @@ private:
     std::string initial_workspace_override_;
     PendingWorkspaceAction pending_workspace_action_{PendingWorkspaceAction::None};
     std::string pending_workspace_target_id_;
+    bool skip_outgoing_save_on_next_switch_{false};
+    bool open_workspace_conflict_modal_{false};
+    bool save_layout_as_for_conflict_resolution_{false};
+    std::string pending_conflict_switch_target_id_;
+    EditorWorkspaceConflictInfo active_workspace_conflict_{};
+    std::string workspace_conflict_error_;
     float last_dockspace_width_{0.0f};
     float last_dockspace_height_{0.0f};
     float workspace_autosave_timer_seconds_{0.0f};

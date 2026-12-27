@@ -9,6 +9,12 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/os/input.hpp"
@@ -66,6 +72,68 @@ void WriteText(const std::filesystem::path& path, const std::string& content) {
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
     ofs << content;
 }
+
+std::filesystem::path ResolvePersistedIniPath(const std::filesystem::path& config_dir,
+                                              const std::string& workspace_id) {
+    gobot::EditorWorkspaceManager reader;
+    if (!reader.Initialize(config_dir)) {
+        return {};
+    }
+    const auto* rec = reader.FindWorkspace(workspace_id);
+    if (rec == nullptr || rec->ini_filename.empty()) {
+        return {};
+    }
+    return config_dir / "layouts" / rec->ini_filename;
+}
+
+std::string ReadPersistedIniText(const std::filesystem::path& config_dir,
+                                 const std::string& workspace_id) {
+    const auto path = ResolvePersistedIniPath(config_dir, workspace_id);
+    if (path.empty() || !std::filesystem::exists(path)) {
+        return {};
+    }
+    return ReadText(path);
+}
+
+std::string MakeValidTestIni(int viewport_width) {
+    return "[Window][scene_view3d]\nPos=0,28\nSize=" + std::to_string(viewport_width) +
+           ",600\nDockId=0x00000001,0\n\n"
+           "[Docking][Data]\n"
+           "DockSpace ID=0x3CF1C18D Pos=0,28 Size=1600,872 Split=X\n"
+           "  DockNode ID=0x00000001 Parent=0x3CF1C18D SizeRef=1200,872 CentralNode=1\n"
+           "  DockNode ID=0x00000002 Parent=0x3CF1C18D SizeRef=400,872\n";
+}
+
+#ifndef _WIN32
+class ScopedDirPermissions {
+public:
+    ScopedDirPermissions(const std::filesystem::path& dir, mode_t mode) : dir_(dir) {
+        struct stat st{};
+        if (::stat(dir_.c_str(), &st) == 0) {
+            orig_mode_ = st.st_mode & 07777;
+            has_orig_ = true;
+        }
+        applied_ = (::chmod(dir_.c_str(), mode) == 0);
+    }
+
+    ~ScopedDirPermissions() { Restore(); }
+
+    void Restore() {
+        if (applied_ && has_orig_) {
+            ::chmod(dir_.c_str(), orig_mode_);
+            applied_ = false;
+        }
+    }
+
+    bool Applied() const { return applied_; }
+
+private:
+    std::filesystem::path dir_;
+    mode_t orig_mode_{0755};
+    bool has_orig_{false};
+    bool applied_{false};
+};
+#endif
 
 struct PersistentEditorFixture {
     gobot::ProjectSettings project_settings;
@@ -257,8 +325,8 @@ TEST(TestEditorWorkspacePersistence, IndependentWorkspacePersistenceSurvivesSwit
     }
 
     ASSERT_TRUE(std::filesystem::exists(cfg.Path() / "workspace_state.json"));
-    ASSERT_TRUE(std::filesystem::exists(cfg.Path() / "layouts" / "builtin_default.ini"));
-    ASSERT_TRUE(std::filesystem::exists(cfg.Path() / "layouts" / "builtin_simulation.ini"));
+    ASSERT_TRUE(std::filesystem::exists(ResolvePersistedIniPath(cfg.Path(), "default")));
+    ASSERT_TRUE(std::filesystem::exists(ResolvePersistedIniPath(cfg.Path(), "simulation")));
 
     // Session 2: reopen Editor -> restores Default AND Simulation customizations across restart!
     {
@@ -414,7 +482,7 @@ TEST(TestEditorWorkspacePersistence, MultiInstanceConflictRefusesSilentOverwrite
     EXPECT_EQ(res_a_conflict.conflict.conflicting_workspace_id, "default");
 
     // Verify disk still has Instance B's exact Default layout & panel state!
-    EXPECT_EQ(ReadText(cfg.Path() / "layouts" / "builtin_default.ini"), ini_b_default);
+    EXPECT_EQ(ReadPersistedIniText(cfg.Path(), "default"), ini_b_default);
     gobot::EditorWorkspaceManager verifier;
     ASSERT_TRUE(verifier.Initialize(cfg.Path()));
     EXPECT_EQ(verifier.GetLoadedRevision(), 2u);
@@ -516,7 +584,7 @@ TEST(TestEditorWorkspacePersistence,
     EXPECT_TRUE(conflict_after_prefs.conflict_detected);
     EXPECT_EQ(conflict_after_prefs.conflict.local_revision, initial_rev);
     EXPECT_EQ(conflict_after_prefs.conflict.conflicting_workspace_id, "default");
-    EXPECT_EQ(ReadText(cfg.Path() / "layouts" / "builtin_default.ini"), ini_800);
+    EXPECT_EQ(ReadPersistedIniText(cfg.Path(), "default"), ini_800);
 
     // 2) Sibling baseline-mutating entries on A must ALSO NOT clear conflict protection for Default:
     //    SetActiveWorkspace, RenameCustomWorkspace, SaveCurrentLayoutAs, ResetBuiltinWorkspaceToFactory,
@@ -555,7 +623,7 @@ TEST(TestEditorWorkspacePersistence,
                         .conflict_detected);
 
     // Disk STILL has B's width 800 and A's lock preference!
-    EXPECT_EQ(ReadText(cfg.Path() / "layouts" / "builtin_default.ini"), ini_800);
+    EXPECT_EQ(ReadPersistedIniText(cfg.Path(), "default"), ini_800);
     gobot::EditorWorkspaceManager verify1;
     ASSERT_TRUE(verify1.Initialize(cfg.Path()));
     EXPECT_TRUE(verify1.IsLayoutLocked());
@@ -596,21 +664,11 @@ TEST(TestEditorWorkspacePersistence,
      ForceOverwriteScopesToTargetWorkspaceAndPreservesExternalCustomWorkspacesAndPrefs) {
     ScopedTempDir cfg("gobot_s247b_p1_2_force_overwrite");
 
-    const std::string ini_700 =
-            "[Window][scene_view3d]\nPos=0,28\nSize=700,600\nDockId=0x00000001,0\n\n"
-            "[Docking][Data]\nDockSpace ID=0x3CF1C18D Pos=0,28 Size=1600,872\n";
-    const std::string ini_800 =
-            "[Window][scene_view3d]\nPos=0,28\nSize=800,600\nDockId=0x00000001,0\n\n"
-            "[Docking][Data]\nDockSpace ID=0x3CF1C18D Pos=0,28 Size=1600,872\n";
-    const std::string ini_750 =
-            "[Window][scene_view3d]\nPos=0,28\nSize=750,600\nDockId=0x00000001,0\n\n"
-            "[Docking][Data]\nDockSpace ID=0x3CF1C18D Pos=0,28 Size=1600,872\n";
-    const std::string ini_lab_b =
-            "[Window][scene_view3d]\nPos=0,28\nSize=920,600\nDockId=0x00000001,0\n\n"
-            "[Docking][Data]\nDockSpace ID=0x3CF1C18D Pos=0,28 Size=1600,872\n";
-    const std::string ini_sim_b =
-            "[Window][scene_view3d]\nPos=0,28\nSize=840,600\nDockId=0x00000001,0\n\n"
-            "[Docking][Data]\nDockSpace ID=0x3CF1C18D Pos=0,28 Size=1600,872\n";
+    const std::string ini_700 = MakeValidTestIni(700);
+    const std::string ini_800 = MakeValidTestIni(800);
+    const std::string ini_750 = MakeValidTestIni(750);
+    const std::string ini_lab_b = MakeValidTestIni(920);
+    const std::string ini_sim_b = MakeValidTestIni(840);
 
     auto open_default = gobot::EditorWorkspaceManager::MakeFactoryPanelOpenMap(
             gobot::EditorWorkspacePreset::Default);
@@ -679,7 +737,7 @@ TEST(TestEditorWorkspacePersistence,
     // Simulation edits, active workspace, and global preferences from B are 100% preserved!
     gobot::EditorWorkspaceManager verifier;
     ASSERT_TRUE(verifier.Initialize(cfg.Path()));
-    EXPECT_EQ(ReadText(cfg.Path() / "layouts" / "builtin_default.ini"), ini_750);
+    EXPECT_EQ(ReadPersistedIniText(cfg.Path(), "default"), ini_750);
     EXPECT_FALSE(verifier.FindWorkspace("default")->panel_open.at("console"));
     EXPECT_TRUE(verifier.FindWorkspace("default")->panel_open.at("asset_browser"));
 
@@ -693,7 +751,7 @@ TEST(TestEditorWorkspacePersistence,
     ASSERT_TRUE(verifier.LoadWorkspaceIni(lab_b_id, &loaded_lab_b_ini, &load_err)) << load_err;
     EXPECT_EQ(loaded_lab_b_ini, ini_lab_b);
 
-    EXPECT_EQ(ReadText(cfg.Path() / "layouts" / "builtin_simulation.ini"), ini_sim_b);
+    EXPECT_EQ(ReadPersistedIniText(cfg.Path(), "simulation"), ini_sim_b);
     EXPECT_FALSE(verifier.FindWorkspace("simulation")->panel_open.at("tactile"));
     EXPECT_TRUE(verifier.IsLayoutLocked());
     EXPECT_TRUE(verifier.IsOsFloatingViewportsEnabled());
@@ -708,7 +766,7 @@ TEST(TestEditorWorkspacePersistence,
             gobot::EditorWorkspaceSaveReason::AutoShutdown);
     EXPECT_FALSE(sim_conflict.ok);
     EXPECT_TRUE(sim_conflict.conflict_detected);
-    EXPECT_EQ(ReadText(cfg.Path() / "layouts" / "builtin_simulation.ini"), ini_sim_b);
+    EXPECT_EQ(ReadPersistedIniText(cfg.Path(), "simulation"), ini_sim_b);
 }
 
 TEST(TestEditorWorkspacePersistence, CorruptJsonAndCorruptWorkspaceIniRecoverCleanly) {
@@ -814,6 +872,321 @@ TEST(TestEditorWorkspacePersistence, TopBarResponsiveCollapseShortcutsCliOverrid
 
         f.editor->StopScene();
     }
+}
+
+TEST(TestEditorWorkspacePersistence,
+     WorkspaceSwitchConflictPausesSwitchBindsWorkspaceAndRepromptsOnDiskChange) {
+    ScopedTempDir cfg("gobot_s247b_p1_1_cross_ws_conflict");
+
+    const std::string ini_700 = MakeValidTestIni(700);
+    const std::string ini_800 = MakeValidTestIni(800);
+    const std::string ini_850 = MakeValidTestIni(850);
+    const std::string ini_750 = MakeValidTestIni(750);
+    const std::string ini_900 = MakeValidTestIni(900);
+    const std::string ini_720 = MakeValidTestIni(720);
+
+    auto open_default = gobot::EditorWorkspaceManager::MakeFactoryPanelOpenMap(
+            gobot::EditorWorkspacePreset::Default);
+    auto open_sim = gobot::EditorWorkspaceManager::MakeFactoryPanelOpenMap(
+            gobot::EditorWorkspacePreset::Simulation);
+
+    // Part A: Low-level manager binds conflict overwrite strictly to conflicting workspace ID
+    // and rejects stale confirmations if disk changes again during confirmation.
+    {
+        gobot::EditorWorkspaceManager seed;
+        ASSERT_TRUE(seed.Initialize(cfg.Path()));
+        ASSERT_TRUE(seed.SaveWorkspaceState(
+                            "default", ini_700, open_default, 1600.0f, 872.0f, 1.0f, true,
+                            gobot::EditorWorkspaceSaveReason::ExplicitUserSave)
+                            .ok);
+    }
+
+    gobot::EditorWorkspaceManager inst_a;
+    gobot::EditorWorkspaceManager inst_b;
+    ASSERT_TRUE(inst_a.Initialize(cfg.Path()));
+    ASSERT_TRUE(inst_b.Initialize(cfg.Path()));
+
+    // B saves Default width 800; A attempts to save stale Default width 750 -> conflict on "default".
+    ASSERT_TRUE(inst_b.SaveWorkspaceState(
+                        "default", ini_800, open_default, 1600.0f, 872.0f, 1.0f, true,
+                        gobot::EditorWorkspaceSaveReason::ExplicitUserSave)
+                        .ok);
+    const auto conflict_default = inst_a.SaveWorkspaceState(
+            "default", ini_750, open_default, 1600.0f, 872.0f, 1.0f, true,
+            gobot::EditorWorkspaceSaveReason::WorkspaceSwitch);
+    ASSERT_FALSE(conflict_default.ok);
+    ASSERT_TRUE(conflict_default.conflict_detected);
+    EXPECT_EQ(conflict_default.conflict.conflicting_workspace_id, "default");
+    EXPECT_FALSE(conflict_default.conflict.observed_disk_state_sha256.empty());
+    EXPECT_FALSE(conflict_default.conflict.observed_disk_ini_sha256.empty());
+
+    // B saves Simulation width 900.
+    ASSERT_TRUE(inst_b.SaveWorkspaceState(
+                        "simulation", ini_900, open_sim, 1600.0f, 872.0f, 1.0f, true,
+                        gobot::EditorWorkspaceSaveReason::ExplicitUserSave)
+                        .ok);
+
+    // Attempting ForceOverwrite on "simulation" while conflict is bound to "default" MUST FAIL!
+    const auto wrong_ws_save = inst_a.SaveWorkspaceState(
+            "simulation", ini_720, open_sim, 1600.0f, 872.0f, 1.0f, true,
+            gobot::EditorWorkspaceSaveReason::ForceOverwrite);
+    EXPECT_FALSE(wrong_ws_save.ok);
+    EXPECT_TRUE(wrong_ws_save.conflict_detected);
+    EXPECT_EQ(wrong_ws_save.conflict.conflicting_workspace_id, "default");
+    EXPECT_EQ(ReadPersistedIniText(cfg.Path(), "simulation"), ini_900);
+
+    const auto wrong_ws_bound = inst_a.ForceOverwriteConflictingWorkspace(
+            "simulation", conflict_default.conflict, ini_720, open_sim, 1600.0f, 872.0f, 1.0f, true);
+    EXPECT_FALSE(wrong_ws_bound.ok);
+    EXPECT_EQ(ReadPersistedIniText(cfg.Path(), "simulation"), ini_900);
+
+    // B updates Default AGAIN (800 -> 850) while A is confirming -> stale conflict confirmation MUST re-prompt!
+    ASSERT_TRUE(inst_b.SaveWorkspaceState(
+                        "default", ini_850, open_default, 1600.0f, 872.0f, 1.0f, true,
+                        gobot::EditorWorkspaceSaveReason::ExplicitUserSave)
+                        .ok);
+    const auto stale_confirm = inst_a.ForceOverwriteConflictingWorkspace(
+            "default", conflict_default.conflict, ini_750, open_default, 1600.0f, 872.0f, 1.0f, true);
+    EXPECT_FALSE(stale_confirm.ok);
+    EXPECT_TRUE(stale_confirm.conflict_detected);
+    EXPECT_GT(stale_confirm.conflict.disk_revision, conflict_default.conflict.disk_revision);
+    EXPECT_EQ(ReadPersistedIniText(cfg.Path(), "default"), ini_850);
+
+    // Confirming with the refreshed conflict succeeds cleanly and preserves Simulation 900.
+    const auto fresh_confirm = inst_a.ForceOverwriteConflictingWorkspace(
+            "default", stale_confirm.conflict, ini_750, open_default, 1600.0f, 872.0f, 1.0f, true);
+    ASSERT_TRUE(fresh_confirm.ok) << fresh_confirm.error;
+    EXPECT_EQ(ReadPersistedIniText(cfg.Path(), "default"), ini_750);
+    EXPECT_EQ(ReadPersistedIniText(cfg.Path(), "simulation"), ini_900);
+
+    // Part B: Full Editor workflow — workspace switch pauses on conflict and supports all 4 actions:
+    // Cancel, Save As New Preset, Explicit Overwrite (with re-prompt on concurrent disk change), Reload.
+    ScopedTempDir editor_cfg("gobot_s247b_p1_1_editor_flow");
+    {
+        PersistentEditorFixture f(editor_cfg.Path());
+        f.StepFrames(4);
+        ASSERT_TRUE(f.editor->SetEditorPanelOpen("###python", true));
+        f.StepFrames(2);
+        ASSERT_TRUE(f.editor->FlushWorkspacePersistenceNow(
+                gobot::EditorWorkspaceSaveReason::ExplicitUserSave));
+
+        // External instance B edits Default on disk.
+        gobot::EditorWorkspaceManager ext_b;
+        ASSERT_TRUE(ext_b.Initialize(editor_cfg.Path()));
+        auto open_ext = open_default;
+        open_ext["asset_browser"] = false;
+        ASSERT_TRUE(ext_b.SaveWorkspaceState(
+                            "default", ini_800, open_ext, 1600.0f, 872.0f, 1.0f, true,
+                            gobot::EditorWorkspaceSaveReason::ExplicitUserSave)
+                            .ok);
+
+        // Editor A modifies Default locally and requests switch to Simulation -> MUST PAUSE on Default!
+        ASSERT_TRUE(f.editor->SetEditorPanelOpen("###console", false));
+        f.StepFrames(1);
+        ASSERT_TRUE(f.editor->SwitchWorkspace("simulation"));
+        f.StepFrames(3);
+        EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+        EXPECT_TRUE(f.editor->HasPendingWorkspaceConflict());
+        EXPECT_EQ(f.editor->GetPendingConflictSwitchTargetId(), "simulation");
+        EXPECT_EQ(f.editor->GetActiveWorkspaceConflict().conflicting_workspace_id, "default");
+        // Disk still preserves B's Default!
+        EXPECT_EQ(ReadPersistedIniText(editor_cfg.Path(), "default"), ini_800);
+
+        // Action 1: Cancel -> aborts pending switch, stays on Default with local edits intact.
+        f.editor->ResolveWorkspaceConflictCancel();
+        EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+        EXPECT_TRUE(f.editor->GetPendingConflictSwitchTargetId().empty());
+        EXPECT_FALSE(f.editor->IsEditorPanelOpen("###console"));
+
+        // Action 2: Save As New Preset -> preserves local edits in custom preset, keeps B's Default intact!
+        ASSERT_TRUE(f.editor->SwitchWorkspace("simulation"));
+        f.StepFrames(3);
+        ASSERT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+        ASSERT_EQ(f.editor->GetPendingConflictSwitchTargetId(), "simulation");
+        std::string saved_copy_id;
+        std::string err;
+        ASSERT_TRUE(f.editor->ResolveWorkspaceConflictSaveAs("Saved Conflict Copy", &saved_copy_id, &err))
+                << err;
+        EXPECT_EQ(f.editor->GetActiveWorkspaceId(), saved_copy_id);
+        EXPECT_FALSE(f.editor->HasPendingWorkspaceConflict());
+        EXPECT_EQ(ReadPersistedIniText(editor_cfg.Path(), "default"), ini_800);
+
+        // Switch back to Default (clean reload of B's Default), then create another conflict for Overwrite test.
+        ASSERT_TRUE(f.editor->SwitchWorkspace("default"));
+        f.StepFrames(4);
+        ASSERT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+
+        // External B edits Default again (width 850).
+        ASSERT_TRUE(ext_b.ReloadFromDisk());
+        ASSERT_TRUE(ext_b.SaveWorkspaceState(
+                            "default", ini_850, open_ext, 1600.0f, 872.0f, 1.0f, true,
+                            gobot::EditorWorkspaceSaveReason::ExplicitUserSave)
+                            .ok);
+
+        // Editor A modifies Default and requests switch to Simulation -> paused again!
+        ASSERT_TRUE(f.editor->SetEditorPanelOpen("###console", false));
+        f.StepFrames(1);
+        ASSERT_TRUE(f.editor->SwitchWorkspace("simulation"));
+        f.StepFrames(3);
+        ASSERT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+        const auto observed_rev = f.editor->GetActiveWorkspaceConflict().disk_revision;
+
+        // While confirmation is pending, external B saves Default AGAIN (width 900) -> Overwrite MUST re-prompt!
+        ASSERT_TRUE(ext_b.SaveWorkspaceState(
+                            "default", ini_900, open_ext, 1600.0f, 872.0f, 1.0f, true,
+                            gobot::EditorWorkspaceSaveReason::ExplicitUserSave)
+                            .ok);
+        EXPECT_FALSE(f.editor->ResolveWorkspaceConflictOverwrite(&err));
+        EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+        EXPECT_GT(f.editor->GetActiveWorkspaceConflict().disk_revision, observed_rev);
+        EXPECT_EQ(ReadPersistedIniText(editor_cfg.Path(), "default"), ini_900);
+
+        // Action 3: Confirm Overwrite again against fresh rev -> succeeds & completes paused switch to Simulation!
+        ASSERT_TRUE(f.editor->ResolveWorkspaceConflictOverwrite(&err)) << err;
+        f.StepFrames(4);
+        EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "simulation");
+        EXPECT_FALSE(f.editor->HasPendingWorkspaceConflict());
+        gobot::EditorWorkspaceManager check_overwrite;
+        ASSERT_TRUE(check_overwrite.Initialize(editor_cfg.Path()));
+        EXPECT_FALSE(check_overwrite.FindWorkspace("default")->panel_open.at("console"));
+
+        // Action 4: Reload From Disk on conflict during switch -> reloads disk cleanly & completes switch!
+        ASSERT_TRUE(ext_b.ReloadFromDisk());
+        auto open_sim_ext = open_sim;
+        open_sim_ext["tactile"] = false;
+        ASSERT_TRUE(ext_b.SaveWorkspaceState(
+                            "simulation", ini_900, open_sim_ext, 1600.0f, 872.0f, 1.0f, true,
+                            gobot::EditorWorkspaceSaveReason::ExplicitUserSave)
+                            .ok);
+        ASSERT_TRUE(f.editor->SetEditorPanelOpen("###python", false));
+        f.StepFrames(1);
+        ASSERT_TRUE(f.editor->SwitchWorkspace("default"));
+        f.StepFrames(3);
+        ASSERT_EQ(f.editor->GetActiveWorkspaceId(), "simulation");
+        ASSERT_TRUE(f.editor->HasPendingWorkspaceConflict());
+
+        ASSERT_TRUE(f.editor->ResolveWorkspaceConflictReload(&err)) << err;
+        f.StepFrames(4);
+        EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+        EXPECT_FALSE(f.editor->HasPendingWorkspaceConflict());
+        // External B's Simulation layout survived untouched!
+        EXPECT_EQ(ReadPersistedIniText(editor_cfg.Path(), "simulation"), ini_900);
+    }
+}
+
+TEST(TestEditorWorkspacePersistence,
+     VersionedIniAtomicIndexCommitPreventsTornStateOnDiskFailuresAndCrash) {
+    ScopedTempDir cfg("gobot_s247b_p1_2_atomic_commit");
+
+    const std::string ini_700 = MakeValidTestIni(700);
+    const std::string ini_800 = MakeValidTestIni(800);
+    const std::string ini_custom = MakeValidTestIni(910);
+
+    gobot::EditorWorkspaceManager mgr;
+    ASSERT_TRUE(mgr.Initialize(cfg.Path()));
+
+    auto open_insp_on = gobot::EditorWorkspaceManager::MakeFactoryPanelOpenMap(
+            gobot::EditorWorkspacePreset::Default);
+    open_insp_on["inspector"] = true;
+    ASSERT_TRUE(mgr.SaveWorkspaceState(
+                        "default", ini_700, open_insp_on, 1600.0f, 872.0f, 1.0f, true,
+                        gobot::EditorWorkspaceSaveReason::ExplicitUserSave)
+                        .ok);
+
+    std::string custom_id;
+    ASSERT_TRUE(mgr.SaveCurrentLayoutAs(
+                        "KeepCustom", ini_custom, open_insp_on, 1600.0f, 872.0f, 1.0f, &custom_id)
+                        .ok);
+    ASSERT_TRUE(mgr.SetActiveWorkspace("default", true).ok);
+
+    const std::filesystem::path default_ini_v1 = ResolvePersistedIniPath(cfg.Path(), "default");
+    const std::filesystem::path custom_ini_v1 = ResolvePersistedIniPath(cfg.Path(), custom_id);
+    const std::string json_v1 = ReadText(cfg.Path() / "workspace_state.json");
+    ASSERT_TRUE(std::filesystem::exists(default_ini_v1));
+    ASSERT_TRUE(std::filesystem::exists(custom_ini_v1));
+    ASSERT_EQ(ReadText(default_ini_v1), ini_700);
+
+#ifndef _WIN32
+    if (::geteuid() != 0) {
+        // Keep layouts/ writable while making config root read-only (0555) so INI write succeeds
+        // but workspace_state.json atomic rename fails with Permission denied.
+        ScopedDirPermissions ro_root(cfg.Path(), 0555);
+        ASSERT_TRUE(ro_root.Applied());
+
+        auto open_insp_off = open_insp_on;
+        open_insp_off["inspector"] = false;
+        const auto fail_save = mgr.SaveWorkspaceState(
+                "default", ini_800, open_insp_off, 1600.0f, 872.0f, 1.0f, true,
+                gobot::EditorWorkspaceSaveReason::ExplicitUserSave);
+        EXPECT_FALSE(fail_save.ok);
+        EXPECT_FALSE(fail_save.conflict_detected);
+        EXPECT_FALSE(fail_save.error.empty());
+
+        // Original JSON and original versioned INI remain 100% consistent and untouched!
+        EXPECT_EQ(ReadText(cfg.Path() / "workspace_state.json"), json_v1);
+        EXPECT_TRUE(std::filesystem::exists(default_ini_v1));
+        EXPECT_EQ(ReadText(default_ini_v1), ini_700);
+
+        // ResetBuiltinWorkspaceToFactory, RestoreFactoryBuiltins, and DeleteCustomWorkspace must
+        // ALSO leave all existing INI files intact when workspace_state.json commit fails!
+        EXPECT_FALSE(mgr.ResetBuiltinWorkspaceToFactory("default").ok);
+        EXPECT_TRUE(std::filesystem::exists(default_ini_v1));
+        EXPECT_EQ(ReadText(default_ini_v1), ini_700);
+
+        EXPECT_FALSE(mgr.RestoreFactoryBuiltins().ok);
+        EXPECT_TRUE(std::filesystem::exists(default_ini_v1));
+        EXPECT_TRUE(std::filesystem::exists(custom_ini_v1));
+
+        EXPECT_FALSE(mgr.DeleteCustomWorkspace(custom_id).ok);
+        EXPECT_TRUE(std::filesystem::exists(custom_ini_v1));
+        EXPECT_EQ(ReadText(custom_ini_v1), ini_custom);
+
+        ro_root.Restore();
+
+        // Fresh launch after failed save loads 100% consistent v1 (width 700 + inspector=true),
+        // NEVER mixed new INI + old JSON!
+        {
+            gobot::EditorWorkspaceManager fresh;
+            ASSERT_TRUE(fresh.Initialize(cfg.Path()));
+            EXPECT_TRUE(fresh.FindWorkspace("default")->panel_open.at("inspector"));
+            std::string loaded;
+            ASSERT_TRUE(fresh.LoadWorkspaceIni("default", &loaded));
+            EXPECT_EQ(loaded, ini_700);
+        }
+
+        // Retrying save on the original instance succeeds cleanly with ZERO false conflict!
+        const auto retry_save = mgr.SaveWorkspaceState(
+                "default", ini_800, open_insp_off, 1600.0f, 872.0f, 1.0f, true,
+                gobot::EditorWorkspaceSaveReason::ExplicitUserSave);
+        ASSERT_TRUE(retry_save.ok) << retry_save.error;
+        EXPECT_FALSE(retry_save.conflict_detected);
+
+        // Old versioned INI was cleaned up AFTER JSON commit succeeded; new versioned INI has 800.
+        const std::filesystem::path default_ini_v2 = ResolvePersistedIniPath(cfg.Path(), "default");
+        EXPECT_NE(default_ini_v2, default_ini_v1);
+        EXPECT_FALSE(std::filesystem::exists(default_ini_v1));
+        EXPECT_EQ(ReadText(default_ini_v2), ini_800);
+        EXPECT_FALSE(mgr.FindWorkspace("default")->panel_open.at("inspector"));
+    }
+#endif
+
+    // Simulated abrupt process crash leaving an unreferenced orphan versioned INI in layouts/:
+    // restart must load the committed state cleanly, sweep the orphan versioned INI, and NEVER
+    // touch unrelated user files in layouts/.
+    const std::filesystem::path orphan_ini =
+            cfg.Path() / "layouts" / "builtin_default.r999_deadbeef0123.ini";
+    const std::filesystem::path foreign_file = cfg.Path() / "layouts" / "user_notes.txt";
+    WriteText(orphan_ini, ini_700);
+    WriteText(foreign_file, "keep me");
+
+    gobot::EditorWorkspaceManager restart_mgr;
+    ASSERT_TRUE(restart_mgr.Initialize(cfg.Path()));
+    EXPECT_FALSE(std::filesystem::exists(orphan_ini));
+    EXPECT_TRUE(std::filesystem::exists(foreign_file));
+    EXPECT_EQ(ReadText(foreign_file), "keep me");
+    std::string restarted_ini;
+    ASSERT_TRUE(restart_mgr.LoadWorkspaceIni("default", &restarted_ini));
+    EXPECT_EQ(restarted_ini, ini_800);
 }
 
 } // namespace
