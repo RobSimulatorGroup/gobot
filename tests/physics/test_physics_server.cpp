@@ -6,8 +6,10 @@
 #include <cmath>
 #include <filesystem>
 #include <limits>
+#include <sstream>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <gobot/core/config/project_setting.hpp>
 #include <gobot/core/io/resource_loader.hpp>
@@ -71,6 +73,38 @@ std::size_t CountOccurrences(std::string_view value, std::string_view needle) {
         ++count;
     }
     return count;
+}
+
+std::vector<double> ParseXmlElementNumericAttr(const std::string& xml,
+                                               const std::string& element_marker,
+                                               const std::string& attr_name) {
+    const std::size_t marker_pos = xml.find(element_marker);
+    if (marker_pos == std::string::npos) {
+        return {};
+    }
+    const std::size_t tag_start = xml.rfind('<', marker_pos);
+    const std::size_t tag_end = xml.find('>', marker_pos);
+    if (tag_start == std::string::npos || tag_end == std::string::npos) {
+        return {};
+    }
+    const std::string tag = xml.substr(tag_start, tag_end - tag_start + 1);
+    const std::string needle = " " + attr_name + "=\"";
+    const std::size_t attr_pos = tag.find(needle);
+    if (attr_pos == std::string::npos) {
+        return {};
+    }
+    const std::size_t val_start = attr_pos + needle.size();
+    const std::size_t val_end = tag.find('"', val_start);
+    if (val_end == std::string::npos) {
+        return {};
+    }
+    std::istringstream iss(tag.substr(val_start, val_end - val_start));
+    std::vector<double> values;
+    double value = 0.0;
+    while (iss >> value) {
+        values.push_back(value);
+    }
+    return values;
 }
 
 } // namespace
@@ -5015,8 +5049,23 @@ TEST(TestPhysicsServer, mujoco_mimic_joint_equality_tracks_master_and_validates)
     EXPECT_NE(artifact->content.find("<equality>"), std::string::npos);
     EXPECT_NE(artifact->content.find("joint1=\"gripper_bot_counter_jaw_joint\""), std::string::npos);
     EXPECT_NE(artifact->content.find("joint2=\"gripper_bot_moving_jaw_joint\""), std::string::npos);
-    EXPECT_NE(artifact->content.find("solref=\"0.006 0.95\""), std::string::npos) << artifact->content;
-    EXPECT_NE(artifact->content.find("solimp=\"0.95 0.99 0.001\""), std::string::npos) << artifact->content;
+    const double kAttrTol = sizeof(gobot::RealType) == 8 ? 1e-12 : 1e-5;
+    const auto eq_solref = ParseXmlElementNumericAttr(
+            artifact->content, "name=\"gripper_bot_counter_jaw_joint_mimic\"", "solref");
+    ASSERT_EQ(eq_solref.size(), 2u) << artifact->content;
+    EXPECT_NEAR(eq_solref[0], 0.006, kAttrTol);
+    EXPECT_NEAR(eq_solref[1], 0.95, kAttrTol);
+
+    const auto eq_solimp = ParseXmlElementNumericAttr(
+            artifact->content, "name=\"gripper_bot_counter_jaw_joint_mimic\"", "solimp");
+    ASSERT_GE(eq_solimp.size(), 2u) << artifact->content;
+    ASSERT_LE(eq_solimp.size(), 5u) << artifact->content;
+    constexpr std::array<double, 5> kDefaultSolimp{0.9, 0.95, 0.001, 0.5, 2.0};
+    constexpr std::array<double, 5> kExpectedSolimp{0.95, 0.99, 0.001, 0.5, 2.0};
+    for (std::size_t i = 0; i < 5; ++i) {
+        const double effective = i < eq_solimp.size() ? eq_solimp[i] : kDefaultSolimp[i];
+        EXPECT_NEAR(effective, kExpectedSolimp[i], kAttrTol);
+    }
 
     ASSERT_TRUE(world->SetJointControl("gripper_bot", "moving_jaw_joint", PhysicsJointControlMode::Position, RealType(0.04)));
     for (int step = 0; step < 250; ++step) {

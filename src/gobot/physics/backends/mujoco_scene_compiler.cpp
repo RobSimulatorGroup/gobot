@@ -10,7 +10,9 @@
 #include "gobot/log.hpp"
 
 #include <array>
+#include <iterator>
 #include <set>
+#include <type_traits>
 #include <unordered_map>
 
 namespace gobot {
@@ -24,6 +26,740 @@ std::string ArtifactDigest(std::string_view content) {
         digest *= 1099511628211ULL;
     }
     return fmt::format("fnv1a64:{:016x}", digest);
+}
+
+bool AppendLosslessDouble(double value, std::string* out, std::string* error_message) {
+    if (!std::isfinite(value)) {
+        if (error_message != nullptr) {
+            *error_message = "MuJoCo high-precision MJCF serializer encountered a non-finite double value.";
+        }
+        return false;
+    }
+    if (value == 0.0) {
+        value = 0.0;
+    }
+    fmt::format_to(std::back_inserter(*out), "{}", value);
+    return true;
+}
+
+bool AppendLosslessFloat(float value, std::string* out, std::string* error_message) {
+    if (!std::isfinite(value)) {
+        if (error_message != nullptr) {
+            *error_message = "MuJoCo high-precision MJCF serializer encountered a non-finite float value.";
+        }
+        return false;
+    }
+    if (value == 0.0f) {
+        value = 0.0f;
+    }
+    fmt::format_to(std::back_inserter(*out), "{}", value);
+    return true;
+}
+
+std::size_t CountWhitespaceTokens(std::string_view text) {
+    std::size_t count = 0;
+    std::size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i])) != 0) {
+            ++i;
+        }
+        if (i < text.size()) {
+            ++count;
+            while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i])) == 0) {
+                ++i;
+            }
+        }
+    }
+    return count;
+}
+
+std::string DecodeXmlEntities(std::string_view text) {
+    std::string decoded;
+    decoded.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '&') {
+            const std::size_t semi = text.find(';', i + 1);
+            if (semi != std::string_view::npos) {
+                const std::string_view entity = text.substr(i + 1, semi - i - 1);
+                if (entity == "amp") {
+                    decoded.push_back('&');
+                    i = semi;
+                    continue;
+                }
+                if (entity == "lt") {
+                    decoded.push_back('<');
+                    i = semi;
+                    continue;
+                }
+                if (entity == "gt") {
+                    decoded.push_back('>');
+                    i = semi;
+                    continue;
+                }
+                if (entity == "quot") {
+                    decoded.push_back('"');
+                    i = semi;
+                    continue;
+                }
+                if (entity == "apos") {
+                    decoded.push_back('\'');
+                    i = semi;
+                    continue;
+                }
+            }
+        }
+        decoded.push_back(text[i]);
+    }
+    return decoded;
+}
+
+template <typename Scalar>
+bool FormatScalarSlice(const Scalar* values,
+                       std::size_t count,
+                       std::string* out,
+                       std::string* error_message) {
+    out->clear();
+    if (values == nullptr || count == 0) {
+        return false;
+    }
+    out->reserve(count * 16);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (i > 0) {
+            out->push_back(' ');
+        }
+        if constexpr (std::is_same_v<Scalar, float>) {
+            if (!AppendLosslessFloat(values[i], out, error_message)) {
+                return false;
+            }
+        } else {
+            if (!AppendLosslessDouble(static_cast<double>(values[i]), out, error_message)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+template <typename Scalar>
+bool FormatMatchingArrayAttribute(const Scalar* values,
+                                  std::size_t capacity,
+                                  std::string_view raw_value,
+                                  std::string* out,
+                                  bool* rewritten,
+                                  std::string* error_message) {
+    const std::size_t token_count = CountWhitespaceTokens(raw_value);
+    if (token_count == 0 || token_count > capacity) {
+        *rewritten = false;
+        return true;
+    }
+    if (!FormatScalarSlice(values, token_count, out, error_message)) {
+        return false;
+    }
+    *rewritten = true;
+    return true;
+}
+
+template <typename Scalar>
+bool FormatVectorAttribute(const std::vector<Scalar>* vec,
+                           std::string* out,
+                           bool* rewritten,
+                           std::string* error_message) {
+    if (vec == nullptr || vec->empty()) {
+        *rewritten = false;
+        return true;
+    }
+    if (!FormatScalarSlice(vec->data(), vec->size(), out, error_message)) {
+        return false;
+    }
+    *rewritten = true;
+    return true;
+}
+
+bool FormatHFieldElevationAttribute(const mjsHField* hfield,
+                                    std::string* out,
+                                    bool* rewritten,
+                                    std::string* error_message) {
+    if (hfield == nullptr || hfield->userdata == nullptr || hfield->nrow <= 0 || hfield->ncol <= 0) {
+        *rewritten = false;
+        return true;
+    }
+    const std::size_t nrow = static_cast<std::size_t>(hfield->nrow);
+    const std::size_t ncol = static_cast<std::size_t>(hfield->ncol);
+    if (hfield->userdata->size() != nrow * ncol) {
+        *rewritten = false;
+        return true;
+    }
+    out->clear();
+    out->reserve(nrow * ncol * 12);
+    // MuJoCo serializes MJCF <hfield elevation="..."/> with rows ordered from (nrow - 1) down to 0.
+    for (std::size_t r_rev = 0; r_rev < nrow; ++r_rev) {
+        const std::size_t row = nrow - 1 - r_rev;
+        out->append("\n            ");
+        for (std::size_t col = 0; col < ncol; ++col) {
+            if (col > 0) {
+                out->push_back(' ');
+            }
+            if (!AppendLosslessFloat((*hfield->userdata)[row * ncol + col], out, error_message)) {
+                return false;
+            }
+        }
+    }
+    *rewritten = true;
+    return true;
+}
+
+struct XmlAttrView {
+    std::string_view name;
+    std::string_view value;
+    char quote{'"'};
+};
+
+bool RewriteSpecElementAttribute(const mjSpec* spec,
+                                 std::string_view tag,
+                                 std::string_view parent_tag,
+                                 const mjsBody* parent_body,
+                                 const std::string& decoded_name,
+                                 std::string_view attr_name,
+                                 std::string_view raw_value,
+                                 std::string* replacement,
+                                 bool* rewritten,
+                                 std::string* error_message) {
+    *rewritten = false;
+    const auto find_elem = [&](mjtObj type) -> mjsElement* {
+        if (decoded_name.empty()) {
+            return nullptr;
+        }
+        return mjs_findElement(spec, type, decoded_name.c_str());
+    };
+
+    if (tag == "option" && parent_tag == "mujoco") {
+        const mjOption& opt = spec->option;
+        if (attr_name == "timestep") return FormatMatchingArrayAttribute(&opt.timestep, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "gravity") return FormatMatchingArrayAttribute(opt.gravity, 3, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "tolerance") return FormatMatchingArrayAttribute(&opt.tolerance, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "ls_tolerance") return FormatMatchingArrayAttribute(&opt.ls_tolerance, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "noslip_tolerance") return FormatMatchingArrayAttribute(&opt.noslip_tolerance, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "ccd_tolerance") return FormatMatchingArrayAttribute(&opt.ccd_tolerance, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "impratio") return FormatMatchingArrayAttribute(&opt.impratio, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "o_margin") return FormatMatchingArrayAttribute(&opt.o_margin, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "o_solref") return FormatMatchingArrayAttribute(opt.o_solref, mjNREF, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "o_solimp") return FormatMatchingArrayAttribute(opt.o_solimp, mjNIMP, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "o_friction") return FormatMatchingArrayAttribute(opt.o_friction, 5, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "density") return FormatMatchingArrayAttribute(&opt.density, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "viscosity") return FormatMatchingArrayAttribute(&opt.viscosity, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "wind") return FormatMatchingArrayAttribute(opt.wind, 3, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "magnetic") return FormatMatchingArrayAttribute(opt.magnetic, 3, raw_value, replacement, rewritten, error_message);
+        return true;
+    }
+
+    if (tag == "mesh" && parent_tag == "asset") {
+        const mjsMesh* mesh = mjs_asMesh(find_elem(mjOBJ_MESH));
+        if (mesh == nullptr) return true;
+        if (attr_name == "vertex") return FormatVectorAttribute(mesh->uservert, replacement, rewritten, error_message);
+        if (attr_name == "normal") return FormatVectorAttribute(mesh->usernormal, replacement, rewritten, error_message);
+        if (attr_name == "texcoord") return FormatVectorAttribute(mesh->usertexcoord, replacement, rewritten, error_message);
+        if (attr_name == "refpos") return FormatMatchingArrayAttribute(mesh->refpos, 3, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "refquat") return FormatMatchingArrayAttribute(mesh->refquat, 4, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "scale") return FormatMatchingArrayAttribute(mesh->scale, 3, raw_value, replacement, rewritten, error_message);
+        return true;
+    }
+
+    if (tag == "hfield" && parent_tag == "asset") {
+        const mjsHField* hfield = mjs_asHField(find_elem(mjOBJ_HFIELD));
+        if (hfield == nullptr) return true;
+        if (attr_name == "size") return FormatMatchingArrayAttribute(hfield->size, 4, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "elevation") return FormatHFieldElevationAttribute(hfield, replacement, rewritten, error_message);
+        return true;
+    }
+
+    if (tag == "body" && (parent_tag == "worldbody" || parent_tag == "body")) {
+        const mjsBody* body = mjs_asBody(find_elem(mjOBJ_BODY));
+        if (body == nullptr) return true;
+        if (attr_name == "pos") return FormatMatchingArrayAttribute(body->pos, 3, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "quat" && body->alt.type == mjORIENTATION_QUAT) {
+            return FormatMatchingArrayAttribute(body->quat, 4, raw_value, replacement, rewritten, error_message);
+        }
+        if (attr_name == "gravcomp") return FormatMatchingArrayAttribute(&body->gravcomp, 1, raw_value, replacement, rewritten, error_message);
+        return true;
+    }
+
+    if (tag == "inertial" && parent_tag == "body") {
+        if (parent_body == nullptr) return true;
+        if (attr_name == "pos") return FormatMatchingArrayAttribute(parent_body->ipos, 3, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "quat" && parent_body->ialt.type == mjORIENTATION_QUAT) {
+            return FormatMatchingArrayAttribute(parent_body->iquat, 4, raw_value, replacement, rewritten, error_message);
+        }
+        if (attr_name == "mass") return FormatMatchingArrayAttribute(&parent_body->mass, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "diaginertia") return FormatMatchingArrayAttribute(parent_body->inertia, 3, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "fullinertia") return FormatMatchingArrayAttribute(parent_body->fullinertia, 6, raw_value, replacement, rewritten, error_message);
+        return true;
+    }
+
+    if (tag == "joint" && parent_tag == "body") {
+        const mjsJoint* joint = mjs_asJoint(find_elem(mjOBJ_JOINT));
+        if (joint == nullptr) return true;
+        if (attr_name == "pos") return FormatMatchingArrayAttribute(joint->pos, 3, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "axis") return FormatMatchingArrayAttribute(joint->axis, 3, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "ref") return FormatMatchingArrayAttribute(&joint->ref, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "range") return FormatMatchingArrayAttribute(joint->range, 2, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "actuatorfrcrange") return FormatMatchingArrayAttribute(joint->actfrcrange, 2, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "armature") return FormatMatchingArrayAttribute(&joint->armature, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "damping") return FormatMatchingArrayAttribute(joint->damping, mjNPOLY + 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "frictionloss") return FormatMatchingArrayAttribute(&joint->frictionloss, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "margin") return FormatMatchingArrayAttribute(&joint->margin, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "solreflimit") return FormatMatchingArrayAttribute(joint->solref_limit, mjNREF, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "solimplimit") return FormatMatchingArrayAttribute(joint->solimp_limit, mjNIMP, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "solreffriction") return FormatMatchingArrayAttribute(joint->solref_friction, mjNREF, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "solimpfriction") return FormatMatchingArrayAttribute(joint->solimp_friction, mjNIMP, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "stiffness") return FormatMatchingArrayAttribute(joint->stiffness, mjNPOLY + 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "springref") return FormatMatchingArrayAttribute(&joint->springref, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "springdamper") return FormatMatchingArrayAttribute(joint->springdamper, 2, raw_value, replacement, rewritten, error_message);
+        return true;
+    }
+
+    if (tag == "geom" && (parent_tag == "worldbody" || parent_tag == "body")) {
+        const mjsGeom* geom = mjs_asGeom(find_elem(mjOBJ_GEOM));
+        if (geom == nullptr) return true;
+        if (attr_name == "pos") return FormatMatchingArrayAttribute(geom->pos, 3, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "quat" && geom->alt.type == mjORIENTATION_QUAT) {
+            return FormatMatchingArrayAttribute(geom->quat, 4, raw_value, replacement, rewritten, error_message);
+        }
+        if (attr_name == "fromto") return FormatMatchingArrayAttribute(geom->fromto, 6, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "size") return FormatMatchingArrayAttribute(geom->size, 3, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "friction") return FormatMatchingArrayAttribute(geom->friction, 3, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "solmix") return FormatMatchingArrayAttribute(&geom->solmix, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "solref") return FormatMatchingArrayAttribute(geom->solref, mjNREF, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "solimp") return FormatMatchingArrayAttribute(geom->solimp, mjNIMP, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "margin") return FormatMatchingArrayAttribute(&geom->margin, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "gap") return FormatMatchingArrayAttribute(&geom->gap, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "mass") return FormatMatchingArrayAttribute(&geom->mass, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "density") return FormatMatchingArrayAttribute(&geom->density, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "rgba") return FormatMatchingArrayAttribute(geom->rgba, 4, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "fitscale") return FormatMatchingArrayAttribute(&geom->fitscale, 1, raw_value, replacement, rewritten, error_message);
+        return true;
+    }
+
+    if (tag == "site" && (parent_tag == "worldbody" || parent_tag == "body")) {
+        const mjsSite* site = mjs_asSite(find_elem(mjOBJ_SITE));
+        if (site == nullptr) return true;
+        if (attr_name == "pos") return FormatMatchingArrayAttribute(site->pos, 3, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "quat" && site->alt.type == mjORIENTATION_QUAT) {
+            return FormatMatchingArrayAttribute(site->quat, 4, raw_value, replacement, rewritten, error_message);
+        }
+        if (attr_name == "fromto") return FormatMatchingArrayAttribute(site->fromto, 6, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "size") return FormatMatchingArrayAttribute(site->size, 3, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "rgba") return FormatMatchingArrayAttribute(site->rgba, 4, raw_value, replacement, rewritten, error_message);
+        return true;
+    }
+
+    if (parent_tag == "equality") {
+        const mjsEquality* eq = mjs_asEquality(find_elem(mjOBJ_EQUALITY));
+        if (eq == nullptr) return true;
+        if (attr_name == "solref") return FormatMatchingArrayAttribute(eq->solref, mjNREF, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "solimp") return FormatMatchingArrayAttribute(eq->solimp, mjNIMP, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "polycoef") return FormatMatchingArrayAttribute(eq->data, 5, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "anchor") return FormatMatchingArrayAttribute(eq->data, 3, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "relpose") return FormatMatchingArrayAttribute(eq->data + 3, 7, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "torquescale") return FormatMatchingArrayAttribute(eq->data + 10, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "distance") return FormatMatchingArrayAttribute(eq->data, 1, raw_value, replacement, rewritten, error_message);
+        return true;
+    }
+
+    if (parent_tag == "actuator") {
+        const mjsActuator* act = mjs_asActuator(find_elem(mjOBJ_ACTUATOR));
+        if (act == nullptr) return true;
+        if (attr_name == "ctrlrange") return FormatMatchingArrayAttribute(act->ctrlrange, 2, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "forcerange") return FormatMatchingArrayAttribute(act->forcerange, 2, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "actrange") return FormatMatchingArrayAttribute(act->actrange, 2, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "lengthrange") return FormatMatchingArrayAttribute(act->lengthrange, 2, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "velrange") return FormatMatchingArrayAttribute(act->velrange, 2, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "ffrange") return FormatMatchingArrayAttribute(act->ffrange, 2, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "gear") return FormatMatchingArrayAttribute(act->gear, 6, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "gainprm") return FormatMatchingArrayAttribute(act->gainprm, mjNGAIN, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "biasprm") return FormatMatchingArrayAttribute(act->biasprm, mjNBIAS, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "dynprm") return FormatMatchingArrayAttribute(act->dynprm, mjNDYN, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "inheritrange") return FormatMatchingArrayAttribute(&act->inheritrange, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "damping") return FormatMatchingArrayAttribute(act->damping, mjNPOLY + 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "armature") return FormatMatchingArrayAttribute(&act->armature, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "cranklength") return FormatMatchingArrayAttribute(&act->cranklength, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "delay") return FormatMatchingArrayAttribute(&act->delay, 1, raw_value, replacement, rewritten, error_message);
+        return true;
+    }
+
+    if (parent_tag == "sensor") {
+        const mjsSensor* sensor = mjs_asSensor(find_elem(mjOBJ_SENSOR));
+        if (sensor == nullptr) return true;
+        if (attr_name == "noise") return FormatMatchingArrayAttribute(&sensor->noise, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "cutoff") return FormatMatchingArrayAttribute(&sensor->cutoff, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "delay") return FormatMatchingArrayAttribute(&sensor->delay, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "interval") return FormatMatchingArrayAttribute(sensor->interval, 2, raw_value, replacement, rewritten, error_message);
+        return true;
+    }
+
+    if (tag == "key" && parent_tag == "keyframe") {
+        const mjsKey* key = mjs_asKey(find_elem(mjOBJ_KEY));
+        if (key == nullptr) return true;
+        if (attr_name == "time") return FormatMatchingArrayAttribute(&key->time, 1, raw_value, replacement, rewritten, error_message);
+        if (attr_name == "qpos") return FormatVectorAttribute(key->qpos, replacement, rewritten, error_message);
+        if (attr_name == "qvel") return FormatVectorAttribute(key->qvel, replacement, rewritten, error_message);
+        if (attr_name == "act") return FormatVectorAttribute(key->act, replacement, rewritten, error_message);
+        if (attr_name == "mpos") return FormatVectorAttribute(key->mpos, replacement, rewritten, error_message);
+        if (attr_name == "mquat") return FormatVectorAttribute(key->mquat, replacement, rewritten, error_message);
+        if (attr_name == "ctrl") return FormatVectorAttribute(key->ctrl, replacement, rewritten, error_message);
+        return true;
+    }
+
+    return true;
+}
+
+bool HasXmlAttr(const std::vector<XmlAttrView>& attrs, std::string_view name) {
+    for (const XmlAttrView& attr : attrs) {
+        if (attr.name == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool HasXmlOrientationAttr(const std::vector<XmlAttrView>& attrs) {
+    for (const XmlAttrView& attr : attrs) {
+        if (attr.name == "quat" || attr.name == "euler" || attr.name == "axisangle" ||
+            attr.name == "xyaxes" || attr.name == "zaxis") {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsExactZero3(const double v[3]) {
+    return v[0] == 0.0 && v[1] == 0.0 && v[2] == 0.0;
+}
+
+bool IsExactIdentityQuat(const double q[4]) {
+    return q[0] == 1.0 && q[1] == 0.0 && q[2] == 0.0 && q[3] == 0.0;
+}
+
+bool IsExactDefaultAxis(const double a[3]) {
+    return a[0] == 0.0 && a[1] == 0.0 && a[2] == 1.0;
+}
+
+bool AppendExactDoubleAttr(std::string_view attr_name,
+                           const double* values,
+                           std::size_t count,
+                           std::string* out_xml,
+                           std::string* error_message) {
+    std::string formatted;
+    if (!FormatScalarSlice(values, count, &formatted, error_message)) {
+        return false;
+    }
+    out_xml->push_back(' ');
+    out_xml->append(attr_name);
+    out_xml->append("=\"");
+    out_xml->append(formatted);
+    out_xml->push_back('"');
+    return true;
+}
+
+// MuJoCo's mj_saveXMLString omits pos/quat/axis attributes when they fall within an internal
+// coarse tolerance of defaults (e.g. ~1e-16 quat residuals from frame composition), which can
+// still perturb flat-face contact manifolds. Preserve any non-exact-default pose/axis explicitly
+// so reloaded MJCF models match the in-memory compiled mjModel bit-for-bit.
+bool AppendOmittedNearDefaultAttributes(const mjSpec* spec,
+                                        std::string_view tag,
+                                        std::string_view parent_tag,
+                                        const mjsBody* parent_body,
+                                        const std::string& decoded_name,
+                                        const std::vector<XmlAttrView>& attrs,
+                                        std::string* out_xml,
+                                        std::string* error_message) {
+    const auto find_elem = [&](mjtObj type) -> mjsElement* {
+        if (decoded_name.empty()) {
+            return nullptr;
+        }
+        return mjs_findElement(spec, type, decoded_name.c_str());
+    };
+
+    if (tag == "body" && (parent_tag == "worldbody" || parent_tag == "body")) {
+        const mjsBody* body = mjs_asBody(find_elem(mjOBJ_BODY));
+        if (body == nullptr) return true;
+        if (!HasXmlAttr(attrs, "pos") && !IsExactZero3(body->pos)) {
+            if (!AppendExactDoubleAttr("pos", body->pos, 3, out_xml, error_message)) return false;
+        }
+        if (!HasXmlOrientationAttr(attrs) && body->alt.type == mjORIENTATION_QUAT &&
+            !IsExactIdentityQuat(body->quat)) {
+            if (!AppendExactDoubleAttr("quat", body->quat, 4, out_xml, error_message)) return false;
+        }
+        return true;
+    }
+
+    if (tag == "inertial" && parent_tag == "body") {
+        if (parent_body == nullptr) return true;
+        if (!HasXmlAttr(attrs, "pos") && !IsExactZero3(parent_body->ipos)) {
+            if (!AppendExactDoubleAttr("pos", parent_body->ipos, 3, out_xml, error_message)) return false;
+        }
+        if (!HasXmlOrientationAttr(attrs) && parent_body->ialt.type == mjORIENTATION_QUAT &&
+            !IsExactIdentityQuat(parent_body->iquat)) {
+            if (!AppendExactDoubleAttr("quat", parent_body->iquat, 4, out_xml, error_message)) return false;
+        }
+        return true;
+    }
+
+    if (tag == "geom" && (parent_tag == "worldbody" || parent_tag == "body")) {
+        const mjsGeom* geom = mjs_asGeom(find_elem(mjOBJ_GEOM));
+        if (geom == nullptr || HasXmlAttr(attrs, "fromto")) return true;
+        if (!HasXmlAttr(attrs, "pos") && !IsExactZero3(geom->pos)) {
+            if (!AppendExactDoubleAttr("pos", geom->pos, 3, out_xml, error_message)) return false;
+        }
+        if (!HasXmlOrientationAttr(attrs) && geom->alt.type == mjORIENTATION_QUAT &&
+            !IsExactIdentityQuat(geom->quat)) {
+            if (!AppendExactDoubleAttr("quat", geom->quat, 4, out_xml, error_message)) return false;
+        }
+        return true;
+    }
+
+    if (tag == "site" && (parent_tag == "worldbody" || parent_tag == "body")) {
+        const mjsSite* site = mjs_asSite(find_elem(mjOBJ_SITE));
+        if (site == nullptr || HasXmlAttr(attrs, "fromto")) return true;
+        if (!HasXmlAttr(attrs, "pos") && !IsExactZero3(site->pos)) {
+            if (!AppendExactDoubleAttr("pos", site->pos, 3, out_xml, error_message)) return false;
+        }
+        if (!HasXmlOrientationAttr(attrs) && site->alt.type == mjORIENTATION_QUAT &&
+            !IsExactIdentityQuat(site->quat)) {
+            if (!AppendExactDoubleAttr("quat", site->quat, 4, out_xml, error_message)) return false;
+        }
+        return true;
+    }
+
+    if (tag == "joint" && parent_tag == "body") {
+        const mjsJoint* joint = mjs_asJoint(find_elem(mjOBJ_JOINT));
+        if (joint == nullptr) return true;
+        if (joint->type != mjJNT_FREE && !HasXmlAttr(attrs, "pos") && !IsExactZero3(joint->pos)) {
+            if (!AppendExactDoubleAttr("pos", joint->pos, 3, out_xml, error_message)) return false;
+        }
+        if ((joint->type == mjJNT_HINGE || joint->type == mjJNT_SLIDE) &&
+            !HasXmlAttr(attrs, "axis") && !IsExactDefaultAxis(joint->axis)) {
+            if (!AppendExactDoubleAttr("axis", joint->axis, 3, out_xml, error_message)) return false;
+        }
+        return true;
+    }
+
+    return true;
+}
+
+// Rewrites floating-point attributes in MuJoCo's canonical mj_saveXMLString output directly from
+// the authoritative mjSpec using shortest exact IEEE-754 decimal round-trip formatting (full 64-bit
+// double precision and 32-bit float precision for mesh/hfield/rgba buffers). Preserves MuJoCo's
+// canonical XML schema, element ordering, and attribute omission rules without extra dependencies.
+bool RewriteMuJoCoXmlHighPrecision(const mjSpec* spec,
+                                   std::string_view canonical_xml,
+                                   std::string* out_xml,
+                                   std::string* error_message) {
+    out_xml->clear();
+    out_xml->reserve(canonical_xml.size() + canonical_xml.size() / 2);
+
+    std::vector<std::string_view> tag_stack;
+    std::vector<const mjsBody*> body_stack;
+    std::vector<XmlAttrView> attrs;
+    std::string formatted_value;
+
+    std::size_t pos = 0;
+    const std::size_t n = canonical_xml.size();
+    while (pos < n) {
+        const std::size_t lt = canonical_xml.find('<', pos);
+        if (lt == std::string_view::npos) {
+            out_xml->append(canonical_xml.substr(pos));
+            break;
+        }
+        out_xml->append(canonical_xml.substr(pos, lt - pos));
+
+        if (lt + 3 < n && canonical_xml.substr(lt, 4) == "<!--") {
+            const std::size_t end = canonical_xml.find("-->", lt + 4);
+            if (end == std::string_view::npos) {
+                if (error_message != nullptr) {
+                    *error_message = "Unterminated XML comment in MuJoCo serialized MJCF.";
+                }
+                return false;
+            }
+            out_xml->append(canonical_xml.substr(lt, end + 3 - lt));
+            pos = end + 3;
+            continue;
+        }
+        if (lt + 1 < n && (canonical_xml[lt + 1] == '?' || canonical_xml[lt + 1] == '!')) {
+            const std::size_t end = canonical_xml.find('>', lt + 2);
+            if (end == std::string_view::npos) {
+                if (error_message != nullptr) {
+                    *error_message = "Unterminated XML declaration in MuJoCo serialized MJCF.";
+                }
+                return false;
+            }
+            out_xml->append(canonical_xml.substr(lt, end + 1 - lt));
+            pos = end + 1;
+            continue;
+        }
+
+        // Closing tag: </tag>
+        if (lt + 1 < n && canonical_xml[lt + 1] == '/') {
+            const std::size_t gt = canonical_xml.find('>', lt + 2);
+            if (gt == std::string_view::npos) {
+                if (error_message != nullptr) {
+                    *error_message = "Unterminated closing XML tag in MuJoCo serialized MJCF.";
+                }
+                return false;
+            }
+            std::string_view close_tag = canonical_xml.substr(lt + 2, gt - (lt + 2));
+            while (!close_tag.empty() && std::isspace(static_cast<unsigned char>(close_tag.back())) != 0) {
+                close_tag.remove_suffix(1);
+            }
+            if (!tag_stack.empty() && tag_stack.back() == close_tag) {
+                tag_stack.pop_back();
+                if (close_tag == "body" && !body_stack.empty()) {
+                    body_stack.pop_back();
+                }
+            }
+            out_xml->append(canonical_xml.substr(lt, gt + 1 - lt));
+            pos = gt + 1;
+            continue;
+        }
+
+        // Opening or self-closing tag: <tag attr="val" ...> or <tag .../>
+        std::size_t cursor = lt + 1;
+        while (cursor < n &&
+               std::isspace(static_cast<unsigned char>(canonical_xml[cursor])) == 0 &&
+               canonical_xml[cursor] != '>' &&
+               canonical_xml[cursor] != '/') {
+            ++cursor;
+        }
+        const std::string_view tag = canonical_xml.substr(lt + 1, cursor - (lt + 1));
+        if (tag.empty()) {
+            if (error_message != nullptr) {
+                *error_message = "Empty XML tag name in MuJoCo serialized MJCF.";
+            }
+            return false;
+        }
+
+        attrs.clear();
+        bool self_closing = false;
+        bool found_gt = false;
+        while (cursor < n) {
+            while (cursor < n && std::isspace(static_cast<unsigned char>(canonical_xml[cursor])) != 0) {
+                ++cursor;
+            }
+            if (cursor >= n) {
+                break;
+            }
+            if (canonical_xml[cursor] == '>') {
+                found_gt = true;
+                ++cursor;
+                break;
+            }
+            if (canonical_xml[cursor] == '/' && cursor + 1 < n && canonical_xml[cursor + 1] == '>') {
+                self_closing = true;
+                found_gt = true;
+                cursor += 2;
+                break;
+            }
+            const std::size_t attr_start = cursor;
+            while (cursor < n &&
+                   canonical_xml[cursor] != '=' &&
+                   std::isspace(static_cast<unsigned char>(canonical_xml[cursor])) == 0 &&
+                   canonical_xml[cursor] != '>' &&
+                   canonical_xml[cursor] != '/') {
+                ++cursor;
+            }
+            const std::string_view attr_name = canonical_xml.substr(attr_start, cursor - attr_start);
+            while (cursor < n && std::isspace(static_cast<unsigned char>(canonical_xml[cursor])) != 0) {
+                ++cursor;
+            }
+            if (cursor >= n || canonical_xml[cursor] != '=') {
+                if (error_message != nullptr) {
+                    *error_message = "Malformed XML attribute in MuJoCo serialized MJCF.";
+                }
+                return false;
+            }
+            ++cursor;
+            while (cursor < n && std::isspace(static_cast<unsigned char>(canonical_xml[cursor])) != 0) {
+                ++cursor;
+            }
+            if (cursor >= n || (canonical_xml[cursor] != '"' && canonical_xml[cursor] != '\'')) {
+                if (error_message != nullptr) {
+                    *error_message = "Malformed quoted XML attribute value in MuJoCo serialized MJCF.";
+                }
+                return false;
+            }
+            const char quote = canonical_xml[cursor++];
+            const std::size_t val_start = cursor;
+            const std::size_t val_end = canonical_xml.find(quote, val_start);
+            if (val_end == std::string_view::npos) {
+                if (error_message != nullptr) {
+                    *error_message = "Unterminated XML attribute value in MuJoCo serialized MJCF.";
+                }
+                return false;
+            }
+            attrs.push_back({attr_name, canonical_xml.substr(val_start, val_end - val_start), quote});
+            cursor = val_end + 1;
+        }
+        if (!found_gt) {
+            if (error_message != nullptr) {
+                *error_message = "Unterminated opening XML tag in MuJoCo serialized MJCF.";
+            }
+            return false;
+        }
+
+        const std::string_view parent_tag = tag_stack.empty() ? std::string_view{} : tag_stack.back();
+        const mjsBody* parent_body = body_stack.empty() ? nullptr : body_stack.back();
+
+        std::string decoded_name;
+        for (const XmlAttrView& attr : attrs) {
+            if (attr.name == "name") {
+                decoded_name = DecodeXmlEntities(attr.value);
+                break;
+            }
+        }
+
+        out_xml->push_back('<');
+        out_xml->append(tag);
+        for (const XmlAttrView& attr : attrs) {
+            bool rewritten = false;
+            if (!RewriteSpecElementAttribute(spec,
+                                             tag,
+                                             parent_tag,
+                                             parent_body,
+                                             decoded_name,
+                                             attr.name,
+                                             attr.value,
+                                             &formatted_value,
+                                             &rewritten,
+                                             error_message)) {
+                return false;
+            }
+            out_xml->push_back(' ');
+            out_xml->append(attr.name);
+            out_xml->push_back('=');
+            out_xml->push_back(attr.quote);
+            out_xml->append(rewritten ? std::string_view(formatted_value) : attr.value);
+            out_xml->push_back(attr.quote);
+        }
+        if (!AppendOmittedNearDefaultAttributes(
+                    spec, tag, parent_tag, parent_body, decoded_name, attrs, out_xml, error_message)) {
+            return false;
+        }
+        if (self_closing) {
+            out_xml->append("/>");
+        } else {
+            out_xml->push_back('>');
+            tag_stack.push_back(tag);
+            if (tag == "body") {
+                const mjsBody* this_body =
+                        decoded_name.empty()
+                                ? nullptr
+                                : mjs_asBody(mjs_findElement(spec, mjOBJ_BODY, decoded_name.c_str()));
+                body_stack.push_back(this_body);
+            }
+        }
+        pos = cursor;
+    }
+
+    return true;
 }
 
 bool SerializeMuJoCoSpec(const mjSpec* spec, std::string* xml, std::string* error_message) {
@@ -54,8 +790,7 @@ bool SerializeMuJoCoSpec(const mjSpec* spec, std::string* xml, std::string* erro
         }
         return false;
     }
-    *xml = buffer.data();
-    return true;
+    return RewriteMuJoCoXmlHighPrecision(spec, std::string_view(buffer.data()), xml, error_message);
 }
 
 std::vector<const PhysicsJointSnapshot*> FindParentJointsForLink(
