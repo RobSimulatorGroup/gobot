@@ -182,6 +182,24 @@ gtest_discover_tests(test_editor_layout_foundation
         EXTRA_ARGS --gtest_color=yes
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
 set_target_properties(test_editor_layout_foundation PROPERTIES FOLDER tests)
+add_executable(test_editor_workspace_persistence editor/test_editor_workspace_persistence.cpp)
+target_compile_options(test_editor_workspace_persistence PUBLIC "${GOBOT_COMPILE_OPTIONS}")
+target_include_directories(test_editor_workspace_persistence PRIVATE
+        "${PROJECT_SOURCE_DIR}/src"
+        ${PROJECT_SOURCE_DIR}/3rdparty/ImGuiColorTextEdit
+        ${PROJECT_SOURCE_DIR}/3rdparty/imgui
+        ${PROJECT_SOURCE_DIR}/3rdparty/imgui_extension)
+target_link_libraries(test_editor_workspace_persistence gtest gmock gobot_editor_runtime imgui)
+if (MSVC)
+    target_link_libraries(test_editor_workspace_persistence -Wl,--whole-archive gobot_test_support)
+else ()
+    target_link_libraries(test_editor_workspace_persistence -Wl,--no-as-needed gobot_test_support)
+endif ()
+add_dependencies(test_editor_workspace_persistence gobot_python)
+gtest_discover_tests(test_editor_workspace_persistence
+        EXTRA_ARGS --gtest_color=yes
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+set_target_properties(test_editor_workspace_persistence PROPERTIES FOLDER tests)
 add_executable(test_node3d_editor_camera
         editor/test_node3d_editor_camera.cpp)
 target_include_directories(test_node3d_editor_camera PRIVATE

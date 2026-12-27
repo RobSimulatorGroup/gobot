@@ -51,6 +51,7 @@ namespace {
 using BenchmarkClock = std::chrono::steady_clock;
 bool s_worker_scheduling = true;
 double s_render_interval = 1.0 / 60.0;
+std::string s_initial_workspace;
 auto s_next_render = BenchmarkClock::now();
 auto s_previous_render = BenchmarkClock::now();
 double s_dispatch_since_render_ms = 0;
@@ -202,6 +203,7 @@ Copyright(c) 2021-2026, RobSimulatorGroup)");
             ("benchmark-timeout", "Maximum benchmark wall time in seconds", cxxopts::value<double>()->default_value("600"))
             ("physics-scheduling", "Editor physics scheduling: worker or synchronous", cxxopts::value<std::string>()->default_value("worker"))
             ("render-fps", "Editor presentation limit, independent of physics Hz", cxxopts::value<int>()->default_value("60"))
+            ("workspace", "Initial editor workspace preset or custom layout id", cxxopts::value<std::string>())
             ("h,help", "Print usage")
             ;
 
@@ -215,6 +217,7 @@ Copyright(c) 2021-2026, RobSimulatorGroup)");
     }
     s_worker_scheduling = scheduling == "worker";
     s_render_interval = 1.0 / render_fps;
+    s_initial_workspace = result.count("workspace") ? result["workspace"].as<std::string>() : std::string{};
 
     if (result.count("benchmark-output")) {
         s_benchmark.output = result["benchmark-output"].as<std::string>();
@@ -296,6 +299,9 @@ bool Main::Start() {
     USING_ENUM_BITWISE_OPERATORS;
 
     auto* editor = Object::New<Editor>(s_window.get());
+    if (!s_initial_workspace.empty()) {
+        editor->RequestInitialWorkspace(s_initial_workspace);
+    }
     main_loop->GetRoot()->AddChild(editor);
 
     OS::GetInstance()->SetMainLoop(main_loop);

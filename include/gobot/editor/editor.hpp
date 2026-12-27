@@ -7,9 +7,11 @@
 
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -33,6 +35,7 @@ namespace gobot {
 
 class Node3DEditor;
 class ImGuiManager;
+class EditorWorkspaceManager;
 class Node3D;
 class EditedScene;
 class EngineContext;
@@ -297,18 +300,72 @@ public:
 
     void FocusAssetBrowserPanel();
 
-    // S2.4.7a: Workspace preset, panel registry lookup, and dock layout recovery controls.
+    // S2.4.7a/b: Workspace presets, structured persistence, switcher, and dock layout recovery controls.
     [[nodiscard]] EditorWorkspacePreset GetActiveWorkspacePreset() const {
         return active_workspace_preset_;
     }
+
+    [[nodiscard]] const std::string& GetActiveWorkspaceId() const {
+        return active_workspace_id_;
+    }
+
+    [[nodiscard]] std::string GetActiveWorkspaceDisplayName() const;
+
+    [[nodiscard]] bool IsActiveWorkspaceCustom() const;
+
+    [[nodiscard]] bool IsActiveWorkspaceModified() const;
+
+    void RequestInitialWorkspace(std::string_view workspace_id_or_name);
+
+    bool SwitchWorkspace(std::string_view workspace_id_or_name);
 
     void ApplyWorkspacePreset(EditorWorkspacePreset preset);
 
     void ResetCurrentLayout();
 
+    void RestoreFactoryLayout();
+
+    bool SaveCurrentLayoutAs(std::string_view display_name,
+                             std::string* out_workspace_id = nullptr,
+                             std::string* out_error = nullptr);
+
+    bool RenameCustomWorkspace(std::string_view workspace_id,
+                               std::string_view new_display_name,
+                               std::string* out_error = nullptr);
+
+    bool DeleteCustomWorkspace(std::string_view workspace_id,
+                               std::string* out_error = nullptr);
+
+    bool ReloadWorkspacesFromDisk(std::string* out_error = nullptr);
+
+    bool ForceSaveActiveWorkspace(std::string* out_error = nullptr);
+
+    bool FlushWorkspacePersistenceNow(
+            EditorWorkspaceSaveReason reason = EditorWorkspaceSaveReason::ExplicitUserSave);
+
+    // Explicit test hooks for enabling/disabling structured workspace persistence in headless tests.
+    bool EnableWorkspacePersistenceForTesting(const std::filesystem::path& config_dir);
+    void DisableWorkspacePersistenceForTesting();
+
+    [[nodiscard]] bool IsWorkspacePersistenceEnabled() const {
+        return workspace_persistence_enabled_;
+    }
+
+    [[nodiscard]] const EditorWorkspaceManager* GetWorkspaceManager() const {
+        return workspace_manager_.get();
+    }
+
+    [[nodiscard]] const EditorWorkspaceTopBarMetrics& GetLastTopBarMetrics() const {
+        return last_topbar_metrics_;
+    }
+
     [[nodiscard]] bool IsDockLayoutLocked() const { return dock_layout_locked_; }
 
-    void SetDockLayoutLocked(bool locked) { dock_layout_locked_ = locked; }
+    void SetDockLayoutLocked(bool locked);
+
+    [[nodiscard]] bool IsOsFloatingViewportsEnabled() const;
+
+    void SetOsFloatingViewportsEnabled(bool enabled);
 
     [[nodiscard]] EditorDockSanitizeMode GetDockSanitizeMode() const { return dock_sanitize_mode_; }
 
@@ -480,6 +537,14 @@ private:
 
     void DrawPlayToolbar();
 
+    void DrawWorkspaceSwitcherAndPlayToolbar(float left_menu_end_x);
+
+    void DrawWorkspacePopupMenuItems();
+
+    void DrawSaveLayoutAsDialog();
+
+    void DrawManageLayoutsDialog();
+
     bool SelectRuntimePoseControl();
 
     void DrawViewMenu();
@@ -487,6 +552,20 @@ private:
     void DrawPanelViewMenuItems(Node* node);
 
     void ApplyWorkspacePresetPanelVisibility(EditorWorkspacePreset preset);
+
+    void ApplyPanelOpenMap(const std::map<std::string, bool>& panel_open);
+
+    [[nodiscard]] std::map<std::string, bool> CaptureCurrentPanelOpenMap() const;
+
+    [[nodiscard]] std::string CaptureCurrentSanitizedIni() const;
+
+    void ProcessPendingWorkspaceActionBeforeFrame();
+
+    void PersistActiveWorkspace(EditorWorkspaceSaveReason reason);
+
+    void MaybeAutoSaveWorkspace(float dt_seconds);
+
+    void CaptureFactoryBaselineIfPending();
 
     void EnsurePanelDockedForOpen(std::string_view canonical_id);
 
@@ -592,6 +671,16 @@ private:
     std::unique_ptr<MotionPlanningSession> motion_planning_session_;
     std::unique_ptr<TrajectoryExecutionSession> trajectory_execution_session_;
     std::unique_ptr<ProjectHookRunner> project_hook_runner_;
+    std::unique_ptr<EditorWorkspaceManager> workspace_manager_;
+
+    enum class PendingWorkspaceAction {
+        None,
+        LoadStartup,
+        SwitchWorkspace,
+        ResetCurrent,
+        RestoreFactory,
+        ReloadFromDisk,
+    };
 
     SceneFileDialogMode scene_file_dialog_mode_{SceneFileDialogMode::None};
     std::string current_scene_path_;
@@ -600,6 +689,29 @@ private:
     bool initial_dock_layout_sanitized_{false};
     bool defer_viewport_focus_after_layout_build_{false};
     bool dock_layout_locked_{false};
+    bool workspace_persistence_enabled_{false};
+    bool has_rendered_dock_frame_{false};
+    bool shutdown_workspace_persisted_{false};
+    bool loaded_persisted_ini_this_workspace_{false};
+    int factory_baseline_capture_countdown_{0};
+    std::string factory_baseline_ini_sha256_;
+    std::map<std::string, bool> last_live_panel_open_;
+    std::string active_workspace_id_{"default"};
+    std::string initial_workspace_override_;
+    PendingWorkspaceAction pending_workspace_action_{PendingWorkspaceAction::None};
+    std::string pending_workspace_target_id_;
+    float last_dockspace_width_{0.0f};
+    float last_dockspace_height_{0.0f};
+    float workspace_autosave_timer_seconds_{0.0f};
+    EditorWorkspaceTopBarMetrics last_topbar_metrics_{};
+    bool open_save_layout_as_modal_{false};
+    std::array<char, 128> save_layout_name_buf_{};
+    std::string save_layout_error_;
+    bool open_manage_layouts_modal_{false};
+    std::string manage_layouts_rename_id_;
+    std::array<char, 128> manage_layouts_rename_buf_{};
+    std::string manage_layouts_error_;
+    std::array<bool, 5> workspace_shortcut_down_{false, false, false, false, false};
     EditorWorkspacePreset active_workspace_preset_{EditorWorkspacePreset::Default};
     EditorDockSanitizeMode dock_sanitize_mode_{EditorDockSanitizeMode::Default};
     EditorDockSanitizeReport last_dock_sanitize_report_{};

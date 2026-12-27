@@ -1,0 +1,561 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+#include "gobot/core/config/project_setting.hpp"
+#include "gobot/core/os/input.hpp"
+#include "gobot/editor/editor.hpp"
+#include "gobot/editor/imgui/default_dock_layout.hpp"
+#include "gobot/editor/imgui/editor_workspace_manager.hpp"
+#include "gobot/editor/imgui/imgui_manager.hpp"
+#include "gobot/editor/imgui/python_panel.hpp"
+#include "gobot/editor/node3d_editor.hpp"
+#include "gobot/main/engine_context.hpp"
+#include "gobot/rendering/render_server.hpp"
+#include "gobot/scene/collision_shape_3d.hpp"
+#include "gobot/scene/link_3d.hpp"
+#include "gobot/scene/resources/box_shape_3d.hpp"
+#include "gobot/scene/robot_3d.hpp"
+#include "gobot/scene/scene_tree.hpp"
+#include "gobot/simulation/simulation_server.hpp"
+#include "imgui.h"
+#include "imgui_internal.h"
+
+namespace {
+
+std::atomic<std::uint64_t> g_test_dir_counter{1};
+
+class ScopedTempDir {
+public:
+    explicit ScopedTempDir(const std::string& prefix) {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto id = g_test_dir_counter.fetch_add(1, std::memory_order_relaxed);
+        path_ = std::filesystem::temp_directory_path() /
+                (prefix + "_" + std::to_string(stamp) + "_" + std::to_string(id));
+        std::filesystem::create_directories(path_);
+    }
+
+    ~ScopedTempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path_, ec);
+    }
+
+    const std::filesystem::path& Path() const { return path_; }
+
+private:
+    std::filesystem::path path_;
+};
+
+std::string ReadText(const std::filesystem::path& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return oss.str();
+}
+
+void WriteText(const std::filesystem::path& path, const std::string& content) {
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ofs << content;
+}
+
+struct PersistentEditorFixture {
+    gobot::ProjectSettings project_settings;
+    gobot::Input input;
+    gobot::RenderServer render_server;
+    gobot::SimulationServer simulation;
+    gobot::SceneTree* tree{nullptr};
+    gobot::Editor* editor{nullptr};
+
+    explicit PersistentEditorFixture(const std::filesystem::path& config_dir,
+                                     ImVec2 display_size = ImVec2(1600.0f, 1000.0f),
+                                     const std::string& initial_workspace = {}) {
+        tree = gobot::Object::New<gobot::SceneTree>();
+        tree->Initialize();
+        editor = gobot::Object::New<gobot::Editor>();
+        tree->GetRoot()->AddChild(editor);
+        ImGui::GetIO().DisplaySize = display_size;
+        if (!config_dir.empty()) {
+            EXPECT_TRUE(editor->EnableWorkspacePersistenceForTesting(config_dir));
+        }
+        if (!initial_workspace.empty()) {
+            editor->RequestInitialWorkspace(initial_workspace);
+        }
+    }
+
+    ~PersistentEditorFixture() { Shutdown(); }
+
+    void Shutdown() {
+        if (tree != nullptr) {
+            tree->Finalize();
+            gobot::Object::Delete(tree);
+            tree = nullptr;
+            editor = nullptr;
+        }
+    }
+
+    void StepFrames(int count = 3) {
+        for (int i = 0; i < count; ++i) {
+            tree->Process(1.0 / 60.0);
+        }
+    }
+
+    ImGuiDockNode* DockFor(const char* panel_id) const {
+        if (ImGuiWindow* win = ImGui::FindWindowByName(panel_id)) {
+            if (win->DockId != 0) {
+                return ImGui::DockBuilderGetNode(win->DockId);
+            }
+        }
+        if (ImGuiWindowSettings* s = ImGui::FindWindowSettingsByID(ImHashStr(panel_id))) {
+            return ImGui::DockBuilderGetNode(s->DockId);
+        }
+        return nullptr;
+    }
+};
+
+std::string MakeBloatedLegacyIni() {
+    std::string raw =
+            "[Window][scene_view3d]\n"
+            "Pos=280,28\n"
+            "Size=920,620\n"
+            "Collapsed=0\n"
+            "DockId=0x00000001,0\n\n"
+            "[Window][inspector]\n"
+            "Pos=1200,28\n"
+            "Size=400,872\n"
+            "Collapsed=0\n"
+            "DockId=0x00000002,0\n\n"
+            "[Window][console]\n"
+            "Pos=0,650\n"
+            "Size=1200,250\n"
+            "Collapsed=0\n"
+            "DockId=0x00000003,0\n\n"
+            "[Window][Import Robot##filebrowser_9991234]\n"
+            "Pos=100,100\n"
+            "Size=700,480\n\n"
+            "[Window][Create New Node]\n"
+            "Pos=120,120\n"
+            "Size=640,480\n\n";
+    for (int i = 0; i < 80; ++i) {
+        raw += "[Table][0x00AA" + std::to_string(1000 + i) + ",2]\n"
+               "Column 0  Weight=0.5500\n"
+               "Column 1  Weight=1.0000\n\n";
+    }
+    raw += "[Docking][Data]\n"
+           "DockSpace   ID=0x3CF1C18D Pos=0,28 Size=1600,872 Split=X\n"
+           "  DockNode  ID=0x00000004 Parent=0x3CF1C18D SizeRef=1200,872 Split=Y\n"
+           "    DockNode ID=0x00000001 Parent=0x00000004 SizeRef=1200,622 CentralNode=1\n"
+           "    DockNode ID=0x00000003 Parent=0x00000004 SizeRef=1200,250\n"
+           "  DockNode  ID=0x00000002 Parent=0x3CF1C18D SizeRef=400,872\n";
+    return raw;
+}
+
+TEST(TestEditorWorkspacePersistence, LegacyIniMigratesRecoverablyWithoutTouchingOriginal) {
+    ScopedTempDir cfg("gobot_s247b_legacy_mig");
+    const std::filesystem::path legacy_ini = cfg.Path() / "imgui.ini";
+    const std::string legacy_raw = MakeBloatedLegacyIni();
+    WriteText(legacy_ini, legacy_raw);
+
+    gobot::EditorWorkspaceManager mgr;
+    ASSERT_TRUE(mgr.Initialize(cfg.Path()));
+
+    // Original imgui.ini is untouched byte-for-byte, and atomic backup imgui.ini.bak matches it.
+    EXPECT_EQ(ReadText(legacy_ini), legacy_raw);
+    const std::filesystem::path backup_ini = cfg.Path() / "imgui.ini.bak";
+    ASSERT_TRUE(std::filesystem::exists(backup_ini));
+    EXPECT_EQ(ReadText(backup_ini), legacy_raw);
+
+    const auto& mig = mgr.GetMigrationReport();
+    EXPECT_TRUE(mig.attempted);
+    EXPECT_TRUE(mig.succeeded);
+    EXPECT_TRUE(mig.backup_created);
+    EXPECT_TRUE(mig.migrated_preset_created);
+    EXPECT_EQ(mig.migrated_workspace_id, "migrated_previous");
+
+    // Starts cleanly in Default while exposing 'Migrated Previous' as a recoverable custom preset.
+    EXPECT_EQ(mgr.GetActiveWorkspaceId(), "default");
+    const auto* migrated = mgr.FindWorkspace("migrated_previous");
+    ASSERT_NE(migrated, nullptr);
+    EXPECT_EQ(migrated->display_name, "Migrated Previous");
+    EXPECT_FALSE(migrated->is_builtin);
+    EXPECT_TRUE(migrated->is_migrated);
+
+    std::string loaded_ini;
+    std::string err;
+    ASSERT_TRUE(mgr.LoadWorkspaceIni("migrated_previous", &loaded_ini, &err)) << err;
+    EXPECT_NE(loaded_ini.find("[Docking][Data]"), std::string::npos);
+    EXPECT_NE(loaded_ini.find("[Window][inspector]"), std::string::npos);
+    EXPECT_EQ(loaded_ini.find("[Table]"), std::string::npos);
+    EXPECT_EQ(loaded_ini.find("filebrowser_"), std::string::npos);
+    EXPECT_EQ(loaded_ini.find("Create New Node"), std::string::npos);
+
+    // Negative case: completely corrupt legacy imgui.ini keeps backup & original and starts cleanly in Default.
+    ScopedTempDir bad_cfg("gobot_s247b_bad_legacy");
+    const std::string garbage = "not an ini file at all @@@###$$$\n";
+    WriteText(bad_cfg.Path() / "imgui.ini", garbage);
+    gobot::EditorWorkspaceManager bad_mgr;
+    ASSERT_TRUE(bad_mgr.Initialize(bad_cfg.Path()));
+    EXPECT_EQ(ReadText(bad_cfg.Path() / "imgui.ini"), garbage);
+    EXPECT_EQ(ReadText(bad_cfg.Path() / "imgui.ini.bak"), garbage);
+    EXPECT_TRUE(bad_mgr.GetMigrationReport().attempted);
+    EXPECT_FALSE(bad_mgr.GetMigrationReport().succeeded);
+    EXPECT_EQ(bad_mgr.FindWorkspace("migrated_previous"), nullptr);
+    EXPECT_EQ(bad_mgr.GetActiveWorkspaceId(), "default");
+}
+
+TEST(TestEditorWorkspacePersistence, IndependentWorkspacePersistenceSurvivesSwitchAndRestart) {
+    ScopedTempDir cfg("gobot_s247b_restart");
+
+    // Session 1: customize Default and Simulation independently, then shut down Editor.
+    {
+        PersistentEditorFixture f(cfg.Path());
+        f.StepFrames(4);
+        ASSERT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+        EXPECT_FALSE(f.editor->IsActiveWorkspaceModified());
+
+        // Customize Default: close Asset Browser, open Python, select Physics tab on right column.
+        ASSERT_TRUE(f.editor->SetEditorPanelOpen("###asset_browser", false));
+        ASSERT_TRUE(f.editor->SetEditorPanelOpen("###python", true));
+        ImGuiDockNode* right_node = f.DockFor("###inspector");
+        ASSERT_NE(right_node, nullptr);
+        gobot::detail::SetDockNodeSelectedTab(right_node->ID, "###physics");
+        f.StepFrames(3);
+        EXPECT_TRUE(f.editor->IsActiveWorkspaceModified());
+
+        // Switch to Simulation and customize it independently: close Tactile, select Python tab on bottom.
+        ASSERT_TRUE(f.editor->SwitchWorkspace("simulation"));
+        f.StepFrames(4);
+        ASSERT_EQ(f.editor->GetActiveWorkspaceId(), "simulation");
+        EXPECT_TRUE(f.editor->IsEditorPanelOpen("###physics"));
+        EXPECT_TRUE(f.editor->IsEditorPanelOpen("###tactile"));
+        ASSERT_TRUE(f.editor->SetEditorPanelOpen("###tactile", false));
+        ImGuiDockNode* sim_bottom = f.DockFor("###console");
+        ASSERT_NE(sim_bottom, nullptr);
+        gobot::detail::SetDockNodeSelectedTab(sim_bottom->ID, "###python");
+        f.StepFrames(3);
+
+        // Switch back to Default and confirm Default's customizations were preserved independently.
+        ASSERT_TRUE(f.editor->SwitchWorkspace("default"));
+        f.StepFrames(4);
+        EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+        EXPECT_FALSE(f.editor->IsEditorPanelOpen("###asset_browser"));
+        EXPECT_TRUE(f.editor->IsEditorPanelOpen("###python"));
+        ASSERT_NE(f.DockFor("###inspector"), nullptr);
+        EXPECT_EQ(f.DockFor("###inspector")->SelectedTabId,
+                  gobot::detail::ComputeEditorPanelTabId("###physics"));
+
+        // Close Editor -> AutoShutdown persists active workspace state cleanly.
+        f.Shutdown();
+    }
+
+    ASSERT_TRUE(std::filesystem::exists(cfg.Path() / "workspace_state.json"));
+    ASSERT_TRUE(std::filesystem::exists(cfg.Path() / "layouts" / "builtin_default.ini"));
+    ASSERT_TRUE(std::filesystem::exists(cfg.Path() / "layouts" / "builtin_simulation.ini"));
+
+    // Session 2: reopen Editor -> restores Default AND Simulation customizations across restart!
+    {
+        PersistentEditorFixture f(cfg.Path());
+        f.StepFrames(4);
+        EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+        EXPECT_FALSE(f.editor->IsEditorPanelOpen("###asset_browser"));
+        EXPECT_TRUE(f.editor->IsEditorPanelOpen("###python"));
+        EXPECT_TRUE(f.editor->IsEditorPanelOpen("###scene_view3d"));
+        ASSERT_NE(f.DockFor("###inspector"), nullptr);
+        EXPECT_EQ(f.DockFor("###inspector")->SelectedTabId,
+                  gobot::detail::ComputeEditorPanelTabId("###physics"));
+
+        // Switch to Simulation -> restores Tactile closed + bottom Python active tab.
+        ASSERT_TRUE(f.editor->SwitchWorkspace("simulation"));
+        f.StepFrames(4);
+        EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "simulation");
+        EXPECT_FALSE(f.editor->IsEditorPanelOpen("###tactile"));
+        EXPECT_TRUE(f.editor->IsEditorPanelOpen("###physics"));
+        ASSERT_NE(f.DockFor("###console"), nullptr);
+        EXPECT_EQ(f.DockFor("###console")->SelectedTabId,
+                  gobot::detail::ComputeEditorPanelTabId("###python"));
+
+        // Reset Current Layout resets ONLY Simulation, leaving Default customizations intact!
+        f.editor->ResetCurrentLayout();
+        f.StepFrames(4);
+        EXPECT_TRUE(f.editor->IsEditorPanelOpen("###tactile"));
+        EXPECT_FALSE(f.editor->IsActiveWorkspaceModified());
+        ASSERT_NE(f.DockFor("###console"), nullptr);
+        EXPECT_EQ(f.DockFor("###console")->SelectedTabId,
+                  gobot::detail::ComputeEditorPanelTabId("###console"));
+
+        ASSERT_TRUE(f.editor->SwitchWorkspace("default"));
+        f.StepFrames(4);
+        EXPECT_FALSE(f.editor->IsEditorPanelOpen("###asset_browser"));
+        EXPECT_TRUE(f.editor->IsEditorPanelOpen("###python"));
+    }
+}
+
+TEST(TestEditorWorkspacePersistence, CustomWorkspaceCrudAndRestoreFactoryPreservesCustomPresets) {
+    ScopedTempDir cfg("gobot_s247b_custom_crud");
+    PersistentEditorFixture f(cfg.Path());
+    f.StepFrames(4);
+
+    // Customize layout and save as a new custom preset.
+    ASSERT_TRUE(f.editor->SetEditorPanelOpen("###tactile", true));
+    ASSERT_TRUE(f.editor->SetEditorPanelOpen("###asset_browser", false));
+    f.StepFrames(2);
+
+    std::string custom_id;
+    std::string err;
+    ASSERT_TRUE(f.editor->SaveCurrentLayoutAs("Dual Arm Lab", &custom_id, &err)) << err;
+    EXPECT_FALSE(custom_id.empty());
+    EXPECT_EQ(f.editor->GetActiveWorkspaceId(), custom_id);
+    EXPECT_TRUE(f.editor->IsActiveWorkspaceCustom());
+
+    // Reject duplicate and built-in name collisions.
+    EXPECT_FALSE(f.editor->SaveCurrentLayoutAs("dual arm lab", nullptr, &err));
+    EXPECT_FALSE(f.editor->SaveCurrentLayoutAs("Default", nullptr, &err));
+    EXPECT_FALSE(f.editor->SaveCurrentLayoutAs("Simulation", nullptr, &err));
+
+    // Rename custom workspace.
+    ASSERT_TRUE(f.editor->RenameCustomWorkspace(custom_id, "Dual Arm QA", &err)) << err;
+    EXPECT_EQ(f.editor->GetActiveWorkspaceDisplayName(), "Dual Arm QA");
+
+    // Lock layout and modify Default, then RestoreFactoryLayout -> custom preset MUST survive (P1-3)!
+    ASSERT_TRUE(f.editor->SwitchWorkspace("default"));
+    f.StepFrames(3);
+    f.editor->SetDockLayoutLocked(true);
+    ASSERT_TRUE(f.editor->SetEditorPanelOpen("###console", false));
+    f.StepFrames(2);
+
+    f.editor->RestoreFactoryLayout();
+    f.StepFrames(4);
+    EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+    EXPECT_FALSE(f.editor->IsDockLayoutLocked());
+    EXPECT_TRUE(f.editor->IsEditorPanelOpen("###console"));
+    EXPECT_TRUE(f.editor->IsEditorPanelOpen("###asset_browser"));
+
+    // Custom workspace is still present and loadable after Restore Factory Layout!
+    ASSERT_NE(f.editor->GetWorkspaceManager()->FindWorkspace(custom_id), nullptr);
+    ASSERT_TRUE(f.editor->SwitchWorkspace(custom_id));
+    f.StepFrames(4);
+    EXPECT_EQ(f.editor->GetActiveWorkspaceId(), custom_id);
+    EXPECT_TRUE(f.editor->IsEditorPanelOpen("###tactile"));
+    EXPECT_FALSE(f.editor->IsEditorPanelOpen("###asset_browser"));
+
+    // Built-in presets cannot be deleted; deleting active custom workspace falls back cleanly to Default.
+    EXPECT_FALSE(f.editor->DeleteCustomWorkspace("default", &err));
+    ASSERT_TRUE(f.editor->DeleteCustomWorkspace(custom_id, &err)) << err;
+    f.StepFrames(3);
+    EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+    EXPECT_EQ(f.editor->GetWorkspaceManager()->FindWorkspace(custom_id), nullptr);
+}
+
+TEST(TestEditorWorkspacePersistence, MultiInstanceConflictRefusesSilentOverwriteAndMergesDisjointEdits) {
+    ScopedTempDir cfg("gobot_s247b_multi_instance");
+
+    const std::string ini_v1 =
+            "[Window][scene_view3d]\nPos=0,28\nSize=900,600\nDockId=0x00000001,0\n\n"
+            "[Docking][Data]\nDockSpace ID=0x3CF1C18D Pos=0,28 Size=1600,872\n";
+    const std::string ini_b_default =
+            "[Window][scene_view3d]\nPos=0,28\nSize=1000,600\nDockId=0x00000001,0\n\n"
+            "[Docking][Data]\nDockSpace ID=0x3CF1C18D Pos=0,28 Size=1600,872\n";
+    const std::string ini_a_default =
+            "[Window][scene_view3d]\nPos=0,28\nSize=760,600\nDockId=0x00000001,0\n\n"
+            "[Docking][Data]\nDockSpace ID=0x3CF1C18D Pos=0,28 Size=1600,872\n";
+    const std::string ini_b_custom =
+            "[Window][scene_view3d]\nPos=0,28\nSize=850,600\nDockId=0x00000001,0\n\n"
+            "[Docking][Data]\nDockSpace ID=0x3CF1C18D Pos=0,28 Size=1600,872\n";
+
+    // Seed revision 1 on disk.
+    {
+        gobot::EditorWorkspaceManager init_mgr;
+        ASSERT_TRUE(init_mgr.Initialize(cfg.Path()));
+        auto open_default = gobot::EditorWorkspaceManager::MakeFactoryPanelOpenMap(
+                gobot::EditorWorkspacePreset::Default);
+        const auto res = init_mgr.SaveWorkspaceState(
+                "default", ini_v1, open_default, 1600.0f, 872.0f, 1.0f, true,
+                gobot::EditorWorkspaceSaveReason::ExplicitUserSave);
+        ASSERT_TRUE(res.ok);
+    }
+
+    // Open two concurrent Editor instances A and B at revision 1.
+    gobot::EditorWorkspaceManager inst_a;
+    gobot::EditorWorkspaceManager inst_b;
+    ASSERT_TRUE(inst_a.Initialize(cfg.Path()));
+    ASSERT_TRUE(inst_b.Initialize(cfg.Path()));
+    ASSERT_EQ(inst_a.GetLoadedRevision(), 1u);
+    ASSERT_EQ(inst_b.GetLoadedRevision(), 1u);
+
+    // Case 1: Same-workspace conflict -> Instance B edits Default and saves rev 2;
+    //         stale Instance A closing later must NOT clobber B's Default!
+    auto open_b = gobot::EditorWorkspaceManager::MakeFactoryPanelOpenMap(
+            gobot::EditorWorkspacePreset::Default);
+    open_b["asset_browser"] = false;
+    const auto res_b = inst_b.SaveWorkspaceState(
+            "default", ini_b_default, open_b, 1600.0f, 872.0f, 1.0f, true,
+            gobot::EditorWorkspaceSaveReason::AutoShutdown);
+    ASSERT_TRUE(res_b.ok);
+    EXPECT_EQ(inst_b.GetLoadedRevision(), 2u);
+
+    auto open_a = gobot::EditorWorkspaceManager::MakeFactoryPanelOpenMap(
+            gobot::EditorWorkspacePreset::Default);
+    open_a["console"] = false;
+    const auto res_a_conflict = inst_a.SaveWorkspaceState(
+            "default", ini_a_default, open_a, 1600.0f, 872.0f, 1.0f, true,
+            gobot::EditorWorkspaceSaveReason::AutoShutdown);
+    EXPECT_FALSE(res_a_conflict.ok);
+    EXPECT_TRUE(res_a_conflict.conflict_detected);
+    EXPECT_EQ(res_a_conflict.conflict.local_revision, 1u);
+    EXPECT_EQ(res_a_conflict.conflict.disk_revision, 2u);
+    EXPECT_EQ(res_a_conflict.conflict.conflicting_workspace_id, "default");
+
+    // Verify disk still has Instance B's exact Default layout & panel state!
+    EXPECT_EQ(ReadText(cfg.Path() / "layouts" / "builtin_default.ini"), ini_b_default);
+    gobot::EditorWorkspaceManager verifier;
+    ASSERT_TRUE(verifier.Initialize(cfg.Path()));
+    EXPECT_EQ(verifier.GetLoadedRevision(), 2u);
+    EXPECT_FALSE(verifier.FindWorkspace("default")->panel_open.at("asset_browser"));
+    EXPECT_TRUE(verifier.FindWorkspace("default")->panel_open.at("console"));
+
+    // ReloadFromDisk resolves conflict on Instance A and picks up rev 2.
+    ASSERT_TRUE(inst_a.ReloadFromDisk());
+    EXPECT_FALSE(inst_a.GetLastConflict().detected);
+    EXPECT_EQ(inst_a.GetLoadedRevision(), 2u);
+
+    // Case 2: Disjoint edits -> Instance B creates custom workspace "LabB" (rev 3) without touching
+    //         Simulation; Instance A saves Simulation (AutoShutdown) -> lossless 3-way merge (rev 4)!
+    std::string lab_b_id;
+    const auto res_b_custom = inst_b.SaveCurrentLayoutAs(
+            "LabB", ini_b_custom, open_b, 1600.0f, 872.0f, 1.0f, &lab_b_id);
+    ASSERT_TRUE(res_b_custom.ok) << res_b_custom.error;
+    EXPECT_EQ(inst_b.GetLoadedRevision(), 3u);
+
+    auto open_sim = gobot::EditorWorkspaceManager::MakeFactoryPanelOpenMap(
+            gobot::EditorWorkspacePreset::Simulation);
+    open_sim["python"] = false;
+    const auto res_a_merge = inst_a.SaveWorkspaceState(
+            "simulation", ini_a_default, open_sim, 1600.0f, 872.0f, 1.0f, true,
+            gobot::EditorWorkspaceSaveReason::AutoShutdown);
+    EXPECT_TRUE(res_a_merge.ok) << res_a_merge.error;
+    EXPECT_TRUE(res_a_merge.merged_external_changes);
+    EXPECT_FALSE(res_a_merge.conflict_detected);
+
+    // Both Instance B's custom preset "LabB" + active workspace AND Instance A's Simulation survived!
+    gobot::EditorWorkspaceManager verifier2;
+    ASSERT_TRUE(verifier2.Initialize(cfg.Path()));
+    EXPECT_EQ(verifier2.GetLoadedRevision(), 4u);
+    EXPECT_NE(verifier2.FindWorkspace(lab_b_id), nullptr);
+    EXPECT_EQ(verifier2.GetActiveWorkspaceId(), lab_b_id);
+    EXPECT_FALSE(verifier2.FindWorkspace("simulation")->panel_open.at("python"));
+}
+
+TEST(TestEditorWorkspacePersistence, CorruptJsonAndCorruptWorkspaceIniRecoverCleanly) {
+    ScopedTempDir cfg("gobot_s247b_corrupt");
+    WriteText(cfg.Path() / "workspace_state.json", "{ broken json !!!");
+
+    {
+        PersistentEditorFixture f(cfg.Path());
+        f.StepFrames(4);
+        EXPECT_TRUE(f.editor->GetWorkspaceManager()->LoadedFromCorruptFallback());
+        EXPECT_TRUE(std::filesystem::exists(cfg.Path() / "workspace_state.json.corrupt"));
+        EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+        EXPECT_TRUE(f.editor->IsEditorPanelOpen("###scene_view3d"));
+        EXPECT_TRUE(f.editor->IsEditorPanelOpen("###asset_browser"));
+
+        // Corrupt a specific per-workspace INI file and switch into it -> clean fallback to factory!
+        WriteText(cfg.Path() / "layouts" / "builtin_simulation.ini", "corrupt_non_ini_data");
+        ASSERT_TRUE(f.editor->SwitchWorkspace("simulation"));
+        f.StepFrames(4);
+        EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "simulation");
+        EXPECT_TRUE(f.editor->IsEditorPanelOpen("###physics"));
+        EXPECT_TRUE(f.editor->IsEditorPanelOpen("###scene_view3d"));
+        ASSERT_NE(f.DockFor("###physics"), nullptr);
+    }
+}
+
+TEST(TestEditorWorkspacePersistence, TopBarResponsiveCollapseShortcutsCliOverrideAndLivePlaySwitch) {
+    ScopedTempDir cfg("gobot_s247b_topbar_cli");
+
+    // 1. CLI --workspace override starts directly in requested workspace without touching disk default.
+    {
+        PersistentEditorFixture f(cfg.Path(), ImVec2(1600.0f, 1000.0f), "motion_planning");
+        f.StepFrames(4);
+        EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "motion_planning");
+        EXPECT_TRUE(f.editor->IsEditorPanelOpen("###motion_planning"));
+
+        // Wide screen (1600px): full workspace pills centered, Play toolbar right-aligned, ZERO overlap!
+        const auto m_wide = f.editor->GetLastTopBarMetrics();
+        EXPECT_FALSE(m_wide.collapsed_to_dropdown);
+        EXPECT_LT(m_wide.left_menu_end_x, m_wide.workspace_start_x);
+        EXPECT_LT(m_wide.workspace_end_x, m_wide.play_toolbar_start_x);
+        EXPECT_LE(m_wide.play_toolbar_end_x, m_wide.window_width + 1.0f);
+
+        // Narrow screen (620px): auto-collapses to compact dropdown, STILL zero overlap!
+        ImGui::GetIO().DisplaySize = ImVec2(620.0f, 640.0f);
+        f.StepFrames(2);
+        const auto m_narrow = f.editor->GetLastTopBarMetrics();
+        EXPECT_TRUE(m_narrow.collapsed_to_dropdown);
+        EXPECT_LT(m_narrow.left_menu_end_x, m_narrow.workspace_start_x);
+        EXPECT_LT(m_narrow.workspace_end_x, m_narrow.play_toolbar_start_x);
+        EXPECT_LE(m_narrow.play_toolbar_end_x, m_narrow.window_width + 1.0f);
+
+        // Restore wide display for shortcut + Play tests.
+        ImGui::GetIO().DisplaySize = ImVec2(1600.0f, 1000.0f);
+        f.StepFrames(2);
+
+        // Alt+5 switches to Scripting when not typing in a text input.
+        ImGui::GetIO().AddKeyEvent(ImGuiMod_Alt, true);
+        ImGui::GetIO().AddKeyEvent(ImGuiKey_5, true);
+        f.StepFrames(2);
+        ImGui::GetIO().AddKeyEvent(ImGuiKey_5, false);
+        ImGui::GetIO().AddKeyEvent(ImGuiMod_Alt, false);
+        f.StepFrames(2);
+        EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "scripting");
+
+        // While Play Mode is running, switching workspaces with persistence enabled preserves
+        // live simulation, scene epoch, selection, camera, and Python buffer (P1-1).
+        ASSERT_TRUE(f.editor->AddGroundToEditedScene());
+        auto* root = f.editor->GetEditedSceneRoot();
+        auto* robot = gobot::Object::New<gobot::Robot3D>();
+        robot->SetName("PersistenceProbeRobot");
+        auto* link = gobot::Object::New<gobot::Link3D>();
+        link->SetName("base_link");
+        auto* col = gobot::Object::New<gobot::CollisionShape3D>();
+        auto box = gobot::MakeRef<gobot::BoxShape3D>();
+        box->SetSize(gobot::Vector3(0.2, 0.2, 0.2));
+        col->SetShape(box);
+        link->AddChild(col);
+        robot->AddChild(link);
+        root->AddChild(robot);
+        f.editor->SetSelected(robot);
+        auto* py = dynamic_cast<gobot::PythonPanel*>(f.editor->FindEditorPanelNodeById("###python"));
+        ASSERT_NE(py, nullptr);
+        py->SetEditorTextForTesting("# live session draft\nval = 99\n");
+        const std::string draft_before = py->GetEditorTextForTesting();
+
+        const auto epoch_before = f.editor->GetEngineContext()->GetSceneEpoch();
+        ASSERT_TRUE(f.editor->PlayScene()) << f.editor->GetScenePlaySessionLastError();
+        f.editor->AdvancePlayPhysics(0.02);
+        const auto* world_before = f.simulation.GetWorld().Get();
+        ASSERT_NE(world_before, nullptr);
+        const gobot::Node* selected_before = f.editor->GetSelected();
+        ASSERT_NE(selected_before, nullptr);
+
+        ASSERT_TRUE(f.editor->SwitchWorkspace("default"));
+        f.StepFrames(4);
+        EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+        EXPECT_TRUE(f.editor->IsScenePlaySessionRunning());
+        EXPECT_EQ(f.editor->GetEngineContext()->GetSceneEpoch(), epoch_before);
+        EXPECT_EQ(f.simulation.GetWorld().Get(), world_before);
+        EXPECT_EQ(f.editor->GetSelected(), selected_before);
+        EXPECT_EQ(py->GetEditorTextForTesting(), draft_before);
+
+        f.editor->StopScene();
+    }
+}
+
+} // namespace

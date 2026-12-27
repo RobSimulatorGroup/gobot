@@ -2,6 +2,8 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -55,6 +57,63 @@ struct EditorIniSanitizeStats {
     std::size_t removed_table_sections{0};
     std::size_t removed_window_sections{0};
     std::size_t removed_other_sections{0};
+};
+
+struct EditorWorkspaceRecord {
+    std::string id;
+    std::string display_name;
+    bool is_builtin{false};
+    bool is_migrated{false};
+    EditorWorkspacePreset fallback_preset{EditorWorkspacePreset::Default};
+    std::string ini_filename;
+    std::string ini_sha256;
+    bool modified_from_factory{false};
+    std::map<std::string, bool> panel_open;
+};
+
+enum class EditorWorkspaceSaveReason {
+    AutoPeriodic,
+    WorkspaceSwitch,
+    AutoShutdown,
+    ExplicitUserSave,
+    ForceOverwrite,
+};
+
+struct EditorWorkspaceConflictInfo {
+    bool detected{false};
+    std::string message;
+    std::uint64_t local_revision{0};
+    std::uint64_t disk_revision{0};
+    std::string disk_writer_instance_id;
+    std::string conflicting_workspace_id;
+};
+
+struct EditorWorkspaceMigrationReport {
+    bool attempted{false};
+    bool succeeded{false};
+    bool backup_created{false};
+    bool migrated_preset_created{false};
+    std::string backup_path;
+    std::string migrated_workspace_id;
+    std::string error;
+};
+
+struct EditorWorkspaceSaveResult {
+    bool ok{false};
+    bool merged_external_changes{false};
+    bool conflict_detected{false};
+    EditorWorkspaceConflictInfo conflict;
+    std::string error;
+};
+
+struct EditorWorkspaceTopBarMetrics {
+    bool collapsed_to_dropdown{false};
+    float window_width{0.0f};
+    float left_menu_end_x{0.0f};
+    float workspace_start_x{0.0f};
+    float workspace_end_x{0.0f};
+    float play_toolbar_start_x{0.0f};
+    float play_toolbar_end_x{0.0f};
 };
 
 } // namespace gobot
