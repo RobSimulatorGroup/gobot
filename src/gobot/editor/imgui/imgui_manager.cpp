@@ -25,32 +25,61 @@
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <string_view>
 #include <system_error>
 
 namespace gobot {
 namespace {
 
-const char* GetImGuiIniPath() {
-    static const std::string ini_path = []() {
-        const char* home = std::getenv("HOME");
-        if (home == nullptr || *home == '\0') {
-            return std::string("imgui.ini");
-        }
-
-        std::filesystem::path config_dir = std::filesystem::path(home) / ".gobot";
-        std::error_code error;
-        std::filesystem::create_directories(config_dir, error);
-        if (error) {
-            return std::string("imgui.ini");
-        }
-
-        return (config_dir / "imgui.ini").string();
-    }();
-
-    return ini_path.c_str();
+bool IsTruthyEnvVar(const char* name) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || *value == '\0') {
+        return false;
+    }
+    return std::string_view(value) == "1" ||
+           std::string_view(value) == "true" ||
+           std::string_view(value) == "TRUE" ||
+           std::string_view(value) == "yes" ||
+           std::string_view(value) == "on";
 }
 
 } // namespace
+
+std::filesystem::path ImGuiManager::ResolveConfigDirectory() {
+    if (const char* override_dir = std::getenv("GOBOT_CONFIG_DIR");
+        override_dir != nullptr && *override_dir != '\0') {
+        return std::filesystem::path(override_dir);
+    }
+
+#ifdef _WIN32
+    if (const char* local_app_data = std::getenv("LOCALAPPDATA");
+        local_app_data != nullptr && *local_app_data != '\0') {
+        return std::filesystem::path(local_app_data) / "gobot";
+    }
+    if (const char* user_profile = std::getenv("USERPROFILE");
+        user_profile != nullptr && *user_profile != '\0') {
+        return std::filesystem::path(user_profile) / ".gobot";
+    }
+#else
+    if (const char* home = std::getenv("HOME"); home != nullptr && *home != '\0') {
+        return std::filesystem::path(home) / ".gobot";
+    }
+#endif
+    return {};
+}
+
+std::string ImGuiManager::ResolveDefaultImGuiIniPath() {
+    const std::filesystem::path config_dir = ResolveConfigDirectory();
+    if (config_dir.empty()) {
+        return {};
+    }
+    std::error_code error;
+    std::filesystem::create_directories(config_dir, error);
+    if (error) {
+        return {};
+    }
+    return (config_dir / "imgui.ini").string();
+}
 
 ImGuiManager* ImGuiManager::s_singleton = nullptr;
 
@@ -58,7 +87,14 @@ ImGuiManager::ImGuiManager(WindowInterface* host_window)
     : host_window_(host_window)
 {
     ImGui::CreateContext();
-    ImGui::GetIO().IniFilename = GetImGuiIniPath();
+    // Strictly isolate headless/test instances from touching user ~/.gobot/imgui.ini or CWD imgui.ini.
+    if (host_window_ != nullptr) {
+        ini_filename_storage_ = ResolveDefaultImGuiIniPath();
+        ImGui::GetIO().IniFilename =
+                ini_filename_storage_.empty() ? nullptr : ini_filename_storage_.c_str();
+    } else {
+        ImGui::GetIO().IniFilename = nullptr;
+    }
     ui_scale_ = DetectUIScale();
     font_size_ = 18.0f * ui_scale_;
     s_singleton = this;
@@ -71,9 +107,13 @@ ImGuiManager::ImGuiManager(WindowInterface* host_window)
     //io.ConfigFlags |= ImGuiConfigFlags_NavEnableGamepad;      // Enable Gamepad Controls
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;           // Enable Docking
     if (host_window_ != nullptr) {
-        io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;     // Enable Multi-Viewport / Platform Windows
-        //io.ConfigViewportsNoAutoMerge = true;
-        //io.ConfigViewportsNoTaskBarIcon = true;
+        // Multi-viewport OS floating windows are disabled by default to prevent accidental
+        // off-window panel detachment; users can explicitly opt in.
+        os_floating_viewports_enabled_ = IsTruthyEnvVar("GOBOT_EDITOR_OS_VIEWPORTS");
+        if (os_floating_viewports_enabled_) {
+            io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
+            ImGui::GetStyle().Colors[ImGuiCol_WindowBg].w = 1.0f;
+        }
 
         auto* window = dynamic_cast<SDLWindow*>(host_window_);
         ERR_FAIL_COND_MSG(window == nullptr, "ImGuiManager requires an SDL window.");
@@ -88,7 +128,24 @@ ImGuiManager::ImGuiManager(WindowInterface* host_window)
         }
     }
 
-    LOG_INFO("ImGui Version : {0}, UI scale: {1}, font size: {2}", IMGUI_VERSION, ui_scale_, font_size_);
+    LOG_INFO("ImGui Version : {0}, UI scale: {1}, font size: {2}, OS viewports: {3}",
+             IMGUI_VERSION, ui_scale_, font_size_, os_floating_viewports_enabled_);
+}
+
+void ImGuiManager::SetOsFloatingViewportsEnabled(bool enabled) {
+    if (host_window_ == nullptr) {
+        os_floating_viewports_enabled_ = false;
+        return;
+    }
+    os_floating_viewports_enabled_ = enabled;
+    ImGuiIO& io = ImGui::GetIO();
+    if (enabled) {
+        io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
+        ImGui::GetStyle().Colors[ImGuiCol_WindowBg].w = 1.0f;
+    } else {
+        io.ConfigFlags &= ~ImGuiConfigFlags_ViewportsEnable;
+        ImGui::DestroyPlatformWindows();
+    }
 }
 
 ImGuiManager::~ImGuiManager()

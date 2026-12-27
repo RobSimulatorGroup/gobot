@@ -1357,7 +1357,7 @@ void AssetBrowserPanel::DrawListView() {
     const ImGuiTableFlags table_flags =
             ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg |
             ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY |
-            ImGuiTableFlags_SizingStretchProp;
+            ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings;
     if (!ImGui::BeginTable("##AssetBrowserListTable", 5, table_flags)) {
         return;
     }

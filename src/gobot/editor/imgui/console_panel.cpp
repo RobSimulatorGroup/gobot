@@ -126,7 +126,7 @@ ConsolePanel::ConsolePanel()
 {
     SetName("ConsolePanel");
     SetImGuiWindow(ICON_MDI_VIEW_LIST " Console", "console");
-    SetImGuiWindowFlag(ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar);
+    SetImGuiWindowFlag(ImGuiWindowFlags_NoCollapse);
     SetImGuiWindowSize(Vector2f(640, 480), ImGuiCond_FirstUseEver);
 
     s_message_buffer_render_filter = ConsoleMessage::Level::Trace |

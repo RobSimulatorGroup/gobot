@@ -1503,7 +1503,9 @@ void SceneEditorPanel::DrawAddChildDialog() {
     ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, {0.5f, 0.5f});
     ImGui::SetNextWindowSize({820.0f, 620.0f}, ImGuiCond_Appearing);
 
-    if (!ImGui::BeginPopupModal("Create New Node", nullptr, ImGuiWindowFlags_NoCollapse)) {
+    if (!ImGui::BeginPopupModal("Create New Node",
+                                nullptr,
+                                ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
         return;
     }
 
@@ -1694,7 +1696,9 @@ void SceneEditorPanel::DrawAttachScriptDialog() {
     ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, {0.5f, 0.5f});
     ImGui::SetNextWindowSize({720.0f, 520.0f}, ImGuiCond_Appearing);
 
-    if (!ImGui::BeginPopupModal("Attach Node Script", nullptr, ImGuiWindowFlags_NoCollapse)) {
+    if (!ImGui::BeginPopupModal("Attach Node Script",
+                                nullptr,
+                                ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
         return;
     }
 
@@ -2972,7 +2976,9 @@ void SceneEditorPanel::DrawFlattenConfirmDialog() {
         open_flatten_confirm_dialog_ = false;
     }
 
-    if (!ImGui::BeginPopupModal("Flatten Scene Instance", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (!ImGui::BeginPopupModal("Flatten Scene Instance",
+                                nullptr,
+                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
         return;
     }
 
@@ -3054,7 +3060,9 @@ void SceneEditorPanel::DrawReplaceInstanceDialog() {
     ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, {0.5f, 0.5f});
     ImGui::SetNextWindowSize({680.0f, 480.0f}, ImGuiCond_Appearing);
 
-    if (!ImGui::BeginPopupModal("Replace Scene Instance", nullptr, ImGuiWindowFlags_NoCollapse)) {
+    if (!ImGui::BeginPopupModal("Replace Scene Instance",
+                                nullptr,
+                                ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
         return;
     }
 
@@ -3188,7 +3196,9 @@ void SceneEditorPanel::DrawSaveBranchDialog() {
     ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, {0.5f, 0.5f});
     ImGui::SetNextWindowSize({640.0f, 410.0f}, ImGuiCond_Appearing);
 
-    if (!ImGui::BeginPopupModal("Save Branch as Scene", nullptr, ImGuiWindowFlags_NoCollapse)) {
+    if (!ImGui::BeginPopupModal("Save Branch as Scene",
+                                nullptr,
+                                ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
         return;
     }
 

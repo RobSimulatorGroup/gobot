@@ -587,7 +587,9 @@ void InspectorPanel::DrawReplaceInstanceDialog() {
     ImGui::SetNextWindowPos(viewport->GetCenter(), ImGuiCond_Appearing, {0.5f, 0.5f});
     ImGui::SetNextWindowSize({680.0f, 480.0f}, ImGuiCond_Appearing);
 
-    if (!ImGui::BeginPopupModal("Replace Scene Instance##Inspector", nullptr, ImGuiWindowFlags_NoCollapse)) {
+    if (!ImGui::BeginPopupModal("Replace Scene Instance##Inspector",
+                                nullptr,
+                                ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
         return;
     }
 

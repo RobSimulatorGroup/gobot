@@ -16,6 +16,7 @@
 #include <unordered_map>
 
 #include "gobot/core/math/geometry.hpp"
+#include "gobot/editor/imgui/editor_layout_types.hpp"
 #include "gobot/editor/scene_authoring.hpp"
 #include "gobot/editor/scene_bundle_async_worker.hpp"
 #include "gobot/editor/scene_play_session.hpp"
@@ -65,6 +66,8 @@ public:
     static Editor* GetInstanceOrNull() { return s_singleton; }
 
     FORCE_INLINE Node3DEditor* GetNode3dEditor() { return node3d_editor_; }
+
+    FORCE_INLINE ImGuiManager* GetImGuiManager() const { return imgui_manager_; }
 
     FORCE_INLINE InspectorPanel* GetInspectorPanel() const { return inspector_panel_; }
 
@@ -294,6 +297,35 @@ public:
 
     void FocusAssetBrowserPanel();
 
+    // S2.4.7a: Workspace preset, panel registry lookup, and dock layout recovery controls.
+    [[nodiscard]] EditorWorkspacePreset GetActiveWorkspacePreset() const {
+        return active_workspace_preset_;
+    }
+
+    void ApplyWorkspacePreset(EditorWorkspacePreset preset);
+
+    void ResetCurrentLayout();
+
+    [[nodiscard]] bool IsDockLayoutLocked() const { return dock_layout_locked_; }
+
+    void SetDockLayoutLocked(bool locked) { dock_layout_locked_ = locked; }
+
+    [[nodiscard]] EditorDockSanitizeMode GetDockSanitizeMode() const { return dock_sanitize_mode_; }
+
+    void SetDockSanitizeMode(EditorDockSanitizeMode mode) { dock_sanitize_mode_ = mode; }
+
+    [[nodiscard]] const EditorDockSanitizeReport& GetLastDockSanitizeReport() const {
+        return last_dock_sanitize_report_;
+    }
+
+    ImGuiNode* FindEditorPanelNodeById(std::string_view canonical_id) const;
+
+    [[nodiscard]] bool IsEditorPanelOpen(std::string_view canonical_id) const;
+
+    [[nodiscard]] bool IsEditorPanelClosable(std::string_view canonical_id) const;
+
+    bool SetEditorPanelOpen(std::string_view canonical_id, bool open);
+
     // S4.4d Unified Scene Bundle Preflight, Production Export, Verification & Diff APIs
     // (Single authoritative C++ pipeline delegated to SceneBundleWorkflow & ReadOnlySceneExtractor).
     static Node* ResolveNodeByScenePath(Node* scene_root, const std::string& scene_path);
@@ -454,6 +486,10 @@ private:
 
     void DrawPanelViewMenuItems(Node* node);
 
+    void ApplyWorkspacePresetPanelVisibility(EditorWorkspacePreset preset);
+
+    void EnsurePanelDockedForOpen(std::string_view canonical_id);
+
     void HandleGlobalShortcuts();
 
     void UndoSceneCommand();
@@ -561,6 +597,12 @@ private:
     std::string current_scene_path_;
     bool scene_dirty_{false};
     bool reset_layout_requested_{false};
+    bool initial_dock_layout_sanitized_{false};
+    bool defer_viewport_focus_after_layout_build_{false};
+    bool dock_layout_locked_{false};
+    EditorWorkspacePreset active_workspace_preset_{EditorWorkspacePreset::Default};
+    EditorDockSanitizeMode dock_sanitize_mode_{EditorDockSanitizeMode::Default};
+    EditorDockSanitizeReport last_dock_sanitize_report_{};
     std::uint64_t scene_change_version_{0};
     bool save_shortcut_down_{false};
     bool undo_shortcut_down_{false};

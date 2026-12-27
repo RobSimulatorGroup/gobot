@@ -283,11 +283,12 @@ inline void ImGui::FileBrowser::Display()
 
     if(flags_ & ImGuiFileBrowserFlags_NoModal)
     {
-        if(!BeginPopup(openLabel_.c_str()))
+        if(!BeginPopup(openLabel_.c_str(), ImGuiWindowFlags_NoSavedSettings))
             return;
     }
     else if(!BeginPopupModal(openLabel_.c_str(), nullptr,
-                             flags_ & ImGuiFileBrowserFlags_NoTitleBar ? ImGuiWindowFlags_NoTitleBar : 0))
+                             ImGuiWindowFlags_NoSavedSettings |
+                             (flags_ & ImGuiFileBrowserFlags_NoTitleBar ? ImGuiWindowFlags_NoTitleBar : 0)))
     {
         return;
     }
@@ -356,7 +357,7 @@ inline void ImGui::FileBrowser::Display()
             ImGui::EndTooltip();
         }
 
-        if(BeginPopup(openNewDirLabel_.c_str()))
+        if(BeginPopup(openNewDirLabel_.c_str(), ImGuiWindowFlags_NoSavedSettings))
         {
             ScopeGuard endNewDirPopup([] { EndPopup(); });
 
