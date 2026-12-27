@@ -6,6 +6,8 @@
  */
 
 #include "gobot/editor/editor.hpp"
+#include "gobot/core/sha256.hpp"
+#include "gobot/editor/imgui/editor_workspace_manager.hpp"
 #include "imgui/default_dock_layout.hpp"
 
 #include <algorithm>
@@ -1156,6 +1158,31 @@ Editor::Editor(WindowInterface* host_window) {
 
     ApplyWorkspacePresetPanelVisibility(active_workspace_preset_);
 
+    workspace_manager_ = std::make_unique<EditorWorkspaceManager>();
+    if (imgui_manager_ != nullptr && !imgui_manager_->IsHeadless()) {
+        const std::filesystem::path config_dir = ImGuiManager::ResolveConfigDirectory();
+        if (!config_dir.empty() && workspace_manager_->Initialize(config_dir)) {
+            workspace_persistence_enabled_ = true;
+            pending_workspace_action_ = PendingWorkspaceAction::LoadStartup;
+            dock_layout_locked_ = workspace_manager_->IsLayoutLocked();
+            const char* env_viewports = std::getenv("GOBOT_EDITOR_OS_VIEWPORTS");
+            if (env_viewports == nullptr || *env_viewports == '\0') {
+                imgui_manager_->SetOsFloatingViewportsEnabled(
+                        workspace_manager_->IsOsFloatingViewportsEnabled());
+            }
+            const auto& mig = workspace_manager_->GetMigrationReport();
+            if (mig.succeeded && mig.migrated_preset_created) {
+                SetAuthoringStatusNotice(
+                        false,
+                        "Migrated legacy layout to 'Migrated Previous' (backup saved as imgui.ini.bak).");
+            } else if (workspace_manager_->LoadedFromCorruptFallback()) {
+                SetAuthoringStatusNotice(
+                        true,
+                        "Workspace config was corrupt; started cleanly in Default layout.");
+            }
+        }
+    }
+
     file_browser_ = new ImGui::FileBrowser();
     file_browser_->SetTitle("File Browser");
 
@@ -1164,6 +1191,14 @@ Editor::Editor(WindowInterface* host_window) {
 }
 
 Editor::~Editor() {
+    if (!shutdown_workspace_persisted_ && workspace_persistence_enabled_ &&
+        has_rendered_dock_frame_ && workspace_manager_ != nullptr &&
+        ImGui::GetCurrentContext() != nullptr) {
+        shutdown_workspace_persisted_ = true;
+        PersistActiveWorkspace(EditorWorkspaceSaveReason::AutoShutdown);
+    }
+    workspace_manager_.reset();
+
     project_hook_runner_.reset();
     trajectory_execution_session_.reset();
     motion_planning_session_.reset();
@@ -3304,7 +3339,8 @@ void Editor::UpdatePythonPanelFromSceneRootScript() {
         return;
     }
 
-    python_panel_->SetOpen(true);
+    // Preload the attached scene script into PythonPanel without force-opening it or overriding
+    // the active workspace's bottom-drawer tab (e.g., Asset Browser in Default/Asset Authoring).
     python_panel_->LoadScript(script->GetPath());
 }
 
@@ -3451,6 +3487,810 @@ void Editor::ApplyWorkspacePresetPanelVisibility(EditorWorkspacePreset preset) {
     }
 }
 
+void Editor::ApplyPanelOpenMap(const std::map<std::string, bool>& panel_open) {
+    for (const auto& desc : GetEditorPanelRegistry()) {
+        auto* panel = Object::PointerCastTo<ImGuiWindow>(FindEditorPanelNodeById(desc.id));
+        if (panel == nullptr) {
+            continue;
+        }
+        if (!desc.closable) {
+            panel->SetOpen(true);
+            continue;
+        }
+        auto it = panel_open.find(desc.slug);
+        if (it != panel_open.end()) {
+            panel->SetOpen(it->second);
+        }
+    }
+}
+
+std::map<std::string, bool> Editor::CaptureCurrentPanelOpenMap() const {
+    std::map<std::string, bool> open_map;
+    for (const auto& desc : GetEditorPanelRegistry()) {
+        if (!desc.closable) {
+            open_map[desc.slug] = true;
+            continue;
+        }
+        if (auto* window = Object::PointerCastTo<ImGuiWindow>(FindEditorPanelNodeById(desc.id))) {
+            open_map[desc.slug] = window->IsOpened();
+        } else if (auto it = last_live_panel_open_.find(desc.slug); it != last_live_panel_open_.end()) {
+            open_map[desc.slug] = it->second;
+        } else {
+            open_map[desc.slug] = false;
+        }
+    }
+    return open_map;
+}
+
+std::string Editor::CaptureCurrentSanitizedIni() const {
+    if (ImGui::GetCurrentContext() == nullptr) {
+        return {};
+    }
+    std::size_t len = 0;
+    const char* raw = ImGui::SaveIniSettingsToMemory(&len);
+    if (raw == nullptr || len == 0) {
+        return {};
+    }
+    return SanitizeEditorIniSettings(std::string_view(raw, len));
+}
+
+std::string Editor::GetActiveWorkspaceDisplayName() const {
+    if (workspace_manager_ != nullptr) {
+        if (const auto* rec = workspace_manager_->FindWorkspace(active_workspace_id_)) {
+            return rec->display_name;
+        }
+    }
+    return GetEditorWorkspaceLayoutSpec(active_workspace_preset_).display_name;
+}
+
+bool Editor::IsActiveWorkspaceCustom() const {
+    if (workspace_manager_ != nullptr) {
+        if (const auto* rec = workspace_manager_->FindWorkspace(active_workspace_id_)) {
+            return !rec->is_builtin;
+        }
+    }
+    return false;
+}
+
+bool Editor::IsActiveWorkspaceModified() const {
+    if (IsActiveWorkspaceCustom()) {
+        return false;
+    }
+    const auto factory_open = EditorWorkspaceManager::MakeFactoryPanelOpenMap(active_workspace_preset_);
+    if (CaptureCurrentPanelOpenMap() != factory_open) {
+        return true;
+    }
+    if (loaded_persisted_ini_this_workspace_) {
+        return true;
+    }
+    if (workspace_manager_ != nullptr) {
+        if (const auto* rec = workspace_manager_->FindWorkspace(active_workspace_id_);
+            rec != nullptr && rec->modified_from_factory) {
+            return true;
+        }
+    }
+    if (!factory_baseline_ini_sha256_.empty() && factory_baseline_capture_countdown_ == 0 &&
+        ImGui::GetCurrentContext() != nullptr) {
+        const std::string cur_ini = CaptureCurrentSanitizedIni();
+        if (!cur_ini.empty() && Sha256Hex(cur_ini) != factory_baseline_ini_sha256_) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void Editor::RequestInitialWorkspace(std::string_view workspace_id_or_name) {
+    initial_workspace_override_ = std::string(workspace_id_or_name);
+    if (initial_workspace_override_.empty()) {
+        return;
+    }
+    if (!workspace_persistence_enabled_) {
+        if (const auto preset = FindEditorWorkspacePresetById(initial_workspace_override_)) {
+            ApplyWorkspacePreset(*preset);
+        } else if (workspace_manager_ != nullptr) {
+            if (const auto resolved = workspace_manager_->ResolveWorkspaceId(initial_workspace_override_)) {
+                SwitchWorkspace(*resolved);
+            } else {
+                LOG_WARN("Unknown --workspace '{}'; falling back to Default.", initial_workspace_override_);
+            }
+        }
+        return;
+    }
+    if (!has_rendered_dock_frame_) {
+        pending_workspace_action_ = PendingWorkspaceAction::LoadStartup;
+    } else {
+        SwitchWorkspace(initial_workspace_override_);
+    }
+}
+
+bool Editor::SwitchWorkspace(std::string_view workspace_id_or_name) {
+    std::string resolved;
+    if (workspace_manager_ != nullptr) {
+        if (const auto found = workspace_manager_->ResolveWorkspaceId(workspace_id_or_name)) {
+            resolved = *found;
+        }
+    }
+    if (resolved.empty()) {
+        if (const auto preset = FindEditorWorkspacePresetById(workspace_id_or_name)) {
+            resolved = GetEditorWorkspaceLayoutSpec(*preset).id;
+        } else {
+            return false;
+        }
+    }
+    if (!workspace_persistence_enabled_) {
+        if (const auto preset = FindEditorWorkspacePresetById(resolved)) {
+            ApplyWorkspacePreset(*preset);
+            return true;
+        }
+        return false;
+    }
+    pending_workspace_action_ = PendingWorkspaceAction::SwitchWorkspace;
+    pending_workspace_target_id_ = resolved;
+    return true;
+}
+
+bool Editor::EnableWorkspacePersistenceForTesting(const std::filesystem::path& config_dir) {
+    if (workspace_manager_ == nullptr) {
+        workspace_manager_ = std::make_unique<EditorWorkspaceManager>();
+    }
+    if (!workspace_manager_->Initialize(config_dir)) {
+        workspace_persistence_enabled_ = false;
+        return false;
+    }
+    workspace_persistence_enabled_ = true;
+    dock_layout_locked_ = workspace_manager_->IsLayoutLocked();
+    pending_workspace_action_ = PendingWorkspaceAction::LoadStartup;
+    return true;
+}
+
+void Editor::DisableWorkspacePersistenceForTesting() {
+    workspace_persistence_enabled_ = false;
+    pending_workspace_action_ = PendingWorkspaceAction::None;
+    pending_save_error_switch_target_id_.clear();
+    workspace_save_error_message_.clear();
+    open_workspace_save_error_modal_ = false;
+}
+
+void Editor::SetDockLayoutLocked(bool locked) {
+    dock_layout_locked_ = locked;
+    if (workspace_persistence_enabled_ && workspace_manager_ != nullptr) {
+        const auto res = workspace_manager_->SetGlobalPreferences(
+                dock_layout_locked_, IsOsFloatingViewportsEnabled(),
+                EditorWorkspaceSaveReason::ExplicitUserSave);
+        if (res.conflict_detected) {
+            SetAuthoringStatusNotice(true, res.conflict.message);
+        }
+    }
+}
+
+bool Editor::IsOsFloatingViewportsEnabled() const {
+    if (imgui_manager_ != nullptr && !imgui_manager_->IsHeadless()) {
+        return imgui_manager_->IsOsFloatingViewportsEnabled();
+    }
+    return workspace_manager_ != nullptr ? workspace_manager_->IsOsFloatingViewportsEnabled() : false;
+}
+
+void Editor::SetOsFloatingViewportsEnabled(bool enabled) {
+    if (imgui_manager_ != nullptr) {
+        imgui_manager_->SetOsFloatingViewportsEnabled(enabled);
+    }
+    if (workspace_persistence_enabled_ && workspace_manager_ != nullptr) {
+        const auto res = workspace_manager_->SetGlobalPreferences(
+                dock_layout_locked_, enabled, EditorWorkspaceSaveReason::ExplicitUserSave);
+        if (res.conflict_detected) {
+            SetAuthoringStatusNotice(true, res.conflict.message);
+        }
+    }
+}
+
+bool Editor::SaveCurrentLayoutAs(std::string_view display_name,
+                                 std::string* out_workspace_id,
+                                 std::string* out_error) {
+    if (workspace_manager_ == nullptr) {
+        if (out_error != nullptr) {
+            *out_error = "Workspace manager is unavailable.";
+        }
+        return false;
+    }
+    const std::string sanitized_ini = CaptureCurrentSanitizedIni();
+    const auto open_map = CaptureCurrentPanelOpenMap();
+    const float ui_scale = imgui_manager_ != nullptr ? imgui_manager_->GetUIScale() : 1.0f;
+    std::string new_id;
+    const auto res = workspace_manager_->SaveCurrentLayoutAs(
+            display_name, sanitized_ini, open_map,
+            last_dockspace_width_, last_dockspace_height_, ui_scale, &new_id);
+    if (!res.ok) {
+        if (out_error != nullptr) {
+            *out_error = res.error;
+        }
+        return false;
+    }
+    active_workspace_id_ = new_id;
+    active_workspace_preset_ = EditorWorkspacePreset::Default;
+    loaded_persisted_ini_this_workspace_ = true;
+    factory_baseline_ini_sha256_.clear();
+    factory_baseline_capture_countdown_ = 0;
+    if (out_workspace_id != nullptr) {
+        *out_workspace_id = new_id;
+    }
+    SetAuthoringStatusNotice(false, "Saved custom layout '" + GetActiveWorkspaceDisplayName() + "'.");
+    return true;
+}
+
+bool Editor::RenameCustomWorkspace(std::string_view workspace_id,
+                                   std::string_view new_display_name,
+                                   std::string* out_error) {
+    if (workspace_manager_ == nullptr) {
+        return false;
+    }
+    const auto res = workspace_manager_->RenameCustomWorkspace(workspace_id, new_display_name);
+    if (!res.ok) {
+        if (out_error != nullptr) {
+            *out_error = res.error;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool Editor::DeleteCustomWorkspace(std::string_view workspace_id, std::string* out_error) {
+    if (workspace_manager_ == nullptr) {
+        return false;
+    }
+    const bool deleting_active = (active_workspace_id_ == workspace_id);
+    const auto res = workspace_manager_->DeleteCustomWorkspace(workspace_id);
+    if (!res.ok) {
+        if (out_error != nullptr) {
+            *out_error = res.error;
+        }
+        return false;
+    }
+    if (deleting_active) {
+        active_workspace_id_ = "default";
+        active_workspace_preset_ = EditorWorkspacePreset::Default;
+        pending_workspace_action_ = PendingWorkspaceAction::SwitchWorkspace;
+        pending_workspace_target_id_ = "default";
+    }
+    return true;
+}
+
+bool Editor::ReloadWorkspacesFromDisk(std::string* out_error) {
+    if (!workspace_persistence_enabled_ || workspace_manager_ == nullptr) {
+        return false;
+    }
+    if (!workspace_manager_->ReloadFromDisk(out_error)) {
+        return false;
+    }
+    active_workspace_conflict_ = {};
+    pending_conflict_switch_target_id_.clear();
+    workspace_conflict_error_.clear();
+    open_workspace_conflict_modal_ = false;
+    save_layout_as_for_conflict_resolution_ = false;
+    pending_save_error_switch_target_id_.clear();
+    workspace_save_error_message_.clear();
+    open_workspace_save_error_modal_ = false;
+    pending_workspace_action_ = PendingWorkspaceAction::ReloadFromDisk;
+    return true;
+}
+
+bool Editor::HasPendingWorkspaceConflict() const {
+    if (active_workspace_conflict_.detected) {
+        return true;
+    }
+    return workspace_manager_ != nullptr && workspace_manager_->GetLastConflict().detected;
+}
+
+EditorWorkspaceConflictInfo Editor::GetActiveWorkspaceConflict() const {
+    if (active_workspace_conflict_.detected) {
+        return active_workspace_conflict_;
+    }
+    if (workspace_manager_ != nullptr) {
+        return workspace_manager_->GetLastConflict();
+    }
+    return {};
+}
+
+bool Editor::ResolveWorkspaceConflictReload(std::string* out_error) {
+    if (!workspace_persistence_enabled_ || workspace_manager_ == nullptr) {
+        if (out_error != nullptr) {
+            *out_error = "Workspace persistence is disabled.";
+        }
+        return false;
+    }
+    if (!workspace_manager_->ReloadFromDisk(out_error)) {
+        if (out_error != nullptr) {
+            workspace_conflict_error_ = *out_error;
+        }
+        return false;
+    }
+    const std::string paused_target = pending_conflict_switch_target_id_;
+    pending_conflict_switch_target_id_.clear();
+    active_workspace_conflict_ = {};
+    workspace_conflict_error_.clear();
+    open_workspace_conflict_modal_ = false;
+    save_layout_as_for_conflict_resolution_ = false;
+
+    if (!paused_target.empty() && workspace_manager_->FindWorkspace(paused_target) != nullptr) {
+        skip_outgoing_save_on_next_switch_ = true;
+        pending_workspace_action_ = PendingWorkspaceAction::SwitchWorkspace;
+        pending_workspace_target_id_ = paused_target;
+    } else {
+        pending_workspace_action_ = PendingWorkspaceAction::ReloadFromDisk;
+    }
+    SetAuthoringStatusNotice(false, "Reloaded workspace configuration from disk.");
+    return true;
+}
+
+bool Editor::ResolveWorkspaceConflictSaveAs(std::string_view display_name,
+                                            std::string* out_workspace_id,
+                                            std::string* out_error) {
+    if (!SaveCurrentLayoutAs(display_name, out_workspace_id, out_error)) {
+        return false;
+    }
+    if (workspace_manager_ != nullptr) {
+        workspace_manager_->ClearLastConflict();
+    }
+    pending_conflict_switch_target_id_.clear();
+    active_workspace_conflict_ = {};
+    workspace_conflict_error_.clear();
+    open_workspace_conflict_modal_ = false;
+    save_layout_as_for_conflict_resolution_ = false;
+    return true;
+}
+
+bool Editor::ResolveWorkspaceConflictOverwrite(std::string* out_error) {
+    if (!workspace_persistence_enabled_ || workspace_manager_ == nullptr) {
+        if (out_error != nullptr) {
+            *out_error = "Workspace persistence is disabled.";
+        }
+        return false;
+    }
+    const EditorWorkspaceConflictInfo conflict = GetActiveWorkspaceConflict();
+    if (!conflict.detected || conflict.conflicting_workspace_id.empty()) {
+        if (out_error != nullptr) {
+            *out_error = "No active workspace conflict to overwrite.";
+        }
+        return false;
+    }
+    if (active_workspace_id_ != conflict.conflicting_workspace_id) {
+        const std::string msg =
+                "Refusing to overwrite workspace '" + active_workspace_id_ +
+                "': active conflict belongs to workspace '" + conflict.conflicting_workspace_id + "'.";
+        workspace_conflict_error_ = msg;
+        if (out_error != nullptr) {
+            *out_error = msg;
+        }
+        return false;
+    }
+
+    const std::string sanitized_ini = CaptureCurrentSanitizedIni();
+    const auto open_map = CaptureCurrentPanelOpenMap();
+    const float ui_scale = imgui_manager_ != nullptr ? imgui_manager_->GetUIScale() : 1.0f;
+    const auto res = workspace_manager_->ForceOverwriteConflictingWorkspace(
+            active_workspace_id_, conflict, sanitized_ini, open_map,
+            last_dockspace_width_, last_dockspace_height_, ui_scale,
+            IsActiveWorkspaceModified() || IsActiveWorkspaceCustom());
+    if (!res.ok) {
+        if (res.conflict_detected) {
+            // Disk changed again during confirmation — refresh conflict state and re-prompt!
+            active_workspace_conflict_ = res.conflict;
+            workspace_conflict_error_ = res.error;
+            open_workspace_conflict_modal_ = true;
+            SetAuthoringStatusNotice(true, res.conflict.message);
+        } else {
+            workspace_conflict_error_ = res.error;
+        }
+        if (out_error != nullptr) {
+            *out_error = res.error;
+        }
+        return false;
+    }
+
+    const std::string paused_target = pending_conflict_switch_target_id_;
+    pending_conflict_switch_target_id_.clear();
+    active_workspace_conflict_ = {};
+    workspace_conflict_error_.clear();
+    open_workspace_conflict_modal_ = false;
+    save_layout_as_for_conflict_resolution_ = false;
+    if (!paused_target.empty() && workspace_manager_->FindWorkspace(paused_target) != nullptr) {
+        skip_outgoing_save_on_next_switch_ = true;
+        pending_workspace_action_ = PendingWorkspaceAction::SwitchWorkspace;
+        pending_workspace_target_id_ = paused_target;
+    }
+    SetAuthoringStatusNotice(false, "Saved workspace '" + GetActiveWorkspaceDisplayName() + "' to disk.");
+    return true;
+}
+
+void Editor::ResolveWorkspaceConflictCancel() {
+    pending_conflict_switch_target_id_.clear();
+    workspace_conflict_error_.clear();
+    open_workspace_conflict_modal_ = false;
+    save_layout_as_for_conflict_resolution_ = false;
+}
+
+bool Editor::ResolveWorkspaceSaveErrorRetry(std::string* out_error) {
+    if (!workspace_persistence_enabled_ || workspace_manager_ == nullptr) {
+        if (out_error != nullptr) {
+            *out_error = "Workspace persistence is disabled.";
+        }
+        return false;
+    }
+    if (pending_save_error_switch_target_id_.empty()) {
+        if (out_error != nullptr) {
+            *out_error = "No paused workspace switch to retry.";
+        }
+        return false;
+    }
+    const std::string paused_target = pending_save_error_switch_target_id_;
+    const EditorWorkspaceSaveResult res =
+            PersistActiveWorkspace(EditorWorkspaceSaveReason::WorkspaceSwitch);
+    if (res.ok) {
+        pending_save_error_switch_target_id_.clear();
+        workspace_save_error_message_.clear();
+        open_workspace_save_error_modal_ = false;
+        if (workspace_manager_->FindWorkspace(paused_target) != nullptr) {
+            skip_outgoing_save_on_next_switch_ = true;
+            pending_workspace_action_ = PendingWorkspaceAction::SwitchWorkspace;
+            pending_workspace_target_id_ = paused_target;
+        }
+        return true;
+    }
+    if (res.conflict_detected) {
+        pending_save_error_switch_target_id_.clear();
+        workspace_save_error_message_.clear();
+        open_workspace_save_error_modal_ = false;
+        pending_conflict_switch_target_id_ = paused_target;
+        active_workspace_conflict_ = res.conflict;
+        workspace_conflict_error_.clear();
+        open_workspace_conflict_modal_ = true;
+        if (out_error != nullptr) {
+            *out_error = res.error;
+        }
+        return false;
+    }
+    workspace_save_error_message_ =
+            res.error.empty()
+                    ? ("Failed to save workspace '" + GetActiveWorkspaceDisplayName() + "'.")
+                    : res.error;
+    SetAuthoringStatusNotice(true, "Workspace switch paused: " + workspace_save_error_message_);
+    if (out_error != nullptr) {
+        *out_error = workspace_save_error_message_;
+    }
+    return false;
+}
+
+bool Editor::ResolveWorkspaceSaveErrorDiscardAndSwitch() {
+    if (!workspace_persistence_enabled_ || workspace_manager_ == nullptr) {
+        pending_save_error_switch_target_id_.clear();
+        workspace_save_error_message_.clear();
+        open_workspace_save_error_modal_ = false;
+        return false;
+    }
+    const std::string paused_target = pending_save_error_switch_target_id_;
+    pending_save_error_switch_target_id_.clear();
+    workspace_save_error_message_.clear();
+    open_workspace_save_error_modal_ = false;
+    if (paused_target.empty() || workspace_manager_->FindWorkspace(paused_target) == nullptr) {
+        return false;
+    }
+    skip_outgoing_save_on_next_switch_ = true;
+    pending_workspace_action_ = PendingWorkspaceAction::SwitchWorkspace;
+    pending_workspace_target_id_ = paused_target;
+    SetAuthoringStatusNotice(false, "Discarded unsaved layout changes and switched workspace.");
+    return true;
+}
+
+void Editor::ResolveWorkspaceSaveErrorCancel() {
+    pending_save_error_switch_target_id_.clear();
+    workspace_save_error_message_.clear();
+    open_workspace_save_error_modal_ = false;
+}
+
+bool Editor::ForceSaveActiveWorkspace(std::string* out_error) {
+    if (!workspace_persistence_enabled_ || workspace_manager_ == nullptr) {
+        if (out_error != nullptr) {
+            *out_error = "Workspace persistence is disabled.";
+        }
+        return false;
+    }
+    if (HasPendingWorkspaceConflict()) {
+        return ResolveWorkspaceConflictOverwrite(out_error);
+    }
+    const std::string sanitized_ini = CaptureCurrentSanitizedIni();
+    const auto open_map = CaptureCurrentPanelOpenMap();
+    const float ui_scale = imgui_manager_ != nullptr ? imgui_manager_->GetUIScale() : 1.0f;
+    const auto res = workspace_manager_->SaveWorkspaceState(
+            active_workspace_id_, sanitized_ini, open_map,
+            last_dockspace_width_, last_dockspace_height_, ui_scale,
+            IsActiveWorkspaceModified() || IsActiveWorkspaceCustom(),
+            EditorWorkspaceSaveReason::ExplicitUserSave);
+    if (!res.ok) {
+        if (res.conflict_detected) {
+            active_workspace_conflict_ = res.conflict;
+            workspace_conflict_error_ = res.error;
+            open_workspace_conflict_modal_ = true;
+            SetAuthoringStatusNotice(true, res.conflict.message);
+        }
+        if (out_error != nullptr) {
+            *out_error = res.error;
+        }
+        return false;
+    }
+    SetAuthoringStatusNotice(false, "Saved workspace '" + GetActiveWorkspaceDisplayName() + "' to disk.");
+    return true;
+}
+
+bool Editor::FlushWorkspacePersistenceNow(EditorWorkspaceSaveReason reason) {
+    if (!workspace_persistence_enabled_ || !has_rendered_dock_frame_ || workspace_manager_ == nullptr) {
+        return false;
+    }
+    const auto res = PersistActiveWorkspace(reason);
+    return res.ok && !res.conflict_detected;
+}
+
+EditorWorkspaceSaveResult Editor::PersistActiveWorkspace(EditorWorkspaceSaveReason reason) {
+    EditorWorkspaceSaveResult res;
+    if (!workspace_persistence_enabled_ || workspace_manager_ == nullptr || !has_rendered_dock_frame_) {
+        return res;
+    }
+    const auto open_map = CaptureCurrentPanelOpenMap();
+    const bool modified = IsActiveWorkspaceCustom() || IsActiveWorkspaceModified();
+    const std::string sanitized_ini = modified ? CaptureCurrentSanitizedIni() : std::string{};
+    const float ui_scale = imgui_manager_ != nullptr ? imgui_manager_->GetUIScale() : 1.0f;
+    res = workspace_manager_->SaveWorkspaceState(
+            active_workspace_id_, sanitized_ini, open_map,
+            last_dockspace_width_, last_dockspace_height_, ui_scale,
+            modified, reason);
+    if (res.conflict_detected) {
+        active_workspace_conflict_ = res.conflict;
+        LOG_WARN("{}", res.conflict.message);
+        SetAuthoringStatusNotice(true, res.conflict.message);
+    } else if (!res.ok && !res.error.empty()) {
+        LOG_WARN("Failed persisting workspace '{}': {}", active_workspace_id_, res.error);
+    } else if (res.ok && active_workspace_conflict_.detected &&
+               active_workspace_conflict_.conflicting_workspace_id == active_workspace_id_) {
+        active_workspace_conflict_ = {};
+        workspace_conflict_error_.clear();
+    }
+    return res;
+}
+
+void Editor::MaybeAutoSaveWorkspace(float dt_seconds) {
+    if (!workspace_persistence_enabled_ || !has_rendered_dock_frame_ || workspace_manager_ == nullptr) {
+        return;
+    }
+    ImGuiContext* ctx = ImGui::GetCurrentContext();
+    if (ctx == nullptr) {
+        return;
+    }
+    if (ctx->SettingsDirtyTimer > 0.0f) {
+        workspace_autosave_timer_seconds_ += std::max(0.0f, dt_seconds);
+        if (workspace_autosave_timer_seconds_ >= 3.0f) {
+            workspace_autosave_timer_seconds_ = 0.0f;
+            ctx->SettingsDirtyTimer = 0.0f;
+            PersistActiveWorkspace(EditorWorkspaceSaveReason::AutoPeriodic);
+        }
+    } else {
+        workspace_autosave_timer_seconds_ = 0.0f;
+    }
+}
+
+void Editor::CaptureFactoryBaselineIfPending() {
+    if (factory_baseline_capture_countdown_ <= 0) {
+        return;
+    }
+    --factory_baseline_capture_countdown_;
+    if (factory_baseline_capture_countdown_ == 0 && !loaded_persisted_ini_this_workspace_ &&
+        !IsActiveWorkspaceCustom()) {
+        const std::string ini = CaptureCurrentSanitizedIni();
+        if (!ini.empty()) {
+            factory_baseline_ini_sha256_ = Sha256Hex(ini);
+        }
+    }
+}
+
+void Editor::ProcessPendingWorkspaceActionBeforeFrame() {
+    if (pending_workspace_action_ == PendingWorkspaceAction::None) {
+        return;
+    }
+    const PendingWorkspaceAction action = pending_workspace_action_;
+    const std::string target_id_req = pending_workspace_target_id_;
+    pending_workspace_action_ = PendingWorkspaceAction::None;
+    pending_workspace_target_id_.clear();
+
+    if (workspace_manager_ == nullptr) {
+        return;
+    }
+
+    auto load_workspace_into_imgui = [this](const std::string& ws_id) {
+        const EditorWorkspaceRecord* rec = workspace_manager_->FindWorkspace(ws_id);
+        if (rec == nullptr) {
+            rec = workspace_manager_->FindWorkspace("default");
+        }
+        if (rec == nullptr) {
+            return;
+        }
+        active_workspace_id_ = rec->id;
+        active_workspace_preset_ = rec->fallback_preset;
+        factory_baseline_ini_sha256_.clear();
+        factory_baseline_capture_countdown_ = 0;
+
+        std::string loaded_ini;
+        std::string load_err;
+        const bool has_saved_ini =
+                workspace_persistence_enabled_ &&
+                workspace_manager_->LoadWorkspaceIni(rec->id, &loaded_ini, &load_err);
+        if (has_saved_ini && !loaded_ini.empty()) {
+            ImGui::ClearIniSettings();
+            ImGui::LoadIniSettingsFromMemory(loaded_ini.c_str(), loaded_ini.size());
+            ApplyPanelOpenMap(rec->panel_open);
+            loaded_persisted_ini_this_workspace_ = true;
+            reset_layout_requested_ = false;
+            initial_dock_layout_sanitized_ = false;
+            // Focus the isolated 3D viewport on frame N+1 so newly appearing secondary panels do
+            // not steal active tabs inside Left/Right/Bottom dock nodes.
+            defer_viewport_focus_after_layout_build_ = true;
+        } else {
+            if (!load_err.empty()) {
+                LOG_WARN("{} Falling back cleanly to preset '{}'.",
+                         load_err, GetEditorWorkspaceLayoutSpec(rec->fallback_preset).display_name);
+                SetAuthoringStatusNotice(
+                        true,
+                        "Saved layout '" + rec->display_name +
+                                "' failed integrity check or was corrupt; original file preserved, restored factory layout.");
+                ImGui::ClearIniSettings();
+                ApplyWorkspacePresetPanelVisibility(rec->fallback_preset);
+            } else {
+                ImGui::ClearIniSettings();
+                ApplyPanelOpenMap(rec->panel_open);
+            }
+            loaded_persisted_ini_this_workspace_ = false;
+            reset_layout_requested_ = true;
+            initial_dock_layout_sanitized_ = false;
+            factory_baseline_capture_countdown_ = 2;
+        }
+        request_scene_viewer_focus_ = true;
+        request_python_panel_focus_ = false;
+        request_scene_bundle_panel_focus_ = false;
+        request_asset_browser_panel_focus_ = false;
+    };
+
+    if (action == PendingWorkspaceAction::LoadStartup) {
+        std::string startup_ws = workspace_manager_->GetActiveWorkspaceId();
+        if (!initial_workspace_override_.empty()) {
+            if (const auto resolved = workspace_manager_->ResolveWorkspaceId(initial_workspace_override_)) {
+                startup_ws = *resolved;
+            } else {
+                LOG_WARN("Unknown --workspace '{}'; using '{}'.",
+                         initial_workspace_override_, startup_ws);
+            }
+            initial_workspace_override_.clear();
+        }
+        dock_layout_locked_ = workspace_manager_->IsLayoutLocked();
+        load_workspace_into_imgui(startup_ws);
+        if (workspace_persistence_enabled_ && startup_ws != workspace_manager_->GetActiveWorkspaceId()) {
+            workspace_manager_->SetActiveWorkspace(startup_ws, false);
+        }
+        return;
+    }
+
+    if (action == PendingWorkspaceAction::ReloadFromDisk) {
+        dock_layout_locked_ = workspace_manager_->IsLayoutLocked();
+        load_workspace_into_imgui(workspace_manager_->GetActiveWorkspaceId());
+        return;
+    }
+
+    if (action == PendingWorkspaceAction::SwitchWorkspace) {
+        const bool skip_outgoing_save = skip_outgoing_save_on_next_switch_;
+        skip_outgoing_save_on_next_switch_ = false;
+        if (!skip_outgoing_save && has_rendered_dock_frame_ && workspace_persistence_enabled_) {
+            const EditorWorkspaceSaveResult save_res =
+                    PersistActiveWorkspace(EditorWorkspaceSaveReason::WorkspaceSwitch);
+            if (!save_res.ok) {
+                if (save_res.conflict_detected) {
+                    // P1-1: Pause workspace switch on conflict so the user resolves the outgoing
+                    // workspace explicitly instead of silently switching and misbinding overwrite.
+                    pending_save_error_switch_target_id_.clear();
+                    workspace_save_error_message_.clear();
+                    open_workspace_save_error_modal_ = false;
+                    pending_conflict_switch_target_id_ = target_id_req;
+                    active_workspace_conflict_ = save_res.conflict;
+                    workspace_conflict_error_.clear();
+                    open_workspace_conflict_modal_ = true;
+                } else {
+                    // P1: Pause workspace switch on ANY save failure (I/O error, permissions, disk
+                    // full, atomic replace failure) so unsaved layout changes are never lost.
+                    pending_save_error_switch_target_id_ = target_id_req;
+                    workspace_save_error_message_ =
+                            save_res.error.empty()
+                                    ? ("Failed to save workspace '" + GetActiveWorkspaceDisplayName() + "'.")
+                                    : save_res.error;
+                    open_workspace_save_error_modal_ = true;
+                    SetAuthoringStatusNotice(
+                            true, "Workspace switch paused: " + workspace_save_error_message_);
+                }
+                return;
+            }
+        }
+        pending_save_error_switch_target_id_.clear();
+        workspace_save_error_message_.clear();
+        open_workspace_save_error_modal_ = false;
+        workspace_manager_->RefreshWorkspaceFromDisk(target_id_req);
+        load_workspace_into_imgui(target_id_req);
+        if (workspace_persistence_enabled_) {
+            const auto res = workspace_manager_->SetActiveWorkspace(
+                    active_workspace_id_, true, EditorWorkspaceSaveReason::WorkspaceSwitch);
+            if (res.conflict_detected) {
+                active_workspace_conflict_ = res.conflict;
+                SetAuthoringStatusNotice(true, res.conflict.message);
+            } else if (!res.ok && !res.error.empty()) {
+                LOG_WARN("Failed persisting active workspace selection '{}': {}",
+                         active_workspace_id_, res.error);
+                SetAuthoringStatusNotice(
+                        true, "Switched workspace, but failed saving active selection: " + res.error);
+            }
+        }
+        return;
+    }
+
+    if (action == PendingWorkspaceAction::ResetCurrent) {
+        active_workspace_conflict_ = {};
+        pending_conflict_switch_target_id_.clear();
+        workspace_conflict_error_.clear();
+        open_workspace_conflict_modal_ = false;
+        pending_save_error_switch_target_id_.clear();
+        workspace_save_error_message_.clear();
+        open_workspace_save_error_modal_ = false;
+        if (IsActiveWorkspaceCustom()) {
+            workspace_manager_->RefreshWorkspaceFromDisk(active_workspace_id_);
+            load_workspace_into_imgui(active_workspace_id_);
+            SetAuthoringStatusNotice(false, "Reloaded saved layout '" + GetActiveWorkspaceDisplayName() + "'.");
+        } else {
+            if (workspace_persistence_enabled_) {
+                workspace_manager_->ResetBuiltinWorkspaceToFactory(active_workspace_id_);
+            }
+            ImGui::ClearIniSettings();
+            ApplyWorkspacePresetPanelVisibility(active_workspace_preset_);
+            loaded_persisted_ini_this_workspace_ = false;
+            factory_baseline_ini_sha256_.clear();
+            factory_baseline_capture_countdown_ = 2;
+            reset_layout_requested_ = true;
+            initial_dock_layout_sanitized_ = false;
+            request_scene_viewer_focus_ = true;
+            SetAuthoringStatusNotice(false, "Reset layout '" + GetActiveWorkspaceDisplayName() + "' to factory default.");
+        }
+        return;
+    }
+
+    if (action == PendingWorkspaceAction::RestoreFactory) {
+        active_workspace_conflict_ = {};
+        pending_conflict_switch_target_id_.clear();
+        workspace_conflict_error_.clear();
+        open_workspace_conflict_modal_ = false;
+        pending_save_error_switch_target_id_.clear();
+        workspace_save_error_message_.clear();
+        open_workspace_save_error_modal_ = false;
+        if (workspace_persistence_enabled_) {
+            workspace_manager_->RestoreFactoryBuiltins();
+        }
+        dock_layout_locked_ = false;
+        active_workspace_id_ = "default";
+        active_workspace_preset_ = EditorWorkspacePreset::Default;
+        ImGui::ClearIniSettings();
+        ApplyWorkspacePresetPanelVisibility(EditorWorkspacePreset::Default);
+        loaded_persisted_ini_this_workspace_ = false;
+        factory_baseline_ini_sha256_.clear();
+        factory_baseline_capture_countdown_ = 2;
+        reset_layout_requested_ = true;
+        initial_dock_layout_sanitized_ = false;
+        request_scene_viewer_focus_ = true;
+        SetAuthoringStatusNotice(
+                false,
+                "Restored built-in layouts to factory defaults (custom layouts preserved).");
+        return;
+    }
+}
+
 void Editor::EnsurePanelDockedForOpen(std::string_view canonical_id) {
     if (ImGui::GetCurrentContext() == nullptr) {
         return;
@@ -3468,7 +4308,16 @@ void Editor::EnsurePanelDockedForOpen(std::string_view canonical_id) {
 }
 
 void Editor::ApplyWorkspacePreset(EditorWorkspacePreset preset) {
+    const auto& spec = GetEditorWorkspaceLayoutSpec(preset);
+    if (workspace_persistence_enabled_) {
+        SwitchWorkspace(spec.id);
+        return;
+    }
     active_workspace_preset_ = preset;
+    active_workspace_id_ = spec.id;
+    loaded_persisted_ini_this_workspace_ = false;
+    factory_baseline_ini_sha256_.clear();
+    factory_baseline_capture_countdown_ = 2;
     ApplyWorkspacePresetPanelVisibility(preset);
     reset_layout_requested_ = true;
     request_scene_viewer_focus_ = true;
@@ -3478,7 +4327,20 @@ void Editor::ApplyWorkspacePreset(EditorWorkspacePreset preset) {
 }
 
 void Editor::ResetCurrentLayout() {
+    if (workspace_persistence_enabled_) {
+        pending_workspace_action_ = PendingWorkspaceAction::ResetCurrent;
+        return;
+    }
     ApplyWorkspacePreset(active_workspace_preset_);
+}
+
+void Editor::RestoreFactoryLayout() {
+    if (workspace_persistence_enabled_) {
+        pending_workspace_action_ = PendingWorkspaceAction::RestoreFactory;
+        return;
+    }
+    dock_layout_locked_ = false;
+    ApplyWorkspacePreset(EditorWorkspacePreset::Default);
 }
 
 Node* Editor::ResolveNodeByScenePath(Node* scene_root, const std::string& scene_path) {
@@ -5108,6 +5970,12 @@ void Editor::NotifyScenePlaySessionPhysicsProcess(double fixed_delta) {
 
 void Editor::NotificationCallBack(NotificationType notification) {
     if (notification == NotificationType::PreDelete) {
+        if (!shutdown_workspace_persisted_ && workspace_persistence_enabled_ &&
+            has_rendered_dock_frame_ && workspace_manager_ != nullptr &&
+            ImGui::GetCurrentContext() != nullptr) {
+            shutdown_workspace_persisted_ = true;
+            PersistActiveWorkspace(EditorWorkspaceSaveReason::AutoShutdown);
+        }
         SaveCurrentSceneViewState();
         StopScene();
         if (scene_play_session_ != nullptr) {
@@ -5143,6 +6011,7 @@ void Editor::NotificationCallBack(NotificationType notification) {
 
 
 bool Editor::Begin() {
+    ProcessPendingWorkspaceActionBeforeFrame();
     imgui_manager_->BeginFrame();
 
     HandleGlobalShortcuts();
@@ -5157,6 +6026,7 @@ bool Editor::Begin() {
         request_scene_viewer_focus_ = false;
     }
     BeginDockSpace();
+    has_rendered_dock_frame_ = true;
     if (request_python_panel_focus_) {
         ImGui::SetWindowFocus("###python");
         request_python_panel_focus_ = false;
@@ -5173,6 +6043,9 @@ bool Editor::Begin() {
 
 void Editor::End() {
     EndDockSpace();
+    last_live_panel_open_ = CaptureCurrentPanelOpenMap();
+    CaptureFactoryBaselineIfPending();
+    MaybeAutoSaveWorkspace(ImGui::GetIO().DeltaTime);
 
     imgui_manager_->EndFrame();
 }
@@ -5239,6 +6112,10 @@ void Editor::OnImGuiContent() {
     DrawProjectLoadDialog();
     DrawLossyReplaceConfirmDialog();
     DrawSceneReferencesDialog();
+    DrawSaveLayoutAsDialog();
+    DrawManageLayoutsDialog();
+    DrawWorkspaceConflictDialog();
+    DrawWorkspaceSaveErrorDialog();
 }
 
 void Editor::DrawMenuBar() {
@@ -5309,7 +6186,8 @@ void Editor::DrawMenuBar() {
             ImGui::EndMenu();
         }
         DrawViewMenu();
-        DrawPlayToolbar();
+        const float left_menu_end_x = ImGui::GetCursorPosX();
+        DrawWorkspaceSwitcherAndPlayToolbar(left_menu_end_x);
         ImGui::EndMainMenuBar();
     }
 }
@@ -5341,14 +6219,6 @@ void Editor::DrawPlayToolbar() {
     const PlayToolbarState toolbar = GetPlayToolbarState();
     const bool reset_pending = HasPendingDeferredPlayReset();
     const bool restart_pending = IsTrajectoryExecutionRestartPending();
-
-    const ImGuiStyle& style = ImGui::GetStyle();
-    const float button_width = ImGui::GetFrameHeight();
-    const float group_width = button_width * 4.0f + style.ItemSpacing.x * 3.0f;
-    const float min_x = ImGui::GetCursorPosX() + style.ItemSpacing.x;
-    const float max_x = ImGui::GetWindowWidth() - group_width - style.ItemSpacing.x;
-    const float start_x = std::clamp((ImGui::GetWindowWidth() - group_width) * 0.5f, min_x, max_x);
-    ImGui::SetCursorPosX(start_x);
 
     auto draw_button = [](const char* id, const char* icon, const char* tooltip, bool enabled, auto&& on_pressed) {
         if (!enabled) {
@@ -5386,7 +6256,607 @@ void Editor::DrawPlayToolbar() {
     draw_button("step_scene", ICON_MDI_STEP_FORWARD, "Step one physics tick", toolbar.can_step, [this]() {
         StepScene();
     });
+}
+
+void Editor::DrawWorkspacePopupMenuItems() {
+    static constexpr const char* kShortcuts[5] = {"Alt+1", "Alt+2", "Alt+3", "Alt+4", "Alt+5"};
+    const auto& specs = GetAllEditorWorkspaceLayoutSpecs();
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        const auto& spec = specs[i];
+        const bool is_active = (active_workspace_id_ == spec.id);
+        const bool is_mod = is_active && IsActiveWorkspaceModified();
+        std::string label = spec.display_name;
+        if (is_mod) {
+            label += " *";
+        }
+        if (ImGui::MenuItem(label.c_str(), kShortcuts[i], is_active)) {
+            SwitchWorkspace(spec.id);
+        }
+    }
+
+    if (workspace_manager_ != nullptr) {
+        const auto custom_list = workspace_manager_->ListCustomWorkspaces();
+        if (!custom_list.empty()) {
+            ImGui::Separator();
+            for (const auto& rec : custom_list) {
+                const bool is_active = (active_workspace_id_ == rec.id);
+                if (ImGui::MenuItem(rec.display_name.c_str(), nullptr, is_active)) {
+                    SwitchWorkspace(rec.id);
+                }
+            }
+        }
+    }
+
+    ImGui::Separator();
+    if (ImGui::MenuItem("Save Layout As...")) {
+        save_layout_name_buf_.fill('\0');
+        save_layout_error_.clear();
+        open_save_layout_as_modal_ = true;
+    }
+    if (ImGui::MenuItem("Manage Layouts...")) {
+        manage_layouts_rename_id_.clear();
+        manage_layouts_rename_buf_.fill('\0');
+        manage_layouts_error_.clear();
+        open_manage_layouts_modal_ = true;
+    }
+    if (ImGui::MenuItem("Reset Current Layout")) {
+        ResetCurrentLayout();
+    }
+    if (ImGui::MenuItem("Restore Factory Layout")) {
+        RestoreFactoryLayout();
+    }
+}
+
+void Editor::DrawWorkspaceSwitcherAndPlayToolbar(float left_menu_end_x) {
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float ui_scale = imgui_manager_ != nullptr ? imgui_manager_->GetUIScale() : 1.0f;
+    const float window_w = ImGui::GetWindowWidth();
+    const float gap = std::max(8.0f * ui_scale, style.ItemSpacing.x * 1.5f);
+    const float pill_pad_x = 12.0f * ui_scale;
+    const float pill_gap = 6.0f * ui_scale;
+
+    // 1. Measure right-aligned transport controls (+ optional scene name + lock/conflict badge),
+    //    matching the Gobot-Default.png visual benchmark (workspace tabs centered, play controls right).
+    const auto measure_small_btn = [&](const char* text) -> float {
+        return ImGui::CalcTextSize(text).x + style.FramePadding.x * 2.0f;
+    };
+    const float play_buttons_w =
+            measure_small_btn(ICON_MDI_PLAY) +
+            measure_small_btn(ICON_MDI_PAUSE) +
+            measure_small_btn(ICON_MDI_STOP) +
+            measure_small_btn(ICON_MDI_STEP_FORWARD) +
+            style.ItemSpacing.x * 3.0f;
+
+    std::string scene_label;
+    if (!current_scene_path_.empty()) {
+        scene_label = std::filesystem::path(current_scene_path_).stem().string();
+    }
+    if (!scene_label.empty() && scene_dirty_) {
+        scene_label.push_back('*');
+    }
+    if (scene_label.size() > 24) {
+        scene_label = scene_label.substr(0, 21) + "...";
+    }
+    const bool show_scene_label = !scene_label.empty() && window_w >= 1180.0f * ui_scale;
+    const float scene_label_w = show_scene_label
+                                        ? (ImGui::CalcTextSize(scene_label.c_str()).x + gap)
+                                        : 0.0f;
+
+    const bool has_conflict =
+            workspace_manager_ != nullptr && workspace_manager_->GetLastConflict().detected;
+    const float badge_w =
+            (dock_layout_locked_ ? (measure_small_btn(ICON_MDI_LOCK) + style.ItemSpacing.x) : 0.0f) +
+            (has_conflict ? (measure_small_btn(ICON_MDI_ALERT_OUTLINE) + style.ItemSpacing.x) : 0.0f);
+
+    const float right_total_w = badge_w + play_buttons_w + scene_label_w;
+    const float right_margin = style.ItemSpacing.x;
+    const float play_start_x = std::max(left_menu_end_x + gap, window_w - right_total_w - right_margin);
+    const float play_end_x = play_start_x + right_total_w;
+
+    // 2. Measure centered workspace pills dynamically against available center gap.
+    const auto& specs = GetAllEditorWorkspaceLayoutSpecs();
+    const bool active_is_custom = IsActiveWorkspaceCustom();
+    const bool active_is_modified = IsActiveWorkspaceModified();
+    std::string custom_pill_label;
+    if (active_is_custom) {
+        custom_pill_label = GetActiveWorkspaceDisplayName();
+        if (custom_pill_label.size() > 18) {
+            custom_pill_label = custom_pill_label.substr(0, 15) + "...";
+        }
+        custom_pill_label += " " ICON_MDI_MENU_DOWN;
+    }
+
+    float pills_total_w = 0.0f;
+    std::array<float, kEditorWorkspacePresetCount> pill_widths{};
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        std::string lbl = specs[i].short_label;
+        if (active_workspace_id_ == specs[i].id && active_is_modified) {
+            lbl += "*";
+        }
+        pill_widths[i] = ImGui::CalcTextSize(lbl.c_str()).x + pill_pad_x * 2.0f;
+        pills_total_w += pill_widths[i];
+        if (i + 1 < specs.size()) {
+            pills_total_w += pill_gap;
+        }
+    }
+    float custom_pill_w = 0.0f;
+    if (active_is_custom) {
+        custom_pill_w = ImGui::CalcTextSize(custom_pill_label.c_str()).x + pill_pad_x * 2.0f;
+        pills_total_w += pill_gap + custom_pill_w;
+    }
+
+    const float center_min_x = left_menu_end_x + gap;
+    const float center_max_x = std::max(center_min_x, play_start_x - gap);
+    const float available_center_w = std::max(0.0f, center_max_x - center_min_x);
+    const bool collapse_to_dropdown = (available_center_w < pills_total_w + 8.0f * ui_scale);
+
+    float ws_start_x = center_min_x;
+    float ws_end_x = center_min_x;
+
+    // Active blue pill styling aligned with Gobot-Default.png benchmark.
+    const ImVec4 active_bg(0.24f, 0.44f, 0.69f, 1.0f);
+    const ImVec4 active_hover(0.29f, 0.50f, 0.77f, 1.0f);
+    const ImVec4 active_press(0.20f, 0.38f, 0.61f, 1.0f);
+    const ImVec4 inactive_bg(0.0f, 0.0f, 0.0f, 0.0f);
+    const ImVec4 inactive_hover(1.0f, 1.0f, 1.0f, 0.09f);
+    const ImVec4 inactive_press(1.0f, 1.0f, 1.0f, 0.16f);
+
+    if (!collapse_to_dropdown && available_center_w >= pills_total_w) {
+        const float ideal_x = (window_w - pills_total_w) * 0.5f;
+        ws_start_x = std::clamp(ideal_x, center_min_x, center_max_x - pills_total_w);
+        ws_end_x = ws_start_x + pills_total_w;
+
+        ImGui::SetCursorPosX(ws_start_x);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 4.0f * ui_scale);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(pill_pad_x, style.FramePadding.y));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(pill_gap, style.ItemSpacing.y));
+
+        for (std::size_t i = 0; i < specs.size(); ++i) {
+            const auto& spec = specs[i];
+            const bool is_active = (active_workspace_id_ == spec.id);
+            std::string lbl = spec.short_label;
+            if (is_active && active_is_modified) {
+                lbl += "*";
+            }
+            ImGui::PushStyleColor(ImGuiCol_Button, is_active ? active_bg : inactive_bg);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, is_active ? active_hover : inactive_hover);
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, is_active ? active_press : inactive_press);
+            ImGui::PushID(spec.id);
+            if (ImGui::SmallButton(lbl.c_str())) {
+                SwitchWorkspace(spec.id);
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s workspace (Alt+%zu)%s",
+                                  spec.display_name, i + 1,
+                                  (is_active && active_is_modified) ? " [Modified]" : "");
+            }
+            if (ImGui::BeginPopupContextItem("ws_pill_ctx")) {
+                if (ImGui::MenuItem("Reset This Layout")) {
+                    if (!is_active) {
+                        SwitchWorkspace(spec.id);
+                    }
+                    ResetCurrentLayout();
+                }
+                if (ImGui::MenuItem("Save Layout As...")) {
+                    save_layout_name_buf_.fill('\0');
+                    save_layout_error_.clear();
+                    open_save_layout_as_modal_ = true;
+                }
+                if (ImGui::MenuItem("Manage Layouts...")) {
+                    manage_layouts_rename_id_.clear();
+                    manage_layouts_error_.clear();
+                    open_manage_layouts_modal_ = true;
+                }
+                ImGui::EndPopup();
+            }
+            ImGui::PopID();
+            ImGui::PopStyleColor(3);
+            if (i + 1 < specs.size() || active_is_custom) {
+                ImGui::SameLine();
+            }
+        }
+
+        if (active_is_custom) {
+            ImGui::PushStyleColor(ImGuiCol_Button, active_bg);
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, active_hover);
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, active_press);
+            if (ImGui::SmallButton((custom_pill_label + "##active_custom_ws").c_str())) {
+                ImGui::OpenPopup("##topbar_workspace_dropdown");
+            }
+            ImGui::PopStyleColor(3);
+        }
+
+        ImGui::PopStyleVar(3);
+    } else if (available_center_w >= 48.0f * ui_scale) {
+        std::string active_label = GetActiveWorkspaceDisplayName();
+        if (active_is_modified) {
+            active_label += "*";
+        }
+        std::string drop_label = active_label + " " ICON_MDI_MENU_DOWN;
+        float drop_w = std::min(available_center_w,
+                                ImGui::CalcTextSize(drop_label.c_str()).x + pill_pad_x * 2.0f);
+        if (drop_w < 56.0f * ui_scale) {
+            drop_label = ICON_MDI_MENU_DOWN;
+            drop_w = std::min(available_center_w,
+                              ImGui::CalcTextSize(drop_label.c_str()).x + pill_pad_x * 2.0f);
+        }
+        const float ideal_x = (window_w - drop_w) * 0.5f;
+        ws_start_x = std::clamp(ideal_x, center_min_x, center_max_x - drop_w);
+        ws_end_x = ws_start_x + drop_w;
+
+        ImGui::SetCursorPosX(ws_start_x);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 4.0f * ui_scale);
+        ImGui::PushStyleColor(ImGuiCol_Button, active_bg);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, active_hover);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, active_press);
+        if (ImGui::SmallButton((drop_label + "##topbar_ws_compact").c_str())) {
+            ImGui::OpenPopup("##topbar_workspace_dropdown");
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Active workspace: %s (click to switch)", active_label.c_str());
+        }
+        ImGui::PopStyleColor(3);
+        ImGui::PopStyleVar();
+    }
+
+    if (ImGui::BeginPopup("##topbar_workspace_dropdown")) {
+        DrawWorkspacePopupMenuItems();
+        ImGui::EndPopup();
+    }
+
+    // 3. Render right-aligned Lock/Conflict badges + Play controls + Scene label.
+    ImGui::SetCursorPosX(play_start_x);
+    if (dock_layout_locked_) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        if (ImGui::SmallButton(ICON_MDI_LOCK "##topbar_lock_indicator")) {
+            SetDockLayoutLocked(false);
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Dock layout is locked (click to unlock)");
+        }
+        ImGui::PopStyleColor();
+        ImGui::SameLine();
+    }
+    if (has_conflict) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.42f, 0.12f, 0.85f));
+        if (ImGui::SmallButton(ICON_MDI_ALERT_OUTLINE "##topbar_ws_conflict")) {
+            manage_layouts_rename_id_.clear();
+            manage_layouts_error_.clear();
+            open_manage_layouts_modal_ = true;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s\nClick to open Manage Layouts",
+                              workspace_manager_->GetLastConflict().message.c_str());
+        }
+        ImGui::PopStyleColor();
+        ImGui::SameLine();
+    }
+
+    DrawPlayToolbar();
+
+    if (show_scene_label) {
+        ImGui::SameLine(0.0f, gap * 0.5f);
+        ImGui::TextDisabled("%s", scene_label.c_str());
+    }
     ImGui::Dummy(ImVec2(1.0f, 1.0f));
+
+    last_topbar_metrics_ = EditorWorkspaceTopBarMetrics{
+            collapse_to_dropdown,
+            window_w,
+            left_menu_end_x,
+            ws_start_x,
+            ws_end_x,
+            play_start_x,
+            play_end_x,
+    };
+}
+
+void Editor::DrawSaveLayoutAsDialog() {
+    if (open_save_layout_as_modal_) {
+        ImGui::OpenPopup("Save Layout As");
+        open_save_layout_as_modal_ = false;
+    }
+    if (ImGui::BeginPopupModal("Save Layout As", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+        ImGui::TextUnformatted("Save the current dock layout and panel visibility as a custom workspace:");
+        ImGui::SetNextItemWidth(320.0f);
+        const bool enter_pressed = ImGui::InputText(
+                "##save_layout_name", save_layout_name_buf_.data(), save_layout_name_buf_.size(),
+                ImGuiInputTextFlags_EnterReturnsTrue);
+        if (!save_layout_error_.empty()) {
+            ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "%s", save_layout_error_.c_str());
+        }
+        if (ImGui::Button("Save") || enter_pressed) {
+            std::string err;
+            const bool ok = save_layout_as_for_conflict_resolution_
+                                    ? ResolveWorkspaceConflictSaveAs(save_layout_name_buf_.data(), nullptr, &err)
+                                    : SaveCurrentLayoutAs(save_layout_name_buf_.data(), nullptr, &err);
+            if (ok) {
+                save_layout_error_.clear();
+                save_layout_as_for_conflict_resolution_ = false;
+                ImGui::CloseCurrentPopup();
+            } else {
+                save_layout_error_ = err;
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) {
+            save_layout_error_.clear();
+            const bool reopen_conflict =
+                    save_layout_as_for_conflict_resolution_ && HasPendingWorkspaceConflict() &&
+                    !pending_conflict_switch_target_id_.empty();
+            save_layout_as_for_conflict_resolution_ = false;
+            ImGui::CloseCurrentPopup();
+            if (reopen_conflict) {
+                open_workspace_conflict_modal_ = true;
+            }
+        }
+        ImGui::EndPopup();
+    }
+}
+
+void Editor::DrawWorkspaceConflictDialog() {
+    if (open_workspace_conflict_modal_) {
+        ImGui::OpenPopup("Workspace Save Conflict");
+        open_workspace_conflict_modal_ = false;
+    }
+    if (ImGui::BeginPopupModal("Workspace Save Conflict", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+        const EditorWorkspaceConflictInfo conflict = GetActiveWorkspaceConflict();
+        if (!conflict.detected) {
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+            return;
+        }
+        std::string conflict_name = conflict.conflicting_workspace_id;
+        if (workspace_manager_ != nullptr) {
+            if (const auto* rec = workspace_manager_->FindWorkspace(conflict.conflicting_workspace_id)) {
+                conflict_name = rec->display_name;
+            }
+        }
+        ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f),
+                           "Workspace '%s' was modified on disk by another instance.",
+                           conflict_name.c_str());
+        ImGui::PushTextWrapPos(480.0f);
+        ImGui::TextUnformatted(conflict.message.c_str());
+        if (!pending_conflict_switch_target_id_.empty()) {
+            std::string target_name = pending_conflict_switch_target_id_;
+            if (workspace_manager_ != nullptr) {
+                if (const auto* rec = workspace_manager_->FindWorkspace(pending_conflict_switch_target_id_)) {
+                    target_name = rec->display_name;
+                }
+            }
+            ImGui::TextDisabled("Workspace switch to '%s' is paused until this conflict is resolved.",
+                                target_name.c_str());
+        }
+        if (!workspace_conflict_error_.empty() && workspace_conflict_error_ != conflict.message) {
+            ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "%s",
+                               workspace_conflict_error_.c_str());
+        }
+        ImGui::PopTextWrapPos();
+        ImGui::Separator();
+
+        if (ImGui::Button("Reload From Disk")) {
+            std::string err;
+            if (ResolveWorkspaceConflictReload(&err)) {
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Save As New Preset...")) {
+            save_layout_name_buf_.fill('\0');
+            save_layout_error_.clear();
+            save_layout_as_for_conflict_resolution_ = true;
+            open_save_layout_as_modal_ = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        const bool ws_matches = (active_workspace_id_ == conflict.conflicting_workspace_id);
+        ImGui::BeginDisabled(!ws_matches);
+        const std::string overwrite_label = "Overwrite '" + conflict_name + "'##conflict_overwrite";
+        if (ImGui::Button(overwrite_label.c_str())) {
+            std::string err;
+            if (ResolveWorkspaceConflictOverwrite(&err)) {
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) {
+            ResolveWorkspaceConflictCancel();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+}
+
+void Editor::DrawWorkspaceSaveErrorDialog() {
+    if (open_workspace_save_error_modal_) {
+        ImGui::OpenPopup("Workspace Save Failed");
+        open_workspace_save_error_modal_ = false;
+    }
+    if (ImGui::BeginPopupModal("Workspace Save Failed", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+        if (!HasPendingWorkspaceSaveError()) {
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+            return;
+        }
+        const std::string active_name = GetActiveWorkspaceDisplayName();
+        std::string target_name = pending_save_error_switch_target_id_;
+        if (workspace_manager_ != nullptr) {
+            if (const auto* rec = workspace_manager_->FindWorkspace(pending_save_error_switch_target_id_)) {
+                target_name = rec->display_name;
+            }
+        }
+        ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
+                           "Failed to save workspace '%s' before switching.",
+                           active_name.c_str());
+        ImGui::PushTextWrapPos(480.0f);
+        ImGui::TextUnformatted(workspace_save_error_message_.c_str());
+        ImGui::TextDisabled(
+                "Workspace switch to '%s' is paused so your unsaved layout changes are not lost.",
+                target_name.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::Separator();
+
+        if (ImGui::Button("Retry Save & Switch")) {
+            std::string err;
+            if (ResolveWorkspaceSaveErrorRetry(&err) || HasPendingWorkspaceConflict()) {
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Discard Changes & Switch")) {
+            ResolveWorkspaceSaveErrorDiscardAndSwitch();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) {
+            ResolveWorkspaceSaveErrorCancel();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+}
+
+void Editor::DrawManageLayoutsDialog() {
+    if (open_manage_layouts_modal_) {
+        ImGui::OpenPopup("Manage Layouts");
+        open_manage_layouts_modal_ = false;
+    }
+    if (ImGui::BeginPopupModal("Manage Layouts", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+        const EditorWorkspaceConflictInfo conflict = GetActiveWorkspaceConflict();
+        if (workspace_manager_ != nullptr && conflict.detected) {
+            std::string conflict_name = conflict.conflicting_workspace_id;
+            if (const auto* rec = workspace_manager_->FindWorkspace(conflict.conflicting_workspace_id)) {
+                conflict_name = rec->display_name;
+            }
+            const bool ws_matches = (active_workspace_id_ == conflict.conflicting_workspace_id);
+            ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.25f, 1.0f),
+                               "External workspace modification detected (%s):",
+                               conflict_name.c_str());
+            ImGui::PushTextWrapPos(460.0f);
+            ImGui::TextUnformatted(conflict.message.c_str());
+            if (!ws_matches) {
+                ImGui::TextColored(
+                        ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
+                        "Active workspace '%s' does not match conflicting workspace '%s'; "
+                        "direct overwrite is blocked.",
+                        active_workspace_id_.c_str(), conflict.conflicting_workspace_id.c_str());
+            }
+            ImGui::PopTextWrapPos();
+            if (ImGui::Button("Reload From Disk")) {
+                std::string err;
+                if (!ResolveWorkspaceConflictReload(&err)) {
+                    manage_layouts_error_ = err;
+                } else {
+                    manage_layouts_error_.clear();
+                }
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Save As New Preset...")) {
+                save_layout_name_buf_.fill('\0');
+                save_layout_error_.clear();
+                save_layout_as_for_conflict_resolution_ = true;
+                open_save_layout_as_modal_ = true;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!ws_matches);
+            const std::string overwrite_btn = "Overwrite '" + conflict_name + "'##manage_overwrite";
+            if (ImGui::Button(overwrite_btn.c_str())) {
+                std::string err;
+                if (!ResolveWorkspaceConflictOverwrite(&err)) {
+                    manage_layouts_error_ = err;
+                } else {
+                    manage_layouts_error_.clear();
+                }
+            }
+            ImGui::EndDisabled();
+            ImGui::Separator();
+        }
+
+        ImGui::TextUnformatted("Custom Workspaces:");
+        if (workspace_manager_ != nullptr) {
+            const auto custom_list = workspace_manager_->ListCustomWorkspaces();
+            if (custom_list.empty()) {
+                ImGui::TextDisabled("No custom layouts saved yet. Use View -> Layouts -> Save Layout As...");
+            } else {
+                for (const auto& rec : custom_list) {
+                    ImGui::PushID(rec.id.c_str());
+                    const bool is_active = (active_workspace_id_ == rec.id);
+                    if (manage_layouts_rename_id_ == rec.id) {
+                        ImGui::SetNextItemWidth(200.0f);
+                        const bool confirm = ImGui::InputText(
+                                "##rename_input", manage_layouts_rename_buf_.data(),
+                                manage_layouts_rename_buf_.size(), ImGuiInputTextFlags_EnterReturnsTrue);
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Apply") || confirm) {
+                            std::string err;
+                            if (RenameCustomWorkspace(rec.id, manage_layouts_rename_buf_.data(), &err)) {
+                                manage_layouts_rename_id_.clear();
+                                manage_layouts_error_.clear();
+                            } else {
+                                manage_layouts_error_ = err;
+                            }
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Cancel")) {
+                            manage_layouts_rename_id_.clear();
+                            manage_layouts_error_.clear();
+                        }
+                    } else {
+                        ImGui::Text("%s%s", rec.display_name.c_str(), is_active ? " (active)" : "");
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Load")) {
+                            SwitchWorkspace(rec.id);
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Rename")) {
+                            manage_layouts_rename_id_ = rec.id;
+                            manage_layouts_rename_buf_.fill('\0');
+                            std::snprintf(manage_layouts_rename_buf_.data(),
+                                          manage_layouts_rename_buf_.size(),
+                                          "%s", rec.display_name.c_str());
+                            manage_layouts_error_.clear();
+                        }
+                        ImGui::SameLine();
+                        if (ImGui::SmallButton("Delete")) {
+                            std::string err;
+                            if (!DeleteCustomWorkspace(rec.id, &err)) {
+                                manage_layouts_error_ = err;
+                            } else {
+                                manage_layouts_error_.clear();
+                            }
+                        }
+                    }
+                    ImGui::PopID();
+                }
+            }
+        }
+
+        if (!manage_layouts_error_.empty()) {
+            ImGui::Separator();
+            ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f), "%s", manage_layouts_error_.c_str());
+        }
+
+        ImGui::Separator();
+        if (ImGui::Button("Restore Factory Built-ins")) {
+            RestoreFactoryLayout();
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Resets the 5 built-in presets to factory defaults; preserves custom layouts.");
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Close")) {
+            manage_layouts_rename_id_.clear();
+            manage_layouts_error_.clear();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
 }
 
 void Editor::DrawViewMenu() {
@@ -5394,41 +6864,61 @@ void Editor::DrawViewMenu() {
         return;
     }
 
-    auto draw_category = [this](EditorPanelCategory category) {
-        for (const auto& desc : GetEditorPanelRegistry()) {
-            if (desc.category != category) {
-                continue;
-            }
-            auto* window = Object::PointerCastTo<ImGuiWindow>(FindEditorPanelNodeById(desc.id));
-            if (window == nullptr) {
-                continue;
-            }
-            if (!window->IsClosable()) {
-                ImGui::BeginDisabled();
-                bool always_open = true;
-                ImGui::MenuItem(desc.display_name, nullptr, &always_open, false);
-                ImGui::EndDisabled();
-            } else {
-                bool open = window->IsOpened();
-                if (ImGui::MenuItem(desc.display_name, nullptr, &open)) {
-                    if (open) {
-                        EnsurePanelDockedForOpen(desc.id);
+    if (ImGui::BeginMenu("Layouts")) {
+        DrawWorkspacePopupMenuItems();
+        ImGui::EndMenu();
+    }
+
+    if (ImGui::BeginMenu("Panels")) {
+        auto draw_category = [this](EditorPanelCategory category) {
+            for (const auto& desc : GetEditorPanelRegistry()) {
+                if (desc.category != category) {
+                    continue;
+                }
+                auto* window = Object::PointerCastTo<ImGuiWindow>(FindEditorPanelNodeById(desc.id));
+                if (window == nullptr) {
+                    continue;
+                }
+                if (!window->IsClosable()) {
+                    ImGui::BeginDisabled();
+                    bool always_open = true;
+                    ImGui::MenuItem(desc.display_name, nullptr, &always_open, false);
+                    ImGui::EndDisabled();
+                } else {
+                    bool open = window->IsOpened();
+                    if (ImGui::MenuItem(desc.display_name, nullptr, &open)) {
+                        if (open) {
+                            EnsurePanelDockedForOpen(desc.id);
+                        }
+                        window->SetOpen(open);
                     }
-                    window->SetOpen(open);
                 }
             }
-        }
-    };
+        };
 
-    draw_category(EditorPanelCategory::Core);
-    ImGui::Separator();
-    draw_category(EditorPanelCategory::Simulation);
-    ImGui::Separator();
-    draw_category(EditorPanelCategory::Tools);
-    ImGui::Separator();
-    if (ImGui::MenuItem("Reset Layout")) {
-        ResetCurrentLayout();
+        draw_category(EditorPanelCategory::Core);
+        ImGui::Separator();
+        draw_category(EditorPanelCategory::Simulation);
+        ImGui::Separator();
+        draw_category(EditorPanelCategory::Tools);
+        ImGui::EndMenu();
     }
+
+    ImGui::Separator();
+    bool locked = dock_layout_locked_;
+    if (ImGui::MenuItem("Lock Dock Layout", nullptr, &locked)) {
+        SetDockLayoutLocked(locked);
+    }
+
+    const bool can_toggle_viewports = imgui_manager_ != nullptr && !imgui_manager_->IsHeadless();
+    bool os_viewports = IsOsFloatingViewportsEnabled();
+    if (ImGui::MenuItem("Allow OS Floating Windows", nullptr, &os_viewports, can_toggle_viewports)) {
+        SetOsFloatingViewportsEnabled(os_viewports);
+    }
+
+    ImGui::Separator();
+    ImGui::MenuItem("Maximize Panel", "Shift+Space", false, false);
+
     ImGui::EndMenu();
 }
 
@@ -5493,6 +6983,25 @@ void Editor::HandleGlobalShortcuts() {
         RedoSceneCommand();
     }
     redo_shortcut_down_ = redo_down;
+
+    // Alt+1..5 workspace preset switching (P1-1 non-destructive; ignored while typing in text inputs).
+    const bool alt_down = Input::GetInstance()->GetKeyHeld(KeyCode::LeftAlt) ||
+                          Input::GetInstance()->GetKeyHeld(KeyCode::RightAlt) ||
+                          ImGui::GetIO().KeyAlt;
+    static constexpr std::array<KeyCode, 5> kDigitKeyCodes = {
+            KeyCode::D1, KeyCode::D2, KeyCode::D3, KeyCode::D4, KeyCode::D5};
+    static constexpr std::array<ImGuiKey, 5> kDigitImGuiKeys = {
+            ImGuiKey_1, ImGuiKey_2, ImGuiKey_3, ImGuiKey_4, ImGuiKey_5};
+    const auto& specs = GetAllEditorWorkspaceLayoutSpecs();
+    for (std::size_t i = 0; i < specs.size(); ++i) {
+        const bool digit_down = Input::GetInstance()->GetKeyHeld(kDigitKeyCodes[i]) ||
+                                ImGui::IsKeyDown(kDigitImGuiKeys[i]);
+        const bool combo_down = alt_down && !ctrl_down && digit_down;
+        if (combo_down && !workspace_shortcut_down_[i] && !want_text_input) {
+            SwitchWorkspace(specs[i].id);
+        }
+        workspace_shortcut_down_[i] = combo_down;
+    }
 }
 
 Node* Editor::ResolveSelectionAfterCommand(Node* edited_scene_root, ObjectID previous_selected_id) {
@@ -6192,18 +7701,29 @@ void Editor::BeginDockSpace() {
 
     const ImGuiID DockspaceID = ImGui::GetID("gobot_dockspace_v2");
     const float ui_scale = imgui_manager_ != nullptr ? imgui_manager_->GetUIScale() : 1.0f;
+    last_dockspace_width_ = dockspace_size.x;
+    last_dockspace_height_ = dockspace_size.y;
 
     if (reset_layout_requested_ || !ImGui::DockBuilderGetNode(DockspaceID)) {
         reset_layout_requested_ = false;
         BuildEditorWorkspaceDockLayout(DockspaceID, dockspace_size, active_workspace_preset_, ui_scale);
-        ApplyWorkspacePresetPanelVisibility(active_workspace_preset_);
+        if (!loaded_persisted_ini_this_workspace_) {
+            ApplyWorkspacePresetPanelVisibility(active_workspace_preset_);
+            factory_baseline_capture_countdown_ = 2;
+        }
         defer_viewport_focus_after_layout_build_ = true;
         initial_dock_layout_sanitized_ = true;
         last_dock_sanitize_report_ = EditorDockSanitizeReport{};
         last_dock_sanitize_report_.rebuilt_dockspace = true;
     } else if (!initial_dock_layout_sanitized_) {
-        const EditorDockSanitizeMode effective_mode =
-                dock_layout_locked_ ? EditorDockSanitizeMode::Locked : dock_sanitize_mode_;
+        EditorDockSanitizeMode effective_mode = dock_sanitize_mode_;
+        if (dock_layout_locked_) {
+            effective_mode = EditorDockSanitizeMode::Locked;
+        } else if (IsActiveWorkspaceCustom() || loaded_persisted_ini_this_workspace_) {
+            // Preserve intentional user floating panels/groups in custom or modified layouts,
+            // while clamping off-screen groups back into the visible work area.
+            effective_mode = EditorDockSanitizeMode::Custom;
+        }
         last_dock_sanitize_report_ = SanitizeAndRecoverEditorDockLayout(
                 DockspaceID, dockspace_pos, dockspace_size, active_workspace_preset_, ui_scale, effective_mode);
         if (last_dock_sanitize_report_.rebuilt_dockspace) {

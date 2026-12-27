@@ -87,13 +87,14 @@ ImGuiManager::ImGuiManager(WindowInterface* host_window)
     : host_window_(host_window)
 {
     ImGui::CreateContext();
-    // Strictly isolate headless/test instances from touching user ~/.gobot/imgui.ini or CWD imgui.ini.
+    // Always disable Dear ImGui's implicit flat imgui.ini auto-load/auto-save:
+    // - Headless/test instances never touch user config or CWD imgui.ini.
+    // - Windowed Editor sessions persist sanitized per-workspace layouts atomically via
+    //   EditorWorkspaceManager (<config_dir>/workspace_state.json + layouts/*.ini), preserving
+    //   legacy <config_dir>/imgui.ini untouched for recoverable migration.
+    ImGui::GetIO().IniFilename = nullptr;
     if (host_window_ != nullptr) {
         ini_filename_storage_ = ResolveDefaultImGuiIniPath();
-        ImGui::GetIO().IniFilename =
-                ini_filename_storage_.empty() ? nullptr : ini_filename_storage_.c_str();
-    } else {
-        ImGui::GetIO().IniFilename = nullptr;
     }
     ui_scale_ = DetectUIScale();
     font_size_ = 18.0f * ui_scale_;
