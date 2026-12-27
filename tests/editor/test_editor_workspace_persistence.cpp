@@ -1189,4 +1189,277 @@ TEST(TestEditorWorkspacePersistence,
     EXPECT_EQ(restarted_ini, ini_800);
 }
 
+TEST(TestEditorWorkspacePersistence,
+     WorkspaceSwitchSaveErrorPausesSwitchAndSupportsRetryCancelAndDiscard) {
+#ifdef _WIN32
+    GTEST_SKIP() << "POSIX directory chmod 0555 permission failure test is Linux/macOS only.";
+#else
+    if (::geteuid() == 0) {
+        GTEST_SKIP() << "Root user bypasses POSIX 0555 directory permissions.";
+    }
+    ScopedTempDir cfg("gobot_s247b_p1_io_switch_guard");
+    const std::string ini_850 = MakeValidTestIni(850);
+    auto open_default = gobot::EditorWorkspaceManager::MakeFactoryPanelOpenMap(
+            gobot::EditorWorkspacePreset::Default);
+
+    PersistentEditorFixture f(cfg.Path());
+    f.StepFrames(4);
+    ASSERT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+
+    // Persist an initial clean baseline for Default and Simulation.
+    ASSERT_TRUE(f.editor->FlushWorkspacePersistenceNow(
+            gobot::EditorWorkspaceSaveReason::ExplicitUserSave));
+    ASSERT_TRUE(f.editor->SwitchWorkspace("simulation"));
+    f.StepFrames(4);
+    ASSERT_EQ(f.editor->GetActiveWorkspaceId(), "simulation");
+    ASSERT_TRUE(f.editor->IsEditorPanelOpen("###tactile"));
+    ASSERT_TRUE(f.editor->FlushWorkspacePersistenceNow(
+            gobot::EditorWorkspaceSaveReason::ExplicitUserSave));
+    ASSERT_TRUE(f.editor->SwitchWorkspace("default"));
+    f.StepFrames(4);
+    ASSERT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+
+    // Make unsaved layout changes on Default.
+    ASSERT_TRUE(f.editor->SetEditorPanelOpen("###console", false));
+    ASSERT_TRUE(f.editor->SetEditorPanelOpen("###python", true));
+    f.StepFrames(2);
+    ASSERT_TRUE(f.editor->IsActiveWorkspaceModified());
+
+    // Make config root read-only so workspace_state.json atomic commit fails with Permission denied.
+    ScopedDirPermissions ro_root(cfg.Path(), 0555);
+    ASSERT_TRUE(ro_root.Applied());
+
+    ASSERT_TRUE(f.editor->SwitchWorkspace("simulation"));
+    f.StepFrames(3);
+
+    // P1: Switch MUST pause on Default with unsaved changes 100% preserved!
+    EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+    EXPECT_TRUE(f.editor->HasPendingWorkspaceSaveError());
+    EXPECT_FALSE(f.editor->HasPendingWorkspaceConflict());
+    EXPECT_EQ(f.editor->GetPendingSaveErrorSwitchTargetId(), "simulation");
+    EXPECT_FALSE(f.editor->GetWorkspaceSaveErrorMessage().empty());
+    EXPECT_FALSE(f.editor->IsEditorPanelOpen("###console"));
+    EXPECT_TRUE(f.editor->IsEditorPanelOpen("###python"));
+    EXPECT_TRUE(f.editor->IsActiveWorkspaceModified());
+    EXPECT_TRUE(f.editor->GetAuthoringStatusNotice().is_error);
+
+    // Action 1: Retry while still read-only fails cleanly, stays paused on Default with unsaved state.
+    std::string retry_err;
+    EXPECT_FALSE(f.editor->ResolveWorkspaceSaveErrorRetry(&retry_err));
+    EXPECT_FALSE(retry_err.empty());
+    EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+    EXPECT_TRUE(f.editor->HasPendingWorkspaceSaveError());
+    EXPECT_EQ(f.editor->GetPendingSaveErrorSwitchTargetId(), "simulation");
+    EXPECT_FALSE(f.editor->IsEditorPanelOpen("###console"));
+    EXPECT_TRUE(f.editor->IsEditorPanelOpen("###python"));
+
+    // Action 2: Cancel aborts the switch while preserving Default's unsaved layout edits.
+    f.editor->ResolveWorkspaceSaveErrorCancel();
+    EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+    EXPECT_FALSE(f.editor->HasPendingWorkspaceSaveError());
+    EXPECT_TRUE(f.editor->GetPendingSaveErrorSwitchTargetId().empty());
+    EXPECT_FALSE(f.editor->IsEditorPanelOpen("###console"));
+    EXPECT_TRUE(f.editor->IsEditorPanelOpen("###python"));
+
+    // Trigger switch pause again, restore permissions, then Action 3 (Retry) saves & completes switch!
+    ASSERT_TRUE(f.editor->SwitchWorkspace("simulation"));
+    f.StepFrames(3);
+    ASSERT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+    ASSERT_TRUE(f.editor->HasPendingWorkspaceSaveError());
+
+    ro_root.Restore();
+    retry_err.clear();
+    ASSERT_TRUE(f.editor->ResolveWorkspaceSaveErrorRetry(&retry_err)) << retry_err;
+    f.StepFrames(4);
+    EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "simulation");
+    EXPECT_FALSE(f.editor->HasPendingWorkspaceSaveError());
+
+    {
+        gobot::EditorWorkspaceManager verify_retry;
+        ASSERT_TRUE(verify_retry.Initialize(cfg.Path()));
+        EXPECT_FALSE(verify_retry.FindWorkspace("default")->panel_open.at("console"));
+        EXPECT_TRUE(verify_retry.FindWorkspace("default")->panel_open.at("python"));
+    }
+
+    // Action 4: Discard Changes & Switch while still read-only explicitly drops Simulation edits
+    // and completes the switch without corrupting committed Simulation state on disk.
+    ASSERT_TRUE(f.editor->SetEditorPanelOpen("###tactile", false));
+    f.StepFrames(1);
+    ScopedDirPermissions ro_root_discard(cfg.Path(), 0555);
+    ASSERT_TRUE(ro_root_discard.Applied());
+
+    ASSERT_TRUE(f.editor->SwitchWorkspace("default"));
+    f.StepFrames(3);
+    ASSERT_EQ(f.editor->GetActiveWorkspaceId(), "simulation");
+    ASSERT_TRUE(f.editor->HasPendingWorkspaceSaveError());
+    ASSERT_FALSE(f.editor->IsEditorPanelOpen("###tactile"));
+
+    ASSERT_TRUE(f.editor->ResolveWorkspaceSaveErrorDiscardAndSwitch());
+    f.StepFrames(4);
+    EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+    EXPECT_FALSE(f.editor->HasPendingWorkspaceSaveError());
+    ro_root_discard.Restore();
+
+    {
+        gobot::EditorWorkspaceManager verify_discard;
+        ASSERT_TRUE(verify_discard.Initialize(cfg.Path()));
+        EXPECT_TRUE(verify_discard.FindWorkspace("simulation")->panel_open.at("tactile"));
+    }
+
+    // Action 5: If another instance modifies Default while permissions were being fixed, Retry
+    // transitions cleanly from Save Error into Conflict resolution without losing either layout.
+    ASSERT_TRUE(f.editor->SetEditorPanelOpen("###console", true));
+    f.StepFrames(1);
+    ScopedDirPermissions ro_root_conflict(cfg.Path(), 0555);
+    ASSERT_TRUE(ro_root_conflict.Applied());
+
+    ASSERT_TRUE(f.editor->SwitchWorkspace("simulation"));
+    f.StepFrames(3);
+    ASSERT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+    ASSERT_TRUE(f.editor->HasPendingWorkspaceSaveError());
+
+    ro_root_conflict.Restore();
+    gobot::EditorWorkspaceManager ext_b;
+    ASSERT_TRUE(ext_b.Initialize(cfg.Path()));
+    ASSERT_TRUE(ext_b.SaveWorkspaceState(
+                        "default", ini_850, open_default, 1600.0f, 872.0f, 1.0f, true,
+                        gobot::EditorWorkspaceSaveReason::ExplicitUserSave)
+                        .ok);
+
+    retry_err.clear();
+    EXPECT_FALSE(f.editor->ResolveWorkspaceSaveErrorRetry(&retry_err));
+    EXPECT_FALSE(f.editor->HasPendingWorkspaceSaveError());
+    EXPECT_TRUE(f.editor->HasPendingWorkspaceConflict());
+    EXPECT_EQ(f.editor->GetPendingConflictSwitchTargetId(), "simulation");
+    EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+    EXPECT_EQ(ReadPersistedIniText(cfg.Path(), "default"), ini_850);
+#endif
+}
+
+TEST(TestEditorWorkspacePersistence,
+     VersionedIniSha256MismatchPreservesFileReportsErrorAndFallsBackCleanly) {
+    ScopedTempDir cfg("gobot_s247b_p2_ini_sha256");
+
+    const std::string ini_810 = MakeValidTestIni(810);
+    const std::string ini_999 = MakeValidTestIni(999);
+    auto open_default = gobot::EditorWorkspaceManager::MakeFactoryPanelOpenMap(
+            gobot::EditorWorkspacePreset::Default);
+
+    // 1. Save a valid versioned INI (width 810).
+    {
+        gobot::EditorWorkspaceManager seed;
+        ASSERT_TRUE(seed.Initialize(cfg.Path()));
+        ASSERT_TRUE(seed.SaveWorkspaceState(
+                            "default", ini_810, open_default, 1600.0f, 872.0f, 1.0f, true,
+                            gobot::EditorWorkspaceSaveReason::ExplicitUserSave)
+                            .ok);
+    }
+
+    const std::filesystem::path state_path = cfg.Path() / "workspace_state.json";
+    const std::filesystem::path versioned_ini_path = ResolvePersistedIniPath(cfg.Path(), "default");
+    const std::string original_json = ReadText(state_path);
+    ASSERT_TRUE(std::filesystem::exists(versioned_ini_path));
+    ASSERT_EQ(ReadText(versioned_ini_path), ini_810);
+
+    // 2. Externally tamper with the versioned INI to width 999 while keeping workspace_state.json intact.
+    WriteText(versioned_ini_path, ini_999);
+
+    // 3. Fresh manager MUST reject the mismatched INI, report a clear SHA-256 error, preserve
+    //    both the tampered file and JSON, and refuse silent overwrite on AutoShutdown!
+    {
+        gobot::EditorWorkspaceManager inst2;
+        ASSERT_TRUE(inst2.Initialize(cfg.Path()));
+        std::string loaded_ini;
+        std::string load_err;
+        EXPECT_FALSE(inst2.LoadWorkspaceIni("default", &loaded_ini, &load_err));
+        EXPECT_TRUE(loaded_ini.empty());
+        EXPECT_NE(load_err.find("SHA-256"), std::string::npos) << load_err;
+        EXPECT_TRUE(std::filesystem::exists(versioned_ini_path));
+        EXPECT_EQ(ReadText(versioned_ini_path), ini_999);
+        EXPECT_EQ(ReadText(state_path), original_json);
+
+        // Subsequent non-force save must NOT silently overwrite or delete the preserved file.
+        const auto auto_res = inst2.SaveWorkspaceState(
+                "default", ini_810, open_default, 1600.0f, 872.0f, 1.0f, true,
+                gobot::EditorWorkspaceSaveReason::AutoShutdown);
+        EXPECT_FALSE(auto_res.ok);
+        EXPECT_TRUE(auto_res.conflict_detected);
+        EXPECT_TRUE(std::filesystem::exists(versioned_ini_path));
+        EXPECT_EQ(ReadText(versioned_ini_path), ini_999);
+        EXPECT_EQ(ReadText(state_path), original_json);
+    }
+
+    // 4. Full Editor startup on the tampered config alerts the user, falls back cleanly to safe
+    //    factory layout, and preserves the original tampered file and JSON even after shutdown!
+    {
+        PersistentEditorFixture f(cfg.Path());
+        f.StepFrames(4);
+        EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "default");
+        EXPECT_TRUE(f.editor->GetAuthoringStatusNotice().is_error);
+        EXPECT_NE(f.editor->GetAuthoringStatusNotice().message.find("integrity"), std::string::npos)
+                << f.editor->GetAuthoringStatusNotice().message;
+        EXPECT_TRUE(f.editor->IsEditorPanelOpen("###scene_view3d"));
+        EXPECT_TRUE(f.editor->IsEditorPanelOpen("###inspector"));
+        EXPECT_TRUE(f.editor->IsEditorPanelOpen("###asset_browser"));
+        ASSERT_NE(f.DockFor("###scene_view3d"), nullptr);
+    }
+    EXPECT_TRUE(std::filesystem::exists(versioned_ini_path));
+    EXPECT_EQ(ReadText(versioned_ini_path), ini_999);
+    EXPECT_EQ(ReadText(state_path), original_json);
+
+    // 5. Even if ini_sha256 is stripped from JSON for a versioned filename, filename hash prefix
+    //    verification still rejects tampered content and preserves the file.
+    {
+        ScopedTempDir stripped_cfg("gobot_s247b_p2_stripped_hash");
+        {
+            gobot::EditorWorkspaceManager seed;
+            ASSERT_TRUE(seed.Initialize(stripped_cfg.Path()));
+            ASSERT_TRUE(seed.SaveWorkspaceState(
+                                "default", ini_810, open_default, 1600.0f, 872.0f, 1.0f, true,
+                                gobot::EditorWorkspaceSaveReason::ExplicitUserSave)
+                                .ok);
+        }
+        const std::filesystem::path stripped_state = stripped_cfg.Path() / "workspace_state.json";
+        const std::filesystem::path stripped_ini =
+                ResolvePersistedIniPath(stripped_cfg.Path(), "default");
+        nlohmann::json parsed = nlohmann::json::parse(ReadText(stripped_state));
+        parsed["workspaces"]["default"]["ini_sha256"] = "";
+        WriteText(stripped_state, parsed.dump(2));
+        WriteText(stripped_ini, ini_999);
+
+        gobot::EditorWorkspaceManager inst_stripped;
+        ASSERT_TRUE(inst_stripped.Initialize(stripped_cfg.Path()));
+        std::string loaded;
+        std::string err;
+        EXPECT_FALSE(inst_stripped.LoadWorkspaceIni("default", &loaded, &err));
+        EXPECT_TRUE(loaded.empty());
+        EXPECT_NE(err.find("hash prefix"), std::string::npos) << err;
+        EXPECT_EQ(ReadText(stripped_ini), ini_999);
+    }
+
+    // 6. Missing referenced versioned INI reports a clear error instead of silent empty fallback.
+    {
+        ScopedTempDir missing_cfg("gobot_s247b_p2_missing_ini");
+        {
+            gobot::EditorWorkspaceManager seed;
+            ASSERT_TRUE(seed.Initialize(missing_cfg.Path()));
+            ASSERT_TRUE(seed.SaveWorkspaceState(
+                                "default", ini_810, open_default, 1600.0f, 872.0f, 1.0f, true,
+                                gobot::EditorWorkspaceSaveReason::ExplicitUserSave)
+                                .ok);
+        }
+        const std::filesystem::path missing_ini =
+                ResolvePersistedIniPath(missing_cfg.Path(), "default");
+        ASSERT_TRUE(std::filesystem::remove(missing_ini));
+
+        gobot::EditorWorkspaceManager inst_missing;
+        ASSERT_TRUE(inst_missing.Initialize(missing_cfg.Path()));
+        std::string loaded;
+        std::string err;
+        EXPECT_FALSE(inst_missing.LoadWorkspaceIni("default", &loaded, &err));
+        EXPECT_TRUE(loaded.empty());
+        EXPECT_NE(err.find("missing"), std::string::npos) << err;
+    }
+}
+
 } // namespace

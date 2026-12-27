@@ -360,6 +360,26 @@ public:
 
     void ResolveWorkspaceConflictCancel();
 
+    // Non-conflict workspace save failure recovery during workspace switch (P1):
+    // pauses the switch to preserve unsaved layout changes and offers Retry, Discard, or Cancel.
+    [[nodiscard]] bool HasPendingWorkspaceSaveError() const {
+        return !pending_save_error_switch_target_id_.empty();
+    }
+
+    [[nodiscard]] const std::string& GetPendingSaveErrorSwitchTargetId() const {
+        return pending_save_error_switch_target_id_;
+    }
+
+    [[nodiscard]] const std::string& GetWorkspaceSaveErrorMessage() const {
+        return workspace_save_error_message_;
+    }
+
+    bool ResolveWorkspaceSaveErrorRetry(std::string* out_error = nullptr);
+
+    bool ResolveWorkspaceSaveErrorDiscardAndSwitch();
+
+    void ResolveWorkspaceSaveErrorCancel();
+
     bool FlushWorkspacePersistenceNow(
             EditorWorkspaceSaveReason reason = EditorWorkspaceSaveReason::ExplicitUserSave);
 
@@ -567,6 +587,8 @@ private:
 
     void DrawWorkspaceConflictDialog();
 
+    void DrawWorkspaceSaveErrorDialog();
+
     bool SelectRuntimePoseControl();
 
     void DrawViewMenu();
@@ -728,6 +750,9 @@ private:
     std::string pending_conflict_switch_target_id_;
     EditorWorkspaceConflictInfo active_workspace_conflict_{};
     std::string workspace_conflict_error_;
+    bool open_workspace_save_error_modal_{false};
+    std::string pending_save_error_switch_target_id_;
+    std::string workspace_save_error_message_;
     float last_dockspace_width_{0.0f};
     float last_dockspace_height_{0.0f};
     float workspace_autosave_timer_seconds_{0.0f};

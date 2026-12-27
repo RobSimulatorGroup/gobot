@@ -3646,6 +3646,9 @@ bool Editor::EnableWorkspacePersistenceForTesting(const std::filesystem::path& c
 void Editor::DisableWorkspacePersistenceForTesting() {
     workspace_persistence_enabled_ = false;
     pending_workspace_action_ = PendingWorkspaceAction::None;
+    pending_save_error_switch_target_id_.clear();
+    workspace_save_error_message_.clear();
+    open_workspace_save_error_modal_ = false;
 }
 
 void Editor::SetDockLayoutLocked(bool locked) {
@@ -3763,6 +3766,9 @@ bool Editor::ReloadWorkspacesFromDisk(std::string* out_error) {
     workspace_conflict_error_.clear();
     open_workspace_conflict_modal_ = false;
     save_layout_as_for_conflict_resolution_ = false;
+    pending_save_error_switch_target_id_.clear();
+    workspace_save_error_message_.clear();
+    open_workspace_save_error_modal_ = false;
     pending_workspace_action_ = PendingWorkspaceAction::ReloadFromDisk;
     return true;
 }
@@ -3900,6 +3906,84 @@ void Editor::ResolveWorkspaceConflictCancel() {
     workspace_conflict_error_.clear();
     open_workspace_conflict_modal_ = false;
     save_layout_as_for_conflict_resolution_ = false;
+}
+
+bool Editor::ResolveWorkspaceSaveErrorRetry(std::string* out_error) {
+    if (!workspace_persistence_enabled_ || workspace_manager_ == nullptr) {
+        if (out_error != nullptr) {
+            *out_error = "Workspace persistence is disabled.";
+        }
+        return false;
+    }
+    if (pending_save_error_switch_target_id_.empty()) {
+        if (out_error != nullptr) {
+            *out_error = "No paused workspace switch to retry.";
+        }
+        return false;
+    }
+    const std::string paused_target = pending_save_error_switch_target_id_;
+    const EditorWorkspaceSaveResult res =
+            PersistActiveWorkspace(EditorWorkspaceSaveReason::WorkspaceSwitch);
+    if (res.ok) {
+        pending_save_error_switch_target_id_.clear();
+        workspace_save_error_message_.clear();
+        open_workspace_save_error_modal_ = false;
+        if (workspace_manager_->FindWorkspace(paused_target) != nullptr) {
+            skip_outgoing_save_on_next_switch_ = true;
+            pending_workspace_action_ = PendingWorkspaceAction::SwitchWorkspace;
+            pending_workspace_target_id_ = paused_target;
+        }
+        return true;
+    }
+    if (res.conflict_detected) {
+        pending_save_error_switch_target_id_.clear();
+        workspace_save_error_message_.clear();
+        open_workspace_save_error_modal_ = false;
+        pending_conflict_switch_target_id_ = paused_target;
+        active_workspace_conflict_ = res.conflict;
+        workspace_conflict_error_.clear();
+        open_workspace_conflict_modal_ = true;
+        if (out_error != nullptr) {
+            *out_error = res.error;
+        }
+        return false;
+    }
+    workspace_save_error_message_ =
+            res.error.empty()
+                    ? ("Failed to save workspace '" + GetActiveWorkspaceDisplayName() + "'.")
+                    : res.error;
+    SetAuthoringStatusNotice(true, "Workspace switch paused: " + workspace_save_error_message_);
+    if (out_error != nullptr) {
+        *out_error = workspace_save_error_message_;
+    }
+    return false;
+}
+
+bool Editor::ResolveWorkspaceSaveErrorDiscardAndSwitch() {
+    if (!workspace_persistence_enabled_ || workspace_manager_ == nullptr) {
+        pending_save_error_switch_target_id_.clear();
+        workspace_save_error_message_.clear();
+        open_workspace_save_error_modal_ = false;
+        return false;
+    }
+    const std::string paused_target = pending_save_error_switch_target_id_;
+    pending_save_error_switch_target_id_.clear();
+    workspace_save_error_message_.clear();
+    open_workspace_save_error_modal_ = false;
+    if (paused_target.empty() || workspace_manager_->FindWorkspace(paused_target) == nullptr) {
+        return false;
+    }
+    skip_outgoing_save_on_next_switch_ = true;
+    pending_workspace_action_ = PendingWorkspaceAction::SwitchWorkspace;
+    pending_workspace_target_id_ = paused_target;
+    SetAuthoringStatusNotice(false, "Discarded unsaved layout changes and switched workspace.");
+    return true;
+}
+
+void Editor::ResolveWorkspaceSaveErrorCancel() {
+    pending_save_error_switch_target_id_.clear();
+    workspace_save_error_message_.clear();
+    open_workspace_save_error_modal_ = false;
 }
 
 bool Editor::ForceSaveActiveWorkspace(std::string* out_error) {
@@ -4052,10 +4136,14 @@ void Editor::ProcessPendingWorkspaceActionBeforeFrame() {
                          load_err, GetEditorWorkspaceLayoutSpec(rec->fallback_preset).display_name);
                 SetAuthoringStatusNotice(
                         true,
-                        "Saved layout '" + rec->display_name + "' was corrupt; restored factory layout.");
+                        "Saved layout '" + rec->display_name +
+                                "' failed integrity check or was corrupt; original file preserved, restored factory layout.");
+                ImGui::ClearIniSettings();
+                ApplyWorkspacePresetPanelVisibility(rec->fallback_preset);
+            } else {
+                ImGui::ClearIniSettings();
+                ApplyPanelOpenMap(rec->panel_open);
             }
-            ImGui::ClearIniSettings();
-            ApplyPanelOpenMap(rec->panel_open);
             loaded_persisted_ini_this_workspace_ = false;
             reset_layout_requested_ = true;
             initial_dock_layout_sanitized_ = false;
@@ -4098,16 +4186,35 @@ void Editor::ProcessPendingWorkspaceActionBeforeFrame() {
         if (!skip_outgoing_save && has_rendered_dock_frame_ && workspace_persistence_enabled_) {
             const EditorWorkspaceSaveResult save_res =
                     PersistActiveWorkspace(EditorWorkspaceSaveReason::WorkspaceSwitch);
-            if (save_res.conflict_detected) {
-                // P1-1: Pause workspace switch on conflict so the user resolves the outgoing
-                // workspace explicitly instead of silently switching and misbinding overwrite.
-                pending_conflict_switch_target_id_ = target_id_req;
-                active_workspace_conflict_ = save_res.conflict;
-                workspace_conflict_error_.clear();
-                open_workspace_conflict_modal_ = true;
+            if (!save_res.ok) {
+                if (save_res.conflict_detected) {
+                    // P1-1: Pause workspace switch on conflict so the user resolves the outgoing
+                    // workspace explicitly instead of silently switching and misbinding overwrite.
+                    pending_save_error_switch_target_id_.clear();
+                    workspace_save_error_message_.clear();
+                    open_workspace_save_error_modal_ = false;
+                    pending_conflict_switch_target_id_ = target_id_req;
+                    active_workspace_conflict_ = save_res.conflict;
+                    workspace_conflict_error_.clear();
+                    open_workspace_conflict_modal_ = true;
+                } else {
+                    // P1: Pause workspace switch on ANY save failure (I/O error, permissions, disk
+                    // full, atomic replace failure) so unsaved layout changes are never lost.
+                    pending_save_error_switch_target_id_ = target_id_req;
+                    workspace_save_error_message_ =
+                            save_res.error.empty()
+                                    ? ("Failed to save workspace '" + GetActiveWorkspaceDisplayName() + "'.")
+                                    : save_res.error;
+                    open_workspace_save_error_modal_ = true;
+                    SetAuthoringStatusNotice(
+                            true, "Workspace switch paused: " + workspace_save_error_message_);
+                }
                 return;
             }
         }
+        pending_save_error_switch_target_id_.clear();
+        workspace_save_error_message_.clear();
+        open_workspace_save_error_modal_ = false;
         workspace_manager_->RefreshWorkspaceFromDisk(target_id_req);
         load_workspace_into_imgui(target_id_req);
         if (workspace_persistence_enabled_) {
@@ -4116,6 +4223,11 @@ void Editor::ProcessPendingWorkspaceActionBeforeFrame() {
             if (res.conflict_detected) {
                 active_workspace_conflict_ = res.conflict;
                 SetAuthoringStatusNotice(true, res.conflict.message);
+            } else if (!res.ok && !res.error.empty()) {
+                LOG_WARN("Failed persisting active workspace selection '{}': {}",
+                         active_workspace_id_, res.error);
+                SetAuthoringStatusNotice(
+                        true, "Switched workspace, but failed saving active selection: " + res.error);
             }
         }
         return;
@@ -4126,6 +4238,9 @@ void Editor::ProcessPendingWorkspaceActionBeforeFrame() {
         pending_conflict_switch_target_id_.clear();
         workspace_conflict_error_.clear();
         open_workspace_conflict_modal_ = false;
+        pending_save_error_switch_target_id_.clear();
+        workspace_save_error_message_.clear();
+        open_workspace_save_error_modal_ = false;
         if (IsActiveWorkspaceCustom()) {
             workspace_manager_->RefreshWorkspaceFromDisk(active_workspace_id_);
             load_workspace_into_imgui(active_workspace_id_);
@@ -4152,6 +4267,9 @@ void Editor::ProcessPendingWorkspaceActionBeforeFrame() {
         pending_conflict_switch_target_id_.clear();
         workspace_conflict_error_.clear();
         open_workspace_conflict_modal_ = false;
+        pending_save_error_switch_target_id_.clear();
+        workspace_save_error_message_.clear();
+        open_workspace_save_error_modal_ = false;
         if (workspace_persistence_enabled_) {
             workspace_manager_->RestoreFactoryBuiltins();
         }
@@ -5997,6 +6115,7 @@ void Editor::OnImGuiContent() {
     DrawSaveLayoutAsDialog();
     DrawManageLayoutsDialog();
     DrawWorkspaceConflictDialog();
+    DrawWorkspaceSaveErrorDialog();
 }
 
 void Editor::DrawMenuBar() {
@@ -6545,6 +6664,56 @@ void Editor::DrawWorkspaceConflictDialog() {
         ImGui::SameLine();
         if (ImGui::Button("Cancel")) {
             ResolveWorkspaceConflictCancel();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+}
+
+void Editor::DrawWorkspaceSaveErrorDialog() {
+    if (open_workspace_save_error_modal_) {
+        ImGui::OpenPopup("Workspace Save Failed");
+        open_workspace_save_error_modal_ = false;
+    }
+    if (ImGui::BeginPopupModal("Workspace Save Failed", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+        if (!HasPendingWorkspaceSaveError()) {
+            ImGui::CloseCurrentPopup();
+            ImGui::EndPopup();
+            return;
+        }
+        const std::string active_name = GetActiveWorkspaceDisplayName();
+        std::string target_name = pending_save_error_switch_target_id_;
+        if (workspace_manager_ != nullptr) {
+            if (const auto* rec = workspace_manager_->FindWorkspace(pending_save_error_switch_target_id_)) {
+                target_name = rec->display_name;
+            }
+        }
+        ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f),
+                           "Failed to save workspace '%s' before switching.",
+                           active_name.c_str());
+        ImGui::PushTextWrapPos(480.0f);
+        ImGui::TextUnformatted(workspace_save_error_message_.c_str());
+        ImGui::TextDisabled(
+                "Workspace switch to '%s' is paused so your unsaved layout changes are not lost.",
+                target_name.c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::Separator();
+
+        if (ImGui::Button("Retry Save & Switch")) {
+            std::string err;
+            if (ResolveWorkspaceSaveErrorRetry(&err) || HasPendingWorkspaceConflict()) {
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Discard Changes & Switch")) {
+            ResolveWorkspaceSaveErrorDiscardAndSwitch();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) {
+            ResolveWorkspaceSaveErrorCancel();
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();

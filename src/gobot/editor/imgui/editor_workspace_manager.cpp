@@ -172,34 +172,45 @@ bool IsDigitsString(std::string_view s) {
 
 // Strict matcher for versioned INI filenames created by EditorWorkspaceManager:
 //   (builtin_<slug> | custom_<slug>).r<digits>_<12hex>[_<digits>].ini
-bool IsManagedVersionedLayoutFilename(std::string_view filename) {
+// Returns the embedded 12-hex content hash prefix when valid.
+std::optional<std::string> ExtractManagedVersionedIniHashPrefix(std::string_view filename) {
     if (!EditorWorkspaceManager::IsSafeLayoutFilename(filename)) {
-        return false;
+        return std::nullopt;
     }
     if (filename.substr(0, 8) != "builtin_" && filename.substr(0, 7) != "custom_") {
-        return false;
+        return std::nullopt;
     }
     const std::size_t dot_r = filename.find(".r");
     if (dot_r == std::string_view::npos || dot_r < 8) {
-        return false;
+        return std::nullopt;
     }
     const std::string_view rest = filename.substr(dot_r + 2, filename.size() - (dot_r + 2) - 4);
     const std::size_t under1 = rest.find('_');
     if (under1 == std::string_view::npos) {
-        return false;
+        return std::nullopt;
     }
     const std::string_view rev_part = rest.substr(0, under1);
     if (!IsDigitsString(rev_part)) {
-        return false;
+        return std::nullopt;
     }
     const std::string_view after_rev = rest.substr(under1 + 1);
     const std::size_t under2 = after_rev.find('_');
     if (under2 == std::string_view::npos) {
-        return after_rev.size() == 12 && IsLowerHexString(after_rev);
+        if (after_rev.size() == 12 && IsLowerHexString(after_rev)) {
+            return std::string(after_rev);
+        }
+        return std::nullopt;
     }
     const std::string_view hash_part = after_rev.substr(0, under2);
     const std::string_view suffix_part = after_rev.substr(under2 + 1);
-    return hash_part.size() == 12 && IsLowerHexString(hash_part) && IsDigitsString(suffix_part);
+    if (hash_part.size() == 12 && IsLowerHexString(hash_part) && IsDigitsString(suffix_part)) {
+        return std::string(hash_part);
+    }
+    return std::nullopt;
+}
+
+bool IsManagedVersionedLayoutFilename(std::string_view filename) {
+    return ExtractManagedVersionedIniHashPrefix(filename).has_value();
 }
 
 std::string MakeVersionedLayoutFilename(std::string_view workspace_id,
@@ -1155,12 +1166,27 @@ void EditorWorkspaceManager::RefreshAllIniBaselineHashesUnlocked() {
             loaded_ini_sha256_[id] = "";
             continue;
         }
+        if (!rec.ini_sha256.empty()) {
+            // Anchor baseline to the committed integrity hash recorded in workspace_state.json,
+            // never to an unverified/tampered INI on disk, so subsequent saves cannot silently
+            // overwrite or delete a file whose content drifted from the index hash.
+            loaded_ini_sha256_[id] = ToLowerAscii(rec.ini_sha256);
+            continue;
+        }
+        const auto versioned_prefix = ExtractManagedVersionedIniHashPrefix(rec.ini_filename);
         const std::filesystem::path ini_path = layouts_dir_ / rec.ini_filename;
         std::string raw;
         if (ReadFileBytes(ini_path, &raw)) {
-            loaded_ini_sha256_[id] = Sha256Hex(raw);
+            const std::string raw_sha = Sha256Hex(raw);
+            if (versioned_prefix.has_value() &&
+                (raw_sha.size() < versioned_prefix->size() ||
+                 raw_sha.compare(0, versioned_prefix->size(), *versioned_prefix) != 0)) {
+                loaded_ini_sha256_[id] = *versioned_prefix;
+            } else {
+                loaded_ini_sha256_[id] = raw_sha;
+            }
         } else {
-            loaded_ini_sha256_[id] = "";
+            loaded_ini_sha256_[id] = versioned_prefix.has_value() ? *versioned_prefix : "";
         }
     }
 }
@@ -1418,8 +1444,21 @@ bool EditorWorkspaceManager::LoadWorkspaceIni(std::string_view workspace_id,
 
     ScopedConfigLock lock(lock_path_);
     const std::filesystem::path ini_path = layouts_dir_ / rec->ini_filename;
+    const std::string expected_sha = ToLowerAscii(rec->ini_sha256);
+    const auto versioned_prefix = ExtractManagedVersionedIniHashPrefix(rec->ini_filename);
+    const bool has_expected_integrity = !expected_sha.empty() || versioned_prefix.has_value();
+
     std::error_code ec;
     if (!std::filesystem::exists(ini_path, ec)) {
+        if (has_expected_integrity) {
+            if (out_error != nullptr) {
+                *out_error = "Referenced layout file '" + ini_path.string() +
+                             "' is missing (expected SHA-256 " +
+                             (!expected_sha.empty() ? expected_sha : (*versioned_prefix + "...")) +
+                             "); falling back to safe layout.";
+            }
+            return false;
+        }
         loaded_ini_sha256_[rec->id] = "";
         return false;
     }
@@ -1434,6 +1473,28 @@ bool EditorWorkspaceManager::LoadWorkspaceIni(std::string_view workspace_id,
     }
 
     const std::string raw_sha = Sha256Hex(raw);
+    if (!expected_sha.empty()) {
+        if (expected_sha.size() != 64 || !IsLowerHexString(expected_sha) || raw_sha != expected_sha) {
+            if (out_error != nullptr) {
+                *out_error = "Layout file '" + ini_path.string() +
+                             "' failed SHA-256 integrity check (expected " + expected_sha +
+                             ", actual " + raw_sha + "); preserved original file on disk.";
+            }
+            return false;
+        }
+    } else if (versioned_prefix.has_value()) {
+        if (raw_sha.size() < versioned_prefix->size() ||
+            raw_sha.compare(0, versioned_prefix->size(), *versioned_prefix) != 0) {
+            if (out_error != nullptr) {
+                *out_error = "Versioned layout file '" + ini_path.string() +
+                             "' failed filename hash prefix check (expected prefix " +
+                             *versioned_prefix + ", actual " + raw_sha +
+                             "); preserved original file on disk.";
+            }
+            return false;
+        }
+    }
+
     const std::string sanitized = SanitizeEditorIniSettings(raw);
     std::string valid_err;
     if (!ValidateSanitizedLayoutIni(sanitized, &valid_err)) {
@@ -1468,11 +1529,24 @@ bool EditorWorkspaceManager::RefreshWorkspaceFromDisk(std::string_view workspace
     baseline_workspaces_[ws_key] = it->second;
     baseline_workspace_revision_[ws_key] = disk.revision;
     if (!it->second.ini_filename.empty() && IsSafeLayoutFilename(it->second.ini_filename)) {
-        std::string raw_ini;
-        if (ReadFileBytes(layouts_dir_ / it->second.ini_filename, &raw_ini)) {
-            loaded_ini_sha256_[ws_key] = Sha256Hex(raw_ini);
+        if (!it->second.ini_sha256.empty()) {
+            loaded_ini_sha256_[ws_key] = ToLowerAscii(it->second.ini_sha256);
         } else {
-            loaded_ini_sha256_[ws_key] = "";
+            const auto versioned_prefix =
+                    ExtractManagedVersionedIniHashPrefix(it->second.ini_filename);
+            std::string raw_ini;
+            if (ReadFileBytes(layouts_dir_ / it->second.ini_filename, &raw_ini)) {
+                const std::string raw_sha = Sha256Hex(raw_ini);
+                if (versioned_prefix.has_value() &&
+                    (raw_sha.size() < versioned_prefix->size() ||
+                     raw_sha.compare(0, versioned_prefix->size(), *versioned_prefix) != 0)) {
+                    loaded_ini_sha256_[ws_key] = *versioned_prefix;
+                } else {
+                    loaded_ini_sha256_[ws_key] = raw_sha;
+                }
+            } else {
+                loaded_ini_sha256_[ws_key] = versioned_prefix.has_value() ? *versioned_prefix : "";
+            }
         }
     } else {
         loaded_ini_sha256_[ws_key] = "";
