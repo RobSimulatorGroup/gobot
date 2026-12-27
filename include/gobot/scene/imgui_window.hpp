@@ -33,6 +33,11 @@ public:
 
     FORCE_INLINE void SetOpen(bool open) { open_ = closable_ ? open : true; }
 
+    // Transient render suppression used by temporary panel maximize and bottom-drawer collapse.
+    // Never mutates logical open_ state and is never serialized to workspace layouts.
+    FORCE_INLINE bool IsRenderSuppressed() const { return render_suppressed_; }
+    FORCE_INLINE void SetRenderSuppressed(bool suppressed) { render_suppressed_ = suppressed; }
+
     void RequestFocus();
 
     void SetImGuiWindow(const std::string& title, const std::string& id);
@@ -65,6 +70,7 @@ protected:
     bool collapsed_{false};
     bool open_ = true;
     bool closable_ = true;
+    bool render_suppressed_{false};
     bool request_focus_{false};
     int imgui_window_flags_{0};
     std::optional<std::pair<Vector2f, int>> window_size_;

@@ -203,6 +203,7 @@ void ConsolePanel::ImGuiRenderHeader()
     if(ImGui::BeginPopup("SettingsPopup")) {
         // Checkbox for scrolling lock
         ImGui::Checkbox("Scroll to bottom", &s_allow_scrolling_to_bottom);
+        ImGui::Checkbox("Wrap long lines", &wrap_lines_);
 
         ImGui::EndPopup();
     }
@@ -261,6 +262,71 @@ void ConsolePanel::ImGuiRenderHeader()
 void ConsolePanel::ImGuiRenderMessages()
 {
     visible_message_text_ = BuildVisibleMessagesText();
+
+    if (wrap_lines_) {
+        ImGui::BeginChild("##ConsoleWrappedRegion", ImVec2(-FLT_MIN, -FLT_MIN), false,
+                          ImGuiWindowFlags_None);
+        auto render_message_row = [&](const Ref<ConsoleMessage>& message, int idx) {
+            if (!message || !(s_message_buffer_render_filter & message->level_)) {
+                return;
+            }
+            if (filter_.IsActive() && !filter_.PassFilter(message->message_.c_str())) {
+                return;
+            }
+            ImGui::PushID(idx);
+            ImGui::PushStyleColor(ImGuiCol_Text, ConsoleMessage::GetRenderColor(message->level_));
+            ImGui::TextUnformatted(ConsoleMessage::GetLevelIcon(message->level_));
+            ImGui::PopStyleColor();
+            ImGui::SameLine();
+
+            std::string display_text = message->message_;
+            while (!display_text.empty() &&
+                   (display_text.back() == '\n' || display_text.back() == '\r')) {
+                display_text.pop_back();
+            }
+            if (message->count_ > 1) {
+                display_text += " (" + std::to_string(message->count_) + ")";
+            }
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextUnformatted(display_text.c_str());
+            ImGui::PopTextWrapPos();
+            if (ImGui::IsItemHovered() && !message->source_.empty()) {
+                ImGui::SetTooltip("%s", message->source_.c_str());
+            }
+            ImGui::PopID();
+        };
+
+        int row_idx = 0;
+        auto messageStart = s_message_buffer.begin() + s_message_buffer_begin;
+        if (*messageStart) {
+            for (auto it = messageStart; it != s_message_buffer.end(); ++it) {
+                render_message_row(*it, row_idx++);
+            }
+        }
+        if (s_message_buffer_begin != 0) {
+            for (auto it = s_message_buffer.begin(); it != messageStart; ++it) {
+                render_message_row(*it, row_idx++);
+            }
+        }
+        if (s_request_scroll_to_bottom) {
+            ImGui::SetScrollHereY(1.0f);
+            s_request_scroll_to_bottom = false;
+        }
+        if (ImGui::BeginPopupContextWindow("ConsoleMessagesContextMenu",
+                                            ImGuiPopupFlags_MouseButtonRight)) {
+            if (ImGui::MenuItem("Copy visible messages")) {
+                ImGui::SetClipboardText(visible_message_text_.c_str());
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("Clear console")) {
+                Flush();
+                visible_message_text_.clear();
+            }
+            ImGui::EndPopup();
+        }
+        ImGui::EndChild();
+        return;
+    }
 
     ImGuiUtilities::ScopedColor frame_color(ImGuiCol_FrameBg, ImGui::GetStyleColorVec4(ImGuiCol_ChildBg));
     ImGuiUtilities::ScopedColor selection_color(ImGuiCol_TextSelectedBg, ImVec4(0.18f, 0.47f, 0.90f, 0.70f));

@@ -1023,6 +1023,274 @@ inline bool EnsureRegisteredEditorPanelDocked(const char* panel_id,
     return true;
 }
 
+// Build a temporary single-panel maximized dock layout filling 100% of the dockspace work area.
+// Never persisted to workspace files; callers must snapshot and restore the pre-maximize INI.
+inline void BuildMaximizedSinglePanelDockLayout(ImGuiID dockspace_id,
+                                                ImVec2 size,
+                                                const char* panel_id) {
+    if (dockspace_id == 0 || panel_id == nullptr || *panel_id == '\0') {
+        return;
+    }
+    const float W = std::max(size.x, 320.0f);
+    const float H = std::max(size.y, 240.0f);
+    ImGuiID root = detail::CreateFreshDockspaceRoot(dockspace_id, ImVec2(W, H));
+    ImGui::DockBuilderDockWindow(panel_id, root);
+    detail::SetPanelDockOrder(panel_id, 0);
+    detail::SetDockNodeSelectedTab(root, panel_id);
+    ImGui::DockBuilderFinish(dockspace_id);
+}
+
+// Identify whether a registered panel belongs to the collapsible bottom drawer for the active preset.
+// In Scripting, Python is the primary center editor while Console/AssetBrowser/SceneBundle form the
+// collapsible bottom strip; in all L-shaped presets, all four bottom-drawer panels participate.
+inline bool IsPanelInBottomDrawerSlot(EditorWorkspacePreset preset, std::string_view canonical_id) {
+    const std::string_view slug = ExtractEditorPanelSlug(canonical_id);
+    if (preset == EditorWorkspacePreset::Scripting) {
+        return slug == "console" || slug == "asset_browser" || slug == "scene_bundle";
+    }
+    return slug == "asset_browser" || slug == "console" ||
+           slug == "scene_bundle" || slug == "python";
+}
+
+namespace detail {
+
+inline void ScaleDockSubtreeSizeRef(ImGuiDockNode* node,
+                                    float sx,
+                                    float sy,
+                                    bool is_root,
+                                    std::size_t* out_scaled_count) {
+    if (node == nullptr) {
+        return;
+    }
+    if (!is_root) {
+        bool touched = false;
+        if (sx != 1.0f) {
+            const float base_x = node->SizeRef.x > 0.0f ? node->SizeRef.x : node->Size.x;
+            if (base_x > 0.0f) {
+                node->SizeRef.x = std::max(32.0f, base_x * sx);
+                touched = true;
+            }
+            if (node->Size.x > 0.0f) {
+                node->Size.x = std::max(32.0f, node->Size.x * sx);
+            }
+        }
+        if (sy != 1.0f) {
+            const float base_y = node->SizeRef.y > 0.0f ? node->SizeRef.y : node->Size.y;
+            if (base_y > 0.0f) {
+                node->SizeRef.y = std::max(32.0f, base_y * sy);
+                touched = true;
+            }
+            if (node->Size.y > 0.0f) {
+                node->Size.y = std::max(32.0f, node->Size.y * sy);
+            }
+        }
+        if (touched && out_scaled_count != nullptr) {
+            ++(*out_scaled_count);
+        }
+    }
+    if (node->ChildNodes[0] != nullptr) {
+        ScaleDockSubtreeSizeRef(node->ChildNodes[0], sx, sy, false, out_scaled_count);
+    }
+    if (node->ChildNodes[1] != nullptr) {
+        ScaleDockSubtreeSizeRef(node->ChildNodes[1], sx, sy, false, out_scaled_count);
+    }
+}
+
+inline float NodeEffectiveExtent(const ImGuiDockNode* node, ImGuiAxis axis) {
+    if (node == nullptr) {
+        return 0.0f;
+    }
+    const float ref_v = (axis == ImGuiAxis_X) ? node->SizeRef.x : node->SizeRef.y;
+    const float cur_v = (axis == ImGuiAxis_X) ? node->Size.x : node->Size.y;
+    return ref_v > 0.0f ? ref_v : cur_v;
+}
+
+} // namespace detail
+
+// Proportionally rescale a live dockspace tree when the window resolution or DPI scale changes
+// significantly (>=15% size delta or >=0.10 UI scale delta), enforce per-workspace 3D viewport
+// minimum width/height floors (P2-1), and clamp floating windows/groups back into the work area.
+inline EditorDockRescaleReport RescaleEditorDockLayoutForViewportChange(
+        ImGuiID dockspace_id,
+        ImVec2 work_pos,
+        ImVec2 prev_size,
+        ImVec2 new_size,
+        float prev_scale,
+        float new_scale,
+        EditorWorkspacePreset preset = EditorWorkspacePreset::Default,
+        bool force_rescale = false) {
+    EditorDockRescaleReport report;
+    if (dockspace_id == 0 || prev_size.x <= 64.0f || prev_size.y <= 64.0f ||
+        new_size.x <= 64.0f || new_size.y <= 64.0f) {
+        return report;
+    }
+    ImGuiDockNode* root = ImGui::DockBuilderGetNode(dockspace_id);
+    if (root == nullptr) {
+        return report;
+    }
+
+    const float clamped_prev_scale = std::clamp(prev_scale, 0.75f, 4.0f);
+    const float clamped_new_scale = std::clamp(new_scale, 0.75f, 4.0f);
+    const float rel_dx = std::abs(new_size.x - prev_size.x) / prev_size.x;
+    const float rel_dy = std::abs(new_size.y - prev_size.y) / prev_size.y;
+    const float rel_ds = std::abs(clamped_new_scale - clamped_prev_scale);
+
+    const EditorWorkspaceLayoutSpec& spec = GetEditorWorkspaceLayoutSpec(preset);
+    const float min_vp_w = std::min(new_size.x * 0.78f,
+                                    std::max(new_size.x * spec.min_viewport_width_ratio,
+                                             spec.min_viewport_width_dp * clamped_new_scale));
+    const float min_vp_h = std::min(new_size.y * 0.78f,
+                                    std::max(new_size.y * spec.min_viewport_height_ratio,
+                                             spec.min_viewport_height_dp * clamped_new_scale));
+
+    const ImGuiID vp_dock_id = detail::FindLiveDockNodeForPanel("###scene_view3d", dockspace_id);
+    ImGuiDockNode* vp_node = vp_dock_id != 0 ? ImGui::DockBuilderGetNode(vp_dock_id) : nullptr;
+    auto compute_axis_sibling_sum = [&](ImGuiAxis axis, std::vector<ImGuiDockNode*>* out_siblings) -> float {
+        float sum = 0.0f;
+        if (vp_node == nullptr) {
+            return sum;
+        }
+        ImGuiDockNode* cur = vp_node;
+        while (cur != nullptr && cur->ParentNode != nullptr && cur->ID != dockspace_id) {
+            ImGuiDockNode* parent = cur->ParentNode;
+            if (parent->IsSplitNode() && parent->SplitAxis == axis) {
+                ImGuiDockNode* sibling =
+                        (parent->ChildNodes[0] == cur) ? parent->ChildNodes[1] : parent->ChildNodes[0];
+                if (sibling != nullptr) {
+                    const float ext = detail::NodeEffectiveExtent(sibling, axis);
+                    if (ext > 0.0f) {
+                        sum += ext;
+                        if (out_siblings != nullptr) {
+                            out_siblings->push_back(sibling);
+                        }
+                    }
+                }
+            }
+            cur = parent;
+        }
+        return sum;
+    };
+
+    const float pre_sib_w = compute_axis_sibling_sum(ImGuiAxis_X, nullptr);
+    const float pre_sib_h = compute_axis_sibling_sum(ImGuiAxis_Y, nullptr);
+    const float splitter_guard = 6.0f * clamped_new_scale;
+    const bool viewport_violates_floor =
+            vp_node != nullptr &&
+            (((new_size.x - pre_sib_w) + 1.0f < min_vp_w && pre_sib_w > 1.0f) ||
+             ((new_size.y - pre_sib_h) + 1.0f < min_vp_h && pre_sib_h > 1.0f));
+
+    if (!force_rescale && rel_dx < 0.15f && rel_dy < 0.15f && rel_ds < 0.10f &&
+        !viewport_violates_floor) {
+        return report;
+    }
+
+    const float sx = new_size.x / prev_size.x;
+    const float sy = new_size.y / prev_size.y;
+    report.scale_x = sx;
+    report.scale_y = sy;
+
+    if (rel_dx >= 0.01f || rel_dy >= 0.01f || force_rescale) {
+        detail::ScaleDockSubtreeSizeRef(root, sx, sy, true, &report.scaled_node_count);
+        root->Size = new_size;
+        root->SizeRef = new_size;
+        report.rescaled = true;
+    }
+
+    // Enforce per-workspace 3D viewport minimum width and height floors (P2-1) by proportionally
+    // compressing sidebar/drawer sibling subtrees along the viewport ancestor chain when needed.
+    if (vp_node != nullptr) {
+        std::vector<ImGuiDockNode*> x_siblings;
+        const float cur_sib_w = compute_axis_sibling_sum(ImGuiAxis_X, &x_siblings);
+        const float max_sib_w = std::max(0.0f, new_size.x - min_vp_w - splitter_guard);
+        if (cur_sib_w > max_sib_w + 1.0f && cur_sib_w > 1.0f && !x_siblings.empty()) {
+            const float factor_x = std::clamp(max_sib_w / cur_sib_w, 0.15f, 1.0f);
+            for (ImGuiDockNode* sib : x_siblings) {
+                detail::ScaleDockSubtreeSizeRef(sib, factor_x, 1.0f, false, &report.scaled_node_count);
+            }
+            // Update ancestor container widths on the viewport side so SizeRef sums stay consistent.
+            ImGuiDockNode* cur = vp_node;
+            while (cur != nullptr && cur->ParentNode != nullptr && cur->ID != dockspace_id) {
+                ImGuiDockNode* parent = cur->ParentNode;
+                if (parent->IsSplitNode() && parent->SplitAxis == ImGuiAxis_X) {
+                    ImGuiDockNode* sib =
+                            (parent->ChildNodes[0] == cur) ? parent->ChildNodes[1] : parent->ChildNodes[0];
+                    const float p_w = detail::NodeEffectiveExtent(parent, ImGuiAxis_X);
+                    const float s_w = detail::NodeEffectiveExtent(sib, ImGuiAxis_X);
+                    if (p_w > s_w + 32.0f) {
+                        cur->SizeRef.x = p_w - s_w;
+                        cur->Size.x = p_w - s_w;
+                    }
+                }
+                cur = parent;
+            }
+            report.viewport_floor_enforced = true;
+            report.rescaled = true;
+        }
+
+        std::vector<ImGuiDockNode*> y_siblings;
+        const float cur_sib_h = compute_axis_sibling_sum(ImGuiAxis_Y, &y_siblings);
+        const float max_sib_h = std::max(0.0f, new_size.y - min_vp_h - splitter_guard);
+        if (cur_sib_h > max_sib_h + 1.0f && cur_sib_h > 1.0f && !y_siblings.empty()) {
+            const float factor_y = std::clamp(max_sib_h / cur_sib_h, 0.15f, 1.0f);
+            for (ImGuiDockNode* sib : y_siblings) {
+                detail::ScaleDockSubtreeSizeRef(sib, 1.0f, factor_y, false, &report.scaled_node_count);
+            }
+            ImGuiDockNode* cur = vp_node;
+            while (cur != nullptr && cur->ParentNode != nullptr && cur->ID != dockspace_id) {
+                ImGuiDockNode* parent = cur->ParentNode;
+                if (parent->IsSplitNode() && parent->SplitAxis == ImGuiAxis_Y) {
+                    ImGuiDockNode* sib =
+                            (parent->ChildNodes[0] == cur) ? parent->ChildNodes[1] : parent->ChildNodes[0];
+                    const float p_h = detail::NodeEffectiveExtent(parent, ImGuiAxis_Y);
+                    const float s_h = detail::NodeEffectiveExtent(sib, ImGuiAxis_Y);
+                    if (p_h > s_h + 32.0f) {
+                        cur->SizeRef.y = p_h - s_h;
+                        cur->Size.y = p_h - s_h;
+                    }
+                }
+                cur = parent;
+            }
+            report.viewport_floor_enforced = true;
+            report.rescaled = true;
+        }
+    }
+
+    // Also clamp any floating panels or floating dock groups back into the new visible work area.
+    std::vector<ImGuiID> clamped_roots;
+    for (const auto& panel : GetEditorPanelRegistry()) {
+        const ImGuiID panel_id = ImHashStr(panel.id);
+        ImGuiWindowSettings* settings = ImGui::FindWindowSettingsByID(panel_id);
+        ::ImGuiWindow* live_window = ImGui::FindWindowByName(panel.id);
+        const ImGuiID active_dock_id =
+                (live_window != nullptr && live_window->DockId != 0)
+                        ? live_window->DockId
+                        : (settings != nullptr ? settings->DockId : 0);
+        ImGuiDockNode* active_node = active_dock_id != 0 ? ImGui::DockBuilderGetNode(active_dock_id) : nullptr;
+        ImGuiDockNode* active_root = active_node != nullptr ? ImGui::DockNodeGetRootNode(active_node) : nullptr;
+        if (active_root != nullptr && active_root->ID == dockspace_id) {
+            continue;
+        }
+        if (active_root != nullptr && active_root->ID != dockspace_id) {
+            if (std::find(clamped_roots.begin(), clamped_roots.end(), active_root->ID) ==
+                clamped_roots.end()) {
+                clamped_roots.push_back(active_root->ID);
+                if (ClampFloatingDockNodeGroupToWorkArea(active_root, work_pos, new_size)) {
+                    ++report.clamped_floating_count;
+                }
+            }
+        } else if (settings != nullptr || live_window != nullptr) {
+            if (ClampFloatingPanelSettingsToWorkArea(settings, live_window, work_pos, new_size)) {
+                ++report.clamped_floating_count;
+            }
+        }
+    }
+
+    if (report.rescaled || report.clamped_floating_count > 0) {
+        ImGui::MarkIniSettingsDirty();
+    }
+    return report;
+}
+
 // Whitelist sanitizer for ImGui INI content: retains only [Docking][Data] and [Window][<panel>]
 // entries matching GetEditorPanelRegistry(), discarding leaked [Table], transient modals,
 // FileBrowser pointer popups, dockspace host windows, and headless test windows.

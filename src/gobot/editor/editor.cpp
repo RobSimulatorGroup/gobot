@@ -3394,6 +3394,7 @@ void Editor::FocusSceneViewerPanel() {
 }
 
 void Editor::FocusPythonPanel() {
+    EnsureTransientStateAllowsPanel("###python");
     request_python_panel_focus_ = true;
     request_scene_viewer_focus_ = false;
     request_scene_bundle_panel_focus_ = false;
@@ -3405,6 +3406,7 @@ void Editor::FocusPythonPanel() {
 }
 
 void Editor::FocusSceneBundlePanel() {
+    EnsureTransientStateAllowsPanel("###scene_bundle");
     request_scene_bundle_panel_focus_ = true;
     request_scene_viewer_focus_ = false;
     request_python_panel_focus_ = false;
@@ -3417,6 +3419,7 @@ void Editor::FocusSceneBundlePanel() {
 }
 
 void Editor::FocusAssetBrowserPanel() {
+    EnsureTransientStateAllowsPanel("###asset_browser");
     request_asset_browser_panel_focus_ = true;
     request_scene_viewer_focus_ = false;
     request_python_panel_focus_ = false;
@@ -3472,6 +3475,7 @@ bool Editor::SetEditorPanelOpen(std::string_view canonical_id, bool open) {
         return false;
     }
     if (open) {
+        EnsureTransientStateAllowsPanel(canonical_id);
         EnsurePanelDockedForOpen(canonical_id);
     }
     window->SetOpen(open);
@@ -3571,12 +3575,340 @@ bool Editor::IsActiveWorkspaceModified() const {
     }
     if (!factory_baseline_ini_sha256_.empty() && factory_baseline_capture_countdown_ == 0 &&
         ImGui::GetCurrentContext() != nullptr) {
-        const std::string cur_ini = CaptureCurrentSanitizedIni();
+        const std::string cur_ini = CaptureBaseSanitizedIniForPersistence();
         if (!cur_ini.empty() && Sha256Hex(cur_ini) != factory_baseline_ini_sha256_) {
             return true;
         }
     }
     return false;
+}
+
+float Editor::GetEffectiveUIScale() const {
+    if (ui_scale_override_for_testing_ > 0.0f) {
+        return std::clamp(ui_scale_override_for_testing_, 0.75f, 4.0f);
+    }
+    return imgui_manager_ != nullptr ? imgui_manager_->GetUIScale() : 1.0f;
+}
+
+void Editor::SetUIScaleOverrideForTesting(float scale) {
+    ui_scale_override_for_testing_ = scale > 0.0f ? std::clamp(scale, 0.75f, 4.0f) : 0.0f;
+}
+
+std::string Editor::CaptureBaseSanitizedIniForPersistence() const {
+    if ((IsPanelMaximized() || bottom_drawer_collapsed_) && !pre_transient_layout_ini_.empty()) {
+        return pre_transient_layout_ini_;
+    }
+    return CaptureCurrentSanitizedIni();
+}
+
+void Editor::ClearTransientLayoutStateForWorkspaceTransition() {
+    for (const auto& desc : GetEditorPanelRegistry()) {
+        if (auto* panel = Object::PointerCastTo<ImGuiWindow>(FindEditorPanelNodeById(desc.id))) {
+            panel->SetRenderSuppressed(false);
+        }
+    }
+    pending_transient_layout_action_ = PendingTransientLayoutAction::None;
+    pending_maximize_target_id_.clear();
+    maximized_panel_id_.clear();
+    maximize_rebuild_requested_ = false;
+    bottom_drawer_collapsed_ = false;
+    restore_bottom_collapsed_after_maximize_ = false;
+    collapsed_bottom_panel_ids_.clear();
+    pre_maximize_selected_tabs_.clear();
+    pre_collapse_bottom_selected_tabs_.clear();
+    pending_restore_selected_tabs_.clear();
+    pending_restore_selected_tabs_frames_ = 0;
+    pre_transient_layout_ini_.clear();
+}
+
+void Editor::EnsureTransientStateAllowsPanel(std::string_view canonical_id) {
+    const EditorPanelDescriptor* desc = FindEditorPanelDescriptor(canonical_id);
+    if (desc == nullptr) {
+        return;
+    }
+    if (IsPanelMaximized() && maximized_panel_id_ != desc->id) {
+        ExitMaximizePanel();
+    }
+    if (bottom_drawer_collapsed_) {
+        const bool is_collapsed =
+                std::find(collapsed_bottom_panel_ids_.begin(),
+                          collapsed_bottom_panel_ids_.end(),
+                          std::string(desc->id)) != collapsed_bottom_panel_ids_.end() ||
+                IsPanelInBottomDrawerSlot(active_workspace_preset_, desc->id);
+        if (is_collapsed) {
+            SetBottomDrawerCollapsed(false);
+        }
+    }
+}
+
+bool Editor::ToggleMaximizePanel(std::string_view panel_id) {
+    if (IsPanelMaximized()) {
+        return ExitMaximizePanel();
+    }
+    std::string target_id;
+    if (!panel_id.empty()) {
+        if (const EditorPanelDescriptor* desc = FindEditorPanelDescriptor(panel_id)) {
+            target_id = desc->id;
+        }
+    }
+    if (target_id.empty()) {
+        if (const EditorPanelDescriptor* desc = FindEditorPanelDescriptor(last_focused_editor_panel_id_);
+            desc != nullptr && IsEditorPanelOpen(desc->id)) {
+            target_id = desc->id;
+        } else {
+            target_id = "###scene_view3d";
+        }
+    }
+    if (!IsEditorPanelOpen(target_id)) {
+        target_id = "###scene_view3d";
+    }
+    pending_transient_layout_action_ = PendingTransientLayoutAction::EnterMaximize;
+    pending_maximize_target_id_ = std::move(target_id);
+    return true;
+}
+
+bool Editor::ToggleMaximizeViewport() {
+    if (IsPanelMaximized()) {
+        return ExitMaximizePanel();
+    }
+    return ToggleMaximizePanel("###scene_view3d");
+}
+
+bool Editor::ExitMaximizePanel() {
+    if (!IsPanelMaximized() &&
+        pending_transient_layout_action_ != PendingTransientLayoutAction::EnterMaximize) {
+        return false;
+    }
+    if (!IsPanelMaximized() &&
+        pending_transient_layout_action_ == PendingTransientLayoutAction::EnterMaximize) {
+        pending_transient_layout_action_ = PendingTransientLayoutAction::None;
+        pending_maximize_target_id_.clear();
+        return true;
+    }
+    pending_transient_layout_action_ = PendingTransientLayoutAction::ExitMaximize;
+    pending_maximize_target_id_.clear();
+    return true;
+}
+
+bool Editor::ToggleBottomDrawer() {
+    return SetBottomDrawerCollapsed(!bottom_drawer_collapsed_);
+}
+
+bool Editor::SetBottomDrawerCollapsed(bool collapsed) {
+    if (collapsed) {
+        if (bottom_drawer_collapsed_ &&
+            pending_transient_layout_action_ != PendingTransientLayoutAction::RestoreBottomDrawer) {
+            return true;
+        }
+        pending_transient_layout_action_ = PendingTransientLayoutAction::CollapseBottomDrawer;
+        return true;
+    }
+    if (!bottom_drawer_collapsed_ &&
+        pending_transient_layout_action_ != PendingTransientLayoutAction::CollapseBottomDrawer) {
+        return false;
+    }
+    if (!bottom_drawer_collapsed_ &&
+        pending_transient_layout_action_ == PendingTransientLayoutAction::CollapseBottomDrawer) {
+        pending_transient_layout_action_ = PendingTransientLayoutAction::None;
+        return true;
+    }
+    pending_transient_layout_action_ = PendingTransientLayoutAction::RestoreBottomDrawer;
+    return true;
+}
+
+void Editor::UpdateLastFocusedEditorPanel() {
+    ImGuiContext* ctx = ImGui::GetCurrentContext();
+    if (ctx == nullptr || ctx->NavWindow == nullptr) {
+        return;
+    }
+    const EditorPanelDescriptor* desc = FindEditorPanelDescriptor(ctx->NavWindow->Name);
+    if (desc != nullptr) {
+        last_focused_editor_panel_id_ = desc->id;
+    }
+}
+
+void Editor::ProcessPendingTransientLayoutActionBeforeFrame() {
+    if (pending_transient_layout_action_ == PendingTransientLayoutAction::None) {
+        return;
+    }
+    const PendingTransientLayoutAction action = pending_transient_layout_action_;
+    const std::string target_id_req = pending_maximize_target_id_;
+    pending_transient_layout_action_ = PendingTransientLayoutAction::None;
+    pending_maximize_target_id_.clear();
+
+    if (ImGui::GetCurrentContext() == nullptr) {
+        return;
+    }
+
+    if (action == PendingTransientLayoutAction::EnterMaximize) {
+        const EditorPanelDescriptor* desc = FindEditorPanelDescriptor(target_id_req);
+        if (desc == nullptr) {
+            return;
+        }
+        if (!IsPanelMaximized() && !bottom_drawer_collapsed_) {
+            pre_transient_layout_ini_ = CaptureCurrentSanitizedIni();
+        }
+        // Snapshot every dock node's active tab across the main dockspace so ExitMaximize restores
+        // all sibling tabs (e.g. SceneTree vs Resources, Inspector vs Physics, Asset Browser vs Console).
+        pre_maximize_selected_tabs_.clear();
+        const ImGuiID dockspace_id = ComputeEditorDockspaceId();
+        for (const auto& panel : GetEditorPanelRegistry()) {
+            const ImGuiID did = detail::FindLiveDockNodeForPanel(panel.id, dockspace_id);
+            if (did == 0) {
+                continue;
+            }
+            if (ImGuiDockNode* dn = ImGui::DockBuilderGetNode(did);
+                dn != nullptr && dn->SelectedTabId != 0) {
+                const bool exists = std::any_of(
+                        pre_maximize_selected_tabs_.begin(), pre_maximize_selected_tabs_.end(),
+                        [did](const auto& kv) { return kv.first == did; });
+                if (!exists) {
+                    pre_maximize_selected_tabs_.emplace_back(did, dn->SelectedTabId);
+                }
+            }
+        }
+        if (bottom_drawer_collapsed_) {
+            restore_bottom_collapsed_after_maximize_ = true;
+            bottom_drawer_collapsed_ = false;
+        }
+        maximized_panel_id_ = desc->id;
+        for (const auto& panel : GetEditorPanelRegistry()) {
+            if (auto* w = Object::PointerCastTo<ImGuiWindow>(FindEditorPanelNodeById(panel.id))) {
+                w->SetRenderSuppressed(std::string_view(panel.id) != maximized_panel_id_);
+            }
+        }
+        ImGui::ClearIniSettings();
+        maximize_rebuild_requested_ = true;
+        initial_dock_layout_sanitized_ = true;
+        return;
+    }
+
+    if (action == PendingTransientLayoutAction::ExitMaximize) {
+        const std::string prev_max = maximized_panel_id_;
+        maximized_panel_id_.clear();
+        maximize_rebuild_requested_ = false;
+        for (const auto& panel : GetEditorPanelRegistry()) {
+            if (auto* w = Object::PointerCastTo<ImGuiWindow>(FindEditorPanelNodeById(panel.id))) {
+                w->SetRenderSuppressed(false);
+            }
+        }
+        if (!pre_transient_layout_ini_.empty()) {
+            ImGui::ClearIniSettings();
+            ImGui::LoadIniSettingsFromMemory(pre_transient_layout_ini_.c_str(),
+                                             pre_transient_layout_ini_.size());
+            reset_layout_requested_ = false;
+            initial_dock_layout_sanitized_ = true;
+        } else {
+            reset_layout_requested_ = true;
+            initial_dock_layout_sanitized_ = false;
+        }
+        if (!pre_maximize_selected_tabs_.empty()) {
+            pending_restore_selected_tabs_ = std::move(pre_maximize_selected_tabs_);
+            pre_maximize_selected_tabs_.clear();
+            pending_restore_selected_tabs_frames_ = 3;
+        }
+        if (restore_bottom_collapsed_after_maximize_) {
+            restore_bottom_collapsed_after_maximize_ = false;
+            bottom_drawer_collapsed_ = true;
+            for (const std::string& cid : collapsed_bottom_panel_ids_) {
+                if (auto* w = Object::PointerCastTo<ImGuiWindow>(FindEditorPanelNodeById(cid))) {
+                    w->SetRenderSuppressed(true);
+                }
+            }
+        } else {
+            pre_transient_layout_ini_.clear();
+        }
+        if (prev_max == "###scene_view3d" || prev_max.empty()) {
+            defer_viewport_focus_after_layout_build_ = true;
+        }
+        return;
+    }
+
+    if (action == PendingTransientLayoutAction::CollapseBottomDrawer) {
+        if (IsPanelMaximized()) {
+            // Exit maximize first cleanly, then collapse bottom drawer against the restored layout.
+            maximized_panel_id_.clear();
+            maximize_rebuild_requested_ = false;
+            restore_bottom_collapsed_after_maximize_ = false;
+            for (const auto& panel : GetEditorPanelRegistry()) {
+                if (auto* w = Object::PointerCastTo<ImGuiWindow>(FindEditorPanelNodeById(panel.id))) {
+                    w->SetRenderSuppressed(false);
+                }
+            }
+            if (!pre_transient_layout_ini_.empty()) {
+                ImGui::ClearIniSettings();
+                ImGui::LoadIniSettingsFromMemory(pre_transient_layout_ini_.c_str(),
+                                                 pre_transient_layout_ini_.size());
+            }
+        } else if (!bottom_drawer_collapsed_) {
+            pre_transient_layout_ini_ = CaptureCurrentSanitizedIni();
+        }
+
+        const ImGuiID dockspace_id = ComputeEditorDockspaceId();
+        std::vector<std::string> to_collapse;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> saved_tabs;
+        for (const auto& panel : GetEditorPanelRegistry()) {
+            if (!IsPanelInBottomDrawerSlot(active_workspace_preset_, panel.id)) {
+                continue;
+            }
+            auto* w = Object::PointerCastTo<ImGuiWindow>(FindEditorPanelNodeById(panel.id));
+            if (w == nullptr || !w->IsOpened()) {
+                continue;
+            }
+            if (const ImGuiID dock_id = detail::FindLiveDockNodeForPanel(panel.id, dockspace_id); dock_id != 0) {
+                to_collapse.emplace_back(panel.id);
+                if (ImGuiDockNode* dn = ImGui::DockBuilderGetNode(dock_id);
+                    dn != nullptr && dn->SelectedTabId != 0) {
+                    const bool already = std::any_of(
+                            saved_tabs.begin(), saved_tabs.end(),
+                            [dock_id](const auto& kv) { return kv.first == dock_id; });
+                    if (!already) {
+                        saved_tabs.emplace_back(dock_id, dn->SelectedTabId);
+                    }
+                }
+            }
+        }
+        if (to_collapse.empty()) {
+            if (!IsPanelMaximized() && !bottom_drawer_collapsed_) {
+                pre_transient_layout_ini_.clear();
+            }
+            return;
+        }
+        collapsed_bottom_panel_ids_ = std::move(to_collapse);
+        pre_collapse_bottom_selected_tabs_ = std::move(saved_tabs);
+        for (const std::string& cid : collapsed_bottom_panel_ids_) {
+            if (auto* w = Object::PointerCastTo<ImGuiWindow>(FindEditorPanelNodeById(cid))) {
+                w->SetRenderSuppressed(true);
+            }
+        }
+        bottom_drawer_collapsed_ = true;
+        return;
+    }
+
+    if (action == PendingTransientLayoutAction::RestoreBottomDrawer) {
+        for (const std::string& cid : collapsed_bottom_panel_ids_) {
+            if (auto* w = Object::PointerCastTo<ImGuiWindow>(FindEditorPanelNodeById(cid))) {
+                w->SetRenderSuppressed(false);
+            }
+        }
+        collapsed_bottom_panel_ids_.clear();
+        bottom_drawer_collapsed_ = false;
+        if (!pre_transient_layout_ini_.empty()) {
+            ImGui::ClearIniSettings();
+            ImGui::LoadIniSettingsFromMemory(pre_transient_layout_ini_.c_str(),
+                                             pre_transient_layout_ini_.size());
+            pre_transient_layout_ini_.clear();
+            reset_layout_requested_ = false;
+            initial_dock_layout_sanitized_ = true;
+        }
+        if (!pre_collapse_bottom_selected_tabs_.empty()) {
+            pending_restore_selected_tabs_ = std::move(pre_collapse_bottom_selected_tabs_);
+            pre_collapse_bottom_selected_tabs_.clear();
+            pending_restore_selected_tabs_frames_ = 3;
+        }
+        defer_viewport_focus_after_layout_build_ = true;
+        return;
+    }
 }
 
 void Editor::RequestInitialWorkspace(std::string_view workspace_id_or_name) {
@@ -3692,9 +4024,9 @@ bool Editor::SaveCurrentLayoutAs(std::string_view display_name,
         }
         return false;
     }
-    const std::string sanitized_ini = CaptureCurrentSanitizedIni();
+    const std::string sanitized_ini = CaptureBaseSanitizedIniForPersistence();
     const auto open_map = CaptureCurrentPanelOpenMap();
-    const float ui_scale = imgui_manager_ != nullptr ? imgui_manager_->GetUIScale() : 1.0f;
+    const float ui_scale = GetEffectiveUIScale();
     std::string new_id;
     const auto res = workspace_manager_->SaveCurrentLayoutAs(
             display_name, sanitized_ini, open_map,
@@ -3863,9 +4195,9 @@ bool Editor::ResolveWorkspaceConflictOverwrite(std::string* out_error) {
         return false;
     }
 
-    const std::string sanitized_ini = CaptureCurrentSanitizedIni();
+    const std::string sanitized_ini = CaptureBaseSanitizedIniForPersistence();
     const auto open_map = CaptureCurrentPanelOpenMap();
-    const float ui_scale = imgui_manager_ != nullptr ? imgui_manager_->GetUIScale() : 1.0f;
+    const float ui_scale = GetEffectiveUIScale();
     const auto res = workspace_manager_->ForceOverwriteConflictingWorkspace(
             active_workspace_id_, conflict, sanitized_ini, open_map,
             last_dockspace_width_, last_dockspace_height_, ui_scale,
@@ -3996,9 +4328,9 @@ bool Editor::ForceSaveActiveWorkspace(std::string* out_error) {
     if (HasPendingWorkspaceConflict()) {
         return ResolveWorkspaceConflictOverwrite(out_error);
     }
-    const std::string sanitized_ini = CaptureCurrentSanitizedIni();
+    const std::string sanitized_ini = CaptureBaseSanitizedIniForPersistence();
     const auto open_map = CaptureCurrentPanelOpenMap();
-    const float ui_scale = imgui_manager_ != nullptr ? imgui_manager_->GetUIScale() : 1.0f;
+    const float ui_scale = GetEffectiveUIScale();
     const auto res = workspace_manager_->SaveWorkspaceState(
             active_workspace_id_, sanitized_ini, open_map,
             last_dockspace_width_, last_dockspace_height_, ui_scale,
@@ -4035,8 +4367,8 @@ EditorWorkspaceSaveResult Editor::PersistActiveWorkspace(EditorWorkspaceSaveReas
     }
     const auto open_map = CaptureCurrentPanelOpenMap();
     const bool modified = IsActiveWorkspaceCustom() || IsActiveWorkspaceModified();
-    const std::string sanitized_ini = modified ? CaptureCurrentSanitizedIni() : std::string{};
-    const float ui_scale = imgui_manager_ != nullptr ? imgui_manager_->GetUIScale() : 1.0f;
+    const std::string sanitized_ini = modified ? CaptureBaseSanitizedIniForPersistence() : std::string{};
+    const float ui_scale = GetEffectiveUIScale();
     res = workspace_manager_->SaveWorkspaceState(
             active_workspace_id_, sanitized_ini, open_map,
             last_dockspace_width_, last_dockspace_height_, ui_scale,
@@ -4056,7 +4388,8 @@ EditorWorkspaceSaveResult Editor::PersistActiveWorkspace(EditorWorkspaceSaveReas
 }
 
 void Editor::MaybeAutoSaveWorkspace(float dt_seconds) {
-    if (!workspace_persistence_enabled_ || !has_rendered_dock_frame_ || workspace_manager_ == nullptr) {
+    if (!workspace_persistence_enabled_ || !has_rendered_dock_frame_ || workspace_manager_ == nullptr ||
+        IsPanelMaximized() || bottom_drawer_collapsed_) {
         return;
     }
     ImGuiContext* ctx = ImGui::GetCurrentContext();
@@ -4076,7 +4409,7 @@ void Editor::MaybeAutoSaveWorkspace(float dt_seconds) {
 }
 
 void Editor::CaptureFactoryBaselineIfPending() {
-    if (factory_baseline_capture_countdown_ <= 0) {
+    if (factory_baseline_capture_countdown_ <= 0 || IsPanelMaximized() || bottom_drawer_collapsed_) {
         return;
     }
     --factory_baseline_capture_countdown_;
@@ -4175,6 +4508,7 @@ void Editor::ProcessPendingWorkspaceActionBeforeFrame() {
     }
 
     if (action == PendingWorkspaceAction::ReloadFromDisk) {
+        ClearTransientLayoutStateForWorkspaceTransition();
         dock_layout_locked_ = workspace_manager_->IsLayoutLocked();
         load_workspace_into_imgui(workspace_manager_->GetActiveWorkspaceId());
         return;
@@ -4215,6 +4549,7 @@ void Editor::ProcessPendingWorkspaceActionBeforeFrame() {
         pending_save_error_switch_target_id_.clear();
         workspace_save_error_message_.clear();
         open_workspace_save_error_modal_ = false;
+        ClearTransientLayoutStateForWorkspaceTransition();
         workspace_manager_->RefreshWorkspaceFromDisk(target_id_req);
         load_workspace_into_imgui(target_id_req);
         if (workspace_persistence_enabled_) {
@@ -4241,6 +4576,7 @@ void Editor::ProcessPendingWorkspaceActionBeforeFrame() {
         pending_save_error_switch_target_id_.clear();
         workspace_save_error_message_.clear();
         open_workspace_save_error_modal_ = false;
+        ClearTransientLayoutStateForWorkspaceTransition();
         if (IsActiveWorkspaceCustom()) {
             workspace_manager_->RefreshWorkspaceFromDisk(active_workspace_id_);
             load_workspace_into_imgui(active_workspace_id_);
@@ -4270,6 +4606,7 @@ void Editor::ProcessPendingWorkspaceActionBeforeFrame() {
         pending_save_error_switch_target_id_.clear();
         workspace_save_error_message_.clear();
         open_workspace_save_error_modal_ = false;
+        ClearTransientLayoutStateForWorkspaceTransition();
         if (workspace_persistence_enabled_) {
             workspace_manager_->RestoreFactoryBuiltins();
         }
@@ -4313,6 +4650,7 @@ void Editor::ApplyWorkspacePreset(EditorWorkspacePreset preset) {
         SwitchWorkspace(spec.id);
         return;
     }
+    ClearTransientLayoutStateForWorkspaceTransition();
     active_workspace_preset_ = preset;
     active_workspace_id_ = spec.id;
     loaded_persisted_ini_this_workspace_ = false;
@@ -6012,6 +6350,7 @@ void Editor::NotificationCallBack(NotificationType notification) {
 
 bool Editor::Begin() {
     ProcessPendingWorkspaceActionBeforeFrame();
+    ProcessPendingTransientLayoutActionBeforeFrame();
     imgui_manager_->BeginFrame();
 
     HandleGlobalShortcuts();
@@ -6020,6 +6359,7 @@ bool Editor::Begin() {
     // any panel appearing for the first time during the build frame cannot keep g.NavWindow and
     // flip a sibling tab on the following frame.
     if ((defer_viewport_focus_after_layout_build_ || request_scene_viewer_focus_) &&
+        !IsPanelMaximized() &&
         ImGui::FindWindowByName("###scene_view3d") != nullptr) {
         ImGui::SetWindowFocus("###scene_view3d");
         defer_viewport_focus_after_layout_build_ = false;
@@ -6027,7 +6367,11 @@ bool Editor::Begin() {
     }
     BeginDockSpace();
     has_rendered_dock_frame_ = true;
-    if (request_python_panel_focus_) {
+    if (IsPanelMaximized()) {
+        if (ImGui::FindWindowByName(maximized_panel_id_.c_str()) != nullptr) {
+            ImGui::SetWindowFocus(maximized_panel_id_.c_str());
+        }
+    } else if (request_python_panel_focus_) {
         ImGui::SetWindowFocus("###python");
         request_python_panel_focus_ = false;
     } else if (request_scene_bundle_panel_focus_) {
@@ -6043,6 +6387,8 @@ bool Editor::Begin() {
 
 void Editor::End() {
     EndDockSpace();
+    UpdateLastFocusedEditorPanel();
+    DrawStatusBar();
     last_live_panel_open_ = CaptureCurrentPanelOpenMap();
     CaptureFactoryBaselineIfPending();
     MaybeAutoSaveWorkspace(ImGui::GetIO().DeltaTime);
@@ -6917,7 +7263,14 @@ void Editor::DrawViewMenu() {
     }
 
     ImGui::Separator();
-    ImGui::MenuItem("Maximize Panel", "Shift+Space", false, false);
+    bool panel_maximized = IsPanelMaximized();
+    if (ImGui::MenuItem("Maximize Panel", "Shift+Space", &panel_maximized)) {
+        ToggleMaximizePanel();
+    }
+    bool bottom_drawer_visible = !bottom_drawer_collapsed_;
+    if (ImGui::MenuItem("Show Bottom Drawer", "Ctrl+`", &bottom_drawer_visible)) {
+        SetBottomDrawerCollapsed(!bottom_drawer_visible);
+    }
 
     ImGui::EndMenu();
 }
@@ -7002,6 +7355,27 @@ void Editor::HandleGlobalShortcuts() {
         }
         workspace_shortcut_down_[i] = combo_down;
     }
+
+    // Shift+Space temporary panel/viewport maximize toggle (non-destructive, ignored in text inputs).
+    const bool shift_down = Input::GetInstance()->GetKeyHeld(KeyCode::LeftShift) ||
+                            Input::GetInstance()->GetKeyHeld(KeyCode::RightShift) ||
+                            ImGui::GetIO().KeyShift;
+    const bool space_down = Input::GetInstance()->GetKeyHeld(KeyCode::Space) ||
+                            ImGui::IsKeyDown(ImGuiKey_Space);
+    const bool maximize_combo_down = shift_down && !ctrl_down && !alt_down && space_down;
+    if (maximize_combo_down && !maximize_shortcut_down_ && !want_text_input) {
+        ToggleMaximizePanel();
+    }
+    maximize_shortcut_down_ = maximize_combo_down;
+
+    // Ctrl+` temporary bottom drawer collapse/restore toggle (non-destructive, ignored in text inputs).
+    const bool grave_down = Input::GetInstance()->GetKeyHeld(KeyCode::GraveAccent) ||
+                            ImGui::IsKeyDown(ImGuiKey_GraveAccent);
+    const bool drawer_combo_down = ctrl_down && !alt_down && !shift_down && grave_down;
+    if (drawer_combo_down && !bottom_drawer_shortcut_down_ && !want_text_input) {
+        ToggleBottomDrawer();
+    }
+    bottom_drawer_shortcut_down_ = drawer_combo_down;
 }
 
 Node* Editor::ResolveSelectionAfterCommand(Node* edited_scene_root, ObjectID previous_selected_id) {
@@ -7653,6 +8027,256 @@ bool Editor::IsNativeScenePath(const std::string& path) {
     return ToLower(std::filesystem::path(path).extension().string()) == ".jscn";
 }
 
+float Editor::GetStatusBarHeight() const {
+    const float scale = GetEffectiveUIScale();
+    const float frame_h = ImGui::GetCurrentContext() != nullptr
+                                  ? ImGui::GetFrameHeight()
+                                  : (22.0f * scale);
+    return std::max(24.0f * scale, frame_h + 2.0f);
+}
+
+void Editor::DrawStatusBar() {
+    last_status_bar_metrics_ = {};
+    ImGuiViewport* viewport = ImGui::GetMainViewport();
+    if (viewport == nullptr || viewport->Size.x <= 64.0f || viewport->Size.y <= 64.0f) {
+        return;
+    }
+
+    const float bar_h = GetStatusBarHeight();
+    const ImVec2 bar_pos(viewport->Pos.x, viewport->Pos.y + viewport->Size.y - bar_h);
+    const ImVec2 bar_size(viewport->Size.x, bar_h);
+
+    ImGui::SetNextWindowPos(bar_pos);
+    ImGui::SetNextWindowSize(bar_size);
+    ImGui::SetNextWindowViewport(viewport->ID);
+
+    const ImGuiWindowFlags flags =
+            ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
+            ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
+            ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings |
+            ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNavFocus;
+
+    const float scale = GetEffectiveUIScale();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * scale, 2.0f * scale));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * scale, 2.0f * scale));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImGui::GetStyleColorVec4(ImGuiCol_MenuBarBg));
+
+    if (ImGui::Begin("##GobotEditorStatusBar", nullptr, flags)) {
+        last_status_bar_metrics_.visible = true;
+        last_status_bar_metrics_.height = bar_h;
+        last_status_bar_metrics_.width = bar_size.x;
+
+        const float pad_x = 10.0f * scale;
+        const float text_y = (bar_h - ImGui::GetTextLineHeight()) * 0.5f;
+        const float btn_h = std::max(18.0f * scale, bar_h - 6.0f * scale);
+        const float btn_y = (bar_h - btn_h) * 0.5f;
+
+        // Determine primary status dot color and label.
+        ImU32 dot_color = IM_COL32(58, 212, 132, 255);  // Ready green
+        std::string status_label = "Ready";
+        std::string status_tooltip;
+        const bool play_running = IsScenePlaySessionRunning();
+        SimulationServer* sim = SimulationServer::HasInstance() ? SimulationServer::GetInstance() : nullptr;
+        const bool play_paused = play_running && sim != nullptr && sim->IsPaused();
+        const bool has_conflict = workspace_persistence_enabled_ && workspace_manager_ != nullptr &&
+                                  workspace_manager_->GetLastConflict().detected;
+        if (play_paused) {
+            dot_color = IM_COL32(246, 182, 54, 255);
+            status_label = "Paused";
+        } else if (play_running) {
+            dot_color = IM_COL32(58, 212, 132, 255);
+            if (sim != nullptr) {
+                char buf[48];
+                std::snprintf(buf, sizeof(buf), "Playing · %.2fs", sim->GetSimulationTime());
+                status_label = buf;
+            } else {
+                status_label = "Playing";
+            }
+        } else if (has_conflict) {
+            dot_color = IM_COL32(242, 84, 84, 255);
+            status_label = "Layout Conflict";
+            status_tooltip = workspace_manager_->GetLastConflict().message;
+        } else if (authoring_status_notice_.active) {
+            dot_color = authoring_status_notice_.is_error ? IM_COL32(242, 84, 84, 255)
+                                                          : IM_COL32(66, 178, 245, 255);
+            status_tooltip = authoring_status_notice_.message;
+            status_label = authoring_status_notice_.message;
+            if (status_label.size() > 48) {
+                status_label = status_label.substr(0, 45) + "...";
+            }
+        }
+
+        // Build right-side items first so we know exact right_start_x and guarantee zero overlap.
+        const std::string drawer_btn_label = bottom_drawer_collapsed_
+                                                     ? (std::string(ICON_MDI_CHEVRON_UP) + " Drawer##StatusDrawerToggle")
+                                                     : (std::string(ICON_MDI_CHEVRON_DOWN) + " Drawer##StatusDrawerToggle");
+        const std::string drawer_vis = bottom_drawer_collapsed_
+                                               ? (std::string(ICON_MDI_CHEVRON_UP) + " Drawer")
+                                               : (std::string(ICON_MDI_CHEVRON_DOWN) + " Drawer");
+        const float drawer_btn_w = ImGui::CalcTextSize(drawer_vis.c_str()).x + 12.0f * scale;
+
+        const char* precision_str = (sizeof(RealType) == 8) ? "f64" : "f32";
+        const float precision_w = ImGui::CalcTextSize(precision_str).x;
+
+        const std::string ws_label = GetActiveWorkspaceDisplayName();
+        const float ws_w = ImGui::CalcTextSize(ws_label.c_str()).x;
+
+        std::string sel_label;
+        if (Node* sel = GetSelected()) {
+            sel_label = sel->GetName();
+            if (sel_label.size() > 26) {
+                sel_label = sel_label.substr(0, 23) + "...";
+            }
+        }
+        const float sel_w = sel_label.empty() ? 0.0f : ImGui::CalcTextSize(sel_label.c_str()).x;
+
+        const float sep_w = ImGui::CalcTextSize("|").x + 12.0f * scale;
+        const bool show_selection = !sel_label.empty() && bar_size.x >= 960.0f * scale;
+        const bool show_workspace = bar_size.x >= 680.0f * scale;
+        const bool show_precision = bar_size.x >= 520.0f * scale;
+
+        float right_total_w = drawer_btn_w;
+        if (show_precision) right_total_w += sep_w + precision_w;
+        if (show_workspace) right_total_w += sep_w + ws_w;
+        if (show_selection) right_total_w += sep_w + sel_w;
+
+        const float right_start_x = std::max(pad_x + 140.0f * scale,
+                                             bar_size.x - pad_x - right_total_w);
+
+        // Left section: status dot + status label + scene path (clipped cleanly before right_start_x).
+        float cur_x = pad_x;
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float dot_r = 3.5f * scale;
+        dl->AddCircleFilled(ImVec2(bar_pos.x + cur_x + dot_r, bar_pos.y + bar_h * 0.5f),
+                            dot_r, dot_color, 12);
+        cur_x += dot_r * 2.0f + 6.0f * scale;
+
+        ImGui::SetCursorPos(ImVec2(cur_x, text_y));
+        ImGui::TextUnformatted(status_label.c_str());
+        if (!status_tooltip.empty() && ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("%s", status_tooltip.c_str());
+        }
+        cur_x += ImGui::GetItemRectSize().x + 10.0f * scale;
+
+        // Scene path indicator (middle-clamped to available space before right section / maximize pill).
+        std::string max_pill_label;
+        float max_pill_w = 0.0f;
+        if (IsPanelMaximized()) {
+            const EditorPanelDescriptor* max_desc = FindEditorPanelDescriptor(maximized_panel_id_);
+            const char* pname = max_desc != nullptr ? max_desc->display_name : "Panel";
+            max_pill_label = std::string(ICON_MDI_FULLSCREEN_EXIT) + " Maximized: " + pname +
+                             "  (Shift+Space)";
+            max_pill_w = ImGui::CalcTextSize(max_pill_label.c_str()).x + 16.0f * scale;
+        }
+
+        const float left_budget_end =
+                (max_pill_w > 0.0f && right_start_x - max_pill_w - 20.0f * scale > cur_x + 40.0f * scale)
+                        ? (right_start_x - max_pill_w - 16.0f * scale)
+                        : (right_start_x - 12.0f * scale);
+
+        if (left_budget_end > cur_x + 60.0f * scale) {
+            std::string scene_display = current_scene_path_.empty()
+                                                ? std::string("Untitled Scene")
+                                                : current_scene_path_;
+            if (scene_dirty_) {
+                scene_display += " *";
+            }
+            const float avail_scene_w = left_budget_end - cur_x - sep_w;
+            if (avail_scene_w > 40.0f * scale) {
+                ImGui::SetCursorPos(ImVec2(cur_x, text_y));
+                ImGui::TextDisabled("|");
+                cur_x += sep_w;
+
+                std::string shown = scene_display;
+                if (ImGui::CalcTextSize(shown.c_str()).x > avail_scene_w) {
+                    const std::string ell = "...";
+                    const float ell_w = ImGui::CalcTextSize(ell.c_str()).x;
+                    std::size_t keep_tail = shown.size();
+                    while (keep_tail > 4 &&
+                           ImGui::CalcTextSize(shown.c_str() + (shown.size() - keep_tail)).x + ell_w >
+                                   avail_scene_w) {
+                        --keep_tail;
+                    }
+                    shown = ell + shown.substr(shown.size() - keep_tail);
+                }
+                ImGui::SetCursorPos(ImVec2(cur_x, text_y));
+                ImGui::TextDisabled("%s", shown.c_str());
+                if (ImGui::IsItemHovered() && !current_scene_path_.empty()) {
+                    ImGui::SetTooltip("%s", current_scene_path_.c_str());
+                }
+                cur_x += ImGui::GetItemRectSize().x + 8.0f * scale;
+            }
+        }
+        last_status_bar_metrics_.left_end_x = cur_x;
+
+        // Maximized indicator pill (clickable to restore).
+        if (max_pill_w > 0.0f && cur_x + max_pill_w + 8.0f * scale <= right_start_x) {
+            const float pill_x = std::clamp((bar_size.x - max_pill_w) * 0.5f,
+                                            cur_x + 6.0f * scale,
+                                            right_start_x - max_pill_w - 8.0f * scale);
+            ImGui::SetCursorPos(ImVec2(pill_x, btn_y));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.44f, 0.72f, 0.90f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.52f, 0.82f, 1.0f));
+            if (ImGui::Button((max_pill_label + "##StatusRestoreMax").c_str(), ImVec2(max_pill_w, btn_h))) {
+                ExitMaximizePanel();
+            }
+            ImGui::PopStyleColor(2);
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Click or press Shift+Space to restore layout");
+            }
+        }
+
+        // Right section.
+        float rx = right_start_x;
+        last_status_bar_metrics_.right_start_x = rx;
+        if (show_selection) {
+            ImGui::SetCursorPos(ImVec2(rx, text_y));
+            ImGui::TextDisabled("%s", sel_label.c_str());
+            rx += sel_w + 6.0f * scale;
+            ImGui::SetCursorPos(ImVec2(rx, text_y));
+            ImGui::TextDisabled("|");
+            rx += sep_w - 6.0f * scale;
+        }
+        if (show_workspace) {
+            ImGui::SetCursorPos(ImVec2(rx, text_y));
+            ImGui::TextDisabled("%s", ws_label.c_str());
+            rx += ws_w + 6.0f * scale;
+            ImGui::SetCursorPos(ImVec2(rx, text_y));
+            ImGui::TextDisabled("|");
+            rx += sep_w - 6.0f * scale;
+        }
+        if (show_precision) {
+            ImGui::SetCursorPos(ImVec2(rx, text_y));
+            ImGui::TextDisabled("%s", precision_str);
+            rx += precision_w + 6.0f * scale;
+            ImGui::SetCursorPos(ImVec2(rx, text_y));
+            ImGui::TextDisabled("|");
+            rx += sep_w - 6.0f * scale;
+        }
+
+        ImGui::SetCursorPos(ImVec2(rx, btn_y));
+        if (bottom_drawer_collapsed_) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.44f, 0.72f, 0.85f));
+        }
+        if (ImGui::Button(drawer_btn_label.c_str(), ImVec2(drawer_btn_w, btn_h))) {
+            ToggleBottomDrawer();
+        }
+        if (bottom_drawer_collapsed_) {
+            ImGui::PopStyleColor();
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(bottom_drawer_collapsed_
+                                      ? "Expand Bottom Drawer (Ctrl+`)"
+                                      : "Collapse Bottom Drawer (Ctrl+`)");
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(4);
+}
+
 void Editor::BeginDockSpace() {
     static bool p_open                    = true;
     static bool opt_fullscreen_persistant = true;
@@ -7675,6 +8299,8 @@ void Editor::BeginDockSpace() {
             pos.y += infoBarSize;
             size.y -= infoBarSize;
         }
+        const float status_bar_h = GetStatusBarHeight();
+        size.y = std::max(120.0f, size.y - status_bar_h);
         dockspace_pos = pos;
         dockspace_size = size;
 
@@ -7700,11 +8326,15 @@ void Editor::BeginDockSpace() {
         ImGui::PopStyleVar(2);
 
     const ImGuiID DockspaceID = ImGui::GetID("gobot_dockspace_v2");
-    const float ui_scale = imgui_manager_ != nullptr ? imgui_manager_->GetUIScale() : 1.0f;
+    const float ui_scale = GetEffectiveUIScale();
     last_dockspace_width_ = dockspace_size.x;
     last_dockspace_height_ = dockspace_size.y;
 
-    if (reset_layout_requested_ || !ImGui::DockBuilderGetNode(DockspaceID)) {
+    if (maximize_rebuild_requested_ && !maximized_panel_id_.empty()) {
+        maximize_rebuild_requested_ = false;
+        BuildMaximizedSinglePanelDockLayout(DockspaceID, dockspace_size, maximized_panel_id_.c_str());
+        initial_dock_layout_sanitized_ = true;
+    } else if (reset_layout_requested_ || !ImGui::DockBuilderGetNode(DockspaceID)) {
         reset_layout_requested_ = false;
         BuildEditorWorkspaceDockLayout(DockspaceID, dockspace_size, active_workspace_preset_, ui_scale);
         if (!loaded_persisted_ini_this_workspace_) {
@@ -7715,6 +8345,9 @@ void Editor::BeginDockSpace() {
         initial_dock_layout_sanitized_ = true;
         last_dock_sanitize_report_ = EditorDockSanitizeReport{};
         last_dock_sanitize_report_.rebuilt_dockspace = true;
+        dock_rescale_ref_width_ = dockspace_size.x;
+        dock_rescale_ref_height_ = dockspace_size.y;
+        dock_rescale_ref_scale_ = ui_scale;
     } else if (!initial_dock_layout_sanitized_) {
         EditorDockSanitizeMode effective_mode = dock_sanitize_mode_;
         if (dock_layout_locked_) {
@@ -7729,8 +8362,54 @@ void Editor::BeginDockSpace() {
         if (last_dock_sanitize_report_.rebuilt_dockspace) {
             ApplyWorkspacePresetPanelVisibility(active_workspace_preset_);
             defer_viewport_focus_after_layout_build_ = true;
+        } else if (loaded_persisted_ini_this_workspace_ && workspace_manager_ != nullptr) {
+            const auto [saved_w, saved_h] = workspace_manager_->GetLastDockSize();
+            const float saved_scale = workspace_manager_->GetLastUIScale();
+            if (saved_w > 64.0f && saved_h > 64.0f) {
+                last_dock_rescale_report_ = RescaleEditorDockLayoutForViewportChange(
+                        DockspaceID, dockspace_pos, ImVec2(saved_w, saved_h), dockspace_size,
+                        saved_scale, ui_scale, active_workspace_preset_);
+            }
         }
         initial_dock_layout_sanitized_ = true;
+        dock_rescale_ref_width_ = dockspace_size.x;
+        dock_rescale_ref_height_ = dockspace_size.y;
+        dock_rescale_ref_scale_ = ui_scale;
+    } else if (!IsPanelMaximized() && !bottom_drawer_collapsed_ &&
+               !ImGui::IsMouseDown(ImGuiMouseButton_Left) &&
+               dock_rescale_ref_width_ > 64.0f && dock_rescale_ref_height_ > 64.0f) {
+        const EditorDockRescaleReport rescale = RescaleEditorDockLayoutForViewportChange(
+                DockspaceID, dockspace_pos,
+                ImVec2(dock_rescale_ref_width_, dock_rescale_ref_height_),
+                dockspace_size, dock_rescale_ref_scale_, ui_scale, active_workspace_preset_);
+        if (rescale.rescaled || rescale.clamped_floating_count > 0) {
+            last_dock_rescale_report_ = rescale;
+            dock_rescale_ref_width_ = dockspace_size.x;
+            dock_rescale_ref_height_ = dockspace_size.y;
+            dock_rescale_ref_scale_ = ui_scale;
+        }
+    }
+
+    // Apply any pending bottom-drawer tab restoration BEFORE ImGui::DockSpace() runs
+    // DockNodeUpdateTabBar(), and keep g.NavWindow on the 3D viewport so newly reappearing
+    // sibling tabs cannot override the restored SelectedTabId via line-of-focus.
+    if (pending_restore_selected_tabs_frames_ > 0) {
+        if (ImGui::FindWindowByName("###scene_view3d") != nullptr) {
+            ImGui::SetWindowFocus("###scene_view3d");
+        }
+        for (const auto& [node_id, tab_id] : pending_restore_selected_tabs_) {
+            if (ImGuiDockNode* dn = ImGui::DockBuilderGetNode(node_id)) {
+                dn->SelectedTabId = tab_id;
+                if (dn->TabBar != nullptr) {
+                    dn->TabBar->SelectedTabId = tab_id;
+                    dn->TabBar->NextSelectedTabId = tab_id;
+                }
+            }
+        }
+        --pending_restore_selected_tabs_frames_;
+        if (pending_restore_selected_tabs_frames_ == 0) {
+            pending_restore_selected_tabs_.clear();
+        }
     }
 
     // Submit the DockSpace

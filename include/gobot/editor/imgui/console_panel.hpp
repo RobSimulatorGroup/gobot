@@ -91,6 +91,7 @@ private:
     static uint32_t s_message_buffer_render_filter;
     ImGuiTextFilter filter_;
     std::string visible_message_text_;
+    bool wrap_lines_{true};
 };
 
 }
