@@ -108,12 +108,12 @@ struct HeadlessEditorFixture {
     gobot::SceneTree* tree{nullptr};
     gobot::Editor* editor{nullptr};
 
-    HeadlessEditorFixture() {
+    explicit HeadlessEditorFixture(ImVec2 display_size = ImVec2(1600.0f, 900.0f)) {
         tree = gobot::Object::New<gobot::SceneTree>();
         tree->Initialize();
         editor = gobot::Object::New<gobot::Editor>();
         tree->GetRoot()->AddChild(editor);
-        ImGui::GetIO().DisplaySize = ImVec2(1600.0f, 900.0f);
+        ImGui::GetIO().DisplaySize = display_size;
     }
 
     ~HeadlessEditorFixture() {
@@ -466,6 +466,78 @@ TEST(TestEditorLayoutFoundation, RepeatedInspectorSelectionDoesNotGrowSerialized
     // Once all active panels are settled in round 0, subsequent selection rounds must not grow INI size.
     EXPECT_EQ(ini_sizes[1], ini_sizes[2]);
     EXPECT_LT(ini_sizes[2], 4096u);
+}
+
+TEST(TestEditorLayoutFoundation, LiveEditorRecoversDisconnectedMonitorFloatingTabGroup) {
+    // 1. Default mode: floating Inspector+Physics group on a disconnected secondary monitor
+    //    at (4100, 300) is redocked back into the main DockSpace across live Editor frames.
+    {
+        HeadlessEditorFixture f(ImVec2(1280.0f, 720.0f));
+        const ImGuiID dockspace_id = gobot::ComputeEditorDockspaceId();
+        gobot::BuildDefaultEditorDockLayout(dockspace_id, ImVec2(1280.0f, 692.0f), 1.0f);
+
+        const ImGuiID floating_group = ImHashStr("LiveDisconnectedFloatingTabGroup");
+        ImGui::DockBuilderRemoveNode(floating_group);
+        ImGui::DockBuilderAddNode(floating_group, ImGuiDockNodeFlags_None);
+        ImGui::DockBuilderSetNodePos(floating_group, ImVec2(4100.0f, 300.0f));
+        ImGui::DockBuilderSetNodeSize(floating_group, ImVec2(380.0f, 480.0f));
+        ImGui::DockBuilderDockWindow("###inspector", floating_group);
+        ImGui::DockBuilderDockWindow("###physics", floating_group);
+        ImGui::DockBuilderFinish(floating_group);
+
+        f.StepFrames(4);
+
+        const gobot::EditorDockSanitizeReport report = f.editor->GetLastDockSanitizeReport();
+        EXPECT_FALSE(report.rebuilt_dockspace);
+        EXPECT_GE(report.recovered_orphan_count, 2u);
+        ASSERT_NE(f.DockFor("###inspector"), nullptr);
+        ASSERT_NE(f.DockFor("###physics"), nullptr);
+        EXPECT_EQ(ImGui::DockNodeGetRootNode(f.DockFor("###inspector"))->ID, dockspace_id);
+        EXPECT_EQ(ImGui::DockNodeGetRootNode(f.DockFor("###physics"))->ID, dockspace_id);
+        ImGuiWindow* insp_win = ImGui::FindWindowByName("###inspector");
+        ASSERT_NE(insp_win, nullptr);
+        EXPECT_GE(insp_win->Pos.x, 0.0f);
+        EXPECT_LT(insp_win->Pos.x, 1280.0f);
+    }
+
+    // 2. Custom mode: floating Inspector+Physics tab group stays grouped and floating,
+    //    and its live HostWindow/DockNode settles cleanly inside [0..1280, 0..720].
+    {
+        HeadlessEditorFixture f(ImVec2(1280.0f, 720.0f));
+        f.editor->SetDockSanitizeMode(gobot::EditorDockSanitizeMode::Custom);
+        const ImGuiID dockspace_id = gobot::ComputeEditorDockspaceId();
+        gobot::BuildDefaultEditorDockLayout(dockspace_id, ImVec2(1280.0f, 692.0f), 1.0f);
+
+        const ImGuiID floating_group = ImHashStr("LiveDisconnectedCustomFloatingTabGroup");
+        ImGui::DockBuilderRemoveNode(floating_group);
+        ImGui::DockBuilderAddNode(floating_group, ImGuiDockNodeFlags_None);
+        ImGui::DockBuilderSetNodePos(floating_group, ImVec2(4100.0f, 300.0f));
+        ImGui::DockBuilderSetNodeSize(floating_group, ImVec2(380.0f, 480.0f));
+        ImGui::DockBuilderDockWindow("###inspector", floating_group);
+        ImGui::DockBuilderDockWindow("###physics", floating_group);
+        gobot::detail::SetDockNodeSelectedTab(floating_group, "###physics");
+        ImGui::DockBuilderFinish(floating_group);
+
+        f.StepFrames(4);
+
+        const gobot::EditorDockSanitizeReport report = f.editor->GetLastDockSanitizeReport();
+        EXPECT_FALSE(report.rebuilt_dockspace);
+        EXPECT_EQ(report.recovered_orphan_count, 0u);
+        EXPECT_EQ(report.clamped_floating_count, 1u);
+
+        ImGuiDockNode* insp_node = f.DockFor("###inspector");
+        ImGuiDockNode* phys_node = f.DockFor("###physics");
+        ASSERT_NE(insp_node, nullptr);
+        EXPECT_EQ(insp_node, phys_node);
+        EXPECT_EQ(ImGui::DockNodeGetRootNode(insp_node)->ID, floating_group);
+        EXPECT_GE(insp_node->Pos.x, 0.0f);
+        EXPECT_LE(insp_node->Pos.x + insp_node->Size.x, 1280.0f);
+        EXPECT_GE(insp_node->Pos.y, 0.0f);
+        EXPECT_LE(insp_node->Pos.y + insp_node->Size.y, 720.0f);
+        ASSERT_NE(insp_node->HostWindow, nullptr);
+        EXPECT_GE(insp_node->HostWindow->Pos.x, 0.0f);
+        EXPECT_LE(insp_node->HostWindow->Pos.x + insp_node->HostWindow->Size.x, 1280.0f);
+    }
 }
 
 } // namespace

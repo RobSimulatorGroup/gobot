@@ -423,4 +423,185 @@ TEST_F(EditorDockLayoutTest, WhitelistIniSanitizerStripsLeakedTablesModalsAndHos
     EXPECT_EQ(ImGui::FindWindowSettingsByID(ImHashStr("Create New Node")), nullptr);
 }
 
+TEST_F(EditorDockLayoutTest, FloatingTabGroupOffscreenRecoversInAllSanitizeModes) {
+    const ImVec2 work_pos(0.0f, 0.0f);
+    const ImVec2 work_size(1280.0f, 720.0f);
+
+    for (gobot::EditorDockSanitizeMode mode : {gobot::EditorDockSanitizeMode::Default,
+                                               gobot::EditorDockSanitizeMode::Locked,
+                                               gobot::EditorDockSanitizeMode::Custom}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        gobot::BuildDefaultEditorDockLayout(dockspace_, work_size, 1.0f);
+
+        // Combine Inspector + Physics into an external floating tab group on a disconnected 2nd monitor.
+        const ImGuiID floating_group_id = ImHashStr("FloatingTabGroupTest");
+        ImGui::DockBuilderRemoveNode(floating_group_id);
+        ImGui::DockBuilderAddNode(floating_group_id, ImGuiDockNodeFlags_None);
+        ImGui::DockBuilderSetNodePos(floating_group_id, ImVec2(4100.0f, 300.0f));
+        ImGui::DockBuilderSetNodeSize(floating_group_id, ImVec2(380.0f, 520.0f));
+        ImGui::DockBuilderDockWindow("###inspector", floating_group_id);
+        ImGui::DockBuilderDockWindow("###physics", floating_group_id);
+        gobot::detail::SetDockNodeSelectedTab(floating_group_id, "###physics");
+        ImGui::DockBuilderFinish(floating_group_id);
+
+        ASSERT_EQ(Dock("###inspector"), Dock("###physics"));
+        ASSERT_EQ(ImGui::DockNodeGetRootNode(Dock("###inspector"))->ID, floating_group_id);
+        ASSERT_FLOAT_EQ(Dock("###inspector")->Pos.x, 4100.0f);
+
+        const gobot::EditorDockSanitizeReport report = gobot::SanitizeAndRecoverEditorDockLayout(
+                dockspace_, work_pos, work_size,
+                gobot::EditorWorkspacePreset::Default, 1.0f, mode);
+
+        EXPECT_FALSE(report.rebuilt_dockspace);
+
+        if (mode == gobot::EditorDockSanitizeMode::Custom) {
+            // Custom mode preserves the floating tab group + selected tab, and clamps it visibly on-screen.
+            EXPECT_EQ(report.recovered_orphan_count, 0u);
+            EXPECT_EQ(report.clamped_floating_count, 1u);
+            ImGuiDockNode* insp_dock = Dock("###inspector");
+            ImGuiDockNode* phys_dock = Dock("###physics");
+            ASSERT_NE(insp_dock, nullptr);
+            EXPECT_EQ(insp_dock, phys_dock);
+            EXPECT_EQ(ImGui::DockNodeGetRootNode(insp_dock)->ID, floating_group_id);
+            EXPECT_EQ(insp_dock->SelectedTabId, gobot::detail::ComputeEditorPanelTabId("###physics"));
+            EXPECT_GE(insp_dock->Pos.x, 0.0f);
+            EXPECT_LE(insp_dock->Pos.x + insp_dock->Size.x, 1280.0f);
+            EXPECT_GE(insp_dock->Pos.y, 0.0f);
+            EXPECT_LE(insp_dock->Pos.y + insp_dock->Size.y, 720.0f);
+            EXPECT_GE(ImGui::FindWindowSettingsByID(ImHashStr("###inspector"))->Pos.x, 0);
+            EXPECT_LE(ImGui::FindWindowSettingsByID(ImHashStr("###inspector"))->Pos.x, 1280 - 80);
+        } else {
+            // Default & Locked modes redock external floating groups back into the main DockSpace
+            // and prune the now-empty floating group root node.
+            EXPECT_EQ(report.recovered_orphan_count, 2u);
+            EXPECT_EQ(report.clamped_floating_count, 0u);
+            ImGuiDockNode* insp_dock = Dock("###inspector");
+            ImGuiDockNode* phys_dock = Dock("###physics");
+            ASSERT_NE(insp_dock, nullptr);
+            ASSERT_NE(phys_dock, nullptr);
+            EXPECT_EQ(ImGui::DockNodeGetRootNode(insp_dock)->ID, dockspace_);
+            EXPECT_EQ(ImGui::DockNodeGetRootNode(phys_dock)->ID, dockspace_);
+            EXPECT_EQ(insp_dock, Dock("###tactile"));
+            EXPECT_EQ(phys_dock, Dock("###tactile"));
+            EXPECT_EQ(ImGui::DockBuilderGetNode(floating_group_id), nullptr);
+            EXPECT_GE(ImGui::FindWindowSettingsByID(ImHashStr("###inspector"))->Pos.x, 0);
+            EXPECT_LE(ImGui::FindWindowSettingsByID(ImHashStr("###inspector"))->Pos.x, 1280);
+        }
+    }
+}
+
+TEST_F(EditorDockLayoutTest, FloatingSplitGroupOffscreenPreservesSplitInCustomAndRedocksInDefault) {
+    const ImVec2 work_pos(0.0f, 28.0f);
+    const ImVec2 work_size(1280.0f, 692.0f);
+
+    for (gobot::EditorDockSanitizeMode mode : {gobot::EditorDockSanitizeMode::Default,
+                                               gobot::EditorDockSanitizeMode::Locked,
+                                               gobot::EditorDockSanitizeMode::Custom}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        gobot::BuildDefaultEditorDockLayout(dockspace_, work_size, 1.0f);
+
+        // Create a floating split group on a removed secondary monitor (huge + off-screen: 1800x900 @ (4100, 300)).
+        const ImGuiID floating_root_id = ImHashStr("FloatingSplitGroupTest");
+        ImGui::DockBuilderRemoveNode(floating_root_id);
+        ImGui::DockBuilderAddNode(floating_root_id, ImGuiDockNodeFlags_None);
+        ImGui::DockBuilderSetNodePos(floating_root_id, ImVec2(4100.0f, 300.0f));
+        ImGui::DockBuilderSetNodeSize(floating_root_id, ImVec2(1800.0f, 900.0f));
+        ImGuiID right_half = 0;
+        ImGuiID left_half = ImGui::DockBuilderSplitNode(
+                floating_root_id, ImGuiDir_Left, 0.45f, nullptr, &right_half);
+        ImGui::DockBuilderDockWindow("###inspector", left_half);
+        ImGui::DockBuilderDockWindow("###physics", right_half);
+        ImGui::DockBuilderDockWindow("###tactile", right_half);
+        ImGui::DockBuilderFinish(floating_root_id);
+
+        // Also move Motion Planning out so ALL RightPrimary panels live in the floating split group
+        // (verifying FindFallbackDockNodeForSlot never routes back into the floating group!).
+        ImGui::DockBuilderDockWindow("###motion_planning", left_half);
+
+        ASSERT_EQ(ImGui::DockNodeGetRootNode(Dock("###inspector"))->ID, floating_root_id);
+        ASSERT_EQ(ImGui::DockNodeGetRootNode(Dock("###physics"))->ID, floating_root_id);
+        ASSERT_NE(Dock("###inspector"), Dock("###physics"));
+
+        const gobot::EditorDockSanitizeReport report = gobot::SanitizeAndRecoverEditorDockLayout(
+                dockspace_, work_pos, work_size,
+                gobot::EditorWorkspacePreset::Default, 1.0f, mode);
+
+        EXPECT_FALSE(report.rebuilt_dockspace);
+
+        if (mode == gobot::EditorDockSanitizeMode::Custom) {
+            EXPECT_EQ(report.recovered_orphan_count, 0u);
+            EXPECT_EQ(report.clamped_floating_count, 1u);
+            ImGuiDockNode* root = ImGui::DockBuilderGetNode(floating_root_id);
+            ASSERT_NE(root, nullptr);
+            EXPECT_TRUE(root->IsSplitNode());
+            EXPECT_EQ(ImGui::DockNodeGetRootNode(Dock("###inspector"))->ID, floating_root_id);
+            EXPECT_EQ(ImGui::DockNodeGetRootNode(Dock("###physics"))->ID, floating_root_id);
+            EXPECT_NE(Dock("###inspector"), Dock("###physics"));
+            EXPECT_EQ(Dock("###physics"), Dock("###tactile"));
+            EXPECT_GE(root->Pos.x, work_pos.x);
+            EXPECT_LE(root->Pos.x + root->Size.x, work_pos.x + work_size.x);
+            EXPECT_GE(root->Pos.y, work_pos.y);
+            EXPECT_LE(root->Pos.y + root->Size.y, work_pos.y + work_size.y);
+        } else {
+            EXPECT_EQ(report.recovered_orphan_count, 4u);
+            EXPECT_EQ(report.clamped_floating_count, 0u);
+            for (const char* id : {"###inspector", "###physics", "###tactile", "###motion_planning"}) {
+                ImGuiDockNode* node = Dock(id);
+                ASSERT_NE(node, nullptr) << id;
+                EXPECT_EQ(ImGui::DockNodeGetRootNode(node)->ID, dockspace_) << id;
+            }
+            EXPECT_EQ(ImGui::DockBuilderGetNode(floating_root_id), nullptr);
+        }
+    }
+}
+
+TEST_F(EditorDockLayoutTest, CustomModeLeavesInBoundsFloatingGroupUntouchedAndClampsDisconnectedMonitor) {
+    const ImVec2 work_pos(0.0f, 28.0f);
+    const ImVec2 work_size(1280.0f, 692.0f);
+    gobot::BuildDefaultEditorDockLayout(dockspace_, work_size, 1.0f);
+
+    // Group A: intentional on-screen floating tab group (must stay untouched).
+    const ImGuiID on_screen_group = ImHashStr("OnScreenFloatingGroup");
+    ImGui::DockBuilderRemoveNode(on_screen_group);
+    ImGui::DockBuilderAddNode(on_screen_group, ImGuiDockNodeFlags_None);
+    ImGui::DockBuilderSetNodePos(on_screen_group, ImVec2(140.0f, 100.0f));
+    ImGui::DockBuilderSetNodeSize(on_screen_group, ImVec2(340.0f, 420.0f));
+    ImGui::DockBuilderDockWindow("###python", on_screen_group);
+    ImGui::DockBuilderDockWindow("###console", on_screen_group);
+    ImGui::DockBuilderFinish(on_screen_group);
+
+    // Group B: off-screen floating group on a disconnected left-hand monitor (-1920, -200).
+    const ImGuiID left_monitor_group = ImHashStr("DisconnectedLeftMonitorGroup");
+    ImGui::DockBuilderRemoveNode(left_monitor_group);
+    ImGui::DockBuilderAddNode(left_monitor_group, ImGuiDockNodeFlags_None);
+    ImGui::DockBuilderSetNodePos(left_monitor_group, ImVec2(-1920.0f, -200.0f));
+    ImGui::DockBuilderSetNodeSize(left_monitor_group, ImVec2(360.0f, 440.0f));
+    ImGui::DockBuilderDockWindow("###inspector", left_monitor_group);
+    ImGui::DockBuilderDockWindow("###physics", left_monitor_group);
+    ImGui::DockBuilderFinish(left_monitor_group);
+
+    const gobot::EditorDockSanitizeReport report = gobot::SanitizeAndRecoverEditorDockLayout(
+            dockspace_, work_pos, work_size,
+            gobot::EditorWorkspacePreset::Default, 1.0f, gobot::EditorDockSanitizeMode::Custom);
+
+    EXPECT_EQ(report.recovered_orphan_count, 0u);
+    EXPECT_EQ(report.clamped_floating_count, 1u);
+
+    // On-screen group stays at exact user coordinates.
+    ImGuiDockNode* a = ImGui::DockBuilderGetNode(on_screen_group);
+    ASSERT_NE(a, nullptr);
+    EXPECT_FLOAT_EQ(a->Pos.x, 140.0f);
+    EXPECT_FLOAT_EQ(a->Pos.y, 100.0f);
+
+    // Disconnected left-monitor group moves cleanly into visible work area while staying grouped.
+    ImGuiDockNode* b = ImGui::DockBuilderGetNode(left_monitor_group);
+    ASSERT_NE(b, nullptr);
+    EXPECT_EQ(Dock("###inspector"), b);
+    EXPECT_EQ(Dock("###physics"), b);
+    EXPECT_GE(b->Pos.x, work_pos.x);
+    EXPECT_LE(b->Pos.x + b->Size.x, work_pos.x + work_size.x);
+    EXPECT_GE(b->Pos.y, work_pos.y);
+    EXPECT_LE(b->Pos.y + b->Size.y, work_pos.y + work_size.y);
+}
+
 } // namespace

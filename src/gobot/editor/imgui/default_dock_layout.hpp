@@ -330,17 +330,35 @@ inline void SolveLShapedDimensions(float total_w,
     *out_bottom_h = bottom_h;
 }
 
-inline ImGuiID FindLiveDockNodeForPanel(const char* panel_name) {
+inline bool IsDockNodeInDockspace(ImGuiDockNode* node, ImGuiID dockspace_id) {
+    if (node == nullptr || dockspace_id == 0) {
+        return false;
+    }
+    ImGuiDockNode* root = ImGui::DockNodeGetRootNode(node);
+    return root != nullptr && root->ID == dockspace_id;
+}
+
+inline ImGuiID FindLiveDockNodeForPanel(const char* panel_name, ImGuiID required_dockspace_id = 0) {
     if (panel_name == nullptr || *panel_name == '\0') {
         return 0;
     }
+    const auto matches_scope = [required_dockspace_id](ImGuiID dock_id) -> bool {
+        if (dock_id == 0) {
+            return false;
+        }
+        ImGuiDockNode* node = ImGui::DockBuilderGetNode(dock_id);
+        if (node == nullptr) {
+            return false;
+        }
+        return required_dockspace_id == 0 || IsDockNodeInDockspace(node, required_dockspace_id);
+    };
     if (::ImGuiWindow* window = ImGui::FindWindowByName(panel_name)) {
-        if (window->DockId != 0 && ImGui::DockBuilderGetNode(window->DockId) != nullptr) {
+        if (matches_scope(window->DockId)) {
             return window->DockId;
         }
     }
     if (ImGuiWindowSettings* settings = ImGui::FindWindowSettingsByID(ImHashStr(panel_name))) {
-        if (settings->DockId != 0 && ImGui::DockBuilderGetNode(settings->DockId) != nullptr) {
+        if (matches_scope(settings->DockId)) {
             return settings->DockId;
         }
     }
@@ -348,9 +366,9 @@ inline ImGuiID FindLiveDockNodeForPanel(const char* panel_name) {
 }
 
 inline ImGuiID FindFallbackDockNodeForSlot(ImGuiID dockspace_id, EditorDockSlot slot) {
-    const auto first_live = [](std::initializer_list<const char*> candidates) -> ImGuiID {
+    const auto first_live = [dockspace_id](std::initializer_list<const char*> candidates) -> ImGuiID {
         for (const char* name : candidates) {
-            if (ImGuiID dock_id = FindLiveDockNodeForPanel(name); dock_id != 0) {
+            if (ImGuiID dock_id = FindLiveDockNodeForPanel(name, dockspace_id); dock_id != 0) {
                 return dock_id;
             }
         }
@@ -619,6 +637,123 @@ inline bool EnsureEditorPanelDockedWithPeers(const char* panel_name,
     return true;
 }
 
+namespace detail {
+
+inline bool ClampRectToWorkArea(float& x,
+                                float& y,
+                                float& w,
+                                float& h,
+                                ImVec2 work_pos,
+                                ImVec2 work_size) {
+    if (work_size.x <= 64.0f || work_size.y <= 64.0f) {
+        return false;
+    }
+    const float margin = 24.0f;
+    const float max_w = std::max(120.0f, work_size.x - margin);
+    const float max_h = std::max(120.0f, work_size.y - margin);
+    const float orig_x = x;
+    const float orig_y = y;
+    const float orig_w = w;
+    const float orig_h = h;
+
+    if (w > max_w) {
+        w = max_w;
+    }
+    if (h > max_h) {
+        h = max_h;
+    }
+    const float min_x = work_pos.x;
+    const float min_y = work_pos.y;
+    const float max_x = std::max(min_x, work_pos.x + work_size.x - std::max(w, 80.0f));
+    const float max_y = std::max(min_y, work_pos.y + work_size.y - std::max(h, 60.0f));
+    // Only relocate when outside or nearly off-screen relative to the visible work area.
+    const bool out_of_bounds =
+            (x + std::max(w, 40.0f) < work_pos.x + margin) ||
+            (x > work_pos.x + work_size.x - margin) ||
+            (y + std::max(h, 30.0f) < work_pos.y + margin) ||
+            (y > work_pos.y + work_size.y - margin) ||
+            (x < work_pos.x) || (y < work_pos.y);
+    if (out_of_bounds) {
+        x = std::clamp(x, min_x, max_x);
+        y = std::clamp(y, min_y, max_y);
+    }
+    return x != orig_x || y != orig_y || w != orig_w || h != orig_h;
+}
+
+inline void UpdateClampedDockSubtreeGeometry(ImGuiDockNode* node,
+                                             ImVec2 old_root_pos,
+                                             ImVec2 new_root_pos,
+                                             float scale_x,
+                                             float scale_y) {
+    if (node == nullptr) {
+        return;
+    }
+    if (node->ParentNode != nullptr) {
+        if (node->Size.x > 0.0f && node->Size.y > 0.0f) {
+            const float rel_x = node->Pos.x - old_root_pos.x;
+            const float rel_y = node->Pos.y - old_root_pos.y;
+            node->Pos = ImVec2(new_root_pos.x + rel_x * scale_x,
+                               new_root_pos.y + rel_y * scale_y);
+            node->Size = ImVec2(std::max(1.0f, node->Size.x * scale_x),
+                                std::max(1.0f, node->Size.y * scale_y));
+        } else {
+            node->Pos = new_root_pos;
+        }
+        if (scale_x != 1.0f && node->SizeRef.x > 0.0f) {
+            node->SizeRef.x = std::max(1.0f, node->SizeRef.x * scale_x);
+        }
+        if (scale_y != 1.0f && node->SizeRef.y > 0.0f) {
+            node->SizeRef.y = std::max(1.0f, node->SizeRef.y * scale_y);
+        }
+    }
+    for (::ImGuiWindow* win : node->Windows) {
+        if (win != nullptr) {
+            win->Pos = node->Pos;
+            if (node->Size.x > 0.0f && node->Size.y > 0.0f) {
+                win->Size = win->SizeFull = node->Size;
+            }
+        }
+    }
+    if (node->ChildNodes[0] != nullptr) {
+        UpdateClampedDockSubtreeGeometry(node->ChildNodes[0], old_root_pos, new_root_pos, scale_x, scale_y);
+    }
+    if (node->ChildNodes[1] != nullptr) {
+        UpdateClampedDockSubtreeGeometry(node->ChildNodes[1], old_root_pos, new_root_pos, scale_x, scale_y);
+    }
+}
+
+inline bool DockSubtreeHasAnyMember(ImGuiID root_id) {
+    ImGuiContext* ctx = ImGui::GetCurrentContext();
+    if (ctx == nullptr || root_id == 0) {
+        return false;
+    }
+    for (::ImGuiWindow* win : ctx->Windows) {
+        if (win == nullptr || win->DockId == 0) {
+            continue;
+        }
+        if (ImGuiDockNode* n = ImGui::DockBuilderGetNode(win->DockId)) {
+            if (ImGui::DockNodeGetRootNode(n)->ID == root_id) {
+                return true;
+            }
+        }
+    }
+    for (ImGuiWindowSettings* s = ctx->SettingsWindows.begin();
+         s != nullptr;
+         s = ctx->SettingsWindows.next_chunk(s)) {
+        if (s->DockId == 0) {
+            continue;
+        }
+        if (ImGuiDockNode* n = ImGui::DockBuilderGetNode(s->DockId)) {
+            if (ImGui::DockNodeGetRootNode(n)->ID == root_id) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace detail
+
 // Clamp a floating window or window-settings rect back into the visible work area (e.g. after a
 // secondary monitor is disconnected or screen resolution shrinks).
 inline bool ClampFloatingPanelSettingsToWorkArea(ImGuiWindowSettings* settings,
@@ -629,69 +764,129 @@ inline bool ClampFloatingPanelSettingsToWorkArea(ImGuiWindowSettings* settings,
         return false;
     }
     bool clamped = false;
-    const float margin = 24.0f;
-    const float max_w = std::max(120.0f, work_size.x - margin);
-    const float max_h = std::max(120.0f, work_size.y - margin);
-
-    auto clamp_rect = [&](float& x, float& y, float& w, float& h) {
-        const float orig_x = x;
-        const float orig_y = y;
-        const float orig_w = w;
-        const float orig_h = h;
-        if (w > max_w) {
-            w = max_w;
-        }
-        if (h > max_h) {
-            h = max_h;
-        }
-        const float min_x = work_pos.x;
-        const float min_y = work_pos.y;
-        const float max_x = std::max(min_x, work_pos.x + work_size.x - std::max(w, 80.0f));
-        const float max_y = std::max(min_y, work_pos.y + work_size.y - std::max(h, 60.0f));
-        // Only relocate when completely or significantly outside the visible work area.
-        const bool out_of_bounds =
-                (x + std::max(w, 40.0f) < work_pos.x + margin) ||
-                (x > work_pos.x + work_size.x - margin) ||
-                (y + std::max(h, 30.0f) < work_pos.y + margin) ||
-                (y > work_pos.y + work_size.y - margin) ||
-                (x < work_pos.x) || (y < work_pos.y);
-        if (out_of_bounds) {
-            x = std::clamp(x, min_x, max_x);
-            y = std::clamp(y, min_y, max_y);
-        }
-        if (x != orig_x || y != orig_y || w != orig_w || h != orig_h) {
-            clamped = true;
-        }
-    };
 
     if (settings != nullptr) {
         float x = static_cast<float>(settings->Pos.x);
         float y = static_cast<float>(settings->Pos.y);
         float w = static_cast<float>(settings->Size.x);
         float h = static_cast<float>(settings->Size.y);
-        clamp_rect(x, y, w, h);
-        settings->Pos = ImVec2ih(static_cast<short>(x), static_cast<short>(y));
-        settings->Size = ImVec2ih(static_cast<short>(w), static_cast<short>(h));
+        if (detail::ClampRectToWorkArea(x, y, w, h, work_pos, work_size)) {
+            settings->Pos = ImVec2ih(static_cast<short>(x), static_cast<short>(y));
+            settings->Size = ImVec2ih(static_cast<short>(w), static_cast<short>(h));
+            clamped = true;
+        }
     }
     if (live_window != nullptr && !live_window->DockIsActive) {
         float x = live_window->Pos.x;
         float y = live_window->Pos.y;
         float w = live_window->Size.x;
         float h = live_window->Size.y;
-        clamp_rect(x, y, w, h);
-        live_window->Pos = ImVec2(x, y);
-        live_window->Size = ImVec2(w, h);
+        if (detail::ClampRectToWorkArea(x, y, w, h, work_pos, work_size)) {
+            live_window->Pos = ImVec2(x, y);
+            live_window->Size = ImVec2(w, h);
+            clamped = true;
+        }
+    }
+    if (clamped) {
+        ImGui::MarkIniSettingsDirty();
     }
     return clamped;
+}
+
+// Clamp an external floating dock group (floating tab group or floating split tree) back into
+// the visible work area while preserving its internal tab and split relationships.
+inline bool ClampFloatingDockNodeGroupToWorkArea(ImGuiDockNode* floating_root,
+                                                 ImVec2 work_pos,
+                                                 ImVec2 work_size) {
+    if (floating_root == nullptr || work_size.x <= 64.0f || work_size.y <= 64.0f) {
+        return false;
+    }
+    floating_root = ImGui::DockNodeGetRootNode(floating_root);
+    if (floating_root == nullptr || floating_root->IsDockSpace()) {
+        return false;
+    }
+
+    ImVec2 cur_pos = floating_root->Pos;
+    ImVec2 cur_size = floating_root->Size;
+    if (floating_root->HostWindow != nullptr &&
+        floating_root->AuthorityForPos != ImGuiDataAuthority_DockNode) {
+        cur_pos = floating_root->HostWindow->Pos;
+    } else if (floating_root->AuthorityForPos == ImGuiDataAuthority_Window &&
+               floating_root->Windows.Size > 0 && floating_root->Windows[0] != nullptr) {
+        cur_pos = floating_root->Windows[0]->Pos;
+    }
+    if (floating_root->HostWindow != nullptr &&
+        floating_root->AuthorityForSize != ImGuiDataAuthority_DockNode) {
+        cur_size = floating_root->HostWindow->Size;
+    } else if (floating_root->AuthorityForSize == ImGuiDataAuthority_Window &&
+               floating_root->Windows.Size > 0 && floating_root->Windows[0] != nullptr) {
+        cur_size = floating_root->Windows[0]->SizeFull;
+    }
+
+    float x = cur_pos.x;
+    float y = cur_pos.y;
+    float w = cur_size.x;
+    float h = cur_size.y;
+    if (!detail::ClampRectToWorkArea(x, y, w, h, work_pos, work_size)) {
+        return false;
+    }
+
+    const float scale_x = (cur_size.x > 1.0f && w > 1.0f) ? (w / cur_size.x) : 1.0f;
+    const float scale_y = (cur_size.y > 1.0f && h > 1.0f) ? (h / cur_size.y) : 1.0f;
+
+    ImGui::DockBuilderSetNodePos(floating_root->ID, ImVec2(x, y));
+    if (w > 0.0f && h > 0.0f) {
+        ImGui::DockBuilderSetNodeSize(floating_root->ID, ImVec2(w, h));
+    }
+    floating_root->RefViewportId = 0;
+
+    if (floating_root->HostWindow != nullptr) {
+        floating_root->HostWindow->Pos = ImVec2(x, y);
+        if (w > 0.0f && h > 0.0f) {
+            floating_root->HostWindow->Size = floating_root->HostWindow->SizeFull = ImVec2(w, h);
+        }
+    }
+
+    detail::UpdateClampedDockSubtreeGeometry(floating_root, cur_pos, ImVec2(x, y), scale_x, scale_y);
+
+    // Keep persisted ImGuiWindowSettings in sync for every window attached to this floating group.
+    if (ImGuiContext* ctx = ImGui::GetCurrentContext()) {
+        for (ImGuiWindowSettings* s = ctx->SettingsWindows.begin();
+             s != nullptr;
+             s = ctx->SettingsWindows.next_chunk(s)) {
+            if (s->DockId == 0) {
+                continue;
+            }
+            if (ImGuiDockNode* leaf = ImGui::DockBuilderGetNode(s->DockId)) {
+                if (ImGui::DockNodeGetRootNode(leaf)->ID == floating_root->ID) {
+                    const ImVec2 target_pos = (leaf->Size.x > 0.0f && leaf->Size.y > 0.0f)
+                                                      ? leaf->Pos
+                                                      : ImVec2(x, y);
+                    s->Pos = ImVec2ih(static_cast<short>(target_pos.x),
+                                      static_cast<short>(target_pos.y));
+                    if (leaf->Size.x > 0.0f && leaf->Size.y > 0.0f) {
+                        s->Size = ImVec2ih(static_cast<short>(leaf->Size.x),
+                                           static_cast<short>(leaf->Size.y));
+                    } else if (w > 0.0f && h > 0.0f) {
+                        s->Size = ImVec2ih(static_cast<short>(w), static_cast<short>(h));
+                    }
+                }
+            }
+        }
+    }
+
+    ImGui::MarkIniSettingsDirty();
+    return true;
 }
 
 // One-shot startup / layout-load sanitizer covering all registered Editor panels:
 // - Rebuilds the fallback preset if the dockspace root is missing.
 // - Always recovers panels missing from loaded settings or pointing at stale/non-existent dock nodes.
-// - In Default/Locked modes, also recovers accidental orphan floating panels (DockId == 0) into
-//   their registered fallback slots without clobbering existing active tabs.
-// - In Custom mode, preserves intentional in-bounds floating panels and clamps off-screen ones back
-//   inside the visible work area.
+// - In Default/Locked modes, recovers both single orphan floating panels (DockId == 0) and external
+//   floating dock groups (floating tab groups / split trees whose root != dockspace_id) back into
+//   their registered fallback slots inside the main dockspace without clobbering existing active tabs.
+// - In Custom mode, preserves intentional in-bounds floating panels and floating dock groups (keeping
+//   their internal tabs/splits intact) and clamps off-screen ones back into the visible work area.
 // Never call this unconditionally every frame; run once on startup, layout load, or explicit recovery.
 inline EditorDockSanitizeReport SanitizeAndRecoverEditorDockLayout(
         ImGuiID dockspace_id,
@@ -707,6 +902,9 @@ inline EditorDockSanitizeReport SanitizeAndRecoverEditorDockLayout(
         return report;
     }
 
+    std::vector<ImGuiID> clamped_floating_roots;
+    std::vector<ImGuiID> evacuated_floating_roots;
+
     for (const auto& panel : GetEditorPanelRegistry()) {
         const ImGuiID panel_id = ImHashStr(panel.id);
         ImGuiWindowSettings* settings = ImGui::FindWindowSettingsByID(panel_id);
@@ -716,25 +914,47 @@ inline EditorDockSanitizeReport SanitizeAndRecoverEditorDockLayout(
                 (live_window != nullptr && live_window->DockId != 0)
                         ? live_window->DockId
                         : (settings != nullptr ? settings->DockId : 0);
-        const bool has_valid_dock =
-                active_dock_id != 0 && ImGui::DockBuilderGetNode(active_dock_id) != nullptr;
-        if (has_valid_dock) {
+        ImGuiDockNode* active_dock_node =
+                (active_dock_id != 0) ? ImGui::DockBuilderGetNode(active_dock_id) : nullptr;
+        ImGuiDockNode* active_dock_root =
+                (active_dock_node != nullptr) ? ImGui::DockNodeGetRootNode(active_dock_node) : nullptr;
+        const bool docked_in_main_dockspace =
+                (active_dock_root != nullptr && active_dock_root->ID == dockspace_id);
+        if (docked_in_main_dockspace) {
             continue;
         }
 
         const bool is_missing = (settings == nullptr && live_window == nullptr);
-        const bool has_stale_dock_ref = (active_dock_id != 0 && !has_valid_dock);
+        const bool has_stale_dock_ref = (active_dock_id != 0 && active_dock_node == nullptr);
+        const bool is_in_external_floating_group =
+                (active_dock_root != nullptr && active_dock_root->ID != dockspace_id);
         const bool must_redock =
                 is_missing || has_stale_dock_ref || !panel.closable ||
                 (mode != EditorDockSanitizeMode::Custom);
 
         if (must_redock) {
+            if (is_in_external_floating_group &&
+                std::find(evacuated_floating_roots.begin(), evacuated_floating_roots.end(),
+                          active_dock_root->ID) == evacuated_floating_roots.end()) {
+                evacuated_floating_roots.push_back(active_dock_root->ID);
+            }
             const ImGuiID target_dock =
                     detail::FindFallbackDockNodeForSlot(dockspace_id, panel.fallback_slot);
             if (target_dock != 0) {
                 ImGuiDockNode* target_node = ImGui::DockBuilderGetNode(target_dock);
                 const ImGuiID prev_selected = target_node != nullptr ? target_node->SelectedTabId : 0;
                 ImGui::DockBuilderDockWindow(panel.id, target_dock);
+                if (ImGuiWindowSettings* updated_settings = ImGui::FindWindowSettingsByID(panel_id)) {
+                    updated_settings->DockId = target_dock;
+                    if (target_node != nullptr && target_node->Size.x > 0.0f && target_node->Size.y > 0.0f) {
+                        updated_settings->Pos = ImVec2ih(static_cast<short>(target_node->Pos.x),
+                                                         static_cast<short>(target_node->Pos.y));
+                    }
+                }
+                if (live_window != nullptr && target_node != nullptr &&
+                    target_node->Size.x > 0.0f && target_node->Size.y > 0.0f) {
+                    live_window->Pos = target_node->Pos;
+                }
                 detail::SetPanelDockOrder(panel.id, panel.default_dock_order);
                 if (target_node != nullptr && prev_selected != 0) {
                     target_node->SelectedTabId = prev_selected;
@@ -746,11 +966,29 @@ inline EditorDockSanitizeReport SanitizeAndRecoverEditorDockLayout(
                 }
                 report.recovered_panels.emplace_back(panel.id);
             }
+        } else if (is_in_external_floating_group) {
+            // Custom mode: preserve intentional floating tab/split group and clamp the whole group
+            // back into the visible work area at most once per floating root node.
+            if (std::find(clamped_floating_roots.begin(), clamped_floating_roots.end(),
+                          active_dock_root->ID) == clamped_floating_roots.end()) {
+                clamped_floating_roots.push_back(active_dock_root->ID);
+                if (ClampFloatingDockNodeGroupToWorkArea(active_dock_root, work_pos, work_size)) {
+                    ++report.clamped_floating_count;
+                }
+            }
         } else {
-            // Custom mode: preserve intentional floating window, but keep it reachable on screen.
+            // Custom mode: preserve intentional single floating window, but keep it reachable on screen.
             if (ClampFloatingPanelSettingsToWorkArea(settings, live_window, work_pos, work_size)) {
                 ++report.clamped_floating_count;
             }
+        }
+    }
+
+    // Remove now-empty external floating dock node trees after evacuating panels in Default/Locked modes.
+    for (ImGuiID external_root_id : evacuated_floating_roots) {
+        if (ImGui::DockBuilderGetNode(external_root_id) != nullptr &&
+            !detail::DockSubtreeHasAnyMember(external_root_id)) {
+            ImGui::DockBuilderRemoveNode(external_root_id);
         }
     }
 
@@ -758,7 +996,8 @@ inline EditorDockSanitizeReport SanitizeAndRecoverEditorDockLayout(
 }
 
 // Dock a single registered panel into its fallback slot if it currently has no valid dock node
-// (used when opening a secondary panel via menu/script/workflow action in non-Custom mode).
+// inside the main dockspace (used when opening a secondary panel via menu/script/workflow action
+// in non-Custom mode).
 inline bool EnsureRegisteredEditorPanelDocked(const char* panel_id,
                                               ImGuiID dockspace_id,
                                               EditorDockSanitizeMode mode = EditorDockSanitizeMode::Default) {
@@ -766,7 +1005,7 @@ inline bool EnsureRegisteredEditorPanelDocked(const char* panel_id,
     if (desc == nullptr || dockspace_id == 0 || ImGui::DockBuilderGetNode(dockspace_id) == nullptr) {
         return false;
     }
-    if (detail::FindLiveDockNodeForPanel(desc->id) != 0) {
+    if (detail::FindLiveDockNodeForPanel(desc->id, dockspace_id) != 0) {
         return false;
     }
     const ImGuiID hashed = ImHashStr(desc->id);
