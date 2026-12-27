@@ -1841,7 +1841,9 @@ void EditorInspector::DrawOverrideWarningsSection() {
         open_apply_safe_modal_ = false;
     }
 
-    if (ImGui::BeginPopupModal("Apply Safe Repair Suggestions", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (ImGui::BeginPopupModal("Apply Safe Repair Suggestions",
+                               nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
         apply_safe_modal_open_ = true;
         if (!modal_stale_notice_.empty()) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.78f, 0.30f, 1.0f));
@@ -1933,7 +1935,9 @@ void EditorInspector::DrawOverrideWarningsSection() {
         open_rebind_popup_ = false;
     }
 
-    if (ImGui::BeginPopupModal("RebindOverridePopup", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (ImGui::BeginPopupModal("RebindOverridePopup",
+                               nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
         PropertyOverride source_record;
         const bool record_exists = node->TryGetPropertyOverrideRecord(
                 rebind_old_target_, rebind_old_property_, &source_record);
@@ -2081,7 +2085,9 @@ void EditorInspector::DrawOverrideWarningsSection() {
         open_reattach_popup_ = false;
     }
 
-    if (ImGui::BeginPopupModal("ReattachAttachmentPopup", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (ImGui::BeginPopupModal("ReattachAttachmentPopup",
+                               nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
         UnresolvedInstanceAttachment source_att;
         if (!node->TryGetUnresolvedInstanceAttachment(reattach_attachment_id_, &source_att)) {
             ImGui::TextDisabled("Unresolved attachment entry no longer exists.");

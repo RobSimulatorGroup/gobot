@@ -1154,6 +1154,7 @@ Editor::Editor(WindowInterface* host_window) {
     resource_panel_ = Object::New<ResourcePanel>();
     AddChild(resource_panel_);
 
+    ApplyWorkspacePresetPanelVisibility(active_workspace_preset_);
 
     file_browser_ = new ImGui::FileBrowser();
     file_browser_->SetTitle("File Browser");
@@ -2714,7 +2715,9 @@ void Editor::DrawSceneReferencesDialog() {
     ImGui::SetNextWindowSize({820.0f, 520.0f}, ImGuiCond_Appearing);
 
     scene_references_dialog_open_ = false;
-    if (!ImGui::BeginPopupModal("Scene References", nullptr, ImGuiWindowFlags_NoCollapse)) {
+    if (!ImGui::BeginPopupModal("Scene References",
+                                nullptr,
+                                ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
         return;
     }
     scene_references_dialog_open_ = true;
@@ -3359,6 +3362,7 @@ void Editor::FocusPythonPanel() {
     request_scene_viewer_focus_ = false;
     request_scene_bundle_panel_focus_ = false;
     request_asset_browser_panel_focus_ = false;
+    EnsurePanelDockedForOpen("###python");
     if (python_panel_ != nullptr) {
         python_panel_->RequestFocus();
     }
@@ -3369,6 +3373,7 @@ void Editor::FocusSceneBundlePanel() {
     request_scene_viewer_focus_ = false;
     request_python_panel_focus_ = false;
     request_asset_browser_panel_focus_ = false;
+    EnsurePanelDockedForOpen("###scene_bundle");
     if (scene_bundle_panel_ != nullptr) {
         scene_bundle_panel_->SetOpen(true);
         scene_bundle_panel_->RequestFocus();
@@ -3380,10 +3385,100 @@ void Editor::FocusAssetBrowserPanel() {
     request_scene_viewer_focus_ = false;
     request_python_panel_focus_ = false;
     request_scene_bundle_panel_focus_ = false;
+    EnsurePanelDockedForOpen("###asset_browser");
     if (asset_browser_panel_ != nullptr) {
         asset_browser_panel_->SetOpen(true);
         asset_browser_panel_->RequestFocus();
     }
+}
+
+ImGuiNode* Editor::FindEditorPanelNodeById(std::string_view canonical_id) const {
+    const EditorPanelDescriptor* desc = FindEditorPanelDescriptor(canonical_id);
+    const std::string_view target_slug =
+            desc != nullptr ? std::string_view(desc->slug) : ExtractEditorPanelSlug(canonical_id);
+    if (target_slug.empty()) {
+        return nullptr;
+    }
+
+    std::function<ImGuiWindow*(const Node*)> find_recursive = [&](const Node* node) -> ImGuiWindow* {
+        if (node == nullptr) {
+            return nullptr;
+        }
+        if (auto* window = Object::PointerCastTo<ImGuiWindow>(const_cast<Node*>(node))) {
+            if (window->GetImGuiWindowId() == target_slug ||
+                ExtractEditorPanelSlug(window->GetCanonicalDockName()) == target_slug) {
+                return window;
+            }
+        }
+        for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+            if (ImGuiWindow* found = find_recursive(node->GetChild(static_cast<int>(i)))) {
+                return found;
+            }
+        }
+        return nullptr;
+    };
+    return find_recursive(this);
+}
+
+bool Editor::IsEditorPanelOpen(std::string_view canonical_id) const {
+    auto* window = Object::PointerCastTo<ImGuiWindow>(FindEditorPanelNodeById(canonical_id));
+    return window != nullptr && window->IsOpened();
+}
+
+bool Editor::IsEditorPanelClosable(std::string_view canonical_id) const {
+    auto* window = Object::PointerCastTo<ImGuiWindow>(FindEditorPanelNodeById(canonical_id));
+    return window != nullptr && window->IsClosable();
+}
+
+bool Editor::SetEditorPanelOpen(std::string_view canonical_id, bool open) {
+    auto* window = Object::PointerCastTo<ImGuiWindow>(FindEditorPanelNodeById(canonical_id));
+    if (window == nullptr) {
+        return false;
+    }
+    if (open) {
+        EnsurePanelDockedForOpen(canonical_id);
+    }
+    window->SetOpen(open);
+    return true;
+}
+
+void Editor::ApplyWorkspacePresetPanelVisibility(EditorWorkspacePreset preset) {
+    const auto& states = GetEditorWorkspacePresetPanelStates(preset);
+    for (const auto& state : states) {
+        if (auto* panel = Object::PointerCastTo<ImGuiWindow>(FindEditorPanelNodeById(state.id))) {
+            panel->SetOpen(state.default_open);
+        }
+    }
+}
+
+void Editor::EnsurePanelDockedForOpen(std::string_view canonical_id) {
+    if (ImGui::GetCurrentContext() == nullptr) {
+        return;
+    }
+    const ImGuiID dockspace_id = ComputeEditorDockspaceId();
+    if (ImGui::DockBuilderGetNode(dockspace_id) == nullptr) {
+        return;
+    }
+    const EditorDockSanitizeMode effective_mode =
+            dock_layout_locked_ ? EditorDockSanitizeMode::Locked : dock_sanitize_mode_;
+    const EditorPanelDescriptor* desc = FindEditorPanelDescriptor(canonical_id);
+    if (desc != nullptr) {
+        EnsureRegisteredEditorPanelDocked(desc->id, dockspace_id, effective_mode);
+    }
+}
+
+void Editor::ApplyWorkspacePreset(EditorWorkspacePreset preset) {
+    active_workspace_preset_ = preset;
+    ApplyWorkspacePresetPanelVisibility(preset);
+    reset_layout_requested_ = true;
+    request_scene_viewer_focus_ = true;
+    request_python_panel_focus_ = false;
+    request_scene_bundle_panel_focus_ = false;
+    request_asset_browser_panel_focus_ = false;
+}
+
+void Editor::ResetCurrentLayout() {
+    ApplyWorkspacePreset(active_workspace_preset_);
 }
 
 Node* Editor::ResolveNodeByScenePath(Node* scene_root, const std::string& scene_path) {
@@ -5029,11 +5124,17 @@ bool Editor::Begin() {
 
     HandleGlobalShortcuts();
     DrawMenuBar();
-    BeginDockSpace();
-    if (request_scene_viewer_focus_) {
+    // Apply deferred viewport focus before BeginDockSpace() on the frame after a layout build so
+    // any panel appearing for the first time during the build frame cannot keep g.NavWindow and
+    // flip a sibling tab on the following frame.
+    if ((defer_viewport_focus_after_layout_build_ || request_scene_viewer_focus_) &&
+        ImGui::FindWindowByName("###scene_view3d") != nullptr) {
         ImGui::SetWindowFocus("###scene_view3d");
+        defer_viewport_focus_after_layout_build_ = false;
         request_scene_viewer_focus_ = false;
-    } else if (request_python_panel_focus_) {
+    }
+    BeginDockSpace();
+    if (request_python_panel_focus_) {
         ImGui::SetWindowFocus("###python");
         request_python_panel_focus_ = false;
     } else if (request_scene_bundle_panel_focus_) {
@@ -5270,9 +5371,41 @@ void Editor::DrawViewMenu() {
         return;
     }
 
-    DrawPanelViewMenuItems(this);
+    auto draw_category = [this](EditorPanelCategory category) {
+        for (const auto& desc : GetEditorPanelRegistry()) {
+            if (desc.category != category) {
+                continue;
+            }
+            auto* window = Object::PointerCastTo<ImGuiWindow>(FindEditorPanelNodeById(desc.id));
+            if (window == nullptr) {
+                continue;
+            }
+            if (!window->IsClosable()) {
+                ImGui::BeginDisabled();
+                bool always_open = true;
+                ImGui::MenuItem(desc.display_name, nullptr, &always_open, false);
+                ImGui::EndDisabled();
+            } else {
+                bool open = window->IsOpened();
+                if (ImGui::MenuItem(desc.display_name, nullptr, &open)) {
+                    if (open) {
+                        EnsurePanelDockedForOpen(desc.id);
+                    }
+                    window->SetOpen(open);
+                }
+            }
+        }
+    };
+
+    draw_category(EditorPanelCategory::Core);
     ImGui::Separator();
-    if (ImGui::MenuItem("Reset Layout")) reset_layout_requested_ = true;
+    draw_category(EditorPanelCategory::Simulation);
+    ImGui::Separator();
+    draw_category(EditorPanelCategory::Tools);
+    ImGui::Separator();
+    if (ImGui::MenuItem("Reset Layout")) {
+        ResetCurrentLayout();
+    }
     ImGui::EndMenu();
 }
 
@@ -5282,9 +5415,19 @@ void Editor::DrawPanelViewMenuItems(Node* node) {
     }
 
     if (auto* window = Object::PointerCastTo<ImGuiWindow>(node)) {
-        bool open = window->IsOpened();
-        if (ImGui::MenuItem(window->GetImGuiWindowTitle().c_str(), nullptr, &open)) {
-            window->SetOpen(open);
+        if (!window->IsClosable()) {
+            ImGui::BeginDisabled();
+            bool always_open = true;
+            ImGui::MenuItem(window->GetImGuiWindowTitle().c_str(), nullptr, &always_open, false);
+            ImGui::EndDisabled();
+        } else {
+            bool open = window->IsOpened();
+            if (ImGui::MenuItem(window->GetImGuiWindowTitle().c_str(), nullptr, &open)) {
+                if (open) {
+                    EnsurePanelDockedForOpen(window->GetCanonicalDockName());
+                }
+                window->SetOpen(open);
+            }
         }
     }
 
@@ -5399,7 +5542,9 @@ void Editor::DrawUnsavedSceneDialog() {
         request_unsaved_scene_dialog_ = false;
     }
 
-    if (!ImGui::BeginPopupModal("Unsaved Scene", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (!ImGui::BeginPopupModal("Unsaved Scene",
+                                nullptr,
+                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
         return;
     }
 
@@ -5463,7 +5608,9 @@ void Editor::DrawPlayErrorDialog() {
         request_play_error_dialog_ = false;
     }
 
-    if (!ImGui::BeginPopupModal("Play Error", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (!ImGui::BeginPopupModal("Play Error",
+                                nullptr,
+                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
         return;
     }
 
@@ -5489,7 +5636,9 @@ void Editor::DrawExportNoticeDialog() {
         request_export_notice_dialog_ = false;
     }
 
-    if (!ImGui::BeginPopupModal("Export Flattened Snapshot Notice", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (!ImGui::BeginPopupModal("Export Flattened Snapshot Notice",
+                                nullptr,
+                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
         return;
     }
 
@@ -5519,7 +5668,9 @@ void Editor::DrawLossyReplaceConfirmDialog() {
     }
     ImGui::SetNextWindowSizeConstraints({480.0f, 0.0f}, {660.0f, 520.0f});
 
-    if (!ImGui::BeginPopupModal("Confirm Scene Instance Replacement", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (!ImGui::BeginPopupModal("Confirm Scene Instance Replacement",
+                                nullptr,
+                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
         return;
     }
 
@@ -5632,7 +5783,9 @@ void Editor::DrawProjectLoadDialog() {
         request_project_load_dialog_ = false;
     }
 
-    if (!ImGui::BeginPopupModal("Preparing Project", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (!ImGui::BeginPopupModal("Preparing Project",
+                                nullptr,
+                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
         return;
     }
 
@@ -5971,10 +6124,15 @@ bool Editor::IsNativeScenePath(const std::string& path) {
 void Editor::BeginDockSpace() {
     static bool p_open                    = true;
     static bool opt_fullscreen_persistant = true;
-    static ImGuiDockNodeFlags opt_flags   = ImGuiDockNodeFlags_NoWindowMenuButton | ImGuiDockNodeFlags_NoCloseButton;
+    ImGuiDockNodeFlags opt_flags          = ImGuiDockNodeFlags_NoWindowMenuButton | ImGuiDockNodeFlags_NoCloseButton;
+    if (dock_layout_locked_) {
+        opt_flags |= ImGuiDockNodeFlags_NoUndocking;
+    }
     bool opt_fullscreen                   = opt_fullscreen_persistant;
 
-    ImGuiWindowFlags window_flags = ImGuiWindowFlags_NoDocking;
+    ImGuiWindowFlags window_flags = ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings;
+    ImVec2 dockspace_pos(0.0f, 0.0f);
+    ImVec2 dockspace_size = ImGui::GetIO().DisplaySize;
     if(opt_fullscreen) {
         ImGuiViewport* viewport = ImGui::GetMainViewport();
         auto pos     = viewport->Pos;
@@ -5985,6 +6143,8 @@ void Editor::BeginDockSpace() {
             pos.y += infoBarSize;
             size.y -= infoBarSize;
         }
+        dockspace_pos = pos;
+        dockspace_size = size;
 
         ImGui::SetNextWindowPos(pos);
         ImGui::SetNextWindowSize(size);
@@ -6007,17 +6167,27 @@ void Editor::BeginDockSpace() {
     if(opt_fullscreen)
         ImGui::PopStyleVar(2);
 
-    ImGuiID DockspaceID = ImGui::GetID("gobot_dockspace_v2");
+    const ImGuiID DockspaceID = ImGui::GetID("gobot_dockspace_v2");
+    const float ui_scale = imgui_manager_ != nullptr ? imgui_manager_->GetUIScale() : 1.0f;
 
-    if(reset_layout_requested_ || !ImGui::DockBuilderGetNode(DockspaceID)) {
+    if (reset_layout_requested_ || !ImGui::DockBuilderGetNode(DockspaceID)) {
         reset_layout_requested_ = false;
-        BuildDefaultEditorDockLayout(DockspaceID, ImGui::GetIO().DisplaySize);
-        for (int i=0; i<GetChildCount(); ++i) {
-            if (auto* panel=Object::PointerCastTo<PhysicsPanel>(GetChild(i))) panel->RequestFocus();
+        BuildEditorWorkspaceDockLayout(DockspaceID, dockspace_size, active_workspace_preset_, ui_scale);
+        ApplyWorkspacePresetPanelVisibility(active_workspace_preset_);
+        defer_viewport_focus_after_layout_build_ = true;
+        initial_dock_layout_sanitized_ = true;
+        last_dock_sanitize_report_ = EditorDockSanitizeReport{};
+        last_dock_sanitize_report_.rebuilt_dockspace = true;
+    } else if (!initial_dock_layout_sanitized_) {
+        const EditorDockSanitizeMode effective_mode =
+                dock_layout_locked_ ? EditorDockSanitizeMode::Locked : dock_sanitize_mode_;
+        last_dock_sanitize_report_ = SanitizeAndRecoverEditorDockLayout(
+                DockspaceID, dockspace_pos, dockspace_size, active_workspace_preset_, ui_scale, effective_mode);
+        if (last_dock_sanitize_report_.rebuilt_dockspace) {
+            ApplyWorkspacePresetPanelVisibility(active_workspace_preset_);
+            defer_viewport_focus_after_layout_build_ = true;
         }
-    } else {
-        EnsureEditorPanelDockedWithPeers(
-                "###asset_browser", {"###console", "###scene_bundle", "###python"}, 3);
+        initial_dock_layout_sanitized_ = true;
     }
 
     // Submit the DockSpace

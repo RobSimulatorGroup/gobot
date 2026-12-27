@@ -96,7 +96,7 @@ bool ImGuiUtilities::BeginPropertyGrid(const char* label,
                                        const PropertyGridRowOptions& options) {
     bool success = ImGui::BeginTable(label, 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp |
                                          ImGuiTableFlags_BordersInner | ImGuiTableFlags_BordersOuterH |
-                                         ImGuiTableFlags_PadOuterX);
+                                         ImGuiTableFlags_PadOuterX | ImGuiTableFlags_NoSavedSettings);
     if (success) {
         ImGui::TableSetupColumn("PropertyName", 0, 0.58f);
         ImGui::TableSetupColumn("Property", ImGuiTableColumnFlags_WidthStretch);

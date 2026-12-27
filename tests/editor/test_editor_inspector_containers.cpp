@@ -149,6 +149,7 @@ TEST(TestEditorInteractions, P14aInspectorMetadataGroupingConditionalVisibilityA
 
     ImGuiContext* imgui_ctx = ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
     io.DisplaySize = ImVec2(900.0f, 700.0f);
     unsigned char* font_pixels = nullptr;
     int font_w = 0;
@@ -225,6 +226,7 @@ TEST(TestEditorInteractions, S32aAttachmentPadInspectorMetadataGroupingAndCondit
 
     ImGuiContext* imgui_ctx = ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
     io.DisplaySize = ImVec2(900.0f, 700.0f);
     unsigned char* font_pixels = nullptr;
     int font_w = 0;
@@ -348,6 +350,7 @@ TEST(TestEditorInteractions, P14aNestedResourceInspectorMetadataGroupingAndCondi
 
     ImGuiContext* imgui_ctx = ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
     io.DisplaySize = ImVec2(900.0f, 700.0f);
     unsigned char* font_pixels = nullptr;
     int font_w = 0;
@@ -714,6 +717,7 @@ TEST(TestEditorInteractions, P14bAssociativeFixedArrayResourceVectorAndLargePagi
     tree->GetRoot()->AddChild(inspector);
     ImGuiContext* imgui_ctx = ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
     io.DisplaySize = ImVec2(900.0f, 700.0f);
     unsigned char* font_pixels = nullptr;
     int font_w = 0;

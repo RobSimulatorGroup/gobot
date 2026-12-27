@@ -30,6 +30,13 @@ const std::string& ImGuiWindow::GetImGuiWindowTitle() const {
     return imgui_window_title_.empty() ? GetName() : imgui_window_title_;
 }
 
+std::string ImGuiWindow::GetCanonicalDockName() const {
+    if (!imgui_window_id_.empty()) {
+        return "###" + imgui_window_id_;
+    }
+    return GetName();
+}
+
 const std::string& ImGuiWindow::GetImGuiWindowLabel() const {
     if (imgui_window_title_.empty() && imgui_window_id_.empty()) {
         return GetName();
@@ -47,6 +54,9 @@ const std::string& ImGuiWindow::GetImGuiWindowLabel() const {
 }
 
 bool ImGuiWindow::Begin() {
+    if (!closable_) {
+        open_ = true;
+    }
     if (!open_) {
         return false;
     }
@@ -66,7 +76,7 @@ bool ImGuiWindow::Begin() {
         request_focus_ = false;
     }
 
-    collapsed_ = ImGui::Begin(GetImGuiWindowLabel().c_str(), &open_, imgui_window_flags_);
+    collapsed_ = ImGui::Begin(GetImGuiWindowLabel().c_str(), closable_ ? &open_ : nullptr, imgui_window_flags_);
     //   [Important: due to legacy reason, this is inconsistent with most other functions such as BeginMenu/EndMenu,
     //    BeginPopup/EndPopup, etc. where the EndXXX call should only be called if the corresponding BeginXXX function
     //    returned true. Begin and BeginChild are the only odd ones out. Will be fixed in a future update.]

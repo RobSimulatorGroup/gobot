@@ -159,9 +159,29 @@ package_add_test(test_edited_scene
         editor/test_edited_scene.cpp
         ${PROJECT_SOURCE_DIR}/src/gobot/editor/edited_scene.cpp)
 add_executable(test_editor_dock_layout editor/test_editor_dock_layout.cpp)
-target_include_directories(test_editor_dock_layout PRIVATE "${PROJECT_SOURCE_DIR}/src")
+target_include_directories(test_editor_dock_layout PRIVATE
+        "${PROJECT_SOURCE_DIR}/include"
+        "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(test_editor_dock_layout PRIVATE gtest_main imgui)
 gtest_discover_tests(test_editor_dock_layout)
+add_executable(test_editor_layout_foundation editor/test_editor_layout_foundation.cpp)
+target_compile_options(test_editor_layout_foundation PUBLIC "${GOBOT_COMPILE_OPTIONS}")
+target_include_directories(test_editor_layout_foundation PRIVATE
+        "${PROJECT_SOURCE_DIR}/src"
+        ${PROJECT_SOURCE_DIR}/3rdparty/ImGuiColorTextEdit
+        ${PROJECT_SOURCE_DIR}/3rdparty/imgui
+        ${PROJECT_SOURCE_DIR}/3rdparty/imgui_extension)
+target_link_libraries(test_editor_layout_foundation gtest gmock gobot_editor_runtime imgui)
+if (MSVC)
+    target_link_libraries(test_editor_layout_foundation -Wl,--whole-archive gobot_test_support)
+else ()
+    target_link_libraries(test_editor_layout_foundation -Wl,--no-as-needed gobot_test_support)
+endif ()
+add_dependencies(test_editor_layout_foundation gobot_python)
+gtest_discover_tests(test_editor_layout_foundation
+        EXTRA_ARGS --gtest_color=yes
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
+set_target_properties(test_editor_layout_foundation PROPERTIES FOLDER tests)
 add_executable(test_node3d_editor_camera
         editor/test_node3d_editor_camera.cpp)
 target_include_directories(test_node3d_editor_camera PRIVATE

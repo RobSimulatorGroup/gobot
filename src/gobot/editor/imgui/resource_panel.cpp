@@ -377,7 +377,9 @@ void ResourcePanel::OnImGuiContent() {
 
     if (project_path_.empty() || base_project_dir_ == nullptr || current_dir_ == nullptr) {
         DrawProjectSelector();
-        if (ImGui::BeginPopupModal("Delete Project", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (ImGui::BeginPopupModal("Delete Project",
+                                   nullptr,
+                                   ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
             DrawDeleteProjectPopup();
         }
         return;
@@ -487,13 +489,19 @@ void ResourcePanel::OnImGuiContent() {
     }
     rename_shortcut_down_ = rename_down;
 
-    if (ImGui::BeginPopupModal("Delete Project", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (ImGui::BeginPopupModal("Delete Project",
+                               nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
         DrawDeleteProjectPopup();
     }
-    if (ImGui::BeginPopupModal("Delete Resource File", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (ImGui::BeginPopupModal("Delete Resource File",
+                               nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
         DrawDeleteResourceFilePopup();
     }
-    if (ImGui::BeginPopupModal("Rename Resource File", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (ImGui::BeginPopupModal("Rename Resource File",
+                               nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
         DrawRenameResourceFilePopup();
     }
     if (ImGui::BeginPopup("NewResourceFolderPopup")) {

@@ -236,6 +236,7 @@ TEST(TestEditorInteractions, InspectorFilterHidesUnmatchedPropertiesAndEmptySect
     // Verify the actual virtual Begin() override on EditorBuiltInProperty respects the filter.
     ImGuiContext* imgui_ctx = ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
     io.DisplaySize = ImVec2(800.0f, 600.0f);
     unsigned char* font_pixels = nullptr;
     int font_w = 0;
@@ -5209,6 +5210,7 @@ TEST(TestEditorInteractions, PropertyLabelLayoutPreventsInlineActionOverlap) {
     // Headless ImGui BeginPropertyGrid smoke test in a narrow window.
     ImGuiContext* imgui_ctx = ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
     io.DisplaySize = ImVec2(400.0f, 300.0f);
     unsigned char* pixels = nullptr;
     int w = 0;
@@ -5393,6 +5395,7 @@ TEST(TestEditorInteractions, QuaternionEditorPrecisionAndAdaptiveLayout) {
 
     ImGuiContext* imgui_ctx = ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
     io.DisplaySize = ImVec2(800.0f, 600.0f);
     unsigned char* pixels = nullptr;
     int font_w = 0;

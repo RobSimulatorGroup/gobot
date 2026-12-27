@@ -490,7 +490,8 @@ void PhysicsPanel::OnImGuiContent() {
                               ImGuiTableFlags_Borders |
                                       ImGuiTableFlags_RowBg |
                                       ImGuiTableFlags_Resizable |
-                                      ImGuiTableFlags_ScrollY,
+                                      ImGuiTableFlags_ScrollY |
+                                      ImGuiTableFlags_NoSavedSettings,
                               ImVec2(0.0f, table_height))) {
             ImGui::TableSetupColumn("Robot");
             ImGui::TableSetupColumn("Joint");

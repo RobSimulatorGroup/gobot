@@ -22,13 +22,28 @@ public:
 
     FORCE_INLINE bool& IsOpened() { return open_; }
 
-    FORCE_INLINE void SetOpen(bool open) { open_ = open; }
+    FORCE_INLINE bool IsClosable() const { return closable_; }
+
+    FORCE_INLINE void SetClosable(bool closable) {
+        closable_ = closable;
+        if (!closable_) {
+            open_ = true;
+        }
+    }
+
+    FORCE_INLINE void SetOpen(bool open) { open_ = closable_ ? open : true; }
 
     void RequestFocus();
 
     void SetImGuiWindow(const std::string& title, const std::string& id);
 
     const std::string& GetImGuiWindowTitle() const;
+
+    const std::string& GetImGuiWindowId() const { return imgui_window_id_; }
+
+    std::string GetCanonicalDockName() const;
+
+    FORCE_INLINE int GetImGuiWindowFlags() const { return imgui_window_flags_; }
 
     FORCE_INLINE void SetImGuiWindowFlag(int flags) { imgui_window_flags_ = flags; }
 
@@ -49,6 +64,7 @@ protected:
 
     bool collapsed_{false};
     bool open_ = true;
+    bool closable_ = true;
     bool request_focus_{false};
     int imgui_window_flags_{0};
     std::optional<std::pair<Vector2f, int>> window_size_;

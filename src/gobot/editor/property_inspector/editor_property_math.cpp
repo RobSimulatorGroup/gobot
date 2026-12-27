@@ -1311,7 +1311,7 @@ void EditorPropertyMatrixX::OnImGuiContent() {
     ImVec2 innerItemSpacing = ImGui::GetStyle().ItemInnerSpacing;
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, innerItemSpacing);
 
-    if (ImGui::BeginTable("table_matrix", columns_ + 1, ImGuiTableFlags_BordersV | ImGuiTableFlags_BordersOuterH | ImGuiTableFlags_RowBg | ImGuiTableFlags_NoBordersInBody)) {
+    if (ImGui::BeginTable("table_matrix", columns_ + 1, ImGuiTableFlags_BordersV | ImGuiTableFlags_BordersOuterH | ImGuiTableFlags_RowBg | ImGuiTableFlags_NoBordersInBody | ImGuiTableFlags_NoSavedSettings)) {
         ImGui::TableSetupColumn("Index", ImGuiTableColumnFlags_NoHide | ImGuiTableColumnFlags_WidthStretch, column_0_width, 0);
         for(int j = 0; j < columns_; j++) {
             ImGui::TableSetupColumn(std::to_string(j).c_str(), ImGuiTableColumnFlags_NoHide | ImGuiTableColumnFlags_WidthStretch, table_width, j+1);

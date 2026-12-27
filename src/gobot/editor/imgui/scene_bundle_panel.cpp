@@ -794,7 +794,7 @@ void SceneBundlePanel::DrawDiffReportDetails(const SceneBundleDiffReport& diff,
     if (!diff.entity_diffs.empty() && ImGui::TreeNode("Entity Diffs (Click to Select Node)")) {
         if (ImGui::BeginTable("EntityDiffTable", 5,
                               ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable |
-                                      ImGuiTableFlags_ScrollY,
+                                      ImGuiTableFlags_ScrollY | ImGuiTableFlags_NoSavedSettings,
                               ImVec2(0.0f, 180.0f))) {
             ImGui::TableSetupColumn("Kind", ImGuiTableColumnFlags_WidthFixed, 90.0f);
             ImGui::TableSetupColumn("Stable Key");
@@ -903,7 +903,7 @@ void SceneBundlePanel::DrawValidateTab() {
 
     ImGui::Separator();
     const SceneValidationReport& r = last_validation_.report;
-    if (ImGui::BeginTable("ValidateSplit", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
+    if (ImGui::BeginTable("ValidateSplit", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoSavedSettings)) {
         ImGui::TableSetupColumn("Summary", ImGuiTableColumnFlags_WidthStretch, 0.50f);
         ImGui::TableSetupColumn("Diagnostics", ImGuiTableColumnFlags_WidthStretch, 0.50f);
         ImGui::TableNextRow();
@@ -1145,7 +1145,7 @@ void SceneBundlePanel::DrawExportTab() {
 
     ImGui::Separator();
     // Row 3: 2-column body -> Left: Dirty Dependencies & Status; Right: Pre-Overwrite Diff Preview (Constraint 3).
-    if (ImGui::BeginTable("ExportSplit", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
+    if (ImGui::BeginTable("ExportSplit", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoSavedSettings)) {
         ImGui::TableSetupColumn("SaveState", ImGuiTableColumnFlags_WidthStretch, 0.44f);
         ImGui::TableSetupColumn("PreOverwrite", ImGuiTableColumnFlags_WidthStretch, 0.56f);
         ImGui::TableNextRow();
@@ -1206,7 +1206,7 @@ void SceneBundlePanel::DrawAuditTab() {
     }
 
     // 2-column horizontal layout fits both Verify/Stale AND Semantic Diff cleanly above the fold at 1080p.
-    if (ImGui::BeginTable("AuditSplit", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV)) {
+    if (ImGui::BeginTable("AuditSplit", 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_NoSavedSettings)) {
         ImGui::TableSetupColumn("VerifyBundle", ImGuiTableColumnFlags_WidthStretch, 0.48f);
         ImGui::TableSetupColumn("DiffBundles", ImGuiTableColumnFlags_WidthStretch, 0.52f);
         ImGui::TableNextRow();

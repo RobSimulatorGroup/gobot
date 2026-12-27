@@ -438,6 +438,7 @@ SceneView3DPanel::SceneView3DPanel()
 {
     SetName("SceneView3D");
     SetImGuiWindow(ICON_MDI_EYE " Viewer", "scene_view3d");
+    SetClosable(false);
     SetImGuiWindowFlag(ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     SetImGuiStyleVar(ImGuiStyleVar_WindowPadding, {0, 0});
 

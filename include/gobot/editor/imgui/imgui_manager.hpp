@@ -7,6 +7,9 @@
 
 #pragma once
 
+#include <filesystem>
+#include <string>
+
 #include "gobot/core/object.hpp"
 #include "gobot/rendering/imgui_renderer.hpp"
 
@@ -27,6 +30,20 @@ public:
 
     void EndFrame();
 
+    [[nodiscard]] float GetUIScale() const { return ui_scale_; }
+
+    [[nodiscard]] bool IsHeadless() const { return host_window_ == nullptr; }
+
+    [[nodiscard]] bool IsOsFloatingViewportsEnabled() const { return os_floating_viewports_enabled_; }
+
+    void SetOsFloatingViewportsEnabled(bool enabled);
+
+    static bool IsOsFloatingViewportsEnabledByDefault() { return false; }
+
+    static std::filesystem::path ResolveConfigDirectory();
+
+    static std::string ResolveDefaultImGuiIniPath();
+
 private:
     void SetImGuiStyle();
 
@@ -39,9 +56,11 @@ private:
 
     WindowInterface* host_window_{nullptr};
     std::unique_ptr<ImGuiRenderer> imgui_renderer_{nullptr};
+    std::string ini_filename_storage_;
 
     float font_size_;
     float ui_scale_ = 1.0f;
+    bool os_floating_viewports_enabled_{false};
 };
 
 }
