@@ -163,14 +163,16 @@ private:
     };
 
     void ResetToFactoryInMemory();
-    void ApplySnapshotToInMemory(const DiskSnapshot& snap);
+    void ApplyFullDiskReloadToInMemory(const DiskSnapshot& snap);
+    void SyncDiskViewPreservingBaselines(const DiskSnapshot& snap);
     DiskSnapshot BuildSnapshotFromInMemory() const;
     bool ReadDiskSnapshotUnlocked(DiskSnapshot* out_snapshot, std::string* out_error = nullptr) const;
     bool WriteStateSnapshotUnlocked(const DiskSnapshot& snap,
                                     std::string* out_written_sha256,
                                     std::string* out_error = nullptr) const;
     bool RunLegacyMigrationUnlocked();
-    void RefreshIniBaselineHashesUnlocked();
+    void RefreshAllIniBaselineHashesUnlocked();
+    std::uint64_t GetBaselineRevisionForWorkspace(std::string_view workspace_id) const;
     std::string GenerateUniqueCustomId(std::string_view display_name,
                                        const std::map<std::string, EditorWorkspaceRecord>& existing) const;
     static bool HasDisplayNameCollision(std::string_view candidate,
@@ -203,12 +205,14 @@ private:
     std::map<std::string, EditorWorkspaceRecord> workspaces_;
     std::vector<std::string> custom_order_;
 
-    // Baselines captured at last load/save for 3-way multi-instance conflict detection.
+    // Baselines captured at last explicit load/reload or write of each workspace.
+    // Never refreshed for unreloaded workspaces when merging external disk updates.
     std::string baseline_active_workspace_id_{"default"};
     bool baseline_lock_layout_{false};
     bool baseline_os_viewports_{false};
     std::map<std::string, EditorWorkspaceRecord> baseline_workspaces_;
     std::unordered_map<std::string, std::string> loaded_ini_sha256_;
+    std::unordered_map<std::string, std::uint64_t> baseline_workspace_revision_;
 
     EditorWorkspaceMigrationReport migration_report_;
     EditorWorkspaceConflictInfo last_conflict_;

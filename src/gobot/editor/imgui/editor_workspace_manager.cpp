@@ -516,9 +516,13 @@ void EditorWorkspaceManager::ResetToFactoryInMemory() {
     baseline_os_viewports_ = allow_os_floating_viewports_;
     baseline_workspaces_ = workspaces_;
     loaded_ini_sha256_.clear();
+    baseline_workspace_revision_.clear();
+    for (const auto& [id, _] : workspaces_) {
+        baseline_workspace_revision_[id] = 0;
+    }
 }
 
-void EditorWorkspaceManager::ApplySnapshotToInMemory(const DiskSnapshot& snap) {
+void EditorWorkspaceManager::ApplyFullDiskReloadToInMemory(const DiskSnapshot& snap) {
     active_workspace_id_ = snap.active_workspace_id;
     lock_layout_ = snap.lock_layout;
     allow_os_floating_viewports_ = snap.allow_os_floating_viewports;
@@ -538,6 +542,34 @@ void EditorWorkspaceManager::ApplySnapshotToInMemory(const DiskSnapshot& snap) {
     baseline_lock_layout_ = lock_layout_;
     baseline_os_viewports_ = allow_os_floating_viewports_;
     baseline_workspaces_ = workspaces_;
+    baseline_workspace_revision_.clear();
+    for (const auto& [id, _] : workspaces_) {
+        baseline_workspace_revision_[id] = snap.revision;
+    }
+}
+
+void EditorWorkspaceManager::SyncDiskViewPreservingBaselines(const DiskSnapshot& snap) {
+    last_dock_width_ = snap.last_dock_width;
+    last_dock_height_ = snap.last_dock_height;
+    last_ui_scale_ = snap.last_ui_scale;
+    legacy_migration_done_ = snap.legacy_migration_done;
+    legacy_backup_rel_ = snap.legacy_backup_path;
+    workspaces_ = snap.workspaces;
+    custom_order_ = snap.custom_order;
+    if (!workspaces_.contains(active_workspace_id_)) {
+        active_workspace_id_ = "default";
+    }
+    loaded_revision_ = snap.revision;
+    loaded_state_sha256_ = snap.sha256;
+}
+
+std::uint64_t EditorWorkspaceManager::GetBaselineRevisionForWorkspace(
+        std::string_view workspace_id) const {
+    auto it = baseline_workspace_revision_.find(std::string(workspace_id));
+    if (it != baseline_workspace_revision_.end()) {
+        return it->second;
+    }
+    return loaded_revision_;
 }
 
 EditorWorkspaceManager::DiskSnapshot EditorWorkspaceManager::BuildSnapshotFromInMemory() const {
@@ -775,7 +807,7 @@ bool EditorWorkspaceManager::WriteStateSnapshotUnlocked(const DiskSnapshot& snap
     return true;
 }
 
-void EditorWorkspaceManager::RefreshIniBaselineHashesUnlocked() {
+void EditorWorkspaceManager::RefreshAllIniBaselineHashesUnlocked() {
     loaded_ini_sha256_.clear();
     for (const auto& [id, rec] : workspaces_) {
         if (!IsSafeLayoutFilename(rec.ini_filename)) {
@@ -872,8 +904,8 @@ bool EditorWorkspaceManager::RunLegacyMigrationUnlocked() {
     }
 
     snap.sha256 = written_sha;
-    ApplySnapshotToInMemory(snap);
-    RefreshIniBaselineHashesUnlocked();
+    ApplyFullDiskReloadToInMemory(snap);
+    RefreshAllIniBaselineHashesUnlocked();
 
     migration_report_.succeeded = true;
     migration_report_.migrated_preset_created = true;
@@ -928,21 +960,21 @@ bool EditorWorkspaceManager::Initialize(const std::filesystem::path& config_dir)
         // Record the corrupt file's hash as baseline so an intentional user save can replace it,
         // while keeping revision 0 cleanly.
         loaded_state_sha256_ = snap.sha256;
-        RefreshIniBaselineHashesUnlocked();
+        RefreshAllIniBaselineHashesUnlocked();
         initialized_ = true;
         return true;
     }
 
     if (snap.exists) {
-        ApplySnapshotToInMemory(snap);
-        RefreshIniBaselineHashesUnlocked();
+        ApplyFullDiskReloadToInMemory(snap);
+        RefreshAllIniBaselineHashesUnlocked();
         initialized_ = true;
         return true;
     }
 
     // First-time upgrade path: check for legacy imgui.ini and migrate non-destructively.
     RunLegacyMigrationUnlocked();
-    RefreshIniBaselineHashesUnlocked();
+    RefreshAllIniBaselineHashesUnlocked();
     initialized_ = true;
     return true;
 }
@@ -1078,6 +1110,7 @@ bool EditorWorkspaceManager::RefreshWorkspaceFromDisk(std::string_view workspace
     }
     workspaces_[ws_key] = it->second;
     baseline_workspaces_[ws_key] = it->second;
+    baseline_workspace_revision_[ws_key] = disk.revision;
     if (!it->second.is_builtin &&
         std::find(custom_order_.begin(), custom_order_.end(), ws_key) == custom_order_.end()) {
         custom_order_.push_back(ws_key);
@@ -1100,15 +1133,21 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SaveWorkspaceState(
         return result;
     }
     const std::string ws_key(workspace_id);
-    auto local_it = workspaces_.find(ws_key);
-    if (local_it == workspaces_.end()) {
+    EditorWorkspaceRecord local_record_copy;
+    if (auto local_it = workspaces_.find(ws_key); local_it != workspaces_.end()) {
+        local_record_copy = local_it->second;
+    } else if (auto base_it = baseline_workspaces_.find(ws_key); base_it != baseline_workspaces_.end()) {
+        // Workspace was removed externally and synced out of workspaces_, but this instance still
+        // holds a loaded baseline for it — report an explicit conflict (or allow ForceOverwrite).
+        local_record_copy = base_it->second;
+    } else {
         result.error = "Unknown workspace id: " + ws_key;
         return result;
     }
 
     const std::string clean_ini = sanitized_ini.empty() ? std::string{} : SanitizeEditorIniSettings(sanitized_ini);
     const std::string clean_ini_sha = clean_ini.empty() ? std::string{} : Sha256Hex(clean_ini);
-    const auto normalized_open = NormalizePanelOpenMap(panel_open, local_it->second.fallback_preset);
+    const auto normalized_open = NormalizePanelOpenMap(panel_open, local_record_copy.fallback_preset);
 
     ScopedConfigLock lock(lock_path_);
 
@@ -1123,19 +1162,20 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SaveWorkspaceState(
             (!disk_ok || loaded_state_sha256_.empty() ||
              disk.sha256 != loaded_state_sha256_ || disk.revision != loaded_revision_);
 
-    const std::filesystem::path ini_path = layouts_dir_ / local_it->second.ini_filename;
+    const std::filesystem::path ini_path = layouts_dir_ / local_record_copy.ini_filename;
     std::string existing_ini_raw;
     const bool existing_ini_ok = ReadFileBytes(ini_path, &existing_ini_raw);
     const std::string disk_ini_sha = existing_ini_ok ? Sha256Hex(existing_ini_raw) : std::string{};
     const std::string baseline_ini_sha =
             loaded_ini_sha256_.contains(ws_key) ? loaded_ini_sha256_[ws_key] : std::string{};
     const bool ini_changed_externally = (disk_ini_sha != baseline_ini_sha);
+    const std::uint64_t ws_local_revision = GetBaselineRevisionForWorkspace(ws_key);
 
     auto make_conflict = [&](const std::string& msg) {
         EditorWorkspaceConflictInfo info;
         info.detected = true;
         info.message = msg;
-        info.local_revision = loaded_revision_;
+        info.local_revision = ws_local_revision;
         info.disk_revision = disk.revision;
         info.disk_writer_instance_id = disk.last_writer_instance_id;
         info.conflicting_workspace_id = ws_key;
@@ -1147,14 +1187,40 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SaveWorkspaceState(
     };
 
     DiskSnapshot target_snap;
+    bool initialized_fresh_disk_snapshot = false;
     if (reason == EditorWorkspaceSaveReason::ForceOverwrite) {
-        target_snap = BuildSnapshotFromInMemory();
+        // Explicit overwrite is strictly scoped to ws_key: read the latest valid disk snapshot
+        // under lock so other workspaces, external custom presets, and global preferences stay intact.
+        if (disk.exists && disk_ok && disk.valid_json) {
+            target_snap = disk;
+            if (!target_snap.workspaces.contains(ws_key)) {
+                target_snap.workspaces[ws_key] = local_record_copy;
+                if (!local_record_copy.is_builtin &&
+                    std::find(target_snap.custom_order.begin(), target_snap.custom_order.end(), ws_key) ==
+                            target_snap.custom_order.end()) {
+                    target_snap.custom_order.push_back(ws_key);
+                }
+            }
+            result.merged_external_changes = state_changed_externally;
+        } else {
+            if (disk.exists && !disk.raw_bytes.empty()) {
+                std::string bak_err;
+                WriteFileAtomic(config_dir_ / "workspace_state.json.corrupt", disk.raw_bytes, &bak_err);
+            }
+            target_snap = BuildSnapshotFromInMemory();
+            initialized_fresh_disk_snapshot = true;
+        }
         target_snap.revision = std::max(loaded_revision_, disk.revision) + 1;
-    } else if (!state_changed_externally && !ini_changed_externally) {
+    } else if (!disk.exists || repairing_same_corrupt_file) {
+        if (ini_changed_externally) {
+            make_conflict("Workspace '" + local_record_copy.display_name +
+                          "' layout file on disk was modified externally; refusing to overwrite.");
+            return result;
+        }
         target_snap = BuildSnapshotFromInMemory();
         target_snap.revision = loaded_revision_ + 1;
+        initialized_fresh_disk_snapshot = true;
     } else {
-        // External modification detected!
         if (!disk_ok || !disk.valid_json) {
             make_conflict("Workspace state file on disk was modified externally and is unreadable; "
                           "refusing to overwrite.");
@@ -1162,28 +1228,30 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SaveWorkspaceState(
         }
         auto disk_ws_it = disk.workspaces.find(ws_key);
         if (disk_ws_it == disk.workspaces.end()) {
-            make_conflict("Workspace '" + local_it->second.display_name +
+            make_conflict("Workspace '" + local_record_copy.display_name +
                           "' was removed by another Gobot instance; refusing to overwrite disk state.");
             return result;
         }
+        // Always compare the target workspace against THIS instance's actually loaded baseline for
+        // ws_key (not merely loaded_revision_), so prior metadata writes (e.g. SetGlobalPreferences)
+        // never bypass conflict protection for an unreloaded workspace.
         const auto base_ws_it = baseline_workspaces_.find(ws_key);
         const bool ws_meta_changed_externally =
                 (base_ws_it == baseline_workspaces_.end()) ||
                 !WorkspaceRecordContentEquals(disk_ws_it->second, base_ws_it->second);
         if (ini_changed_externally || ws_meta_changed_externally) {
-            make_conflict("Workspace '" + local_it->second.display_name +
+            make_conflict("Workspace '" + local_record_copy.display_name +
                           "' was modified by another Gobot instance (disk rev " +
                           std::to_string(disk.revision) + " vs local rev " +
-                          std::to_string(loaded_revision_) +
+                          std::to_string(ws_local_revision) +
                           "); kept newer disk configuration.");
             return result;
         }
 
-        // Disjoint external change: another instance modified a DIFFERENT workspace or added/deleted
-        // another custom workspace. Perform a safe 3-way merge onto the latest disk snapshot while
-        // preserving the other instance's newer global state & custom workspaces.
+        // Start from the latest valid disk snapshot so unrelated workspaces, external custom
+        // presets, and external global preferences are preserved cleanly.
         target_snap = disk;
-        target_snap.revision = disk.revision + 1;
+        target_snap.revision = std::max(loaded_revision_, disk.revision) + 1;
         if (reason == EditorWorkspaceSaveReason::WorkspaceSwitch ||
             reason == EditorWorkspaceSaveReason::ExplicitUserSave) {
             if (disk.active_workspace_id == baseline_active_workspace_id_) {
@@ -1196,7 +1264,7 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SaveWorkspaceState(
                 target_snap.allow_os_floating_viewports = allow_os_floating_viewports_;
             }
         }
-        result.merged_external_changes = true;
+        result.merged_external_changes = state_changed_externally;
     }
 
     // Write target workspace's sanitized INI atomically if provided.
@@ -1233,13 +1301,20 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SaveWorkspaceState(
     }
 
     target_snap.sha256 = written_sha;
-    ApplySnapshotToInMemory(target_snap);
+    SyncDiskViewPreservingBaselines(target_snap);
+    // Update baseline ONLY for ws_key (never for unreloaded sibling workspaces).
+    baseline_workspaces_[ws_key] = target_snap.workspaces.at(ws_key);
     loaded_ini_sha256_[ws_key] = effective_ini_sha;
-    if (result.merged_external_changes) {
-        RefreshIniBaselineHashesUnlocked();
+    baseline_workspace_revision_[ws_key] = target_snap.revision;
+    if (initialized_fresh_disk_snapshot) {
+        baseline_active_workspace_id_ = target_snap.active_workspace_id;
+        baseline_lock_layout_ = target_snap.lock_layout;
+        baseline_os_viewports_ = target_snap.allow_os_floating_viewports;
     }
     loaded_from_corrupt_fallback_ = false;
-    last_conflict_ = {};
+    if (!last_conflict_.detected || last_conflict_.conflicting_workspace_id == ws_key) {
+        last_conflict_ = {};
+    }
     result.ok = true;
     return result;
 }
@@ -1273,15 +1348,12 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SetActiveWorkspace(
              disk.sha256 != loaded_state_sha256_ || disk.revision != loaded_revision_);
 
     DiskSnapshot target_snap;
-    if (reason == EditorWorkspaceSaveReason::ForceOverwrite || !state_changed_externally) {
-        target_snap = BuildSnapshotFromInMemory();
-        target_snap.revision = std::max(loaded_revision_, disk.revision) + 1;
-    } else {
-        if (!disk_ok || !disk.valid_json || !disk.workspaces.contains(ws_key)) {
+    if (disk.exists && disk_ok && disk.valid_json) {
+        if (!disk.workspaces.contains(ws_key)) {
             last_conflict_ = EditorWorkspaceConflictInfo{
                     true,
                     "Workspace state was modified externally; kept newer disk state.",
-                    loaded_revision_,
+                    GetBaselineRevisionForWorkspace(ws_key),
                     disk.revision,
                     disk.last_writer_instance_id,
                     ws_key,
@@ -1291,13 +1363,31 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SetActiveWorkspace(
             result.error = last_conflict_.message;
             return result;
         }
-        // Merge active_workspace_id onto latest disk snapshot (preserving external custom presets).
+        // Merge active_workspace_id onto latest disk snapshot (preserving external workspaces/prefs).
         target_snap = disk;
-        if (reason != EditorWorkspaceSaveReason::AutoShutdown) {
+        if (reason != EditorWorkspaceSaveReason::AutoShutdown || !state_changed_externally) {
             target_snap.active_workspace_id = ws_key;
         }
-        target_snap.revision = disk.revision + 1;
-        result.merged_external_changes = true;
+        target_snap.revision = std::max(loaded_revision_, disk.revision) + 1;
+        result.merged_external_changes = state_changed_externally;
+    } else if (disk.exists && !repairing_same_corrupt_file &&
+               reason != EditorWorkspaceSaveReason::ForceOverwrite) {
+        last_conflict_ = EditorWorkspaceConflictInfo{
+                true,
+                "Workspace state was modified externally; kept newer disk state.",
+                loaded_revision_,
+                disk.revision,
+                disk.last_writer_instance_id,
+                ws_key,
+        };
+        result.conflict_detected = true;
+        result.conflict = last_conflict_;
+        result.error = last_conflict_.message;
+        return result;
+    } else {
+        target_snap = BuildSnapshotFromInMemory();
+        target_snap.active_workspace_id = ws_key;
+        target_snap.revision = std::max(loaded_revision_, disk.revision) + 1;
     }
 
     std::string written_sha;
@@ -1307,10 +1397,9 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SetActiveWorkspace(
         return result;
     }
     target_snap.sha256 = written_sha;
-    ApplySnapshotToInMemory(target_snap);
-    if (result.merged_external_changes) {
-        RefreshIniBaselineHashesUnlocked();
-    }
+    SyncDiskViewPreservingBaselines(target_snap);
+    baseline_active_workspace_id_ = target_snap.active_workspace_id;
+    loaded_from_corrupt_fallback_ = false;
     result.ok = true;
     return result;
 }
@@ -1340,29 +1429,31 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SetGlobalPreferences(
              disk.sha256 != loaded_state_sha256_ || disk.revision != loaded_revision_);
 
     DiskSnapshot target_snap;
-    if (reason == EditorWorkspaceSaveReason::ForceOverwrite || !state_changed_externally) {
-        target_snap = BuildSnapshotFromInMemory();
-        target_snap.revision = std::max(loaded_revision_, disk.revision) + 1;
-    } else {
-        if (!disk_ok || !disk.valid_json) {
-            last_conflict_ = EditorWorkspaceConflictInfo{
-                    true,
-                    "External workspace state modification prevented saving preferences.",
-                    loaded_revision_,
-                    disk.revision,
-                    disk.last_writer_instance_id,
-                    active_workspace_id_,
-            };
-            result.conflict_detected = true;
-            result.conflict = last_conflict_;
-            result.error = last_conflict_.message;
-            return result;
-        }
+    if (disk.exists && disk_ok && disk.valid_json) {
         target_snap = disk;
         target_snap.lock_layout = lock_layout;
         target_snap.allow_os_floating_viewports = allow_os_floating_viewports;
-        target_snap.revision = disk.revision + 1;
-        result.merged_external_changes = true;
+        target_snap.revision = std::max(loaded_revision_, disk.revision) + 1;
+        result.merged_external_changes = state_changed_externally;
+    } else if (disk.exists && !repairing_same_corrupt_file &&
+               reason != EditorWorkspaceSaveReason::ForceOverwrite) {
+        last_conflict_ = EditorWorkspaceConflictInfo{
+                true,
+                "External workspace state modification prevented saving preferences.",
+                loaded_revision_,
+                disk.revision,
+                disk.last_writer_instance_id,
+                active_workspace_id_,
+        };
+        result.conflict_detected = true;
+        result.conflict = last_conflict_;
+        result.error = last_conflict_.message;
+        return result;
+    } else {
+        target_snap = BuildSnapshotFromInMemory();
+        target_snap.lock_layout = lock_layout;
+        target_snap.allow_os_floating_viewports = allow_os_floating_viewports;
+        target_snap.revision = std::max(loaded_revision_, disk.revision) + 1;
     }
 
     std::string written_sha;
@@ -1372,10 +1463,11 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SetGlobalPreferences(
         return result;
     }
     target_snap.sha256 = written_sha;
-    ApplySnapshotToInMemory(target_snap);
-    if (result.merged_external_changes) {
-        RefreshIniBaselineHashesUnlocked();
-    }
+    // Never refresh unreloaded workspace layout baselines when updating global preferences!
+    SyncDiskViewPreservingBaselines(target_snap);
+    baseline_lock_layout_ = lock_layout_;
+    baseline_os_viewports_ = allow_os_floating_viewports_;
+    loaded_from_corrupt_fallback_ = false;
     result.ok = true;
     return result;
 }
@@ -1435,6 +1527,23 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SaveCurrentLayoutAs(
     DiskSnapshot disk;
     std::string disk_err;
     const bool disk_ok = ReadDiskSnapshotUnlocked(&disk, &disk_err);
+    const bool repairing_same_corrupt_file =
+            loaded_from_corrupt_fallback_ && disk.exists && !disk_ok &&
+            !loaded_state_sha256_.empty() && disk.sha256 == loaded_state_sha256_;
+    if (disk.exists && !disk_ok && !repairing_same_corrupt_file) {
+        last_conflict_ = EditorWorkspaceConflictInfo{
+                true,
+                "Workspace state file on disk was modified externally and is unreadable; refusing to overwrite.",
+                loaded_revision_,
+                disk.revision,
+                disk.last_writer_instance_id,
+                active_workspace_id_,
+        };
+        result.conflict_detected = true;
+        result.conflict = last_conflict_;
+        result.error = last_conflict_.message;
+        return result;
+    }
     DiskSnapshot target_snap = (disk.exists && disk_ok && disk.valid_json)
                                        ? disk
                                        : BuildSnapshotFromInMemory();
@@ -1488,9 +1597,13 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::SaveCurrentLayoutAs(
     }
 
     target_snap.sha256 = written_sha;
-    ApplySnapshotToInMemory(target_snap);
-    RefreshIniBaselineHashesUnlocked();
-    last_conflict_ = {};
+    SyncDiskViewPreservingBaselines(target_snap);
+    active_workspace_id_ = new_id;
+    baseline_active_workspace_id_ = new_id;
+    baseline_workspaces_[new_id] = rec;
+    loaded_ini_sha256_[new_id] = rec.ini_sha256;
+    baseline_workspace_revision_[new_id] = target_snap.revision;
+    loaded_from_corrupt_fallback_ = false;
     if (out_workspace_id != nullptr) {
         *out_workspace_id = new_id;
     }
@@ -1528,6 +1641,14 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::RenameCustomWorkspace(
     DiskSnapshot disk;
     std::string disk_err;
     const bool disk_ok = ReadDiskSnapshotUnlocked(&disk, &disk_err);
+    const bool repairing_same_corrupt_file =
+            loaded_from_corrupt_fallback_ && disk.exists && !disk_ok &&
+            !loaded_state_sha256_.empty() && disk.sha256 == loaded_state_sha256_;
+    if (disk.exists && !disk_ok && !repairing_same_corrupt_file) {
+        result.conflict_detected = true;
+        result.error = "Workspace state file on disk was modified externally and is unreadable.";
+        return result;
+    }
     DiskSnapshot target_snap = (disk.exists && disk_ok && disk.valid_json)
                                        ? disk
                                        : BuildSnapshotFromInMemory();
@@ -1552,8 +1673,11 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::RenameCustomWorkspace(
         return result;
     }
     target_snap.sha256 = written_sha;
-    ApplySnapshotToInMemory(target_snap);
-    RefreshIniBaselineHashesUnlocked();
+    SyncDiskViewPreservingBaselines(target_snap);
+    if (auto base_it = baseline_workspaces_.find(ws_key); base_it != baseline_workspaces_.end()) {
+        base_it->second.display_name = trimmed;
+    }
+    loaded_from_corrupt_fallback_ = false;
     result.ok = true;
     return result;
 }
@@ -1582,6 +1706,14 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::DeleteCustomWorkspace(std::str
     DiskSnapshot disk;
     std::string disk_err;
     const bool disk_ok = ReadDiskSnapshotUnlocked(&disk, &disk_err);
+    const bool repairing_same_corrupt_file =
+            loaded_from_corrupt_fallback_ && disk.exists && !disk_ok &&
+            !loaded_state_sha256_.empty() && disk.sha256 == loaded_state_sha256_;
+    if (disk.exists && !disk_ok && !repairing_same_corrupt_file) {
+        result.conflict_detected = true;
+        result.error = "Workspace state file on disk was modified externally and is unreadable.";
+        return result;
+    }
     DiskSnapshot target_snap = (disk.exists && disk_ok && disk.valid_json)
                                        ? disk
                                        : BuildSnapshotFromInMemory();
@@ -1596,7 +1728,8 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::DeleteCustomWorkspace(std::str
     target_snap.custom_order.erase(
             std::remove(target_snap.custom_order.begin(), target_snap.custom_order.end(), ws_key),
             target_snap.custom_order.end());
-    if (target_snap.active_workspace_id == ws_key) {
+    const bool cleared_disk_active = (target_snap.active_workspace_id == ws_key);
+    if (cleared_disk_active) {
         target_snap.active_workspace_id = "default";
     }
     target_snap.revision = std::max(loaded_revision_, target_snap.revision) + 1;
@@ -1617,8 +1750,17 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::DeleteCustomWorkspace(std::str
     }
 
     target_snap.sha256 = written_sha;
-    ApplySnapshotToInMemory(target_snap);
-    RefreshIniBaselineHashesUnlocked();
+    SyncDiskViewPreservingBaselines(target_snap);
+    baseline_workspaces_.erase(ws_key);
+    loaded_ini_sha256_.erase(ws_key);
+    baseline_workspace_revision_.erase(ws_key);
+    if (active_workspace_id_ == ws_key) {
+        active_workspace_id_ = "default";
+    }
+    if (cleared_disk_active) {
+        baseline_active_workspace_id_ = "default";
+    }
+    loaded_from_corrupt_fallback_ = false;
     result.ok = true;
     return result;
 }
@@ -1646,6 +1788,14 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::ResetBuiltinWorkspaceToFactory
     DiskSnapshot disk;
     std::string disk_err;
     const bool disk_ok = ReadDiskSnapshotUnlocked(&disk, &disk_err);
+    const bool repairing_same_corrupt_file =
+            loaded_from_corrupt_fallback_ && disk.exists && !disk_ok &&
+            !loaded_state_sha256_.empty() && disk.sha256 == loaded_state_sha256_;
+    if (disk.exists && !disk_ok && !repairing_same_corrupt_file) {
+        result.conflict_detected = true;
+        result.error = "Workspace state file on disk was modified externally and is unreadable.";
+        return result;
+    }
     DiskSnapshot target_snap = (disk.exists && disk_ok && disk.valid_json)
                                        ? disk
                                        : BuildSnapshotFromInMemory();
@@ -1671,8 +1821,14 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::ResetBuiltinWorkspaceToFactory
     }
 
     target_snap.sha256 = written_sha;
-    ApplySnapshotToInMemory(target_snap);
-    RefreshIniBaselineHashesUnlocked();
+    SyncDiskViewPreservingBaselines(target_snap);
+    baseline_workspaces_[ws_key] = target_snap.workspaces.at(ws_key);
+    loaded_ini_sha256_[ws_key] = "";
+    baseline_workspace_revision_[ws_key] = target_snap.revision;
+    loaded_from_corrupt_fallback_ = false;
+    if (!last_conflict_.detected || last_conflict_.conflicting_workspace_id == ws_key) {
+        last_conflict_ = {};
+    }
     result.ok = true;
     return result;
 }
@@ -1697,6 +1853,10 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::RestoreFactoryBuiltins() {
     std::string disk_err;
     const bool disk_ok = ReadDiskSnapshotUnlocked(&disk, &disk_err);
     // Start from latest disk snapshot so ALL user custom workspaces (P1-3) are 100% preserved!
+    if (disk.exists && !disk_ok && !disk.raw_bytes.empty()) {
+        std::string bak_err;
+        WriteFileAtomic(config_dir_ / "workspace_state.json.corrupt", disk.raw_bytes, &bak_err);
+    }
     DiskSnapshot target_snap = (disk.exists && disk_ok && disk.valid_json)
                                        ? disk
                                        : BuildSnapshotFromInMemory();
@@ -1732,8 +1892,17 @@ EditorWorkspaceSaveResult EditorWorkspaceManager::RestoreFactoryBuiltins() {
     }
 
     target_snap.sha256 = written_sha;
-    ApplySnapshotToInMemory(target_snap);
-    RefreshIniBaselineHashesUnlocked();
+    SyncDiskViewPreservingBaselines(target_snap);
+    active_workspace_id_ = "default";
+    baseline_active_workspace_id_ = "default";
+    lock_layout_ = false;
+    baseline_lock_layout_ = false;
+    for (const auto& spec : GetAllEditorWorkspaceLayoutSpecs()) {
+        baseline_workspaces_[spec.id] = target_snap.workspaces.at(spec.id);
+        loaded_ini_sha256_[spec.id] = "";
+        baseline_workspace_revision_[spec.id] = target_snap.revision;
+    }
+    loaded_from_corrupt_fallback_ = false;
     last_conflict_ = {};
     result.ok = true;
     return result;
@@ -1753,11 +1922,11 @@ bool EditorWorkspaceManager::ReloadFromDisk(std::string* out_error) {
         return false;
     }
     if (snap.exists && snap.valid_json) {
-        ApplySnapshotToInMemory(snap);
+        ApplyFullDiskReloadToInMemory(snap);
     } else {
         ResetToFactoryInMemory();
     }
-    RefreshIniBaselineHashesUnlocked();
+    RefreshAllIniBaselineHashesUnlocked();
     loaded_from_corrupt_fallback_ = false;
     last_conflict_ = {};
     return true;
