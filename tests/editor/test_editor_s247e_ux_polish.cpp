@@ -6,12 +6,16 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include "gobot/core/config/project_setting.hpp"
+#include "gobot/core/io/python_script.hpp"
+#include "gobot/core/io/resource.hpp"
 #include "gobot/core/io/resource_format_scene.hpp"
 #include "gobot/core/io/resource_loader.hpp"
 #include "gobot/core/io/resource_saver.hpp"
@@ -19,8 +23,12 @@
 #include "gobot/editor/editor.hpp"
 #include "gobot/editor/imgui/asset_browser_panel.hpp"
 #include "gobot/editor/imgui/inspector_panel.hpp"
+#include "gobot/editor/imgui/motion_planning_panel.hpp"
+#include "gobot/editor/imgui/python_panel.hpp"
 #include "gobot/editor/imgui/scene_view_3d_panel.hpp"
+#include "gobot/editor/motion_planning_session.hpp"
 #include "gobot/editor/node3d_editor.hpp"
+#include "gobot/editor/planning_scene_bridge.hpp"
 #include "gobot/main/engine_context.hpp"
 #include "gobot/rendering/render_server.hpp"
 #include "gobot/scene/collision_shape_3d.hpp"
@@ -33,10 +41,13 @@
 #include "gobot/scene/resources/plane_shape_3d.hpp"
 #include "gobot/scene/rigid_body_3d.hpp"
 #include "gobot/scene/robot_3d.hpp"
+#include "gobot/scene/scene_command.hpp"
+#include "gobot/scene/scene_initializer.hpp"
 #include "gobot/scene/scene_tree.hpp"
 #include "gobot/simulation/simulation_server.hpp"
 #include "imgui.h"
 #include "imgui_internal.h"
+#include <imgui_extension/gizmos/ImGuizmo.h>
 
 namespace {
 
@@ -392,6 +403,502 @@ TEST(TestEditorS247eUxPolish,
     }
     ImGui::End();
     ImGui::EndFrame();
+}
+
+void SetEnvPortable(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+std::string ReadTextFile(const std::filesystem::path& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+        return {};
+    }
+    return {std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>()};
+}
+
+struct PythonCounterState {
+    int ready{0};
+    int process{0};
+    int physics{0};
+    int exit{0};
+    bool valid{false};
+};
+
+PythonCounterState ParsePythonCounts(const std::string& raw) {
+    PythonCounterState s;
+    std::stringstream ss(raw);
+    char c1 = 0;
+    char c2 = 0;
+    char c3 = 0;
+    if ((ss >> s.ready >> c1 >> s.process >> c2 >> s.physics >> c3 >> s.exit) &&
+        c1 == ',' && c2 == ',' && c3 == ',') {
+        s.valid = true;
+    }
+    return s;
+}
+
+gobot::Robot3D* FindFirstRobotRecursive(gobot::Node* node) {
+    if (node == nullptr) {
+        return nullptr;
+    }
+    if (auto* robot = gobot::Object::PointerCastTo<gobot::Robot3D>(node)) {
+        return robot;
+    }
+    for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+        if (auto* r = FindFirstRobotRecursive(node->GetChild(static_cast<int>(i)))) {
+            return r;
+        }
+    }
+    return nullptr;
+}
+
+void EnsureAllSceneLoadersInitialized() {
+    static const bool initialized = [] {
+        gobot::SceneInitializer::Init();
+        return true;
+    }();
+    (void)initialized;
+}
+
+TEST(TestEditorS247eUxPolish,
+     WorkspaceSwitchPreservesActivePythonSessionAndScriptBuffer) {
+    ScopedTempDir proj("gobot_s247_combined_python");
+    ScopedTempDir cfg("gobot_s247_combined_python_cfg");
+    WriteTextFile(proj.Path() / "project.gobot", "{}\n");
+
+    SetEnvPortable("PYTHONNOUSERSITE", "1");
+    SetEnvPortable("GOBOT_PYTHON_EXECUTABLE", GOBOT_TEST_PYTHON_EXECUTABLE);
+    SetEnvPortable("PYTHONPATH", GOBOT_TEST_PYTHON_PATH);
+
+    const std::string script_source = R"PY(
+import pathlib
+import gobot
+
+class Script(gobot.NodeScript):
+    play_backend = gobot.PhysicsBackendType.Null
+
+    def __init__(self):
+        super().__init__()
+        self.ready_count = 0
+        self.process_count = 0
+        self.physics_count = 0
+        self.exit_count = 0
+
+    def _write(self):
+        p = pathlib.Path(self.context.project_path) / "counts.txt"
+        p.write_text(f"{self.ready_count},{self.process_count},{self.physics_count},{self.exit_count}")
+
+    def _ready(self):
+        self.ready_count += 1
+        self._write()
+
+    def _process(self, delta):
+        del delta
+        self.process_count += 1
+        self._write()
+
+    def _physics_process(self, delta):
+        del delta
+        self.physics_count += 1
+        self._write()
+
+    def _exit_tree(self):
+        self.exit_count += 1
+        self._write()
+)PY";
+    WriteTextFile(proj.Path() / "scripts" / "live_session.py", script_source);
+
+    S247eEditorFixture f(proj.Path());
+    ASSERT_TRUE(f.editor->EnableWorkspacePersistenceForTesting(cfg.Path()));
+    f.StepFrames(3);
+
+    auto script = gobot::MakeRef<gobot::PythonScript>();
+    script->SetPath("res://scripts/live_session.py", false);
+    script->SetSourceCode(script_source);
+    f.editor->GetEditedSceneRoot()->SetScript(script);
+
+    // Open and edit the script inside Scripting so Default keeps its factory panel visibility (closed).
+    ASSERT_TRUE(f.editor->SwitchWorkspace("scripting"));
+    f.StepFrames(3);
+    ASSERT_TRUE(f.editor->OpenPythonScriptFromPath("res://scripts/live_session.py"));
+    auto* python_panel = dynamic_cast<gobot::PythonPanel*>(
+            f.editor->FindEditorPanelNodeById("###python"));
+    ASSERT_NE(python_panel, nullptr);
+    EXPECT_TRUE(python_panel->IsOpened());
+    const std::string unsaved_marker = "# unsaved-buffer-survives-workspace-switch";
+    python_panel->SetEditorTextForTesting(script_source + "\n" + unsaved_marker + "\n");
+    ASSERT_TRUE(python_panel->IsScriptDirty());
+    f.StepFrames(2);
+
+    ASSERT_TRUE(f.editor->PlayScene()) << f.editor->GetScenePlaySessionLastError();
+    ASSERT_TRUE(f.editor->IsScenePlaySessionRunning());
+    gobot::Node* const initial_runtime_root = f.editor->GetActiveSceneRoot();
+    gobot::PhysicsWorld* const initial_world = f.simulation.GetWorld().Get();
+    ASSERT_NE(initial_runtime_root, nullptr);
+    ASSERT_NE(initial_world, nullptr);
+
+    EXPECT_GT(f.editor->AdvancePlayPhysics(0.04), 0);
+    f.StepFrames(2);
+    PythonCounterState prev = ParsePythonCounts(ReadTextFile(proj.Path() / "counts.txt"));
+    ASSERT_TRUE(prev.valid);
+    EXPECT_EQ(prev.ready, 1);
+    EXPECT_EQ(prev.exit, 0);
+    EXPECT_GT(prev.process, 0);
+    EXPECT_GT(prev.physics, 0);
+
+    const std::vector<std::string> sequence = {
+            "default",
+            "simulation",
+            "motion_planning",
+            "asset_authoring",
+            "scripting",
+            "default",
+    };
+
+    for (const std::string& ws_id : sequence) {
+        ASSERT_TRUE(f.editor->SwitchWorkspace(ws_id)) << ws_id;
+        f.StepFrames(3);
+        EXPECT_EQ(f.editor->GetActiveWorkspaceId(), ws_id);
+        const bool expected_python_open = (ws_id == "scripting" || ws_id == "simulation");
+        EXPECT_EQ(python_panel->IsOpened(), expected_python_open) << ws_id;
+
+        EXPECT_TRUE(f.editor->IsScenePlaySessionRunning()) << ws_id;
+        EXPECT_EQ(f.editor->GetActiveSceneRoot(), initial_runtime_root) << ws_id;
+        EXPECT_EQ(f.simulation.GetWorld().Get(), initial_world) << ws_id;
+
+        EXPECT_GT(f.editor->AdvancePlayPhysics(0.04), 0) << ws_id;
+        f.StepFrames(2);
+
+        const PythonCounterState cur = ParsePythonCounts(ReadTextFile(proj.Path() / "counts.txt"));
+        ASSERT_TRUE(cur.valid) << ws_id;
+        EXPECT_EQ(cur.ready, 1) << "Python session must not restart on switch to " << ws_id;
+        EXPECT_EQ(cur.exit, 0) << "Python session must not exit on switch to " << ws_id;
+        EXPECT_GT(cur.process, prev.process) << ws_id;
+        EXPECT_GT(cur.physics, prev.physics) << ws_id;
+        prev = cur;
+
+        EXPECT_EQ(python_panel->GetScriptLocalPath(), "res://scripts/live_session.py") << ws_id;
+        EXPECT_TRUE(python_panel->IsScriptDirty()) << ws_id;
+        EXPECT_NE(python_panel->GetEditorTextForTesting().find(unsaved_marker), std::string::npos) << ws_id;
+    }
+
+    // Transient maximize & bottom-drawer collapse during active Python Play session.
+    ASSERT_TRUE(f.editor->ToggleMaximizeViewport());
+    f.StepFrames(2);
+    EXPECT_GT(f.editor->AdvancePlayPhysics(0.04), 0);
+    f.StepFrames(2);
+    ASSERT_TRUE(f.editor->ToggleMaximizeViewport());
+    f.StepFrames(2);
+    ASSERT_TRUE(f.editor->ToggleBottomDrawer());
+    f.StepFrames(2);
+    EXPECT_GT(f.editor->AdvancePlayPhysics(0.04), 0);
+    f.StepFrames(2);
+    ASSERT_TRUE(f.editor->ToggleBottomDrawer());
+    f.StepFrames(2);
+
+    const PythonCounterState after_transient = ParsePythonCounts(ReadTextFile(proj.Path() / "counts.txt"));
+    ASSERT_TRUE(after_transient.valid);
+    EXPECT_EQ(after_transient.ready, 1);
+    EXPECT_EQ(after_transient.exit, 0);
+    EXPECT_GT(after_transient.process, prev.process);
+    EXPECT_GT(after_transient.physics, prev.physics);
+    EXPECT_TRUE(f.editor->IsScenePlaySessionRunning());
+    EXPECT_EQ(f.editor->GetActiveSceneRoot(), initial_runtime_root);
+    EXPECT_EQ(f.simulation.GetWorld().Get(), initial_world);
+
+    ASSERT_TRUE(f.editor->StopScene());
+    EXPECT_FALSE(f.editor->IsScenePlaySessionRunning());
+    const PythonCounterState stopped = ParsePythonCounts(ReadTextFile(proj.Path() / "counts.txt"));
+    ASSERT_TRUE(stopped.valid);
+    EXPECT_EQ(stopped.ready, 1);
+    EXPECT_EQ(stopped.exit, 1);
+    EXPECT_EQ(python_panel->GetScriptLocalPath(), "res://scripts/live_session.py");
+    EXPECT_TRUE(python_panel->IsScriptDirty());
+    EXPECT_NE(python_panel->GetEditorTextForTesting().find(unsaved_marker), std::string::npos);
+}
+
+TEST(TestEditorS247eUxPolish,
+     WorkspaceSwitchPreservesPlannedMotionTrajectoryAndPreviewState) {
+#if !defined(GOBOT_HAS_PLANNING)
+    GTEST_SKIP() << "Motion planning is disabled in this build.";
+#else
+    EnsureAllSceneLoadersInitialized();
+    const std::filesystem::path panda_src =
+            std::filesystem::path(GOBOT_ROOT_DIR) / "examples" / "panda_trajopt";
+    ASSERT_TRUE(std::filesystem::exists(panda_src / "world.jscn")) << panda_src;
+
+    ScopedTempDir proj("gobot_s247_combined_motion_planning");
+    ScopedTempDir cfg("gobot_s247_combined_motion_planning_cfg");
+    std::filesystem::copy(panda_src, proj.Path(), std::filesystem::copy_options::recursive);
+
+    S247eEditorFixture f(proj.Path());
+    ASSERT_TRUE(f.editor->EnableWorkspacePersistenceForTesting(cfg.Path()));
+    f.StepFrames(3);
+
+    ASSERT_TRUE(f.editor->OpenSceneFromPath("res://world.jscn"));
+    f.StepFrames(3);
+
+    ASSERT_TRUE(f.editor->SwitchWorkspace("motion_planning"));
+    f.StepFrames(3);
+    EXPECT_EQ(f.editor->GetActiveWorkspaceId(), "motion_planning");
+
+    auto* mp_panel = dynamic_cast<gobot::MotionPlanningPanel*>(
+            f.editor->FindEditorPanelNodeById("###motion_planning"));
+    ASSERT_NE(mp_panel, nullptr);
+    EXPECT_TRUE(mp_panel->IsOpened());
+    mp_panel->SetExecutionTelemetryChannel(2);
+    mp_panel->SetExecutionTelemetryJointIndex(3);
+
+    auto* planner = f.editor->GetMotionPlanningSession();
+    auto* bridge = f.editor->GetPlanningSceneBridge();
+    ASSERT_NE(planner, nullptr);
+    ASSERT_NE(bridge, nullptr);
+
+    gobot::Robot3D* panda = FindFirstRobotRecursive(f.editor->GetEditedSceneRoot());
+    ASSERT_NE(panda, nullptr);
+    const gobot::ObjectID pinned_id = panda->GetInstanceId();
+    planner->SetPinnedRobotId(pinned_id);
+    f.StepFrames(2);
+
+    Eigen::VectorXd start_q = bridge->GetCurrentJointPositions();
+    ASSERT_GE(start_q.size(), 7);
+    const double ready_vals[] = {0.0, -0.5, 0.0, -1.8, 0.0, 1.5, 0.785};
+    for (int i = 0; i < 7; ++i) {
+        start_q(i) = ready_vals[i];
+    }
+    Eigen::VectorXd goal_q = start_q;
+    goal_q(0) += 0.35;
+    planner->SetStartJointPositions(start_q);
+    planner->SetGoalJointPositions(goal_q);
+
+    gobot::MotionPlanningConfig mp_cfg = planner->GetConfig();
+    mp_cfg.strict_ccd = true;
+    mp_cfg.waypoints = 12;
+    mp_cfg.timeout_s = 10.0;
+    planner->SetConfig(mp_cfg);
+
+    ASSERT_TRUE(planner->StartPlan());
+    ASSERT_TRUE(planner->WaitForIdle(std::chrono::seconds(10)));
+    f.StepFrames(2);
+
+    const gobot::MotionPlanningDiagnostics diag0 = planner->GetDiagnostics();
+    ASSERT_EQ(diag0.status, gobot::MotionPlanningStatus::Ready) << diag0.status_message;
+    ASSERT_TRUE(planner->HasTrajectory());
+    ASSERT_GT(diag0.trajectory_duration_s, 0.0);
+    const auto dbg0 = planner->GetDebugOverlayData();
+    ASSERT_FALSE(dbg0.ee_path_points.empty());
+    ASSERT_FALSE(dbg0.is_stale);
+
+    ASSERT_TRUE(planner->StartPreview());
+    f.StepFrames(2);
+    ASSERT_TRUE(planner->GetTimelineState().visible);
+    ASSERT_TRUE(planner->GetTimelineState().playing);
+    ASSERT_FALSE(planner->GetPreviewOverlayMeshes().empty());
+
+    const double expected_duration = diag0.trajectory_duration_s;
+    const std::size_t expected_ee_count = dbg0.ee_path_points.size();
+    const gobot::Vector3 expected_ee_first = dbg0.ee_path_points.front();
+    const gobot::Vector3 expected_ee_last = dbg0.ee_path_points.back();
+    const double initial_preview_time = planner->GetTimelineState().current_time_s;
+
+    auto verify_trajectory_intact = [&](const std::string& label) {
+        EXPECT_EQ(planner->GetStatus(), gobot::MotionPlanningStatus::Ready) << label;
+        EXPECT_TRUE(planner->HasTrajectory()) << label;
+        EXPECT_DOUBLE_EQ(planner->GetDiagnostics().trajectory_duration_s, expected_duration) << label;
+        EXPECT_EQ(planner->GetPinnedRobotId(), pinned_id) << label;
+        const auto dbg = planner->GetDebugOverlayData();
+        EXPECT_FALSE(dbg.is_stale) << label;
+        ASSERT_EQ(dbg.ee_path_points.size(), expected_ee_count) << label;
+        EXPECT_TRUE(dbg.ee_path_points.front().isApprox(expected_ee_first, 1.0e-9)) << label;
+        EXPECT_TRUE(dbg.ee_path_points.back().isApprox(expected_ee_last, 1.0e-9)) << label;
+        EXPECT_TRUE(planner->GetTimelineState().visible) << label;
+        EXPECT_TRUE(planner->GetTimelineState().playing) << label;
+        EXPECT_FALSE(planner->GetPreviewOverlayMeshes().empty()) << label;
+    };
+
+    for (const std::string& ws_id :
+         std::vector<std::string>{"default", "simulation", "scripting", "asset_authoring", "motion_planning"}) {
+        ASSERT_TRUE(f.editor->SwitchWorkspace(ws_id)) << ws_id;
+        f.StepFrames(3);
+        EXPECT_EQ(f.editor->GetActiveWorkspaceId(), ws_id);
+        EXPECT_EQ(mp_panel->IsOpened(), ws_id == "motion_planning") << ws_id;
+        verify_trajectory_intact(ws_id);
+    }
+
+    ASSERT_TRUE(f.editor->ToggleMaximizeViewport());
+    f.StepFrames(2);
+    verify_trajectory_intact("maximized_viewport");
+    ASSERT_TRUE(f.editor->ToggleMaximizeViewport());
+    f.StepFrames(2);
+    verify_trajectory_intact("unmaximized_viewport");
+    ASSERT_TRUE(f.editor->ToggleBottomDrawer());
+    f.StepFrames(2);
+    verify_trajectory_intact("bottom_drawer_collapsed");
+    ASSERT_TRUE(f.editor->ToggleBottomDrawer());
+    f.StepFrames(2);
+    verify_trajectory_intact("bottom_drawer_expanded");
+
+    EXPECT_TRUE(mp_panel->IsOpened());
+    EXPECT_EQ(mp_panel->GetExecutionTelemetryChannel(), 2);
+    EXPECT_EQ(mp_panel->GetExecutionTelemetryJointIndex(), 3);
+    EXPECT_NE(planner->GetTimelineState().current_time_s, initial_preview_time);
+    planner->StopPreview();
+#endif
+}
+
+TEST(TestEditorS247eUxPolish,
+     WorkspaceSwitchPreservesUnsavedSceneEditsSelectionAndGizmoState) {
+    ScopedTempDir proj("gobot_s247_combined_authoring");
+    ScopedTempDir cfg("gobot_s247_combined_authoring_cfg");
+    WriteTextFile(proj.Path() / "project.gobot", "{}\n");
+
+    const gobot::Vector3 initial_box_pos(1.0, 0.0, 0.25);
+    const gobot::Vector3 unsaved_box_pos(1.45, -0.35, 0.62);
+
+    S247eEditorFixture f(proj.Path());
+    ASSERT_TRUE(f.editor->EnableWorkspacePersistenceForTesting(cfg.Path()));
+    f.StepFrames(3);
+
+    {
+        auto* root = gobot::Object::New<gobot::Node3D>();
+        root->SetName("WorkcellRoot");
+
+        auto* arm_mount = gobot::Object::New<gobot::Node3D>();
+        arm_mount->SetName("arm_mount");
+        arm_mount->SetPosition(gobot::Vector3(0.0, 0.0, 0.5));
+        root->AddChild(arm_mount);
+
+        auto* target_box = gobot::Object::New<gobot::MeshInstance3D>();
+        target_box->SetName("target_box");
+        target_box->SetPosition(initial_box_pos);
+        auto box_mesh = gobot::MakeRef<gobot::BoxMesh>();
+        box_mesh->SetSize(gobot::Vector3(0.4, 0.3, 0.25));
+        target_box->SetMesh(box_mesh);
+        root->AddChild(target_box);
+
+        ASSERT_TRUE(SaveNodeAsJscn(root, "res://workcell.jscn"));
+    }
+
+    const std::string saved_scene_bytes = ReadTextFile(proj.Path() / "workcell.jscn");
+    ASSERT_FALSE(saved_scene_bytes.empty());
+
+    ASSERT_TRUE(f.editor->OpenSceneFromPath("res://workcell.jscn"));
+    f.StepFrames(3);
+    ASSERT_FALSE(f.editor->IsSceneDirty());
+
+    gobot::Node3D* root = f.editor->GetEditedSceneRoot();
+    ASSERT_NE(root, nullptr);
+    auto find_child = [](gobot::Node* parent, std::string_view name) -> gobot::Node3D* {
+        for (std::size_t i = 0; i < parent->GetChildCount(); ++i) {
+            gobot::Node* child = parent->GetChild(static_cast<int>(i));
+            if (child != nullptr && child->GetName() == name) {
+                return dynamic_cast<gobot::Node3D*>(child);
+            }
+        }
+        return nullptr;
+    };
+    gobot::Node3D* arm_mount = find_child(root, "arm_mount");
+    gobot::Node3D* target_box = find_child(root, "target_box");
+    ASSERT_NE(arm_mount, nullptr);
+    ASSERT_NE(target_box, nullptr);
+
+    // Apply an unsaved transform edit through the Editor/EngineContext undoable command stack.
+    gobot::Affine3 edited_tf = target_box->GetTransform();
+    edited_tf.translation() = unsaved_box_pos;
+    ASSERT_TRUE(f.editor->GetEngineContext()->ExecuteSceneCommand(
+            std::make_unique<gobot::SetNode3DTransformCommand>(
+                    target_box->GetInstanceId(), edited_tf, /*global_space=*/false)));
+    ASSERT_TRUE(f.editor->IsSceneDirty());
+    ASSERT_TRUE(f.editor->GetEngineContext()->CanUndoSceneCommand());
+    ASSERT_TRUE(target_box->GetPosition().isApprox(unsaved_box_pos, 1.0e-6));
+
+    // Configure multi-selection, Gizmo state, and custom camera pose.
+    f.editor->SetSelectedNodes({arm_mount, target_box}, target_box);
+    auto* node3d = f.editor->GetNode3dEditor();
+    ASSERT_NE(node3d, nullptr);
+    node3d->SetImGuizmoOperation(static_cast<uint32_t>(ImGuizmo::ROTATE));
+    node3d->SetGizmoMode(gobot::Node3DEditor::GizmoMode::World);
+    node3d->SnapGuizmo() = true;
+    const gobot::EditorSceneViewState custom_cam{
+            .eye = gobot::Vector3(2.8, -1.9, 1.6),
+            .at = gobot::Vector3(0.5, -0.1, 0.4),
+            .up = gobot::Vector3::UnitZ(),
+            .fov_y = 48.0,
+    };
+    node3d->ApplySceneViewState(custom_cam);
+    f.StepFrames(2);
+
+    auto verify_authoring_state = [&](const std::string& label) {
+        EXPECT_TRUE(f.editor->IsSceneDirty()) << label;
+        EXPECT_TRUE(f.editor->GetEngineContext()->CanUndoSceneCommand()) << label;
+        EXPECT_TRUE(target_box->GetPosition().isApprox(unsaved_box_pos, 1.0e-6)) << label;
+        EXPECT_EQ(f.editor->GetSelected(), target_box) << label;
+        const auto selected = f.editor->GetSelectedNodes();
+        ASSERT_EQ(selected.size(), 2u) << label;
+        EXPECT_EQ(selected[0], arm_mount) << label;
+        EXPECT_EQ(selected[1], target_box) << label;
+        EXPECT_EQ(node3d->GetImGuizmoOperation(), static_cast<uint32_t>(ImGuizmo::ROTATE)) << label;
+        EXPECT_EQ(node3d->GetGizmoMode(), gobot::Node3DEditor::GizmoMode::World) << label;
+        EXPECT_TRUE(node3d->SnapGuizmo()) << label;
+        EXPECT_TRUE(node3d->GetSceneViewState().eye.isApprox(custom_cam.eye, 1.0e-5)) << label;
+        EXPECT_TRUE(node3d->GetSceneViewState().at.isApprox(custom_cam.at, 1.0e-5)) << label;
+        EXPECT_DOUBLE_EQ(node3d->GetSceneViewState().fov_y, 48.0) << label;
+    };
+
+    for (const std::string& ws_id : std::vector<std::string>{
+                 "asset_authoring", "simulation", "motion_planning", "scripting", "default"}) {
+        ASSERT_TRUE(f.editor->SwitchWorkspace(ws_id)) << ws_id;
+        f.StepFrames(3);
+        EXPECT_EQ(f.editor->GetActiveWorkspaceId(), ws_id);
+        verify_authoring_state(ws_id);
+    }
+
+    // Save custom layout, switch away and back, plus transient maximize & bottom drawer.
+    std::string custom_ws_id;
+    std::string err;
+    ASSERT_TRUE(f.editor->SaveCurrentLayoutAs("Authoring Lab", &custom_ws_id, &err)) << err;
+    f.StepFrames(2);
+    verify_authoring_state("custom_saved");
+
+    ASSERT_TRUE(f.editor->SwitchWorkspace("simulation"));
+    f.StepFrames(3);
+    verify_authoring_state("after_custom_to_simulation");
+
+    ASSERT_TRUE(f.editor->SwitchWorkspace(custom_ws_id));
+    f.StepFrames(3);
+    verify_authoring_state("back_to_custom");
+
+    ASSERT_TRUE(f.editor->ToggleMaximizeViewport());
+    f.StepFrames(2);
+    verify_authoring_state("maximized");
+    ASSERT_TRUE(f.editor->ToggleMaximizeViewport());
+    f.StepFrames(2);
+    verify_authoring_state("unmaximized");
+    ASSERT_TRUE(f.editor->ToggleBottomDrawer());
+    f.StepFrames(2);
+    verify_authoring_state("bottom_collapsed");
+    ASSERT_TRUE(f.editor->ToggleBottomDrawer());
+    f.StepFrames(2);
+    verify_authoring_state("bottom_expanded");
+
+    // Workspace switching must never silently write or alter the unsaved scene file on disk.
+    EXPECT_EQ(ReadTextFile(proj.Path() / "workcell.jscn"), saved_scene_bytes);
+
+    // Undo / Redo stack remains completely intact after all workspace transitions.
+    ASSERT_TRUE(f.editor->GetEngineContext()->UndoSceneCommand());
+    f.StepFrames(2);
+    EXPECT_FALSE(f.editor->IsSceneDirty());
+    EXPECT_TRUE(target_box->GetPosition().isApprox(initial_box_pos, 1.0e-6));
+
+    ASSERT_TRUE(f.editor->GetEngineContext()->RedoSceneCommand());
+    f.StepFrames(2);
+    EXPECT_TRUE(f.editor->IsSceneDirty());
+    EXPECT_TRUE(target_box->GetPosition().isApprox(unsaved_box_pos, 1.0e-6));
 }
 
 } // namespace

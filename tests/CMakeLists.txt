@@ -412,6 +412,11 @@ target_compile_definitions(test_editor_interactions
         PRIVATE
             GOBOT_TEST_PYTHON_PATH="${GOBOT_TEST_EMBEDDED_PYTHON_PATH}"
             GOBOT_TEST_PYTHON_EXECUTABLE="${GOBOT_TEST_BASE_PYTHON_EXECUTABLE}")
+target_compile_definitions(test_editor_s247e_ux_polish
+        PRIVATE
+            GOBOT_ROOT_DIR="${PROJECT_SOURCE_DIR}"
+            GOBOT_TEST_PYTHON_PATH="${GOBOT_TEST_EMBEDDED_PYTHON_PATH}"
+            GOBOT_TEST_PYTHON_EXECUTABLE="${GOBOT_TEST_BASE_PYTHON_EXECUTABLE}")
 target_compile_options(test_python_panel PUBLIC "${GOBOT_COMPILE_OPTIONS}")
 target_compile_definitions(test_python_panel
         PRIVATE
