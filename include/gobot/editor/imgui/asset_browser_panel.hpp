@@ -95,6 +95,9 @@ public:
     void SetViewMode(ViewMode mode) noexcept { view_mode_ = mode; }
     [[nodiscard]] ViewMode GetViewMode() const noexcept { return view_mode_; }
 
+    void SetSortField(AssetSortField sort_field);
+    [[nodiscard]] AssetSortField GetSortField() const noexcept { return query_.sort_field; }
+
     void SetTileSize(float size_px) noexcept;
     [[nodiscard]] float GetTileSize() const noexcept { return tile_size_; }
 

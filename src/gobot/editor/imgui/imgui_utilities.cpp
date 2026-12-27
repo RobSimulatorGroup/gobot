@@ -94,12 +94,33 @@ bool ImGuiUtilities::BeginPropertyGrid(const char* label,
                                        const char* tooltip,
                                        bool rightAlignNextColumn,
                                        const PropertyGridRowOptions& options) {
-    bool success = ImGui::BeginTable(label, 2, ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp |
-                                         ImGuiTableFlags_BordersInner | ImGuiTableFlags_BordersOuterH |
-                                         ImGuiTableFlags_PadOuterX | ImGuiTableFlags_NoSavedSettings);
+    const float avail_table_w = ImGui::GetContentRegionAvail().x;
+    // Adaptive layout (S2.4.7e e3):
+    // - Ultra-narrow (<210px, e.g. 740x700): stack label above full-width value widget so neither
+    //   property names nor dropdowns/arrays/Vec3 clip.
+    // - Medium/Wide (>=210px): 2-column side-by-side table with responsive label-to-value ratio.
+    const bool stacked_single_col = (avail_table_w > 1.0f && avail_table_w < 210.0f);
+    const float label_weight =
+            (avail_table_w >= 380.0f) ? 0.56f : ((avail_table_w >= 260.0f) ? 0.48f : 0.40f);
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding,
+                        ImVec2(ImGui::GetStyle().CellPadding.x,
+                               std::max(3.0f, ImGui::GetStyle().CellPadding.y + 1.0f)));
+    const ImGuiTableFlags table_flags = stacked_single_col
+            ? (ImGuiTableFlags_BordersOuterH | ImGuiTableFlags_PadOuterX | ImGuiTableFlags_NoSavedSettings)
+            : (ImGuiTableFlags_Resizable | ImGuiTableFlags_SizingStretchProp |
+               ImGuiTableFlags_BordersInner | ImGuiTableFlags_BordersOuterH |
+               ImGuiTableFlags_PadOuterX | ImGuiTableFlags_NoSavedSettings);
+    bool success = ImGui::BeginTable(label, stacked_single_col ? 1 : 2, table_flags);
+    if (!success) {
+        ImGui::PopStyleVar();
+    }
     if (success) {
-        ImGui::TableSetupColumn("PropertyName", 0, 0.58f);
-        ImGui::TableSetupColumn("Property", ImGuiTableColumnFlags_WidthStretch);
+        if (stacked_single_col) {
+            ImGui::TableSetupColumn("Property", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        } else {
+            ImGui::TableSetupColumn("PropertyName", 0, label_weight);
+            ImGui::TableSetupColumn("Property", ImGuiTableColumnFlags_WidthStretch, 1.0f);
+        }
 
         ImGui::TableNextRow();
         ImGui::TableNextColumn();
@@ -218,7 +239,12 @@ bool ImGuiUtilities::BeginPropertyGrid(const char* label,
             }
         }
 
-        ImGui::TableNextColumn();
+        if (stacked_single_col) {
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+        } else {
+            ImGui::TableNextColumn();
+        }
 
         if (rightAlignNextColumn)
             ImGui::SetNextItemWidth(-FLT_MIN);
@@ -231,6 +257,7 @@ bool ImGuiUtilities::BeginPropertyGrid(const char* label,
 void ImGuiUtilities::EndPropertyGrid() {
     ImGui::PopID();
     ImGui::EndTable();
+    ImGui::PopStyleVar();
 }
 
 

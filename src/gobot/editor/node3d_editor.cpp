@@ -18,15 +18,22 @@
 #include "gobot/core/os/os.hpp"
 #include "gobot/scene/scene_tree.hpp"
 #include "gobot/scene/scene_command.hpp"
+#include "gobot/scene/collision_shape_3d.hpp"
 #include "gobot/scene/joint_3d.hpp"
+#include "gobot/scene/link_3d.hpp"
+#include "gobot/scene/mesh_instance_3d.hpp"
 #include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/resources/plane_shape_3d.hpp"
+#include "gobot/scene/rigid_body_3d.hpp"
 #include "gobot/scene/robot_3d.hpp"
+#include "gobot/scene/terrain_3d.hpp"
 #include "gobot/log.hpp"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "imgui_extension/gizmos/ImGuizmo.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <optional>
@@ -63,6 +70,115 @@ bool ImGuiBlocksViewportInput() {
 
 bool IsFiniteVector(const Vector3& vector) {
     return std::isfinite(vector.x()) && std::isfinite(vector.y()) && std::isfinite(vector.z());
+}
+
+std::string ToLowerAsciiCopy(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (unsigned char c : text) {
+        out.push_back(static_cast<char>(std::tolower(c)));
+    }
+    return out;
+}
+
+bool IsLikelyGroundOrTerrainNode(const Node* node) {
+    if (node == nullptr) {
+        return true;
+    }
+    if (Object::PointerCastTo<const Terrain3D>(node) != nullptr) {
+        return true;
+    }
+    if (const auto* col = Object::PointerCastTo<const CollisionShape3D>(node)) {
+        if (col->GetShape().IsValid() &&
+            Object::PointerCastTo<const PlaneShape3D>(col->GetShape().Get()) != nullptr) {
+            return true;
+        }
+    }
+    const std::string lower = ToLowerAsciiCopy(node->GetName());
+    if (lower == "ground" || lower == "floor" || lower == "terrain" ||
+        lower == "terrain_world" || lower == "ground_plane" ||
+        lower.find("terrain") != std::string::npos ||
+        lower.find("heightfield") != std::string::npos ||
+        lower.find("ground_plane") != std::string::npos) {
+        return true;
+    }
+    return false;
+}
+
+bool IsLargeFlatBackdropBounds(const Vector3& min_pt, const Vector3& max_pt) {
+    const Vector3 ext = max_pt - min_pt;
+    const RealType horiz = std::max(ext.x(), ext.y());
+    const RealType height = std::max(static_cast<RealType>(0.0), ext.z());
+    if (horiz >= static_cast<RealType>(16.0) &&
+        height <= std::max(static_cast<RealType>(0.5), horiz * static_cast<RealType>(0.08))) {
+        return true;
+    }
+    if (horiz >= static_cast<RealType>(40.0)) {
+        return true;
+    }
+    return false;
+}
+
+void ExpandBounds(bool* has_bounds,
+                  Vector3* acc_min,
+                  Vector3* acc_max,
+                  const Vector3& bmin,
+                  const Vector3& bmax) {
+    if (!IsFiniteVector(bmin) || !IsFiniteVector(bmax)) {
+        return;
+    }
+    if (!(*has_bounds)) {
+        *acc_min = bmin;
+        *acc_max = bmax;
+        *has_bounds = true;
+    } else {
+        *acc_min = acc_min->cwiseMin(bmin);
+        *acc_max = acc_max->cwiseMax(bmax);
+    }
+}
+
+void CollectTopLevelRobots(const Node* node, std::vector<const Robot3D*>* out_robots) {
+    if (node == nullptr || out_robots == nullptr) {
+        return;
+    }
+    if (const auto* robot = Object::PointerCastTo<const Robot3D>(node)) {
+        out_robots->push_back(robot);
+        return; // ComputeNodeWorldBounds(robot) already covers mounted sub-robots/tools.
+    }
+    for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+        CollectTopLevelRobots(node->GetChild(static_cast<int>(i)), out_robots);
+    }
+}
+
+void CollectCompactNonTerrainBounds(const Node* node,
+                                    bool* has_bounds,
+                                    Vector3* acc_min,
+                                    Vector3* acc_max) {
+    if (node == nullptr || IsLikelyGroundOrTerrainNode(node)) {
+        return;
+    }
+    if (const auto* mesh = Object::PointerCastTo<const MeshInstance3D>(node)) {
+        Vector3 bmin = Vector3::Zero();
+        Vector3 bmax = Vector3::Zero();
+        if (EditorViewportRenderer::ComputeNodeWorldBounds(mesh, &bmin, &bmax) &&
+            !IsLargeFlatBackdropBounds(bmin, bmax)) {
+            ExpandBounds(has_bounds, acc_min, acc_max, bmin, bmax);
+        }
+        return;
+    }
+    if (const auto* rb = Object::PointerCastTo<const RigidBody3D>(node)) {
+        Vector3 bmin = Vector3::Zero();
+        Vector3 bmax = Vector3::Zero();
+        if (EditorViewportRenderer::ComputeNodeWorldBounds(rb, &bmin, &bmax) &&
+            !IsLargeFlatBackdropBounds(bmin, bmax)) {
+            ExpandBounds(has_bounds, acc_min, acc_max, bmin, bmax);
+        }
+        return;
+    }
+    for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+        CollectCompactNonTerrainBounds(node->GetChild(static_cast<int>(i)),
+                                       has_bounds, acc_min, acc_max);
+    }
 }
 
 void CopyMatrix4ToFloatArray(const Matrix4& src, float (&dst)[16]) {
@@ -171,6 +287,105 @@ void Node3DEditor::ResetCamera() {
 
     camera3d_->SetFovy(75.0);
     SetCameraOrbit({8.0f, 8.0f, 6.0f}, {0.0f, 0.0f, 0.0f}, Vector3::UnitZ());
+}
+
+bool Node3DEditor::ComputeDefaultSceneSubjectBounds(const Node* scene_root,
+                                                    Vector3* out_min,
+                                                    Vector3* out_max) {
+    if (scene_root == nullptr || out_min == nullptr || out_max == nullptr) {
+        return false;
+    }
+
+    // Pass 1: Frame all top-level Robot3D assemblies (ignoring ground/terrain completely).
+    std::vector<const Robot3D*> robots;
+    CollectTopLevelRobots(scene_root, &robots);
+    bool has_bounds = false;
+    Vector3 world_min = Vector3::Zero();
+    Vector3 world_max = Vector3::Zero();
+    for (const Robot3D* robot : robots) {
+        Vector3 rmin = Vector3::Zero();
+        Vector3 rmax = Vector3::Zero();
+        if (EditorViewportRenderer::ComputeNodeWorldBounds(robot, &rmin, &rmax)) {
+            ExpandBounds(&has_bounds, &world_min, &world_max, rmin, rmax);
+        }
+    }
+
+    // Pass 2: If no Robot3D exists, frame compact non-ground/non-terrain scene subjects.
+    if (!has_bounds) {
+        CollectCompactNonTerrainBounds(scene_root, &has_bounds, &world_min, &world_max);
+    }
+
+    if (!has_bounds || !IsFiniteVector(world_min) || !IsFiniteVector(world_max)) {
+        return false;
+    }
+    const RealType radius = (world_max - world_min).norm() * static_cast<RealType>(0.5);
+    if (!std::isfinite(radius) || radius <= static_cast<RealType>(1e-4) ||
+        radius > static_cast<RealType>(500.0)) {
+        return false;
+    }
+    *out_min = world_min;
+    *out_max = world_max;
+    return true;
+}
+
+bool Node3DEditor::FrameDefaultSceneSubject(const Node* scene_root) {
+    if (camera3d_ == nullptr || scene_root == nullptr) {
+        return false;
+    }
+    Vector3 world_min = Vector3::Zero();
+    Vector3 world_max = Vector3::Zero();
+    if (!ComputeDefaultSceneSubjectBounds(scene_root, &world_min, &world_max)) {
+        return false;
+    }
+
+    const Vector3 center = (world_min + world_max) * static_cast<RealType>(0.5);
+    const Vector3 extents = world_max - world_min;
+    const RealType radius = extents.norm() * static_cast<RealType>(0.5);
+
+    constexpr RealType kDefaultHeroFovDeg = 45.0;
+    constexpr RealType kDegToRad = Math_PI / 180.0;
+    const RealType half_vfov = kDefaultHeroFovDeg * kDegToRad * static_cast<RealType>(0.5);
+    const RealType aspect = std::clamp(camera3d_->GetAspect(),
+                                       static_cast<RealType>(0.75),
+                                       static_cast<RealType>(2.5));
+    const RealType half_hfov = std::atan(std::tan(half_vfov) * aspect);
+
+    // Target ~56-58% vertical viewport fill with gentle top headroom clear of wrapped 2-row toolbars.
+    const RealType half_h = std::max(extents.z() * static_cast<RealType>(0.5),
+                                     radius * static_cast<RealType>(0.62));
+    const RealType horiz_radius =
+            std::hypot(extents.x(), extents.y()) * static_cast<RealType>(0.5);
+    const RealType half_w = std::max(horiz_radius, radius * static_cast<RealType>(0.62));
+    const RealType fit_v = (half_h / std::max(std::tan(half_vfov), static_cast<RealType>(1e-3))) *
+                           static_cast<RealType>(1.72);
+    const RealType fit_h = (half_w / std::max(std::tan(half_hfov), static_cast<RealType>(1e-3))) *
+                           static_cast<RealType>(1.55);
+    const RealType near_guard = radius + camera3d_->GetNear() * static_cast<RealType>(4.0);
+    const RealType dist = std::max({static_cast<RealType>(0.6), fit_v, fit_h, near_guard});
+
+    // Studio front-right 3/4 hero angle (+X forward, +Z up) so humanoids/arms face the camera.
+    Vector3 dir_from_target(static_cast<RealType>(0.72),
+                            static_cast<RealType>(-0.58),
+                            static_cast<RealType>(0.38));
+    dir_from_target.normalize();
+    const Vector3 look_target(center.x(),
+                              center.y(),
+                              center.z() + extents.z() * static_cast<RealType>(0.04));
+    const Vector3 eye = look_target + dir_from_target * dist;
+    if (!IsFiniteVector(eye) || !IsFiniteVector(look_target)) {
+        return false;
+    }
+
+    mouse_down_ = false;
+    prev_left_mouse_down_ = false;
+    ctrl_orbit_gesture_active_ = false;
+    ctrl_orbit_started_with_press_ = false;
+    ctrl_orbit_engaged_ = false;
+    zoom_pivot_ = center;
+    zoom_pivot_valid_ = true;
+    camera3d_->SetFovy(kDefaultHeroFovDeg);
+    SetCameraOrbit(eye, look_target, Vector3::UnitZ());
+    return true;
 }
 
 EditorSceneViewState Node3DEditor::GetSceneViewState() const {

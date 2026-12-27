@@ -848,6 +848,51 @@ void SceneView3DPanel::OnImGuiContent()
                             ImGui::GetWindowDrawList(),
                             dragged_joint != nullptr);
     }
+    // Stack bottom-left viewport HUD badges upward cleanly so Selection, IK Ghost, Trajectory,
+    // and Motion Planning badges never overlap (S2.4.7e e4).
+    float bottom_left_hud_y = scene_view_position.y + scene_view_size.y - 10.0f;
+    if (scene_view_size.x >= 180.0f && scene_view_size.y >= 120.0f) {
+        const auto& selected_nodes = editor->GetSelectedNodes();
+        Node* primary_sel = editor->GetSelected();
+        if (primary_sel != nullptr && !selected_nodes.empty()) {
+            std::string sel_label;
+            if (selected_nodes.size() == 1u) {
+                const auto type_sv = primary_sel->GetType().get_name();
+                const std::string type_name(type_sv.data(), type_sv.size());
+                sel_label = fmt::format("{}  ·  {}", primary_sel->GetName(), type_name);
+            } else {
+                sel_label = fmt::format("{}  (+{} selected)",
+                                        primary_sel->GetName(),
+                                        selected_nodes.size() - 1u);
+            }
+            const ImVec2 pad{9.0f, 5.0f};
+            const float max_badge_w = std::max(80.0f, scene_view_size.x - 24.0f);
+            const float max_text_w = std::max(40.0f, max_badge_w - pad.x * 2.0f);
+            ImVec2 tsz = ImGui::CalcTextSize(sel_label.c_str());
+            if (tsz.x > max_text_w && sel_label.size() > 6u) {
+                while (sel_label.size() > 4u &&
+                       ImGui::CalcTextSize((sel_label + "...").c_str()).x > max_text_w) {
+                    sel_label.pop_back();
+                }
+                sel_label += "...";
+                tsz = ImGui::CalcTextSize(sel_label.c_str());
+            }
+            auto* draw_list = ImGui::GetWindowDrawList();
+            const float box_h = tsz.y + pad.y * 2.0f;
+            const ImVec2 bmin{scene_view_position.x + 10.0f, bottom_left_hud_y - box_h};
+            const ImVec2 bmax{bmin.x + std::min(tsz.x + pad.x * 2.0f, max_badge_w), bottom_left_hud_y};
+            ImVec4 bg_col = ImGui::GetStyleColorVec4(ImGuiCol_PopupBg);
+            bg_col.w = 0.80f;
+            ImVec4 border_col = ImGui::GetStyleColorVec4(ImGuiCol_Border);
+            border_col.w = std::max(border_col.w, 0.55f);
+            draw_list->AddRectFilled(bmin, bmax, ImGui::ColorConvertFloat4ToU32(bg_col), 5.0f);
+            draw_list->AddRect(bmin, bmax, ImGui::ColorConvertFloat4ToU32(border_col), 5.0f, 0, 1.0f);
+            draw_list->AddText({bmin.x + pad.x, bmin.y + pad.y},
+                               ImGui::GetColorU32(ImGuiCol_Text),
+                               sel_label.c_str());
+            bottom_left_hud_y = bmin.y - 6.0f;
+        }
+    }
     if (ik_session != nullptr && !play_session_active && ik_session->IsEnabled()) {
         const IKGhostDiagnostics diag = ik_session->GetDiagnostics();
         auto* draw_list = ImGui::GetWindowDrawList();
@@ -907,10 +952,9 @@ void SceneView3DPanel::OnImGuiContent()
         const ImVec2 pad{10.0f, 6.0f};
         const float dot_radius = 4.5f;
         const float dot_space = dot_radius * 2.0f + 8.0f;
-        const ImVec2 box_min{scene_view_position.x + 10.0f,
-                             scene_view_position.y + scene_view_size.y - text_size.y - pad.y * 2.0f - 10.0f};
-        const ImVec2 box_max{box_min.x + pad.x * 2.0f + dot_space + text_size.x,
-                             box_min.y + text_size.y + pad.y * 2.0f};
+        const float box_h = text_size.y + pad.y * 2.0f;
+        const ImVec2 box_min{scene_view_position.x + 10.0f, bottom_left_hud_y - box_h};
+        const ImVec2 box_max{box_min.x + pad.x * 2.0f + dot_space + text_size.x, bottom_left_hud_y};
         draw_list->AddRectFilled(box_min, box_max, IM_COL32(22, 24, 28, 215), 5.0f);
         draw_list->AddRect(box_min, box_max, badge_col, 5.0f, 0, 1.5f);
         draw_list->AddCircleFilled({box_min.x + pad.x + dot_radius,
@@ -919,6 +963,7 @@ void SceneView3DPanel::OnImGuiContent()
         draw_list->AddText({box_min.x + pad.x + dot_space, box_min.y + pad.y},
                            IM_COL32(242, 245, 248, 255),
                            badge_text.c_str());
+        bottom_left_hud_y = box_min.y - 6.0f;
     }
     if (exec_session != nullptr && exec_session->IsActive()) {
         std::string etext;
@@ -927,13 +972,13 @@ void SceneView3DPanel::OnImGuiContent()
             auto* draw_list = ImGui::GetWindowDrawList();
             const ImVec2 tsz = ImGui::CalcTextSize(etext.c_str());
             const ImVec2 pad{10.0f, 5.0f};
-            const ImVec2 bmin{scene_view_position.x + 10.0f,
-                              scene_view_position.y + scene_view_size.y - tsz.y - pad.y * 2.0f - 10.0f};
-            const ImVec2 bmax{bmin.x + pad.x * 2.0f + tsz.x,
-                              bmin.y + tsz.y + pad.y * 2.0f};
+            const float box_h = tsz.y + pad.y * 2.0f;
+            const ImVec2 bmin{scene_view_position.x + 10.0f, bottom_left_hud_y - box_h};
+            const ImVec2 bmax{bmin.x + pad.x * 2.0f + tsz.x, bottom_left_hud_y};
             draw_list->AddRectFilled(bmin, bmax, IM_COL32(22, 24, 28, 220), 5.0f);
             draw_list->AddRect(bmin, bmax, ecol, 5.0f, 0, 1.5f);
             draw_list->AddText({bmin.x + pad.x, bmin.y + pad.y}, IM_COL32(242, 245, 248, 255), etext.c_str());
+            bottom_left_hud_y = bmin.y - 6.0f;
         }
     } else if (planning_session != nullptr && !editor->IsPlayActiveOrResetPending()) {
         const MotionPlanningDiagnostics pdiag = planning_session->GetDiagnostics();
@@ -962,14 +1007,13 @@ void SceneView3DPanel::OnImGuiContent()
             }
             const ImVec2 tsz = ImGui::CalcTextSize(ptext.c_str());
             const ImVec2 pad{10.0f, 5.0f};
-            const float y_offset = (ik_session != nullptr && ik_session->IsEnabled()) ? 44.0f : 10.0f;
-            const ImVec2 bmin{scene_view_position.x + 10.0f,
-                              scene_view_position.y + scene_view_size.y - tsz.y - pad.y * 2.0f - y_offset};
-            const ImVec2 bmax{bmin.x + pad.x * 2.0f + tsz.x,
-                              bmin.y + tsz.y + pad.y * 2.0f};
+            const float box_h = tsz.y + pad.y * 2.0f;
+            const ImVec2 bmin{scene_view_position.x + 10.0f, bottom_left_hud_y - box_h};
+            const ImVec2 bmax{bmin.x + pad.x * 2.0f + tsz.x, bottom_left_hud_y};
             draw_list->AddRectFilled(bmin, bmax, IM_COL32(22, 24, 28, 215), 5.0f);
             draw_list->AddRect(bmin, bmax, pcol, 5.0f, 0, 1.5f);
             draw_list->AddText({bmin.x + pad.x, bmin.y + pad.y}, IM_COL32(242, 245, 248, 255), ptext.c_str());
+            bottom_left_hud_y = bmin.y - 6.0f;
         }
     }
     if (drag_force_active_) {
@@ -1855,69 +1899,71 @@ void SceneView3DPanel::ToolBar()
 
 ImVec2 SceneView3DPanel::GetToolBarSize(const ImVec2& screen_position) const {
     const float base_font_size = ImGui::GetFontSize();
-    const float button_extent = std::max(30.0f, base_font_size * 1.32f);
-    const float spacing = 4.0f;
-    const float separator_width = 9.0f;
+    const float button_extent = std::max(28.0f, base_font_size * 1.30f);
+    const float spacing = 3.0f;
+    const float separator_width = 10.0f;
+    const float pad_x = 6.0f;
+    const float pad_y = 4.0f;
     const float content_right = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x - 8.0f;
     // Reserve the top-right ViewCube band (128px + 8px margin) so narrow viewports (e.g. Scripting)
     // wrap toolbar icons cleanly to the left of the orientation cube instead of colliding with it.
     const float view_cube_reserved_w =
             (ImGui::GetWindowWidth() >= 300.0f) ? 136.0f : 0.0f;
-    const float min_row_width = button_extent * 3.0f + spacing * 2.0f;
+    const float min_row_width = button_extent * 3.0f + spacing * 2.0f + pad_x * 2.0f;
     const float right_limit = std::max(screen_position.x + min_row_width,
                                        content_right - view_cube_reserved_w);
+    const float inner_start_x = screen_position.x + pad_x;
+    const float inner_right_limit = std::max(inner_start_x + button_extent, right_limit - pad_x);
 
-    constexpr int button_count = 15;
-    constexpr int separator_count = 7;
-    const float toolbar_width = button_count * button_extent +
-                                separator_count * separator_width +
-                                (button_count + separator_count - 1) * spacing;
+    // 5 functional groups wrapped atomically so groups never split mid-group and rows never end
+    // with an orphaned trailing separator (S2.4.7e e4):
+    //   Group 0: Select (1)
+    //   Group 1: Transform (5: translate, rotate, scale, universal, bounds)
+    //   Group 2: Precision (2: snap, gizmo_space)
+    //   Group 3: Robotics (4: assembly, motion, ik_goal, joint_handles)
+    //   Group 4: View & QA (3: renderer, assembly_diagnostics, maximize_viewport)
+    constexpr int kGroupButtonCounts[5] = {1, 5, 2, 4, 3};
+    const auto group_width_for = [&](int count) -> float {
+        return count * button_extent + std::max(0, count - 1) * spacing;
+    };
 
-    if (screen_position.x + toolbar_width <= right_limit) {
-        return {toolbar_width, button_extent};
-    }
-
-    const float available_width = std::max(button_extent, right_limit - screen_position.x);
+    const float available_inner_w = std::max(button_extent, inner_right_limit - inner_start_x);
     int row_count = 1;
     float row_width = 0.0f;
     float max_row_width = 0.0f;
-    auto add_item = [&](float item_width) {
-        if (row_width > 0.0f && screen_position.x + row_width + spacing + item_width > right_limit) {
-            max_row_width = std::max(max_row_width, row_width);
-            row_width = 0.0f;
-            ++row_count;
-        }
+    for (int g = 0; g < 5; ++g) {
+        const float gw = group_width_for(kGroupButtonCounts[g]);
         if (row_width > 0.0f) {
-            row_width += spacing;
+            const float needed = spacing + separator_width + spacing + gw;
+            if (inner_start_x + row_width + needed > inner_right_limit) {
+                max_row_width = std::max(max_row_width, row_width);
+                row_width = 0.0f;
+                ++row_count;
+            } else {
+                row_width += spacing + separator_width + spacing;
+            }
         }
-        row_width += item_width;
-    };
-
-    add_item(button_extent); // select
-    add_item(separator_width);
-    add_item(button_extent); // translate
-    add_item(button_extent); // rotate
-    add_item(button_extent); // scale
-    add_item(separator_width);
-    add_item(button_extent); // universal
-    add_item(separator_width);
-    add_item(button_extent); // bounds
-    add_item(separator_width);
-    add_item(button_extent); // snap
-    add_item(button_extent); // gizmo_space
-    add_item(separator_width);
-    add_item(button_extent); // assembly_mode
-    add_item(button_extent); // motion_mode
-    add_item(button_extent); // ik_goal_mode
-    add_item(button_extent); // joint_handles_mode
-    add_item(separator_width);
-    add_item(button_extent); // renderer_mode
-    add_item(button_extent); // assembly_diagnostics
-    add_item(separator_width);
-    add_item(button_extent); // maximize_viewport
+        // If even a single group is wider than an ultra-narrow viewport, fall back to item wrap.
+        if (row_width == 0.0f && inner_start_x + gw > inner_right_limit) {
+            for (int b = 0; b < kGroupButtonCounts[g]; ++b) {
+                if (row_width > 0.0f && inner_start_x + row_width + spacing + button_extent > inner_right_limit) {
+                    max_row_width = std::max(max_row_width, row_width);
+                    row_width = 0.0f;
+                    ++row_count;
+                }
+                if (row_width > 0.0f) {
+                    row_width += spacing;
+                }
+                row_width += button_extent;
+            }
+        } else {
+            row_width += gw;
+        }
+    }
     max_row_width = std::max(max_row_width, row_width);
 
-    return {std::min(max_row_width, available_width), row_count * button_extent + (row_count - 1) * spacing};
+    return {std::min(max_row_width, available_inner_w) + pad_x * 2.0f,
+            row_count * button_extent + (row_count - 1) * spacing + pad_y * 2.0f};
 }
 
 void SceneView3DPanel::ToolBar(const ImVec2& screen_position)
@@ -1926,21 +1972,40 @@ void SceneView3DPanel::ToolBar(const ImVec2& screen_position)
     auto* root = Editor::GetInstance()->GetActiveSceneRoot();
     auto* active_robot = FindActiveRobot(root, ResolveHoveredNode(root, hovered_node_id_));
     const float base_font_size = ImGui::GetFontSize();
-    const float button_extent = std::max(30.0f, base_font_size * 1.32f);
+    const float button_extent = std::max(28.0f, base_font_size * 1.30f);
     const ImVec2 button_size{button_extent, button_extent};
-    const float icon_font_size = std::max(18.0f, base_font_size * 1.08f);
-    const float separator_height = button_extent * 0.68f;
+    const float icon_font_size = std::max(17.0f, base_font_size * 1.04f);
+    const float separator_height = button_extent * 0.62f;
+    const float spacing = 3.0f;
+    const float separator_width = 10.0f;
+    const float pad_x = 6.0f;
+    const float pad_y = 4.0f;
     const float rounding = 4.0f;
     const float content_right = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x - 8.0f;
     const float view_cube_reserved_w =
             (ImGui::GetWindowWidth() >= 300.0f) ? 136.0f : 0.0f;
-    const float min_row_width = button_extent * 3.0f + 8.0f;
+    const float min_row_width = button_extent * 3.0f + spacing * 2.0f + pad_x * 2.0f;
     const float right_limit = std::max(screen_position.x + min_row_width,
                                        content_right - view_cube_reserved_w);
-    const float row_start_x = screen_position.x;
+    const float row_start_x = screen_position.x + pad_x;
+    const float inner_right_limit = std::max(row_start_x + button_extent, right_limit - pad_x);
 
-    ImGui::SetCursorScreenPos(screen_position);
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {4.0f, 4.0f});
+    // Unified floating toolbar container pill (S2.4.7e e4), derived from current theme colors.
+    const ImVec2 pill_size = GetToolBarSize(screen_position);
+    {
+        auto* draw_list = ImGui::GetWindowDrawList();
+        const ImVec2 pill_min = screen_position;
+        const ImVec2 pill_max{screen_position.x + pill_size.x, screen_position.y + pill_size.y};
+        ImVec4 bg_col = ImGui::GetStyleColorVec4(ImGuiCol_PopupBg);
+        bg_col.w = 0.84f;
+        ImVec4 border_col = ImGui::GetStyleColorVec4(ImGuiCol_Border);
+        border_col.w = std::max(border_col.w, 0.55f);
+        draw_list->AddRectFilled(pill_min, pill_max, ImGui::ColorConvertFloat4ToU32(bg_col), 6.0f);
+        draw_list->AddRect(pill_min, pill_max, ImGui::ColorConvertFloat4ToU32(border_col), 6.0f, 0, 1.0f);
+    }
+
+    ImGui::SetCursorScreenPos({row_start_x, screen_position.y + pad_y});
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {spacing, spacing});
 
     struct ToolbarButtonStyle {
         ImVec2 size;
@@ -1951,9 +2016,9 @@ void SceneView3DPanel::ToolBar(const ImVec2& screen_position)
 
     auto wrap_toolbar_item = [&](float item_width) {
         const ImVec2 cursor = ImGui::GetCursorScreenPos();
-        if (cursor.x > row_start_x && cursor.x + item_width > right_limit) {
+        if (cursor.x > row_start_x && cursor.x + item_width > inner_right_limit) {
             ImGui::NewLine();
-            ImGui::SetCursorScreenPos({row_start_x, cursor.y + button_size.y + 4.0f});
+            ImGui::SetCursorScreenPos({row_start_x, cursor.y + button_size.y + spacing});
         }
     };
 
@@ -2015,30 +2080,37 @@ void SceneView3DPanel::ToolBar(const ImVec2& screen_position)
         });
     };
 
-    auto draw_separator = [&]() {
-        wrap_toolbar_item(9.0f);
+    auto begin_next_group = [&](int next_group_button_count) {
+        const float next_gw = next_group_button_count * button_extent +
+                              std::max(0, next_group_button_count - 1) * spacing;
         const ImVec2 cursor = ImGui::GetCursorScreenPos();
-        auto* draw_list = ImGui::GetWindowDrawList();
-        const float x = cursor.x + 4.0f;
-        const float y = cursor.y + (button_size.y - separator_height) * 0.5f;
-        draw_list->AddLine({x, y},
-                           {x, y + separator_height},
-                           ImGui::GetColorU32(ImGuiCol_Separator),
-                           1.0f);
-        ImGui::Dummy({9.0f, button_size.y});
-        ImGui::SameLine();
+        if (cursor.x > row_start_x) {
+            if (cursor.x + separator_width + spacing + next_gw > inner_right_limit) {
+                // Wrap the whole next group onto a fresh row without leaving a trailing divider.
+                ImGui::NewLine();
+                ImGui::SetCursorScreenPos({row_start_x, cursor.y + button_size.y + spacing});
+                return;
+            }
+            auto* draw_list = ImGui::GetWindowDrawList();
+            const float x = cursor.x + separator_width * 0.5f;
+            const float y = cursor.y + (button_size.y - separator_height) * 0.5f;
+            draw_list->AddLine({x, y},
+                               {x, y + separator_height},
+                               ImGui::GetColorU32(ImGuiCol_Separator),
+                               1.0f);
+            ImGui::Dummy({separator_width, button_size.y});
+            ImGui::SameLine();
+        }
     };
 
     draw_operation_button("select", ICON_MDI_CURSOR_DEFAULT, "Select nodes in the viewport", Node3DEditor::InvalidGuizmoOperation());
-    draw_separator();
+    begin_next_group(5);
     draw_operation_button("translate", ICON_MDI_ARROW_ALL, "Move selected Node3D", ImGuizmo::TRANSLATE);
     draw_operation_button("rotate", ICON_MDI_ROTATE_3D, "Rotate selected Node3D", ImGuizmo::ROTATE);
     draw_operation_button("scale", ICON_MDI_ARROW_EXPAND_ALL, "Scale selected Node3D", ImGuizmo::SCALE);
-    draw_separator();
     draw_operation_button("universal", ICON_MDI_CROP_ROTATE, "Universal transform gizmo", ImGuizmo::UNIVERSAL);
-    draw_separator();
     draw_operation_button("bounds", ICON_MDI_BORDER_NONE, "Edit selection bounds", ImGuizmo::BOUNDS);
-    draw_separator();
+    begin_next_group(2);
 
     {
         const bool selected = node3d_editor->SnapGuizmo();
@@ -2058,7 +2130,7 @@ void SceneView3DPanel::ToolBar(const ImVec2& screen_position)
                             });
     }
 
-    draw_separator();
+    begin_next_group(4);
 
     {
         const bool robot_available = active_robot != nullptr;
@@ -2120,7 +2192,7 @@ void SceneView3DPanel::ToolBar(const ImVec2& screen_position)
         }
     }
 
-    draw_separator();
+    begin_next_group(3);
 
     bool open_renderer_popup = false;
     auto* render_server = RS::GetInstance();
@@ -2303,7 +2375,6 @@ void SceneView3DPanel::ToolBar(const ImVec2& screen_position)
         ImGui::EndPopup();
     }
 
-    draw_separator();
     {
         auto* editor_inst = Editor::GetInstanceOrNull();
         const bool viewport_maximized =
