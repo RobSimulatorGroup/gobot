@@ -3630,11 +3630,12 @@ void Editor::EnsureTransientStateAllowsPanel(std::string_view canonical_id) {
         ExitMaximizePanel();
     }
     if (bottom_drawer_collapsed_) {
+        const ImGuiID dockspace_id = ComputeEditorDockspaceId();
         const bool is_collapsed =
                 std::find(collapsed_bottom_panel_ids_.begin(),
                           collapsed_bottom_panel_ids_.end(),
                           std::string(desc->id)) != collapsed_bottom_panel_ids_.end() ||
-                IsPanelInBottomDrawerSlot(active_workspace_preset_, desc->id);
+                IsPanelDockedInBottomDrawer(dockspace_id, active_workspace_preset_, desc->id);
         if (is_collapsed) {
             SetBottomDrawerCollapsed(false);
         }
@@ -3845,26 +3846,31 @@ void Editor::ProcessPendingTransientLayoutActionBeforeFrame() {
         }
 
         const ImGuiID dockspace_id = ComputeEditorDockspaceId();
+        const std::vector<ImGuiID> bottom_dock_ids =
+                CollectBottomDrawerDockNodeIds(dockspace_id, active_workspace_preset_);
         std::vector<std::string> to_collapse;
         std::vector<std::pair<std::uint32_t, std::uint32_t>> saved_tabs;
         for (const auto& panel : GetEditorPanelRegistry()) {
-            if (!IsPanelInBottomDrawerSlot(active_workspace_preset_, panel.id)) {
+            if (!panel.closable) {
                 continue;
             }
             auto* w = Object::PointerCastTo<ImGuiWindow>(FindEditorPanelNodeById(panel.id));
             if (w == nullptr || !w->IsOpened()) {
                 continue;
             }
-            if (const ImGuiID dock_id = detail::FindLiveDockNodeForPanel(panel.id, dockspace_id); dock_id != 0) {
-                to_collapse.emplace_back(panel.id);
-                if (ImGuiDockNode* dn = ImGui::DockBuilderGetNode(dock_id);
-                    dn != nullptr && dn->SelectedTabId != 0) {
-                    const bool already = std::any_of(
-                            saved_tabs.begin(), saved_tabs.end(),
-                            [dock_id](const auto& kv) { return kv.first == dock_id; });
-                    if (!already) {
-                        saved_tabs.emplace_back(dock_id, dn->SelectedTabId);
-                    }
+            const ImGuiID dock_id = detail::FindLiveDockNodeForPanel(panel.id, dockspace_id);
+            if (dock_id == 0 ||
+                std::find(bottom_dock_ids.begin(), bottom_dock_ids.end(), dock_id) == bottom_dock_ids.end()) {
+                continue;
+            }
+            to_collapse.emplace_back(panel.id);
+            if (ImGuiDockNode* dn = ImGui::DockBuilderGetNode(dock_id);
+                dn != nullptr && dn->SelectedTabId != 0) {
+                const bool already = std::any_of(
+                        saved_tabs.begin(), saved_tabs.end(),
+                        [dock_id](const auto& kv) { return kv.first == dock_id; });
+                if (!already) {
+                    saved_tabs.emplace_back(dock_id, dn->SelectedTabId);
                 }
             }
         }

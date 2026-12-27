@@ -201,7 +201,10 @@ TEST(TestEditorS247cResponsiveAndTransient,
         // Persisting while maximized MUST save the pre-maximize multi-panel layout (never single-panel!).
         ASSERT_TRUE(f.editor->FlushWorkspacePersistenceNow(
                 gobot::EditorWorkspaceSaveReason::ExplicitUserSave));
-        const std::string saved_ini = ReadText(cfg.Path() / "layouts" / "builtin_default.ini");
+        const auto* saved_rec = f.editor->GetWorkspaceManager()->FindWorkspace("default");
+        ASSERT_NE(saved_rec, nullptr);
+        ASSERT_FALSE(saved_rec->ini_filename.empty());
+        const std::string saved_ini = ReadText(cfg.Path() / "layouts" / saved_rec->ini_filename);
         EXPECT_NE(saved_ini.find("[Window][inspector]"), std::string::npos);
         EXPECT_NE(saved_ini.find("[Window][asset_browser]"), std::string::npos);
 
@@ -464,6 +467,140 @@ TEST(TestEditorS247cResponsiveAndTransient,
     }
     ImGui::End();
     ImGui::EndFrame();
+}
+
+TEST(TestEditorS247cResponsiveAndTransient,
+     BottomDrawerCollapseFollowsLiveDockTreeAcrossRedockedAndCustomLayouts) {
+    // 1) User redocks Asset Browser to Left column and Inspector into Bottom drawer:
+    //    collapsing bottom drawer must KEEP Asset Browser visible on Left and COLLAPSE Inspector
+    //    inside the bottom drawer, then restore Inspector cleanly back to bottom!
+    {
+        S247cEditorFixture f({}, ImVec2(1600.0f, 1000.0f));
+        f.StepFrames(4);
+
+        ImGuiDockNode* left_node = f.DockFor("###scene_editor");
+        ImGuiDockNode* bottom_node = f.DockFor("###console");
+        ASSERT_NE(left_node, nullptr);
+        ASSERT_NE(bottom_node, nullptr);
+        const ImGuiID left_node_id = left_node->ID;
+        const ImGuiID bottom_node_id = bottom_node->ID;
+
+        // Move Asset Browser -> Left column, and Inspector -> Bottom drawer.
+        ImGui::DockBuilderDockWindow("###asset_browser", left_node_id);
+        ImGui::DockBuilderDockWindow("###inspector", bottom_node_id);
+        f.StepFrames(4);
+
+        ASSERT_EQ(f.DockFor("###asset_browser")->ID, left_node_id);
+        ASSERT_EQ(f.DockFor("###inspector")->ID, bottom_node_id);
+
+        const float vp_height_before = f.WindowSizeFor("###scene_view3d").y;
+        const float bottom_height_before = f.WindowSizeFor("###console").y;
+        ASSERT_GT(bottom_height_before, 120.0f);
+
+        ASSERT_TRUE(f.editor->SetBottomDrawerCollapsed(true));
+        f.StepFrames(3);
+        ASSERT_TRUE(f.editor->IsBottomDrawerCollapsed());
+
+        // Asset Browser (redocked to Left) MUST remain rendered (not render-suppressed)!
+        auto* asset_win = gobot::Object::PointerCastTo<gobot::ImGuiWindow>(
+                f.editor->FindEditorPanelNodeById("###asset_browser"));
+        auto* inspector_win = gobot::Object::PointerCastTo<gobot::ImGuiWindow>(
+                f.editor->FindEditorPanelNodeById("###inspector"));
+        auto* console_win = gobot::Object::PointerCastTo<gobot::ImGuiWindow>(
+                f.editor->FindEditorPanelNodeById("###console"));
+        ASSERT_NE(asset_win, nullptr);
+        ASSERT_NE(inspector_win, nullptr);
+        ASSERT_NE(console_win, nullptr);
+        EXPECT_FALSE(asset_win->IsRenderSuppressed());
+        EXPECT_TRUE(inspector_win->IsRenderSuppressed());
+        EXPECT_TRUE(console_win->IsRenderSuppressed());
+
+        // Because Inspector was ALSO collapsed with the bottom drawer, viewport reclaims full height!
+        EXPECT_GT(f.WindowSizeFor("###scene_view3d").y,
+                  vp_height_before + bottom_height_before - 24.0f);
+
+        // Explicitly re-opening/focusing redocked Inspector auto-expands the bottom drawer!
+        ASSERT_TRUE(f.editor->SetEditorPanelOpen("###inspector", true));
+        f.StepFrames(3);
+        EXPECT_FALSE(f.editor->IsBottomDrawerCollapsed());
+        EXPECT_FALSE(inspector_win->IsRenderSuppressed());
+        EXPECT_FALSE(console_win->IsRenderSuppressed());
+        ASSERT_NE(f.DockFor("###inspector"), nullptr);
+        EXPECT_EQ(f.DockFor("###inspector")->ID, bottom_node_id);
+        ASSERT_NE(f.DockFor("###asset_browser"), nullptr);
+        EXPECT_EQ(f.DockFor("###asset_browser")->ID, left_node_id);
+    }
+
+    // 2) Custom horizontal-only layout (Left | Viewport | Right, no bottom split beneath Viewport):
+    //    collapsing bottom drawer must be a clean no-op and hide ZERO side panels!
+    {
+        S247cEditorFixture f({}, ImVec2(1600.0f, 1000.0f));
+        f.StepFrames(3);
+
+        const ImGuiID dockspace_id = gobot::ComputeEditorDockspaceId();
+        ImGuiID main = gobot::detail::CreateFreshDockspaceRoot(dockspace_id, ImVec2(1600.0f, 940.0f));
+        ImGuiID left = ImGui::DockBuilderSplitNode(main, ImGuiDir_Left, 0.22f, nullptr, &main);
+        ImGuiID right = ImGui::DockBuilderSplitNode(main, ImGuiDir_Right, 0.25f, nullptr, &main);
+        ImGui::DockBuilderDockWindow("###scene_view3d", main);
+        ImGui::DockBuilderDockWindow("###scene_editor", left);
+        ImGui::DockBuilderDockWindow("###asset_browser", left);
+        ImGui::DockBuilderDockWindow("###console", right);
+        ImGui::DockBuilderDockWindow("###inspector", right);
+        ImGui::DockBuilderFinish(dockspace_id);
+        f.StepFrames(4);
+
+        ASSERT_TRUE(f.editor->SetBottomDrawerCollapsed(true));
+        f.StepFrames(3);
+        EXPECT_FALSE(f.editor->IsBottomDrawerCollapsed());
+        for (const char* pid : {"###scene_editor", "###asset_browser", "###console", "###inspector"}) {
+            auto* w = gobot::Object::PointerCastTo<gobot::ImGuiWindow>(
+                    f.editor->FindEditorPanelNodeById(pid));
+            ASSERT_NE(w, nullptr);
+            EXPECT_FALSE(w->IsRenderSuppressed()) << "Panel should not be collapsed: " << pid;
+        }
+    }
+
+    // 3) Custom full-width bottom layout (Root splits Y into [Left|Viewport|Right] over [Physics]):
+    //    collapsing bottom drawer must detect and collapse Physics and reclaim full bottom height!
+    {
+        S247cEditorFixture f({}, ImVec2(1600.0f, 1000.0f));
+        f.StepFrames(3);
+        ASSERT_TRUE(f.editor->SetEditorPanelOpen("###physics", true));
+        ASSERT_TRUE(f.editor->SetEditorPanelOpen("###asset_browser", false));
+        ASSERT_TRUE(f.editor->SetEditorPanelOpen("###console", false));
+        ASSERT_TRUE(f.editor->SetEditorPanelOpen("###scene_bundle", false));
+
+        const ImGuiID dockspace_id = gobot::ComputeEditorDockspaceId();
+        ImGuiID main = gobot::detail::CreateFreshDockspaceRoot(dockspace_id, ImVec2(1600.0f, 940.0f));
+        ImGuiID bottom = ImGui::DockBuilderSplitNode(main, ImGuiDir_Down, 0.28f, nullptr, &main);
+        ImGuiID left = ImGui::DockBuilderSplitNode(main, ImGuiDir_Left, 0.20f, nullptr, &main);
+        ImGuiID right = ImGui::DockBuilderSplitNode(main, ImGuiDir_Right, 0.25f, nullptr, &main);
+        ImGui::DockBuilderDockWindow("###scene_view3d", main);
+        ImGui::DockBuilderDockWindow("###scene_editor", left);
+        ImGui::DockBuilderDockWindow("###inspector", right);
+        ImGui::DockBuilderDockWindow("###physics", bottom);
+        ImGui::DockBuilderFinish(dockspace_id);
+        f.StepFrames(4);
+
+        const float vp_before = f.WindowSizeFor("###scene_view3d").y;
+        const float phys_h = f.WindowSizeFor("###physics").y;
+        ASSERT_GT(phys_h, 150.0f);
+
+        ASSERT_TRUE(f.editor->SetBottomDrawerCollapsed(true));
+        f.StepFrames(3);
+        EXPECT_TRUE(f.editor->IsBottomDrawerCollapsed());
+        auto* phys_win = gobot::Object::PointerCastTo<gobot::ImGuiWindow>(
+                f.editor->FindEditorPanelNodeById("###physics"));
+        ASSERT_NE(phys_win, nullptr);
+        EXPECT_TRUE(phys_win->IsRenderSuppressed());
+        EXPECT_GT(f.WindowSizeFor("###scene_view3d").y, vp_before + phys_h - 24.0f);
+
+        ASSERT_TRUE(f.editor->SetBottomDrawerCollapsed(false));
+        f.StepFrames(3);
+        EXPECT_FALSE(f.editor->IsBottomDrawerCollapsed());
+        EXPECT_FALSE(phys_win->IsRenderSuppressed());
+        EXPECT_NEAR(f.WindowSizeFor("###scene_view3d").y, vp_before, 4.0f);
+    }
 }
 
 } // namespace

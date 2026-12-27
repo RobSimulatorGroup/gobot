@@ -1040,16 +1040,112 @@ inline void BuildMaximizedSinglePanelDockLayout(ImGuiID dockspace_id,
     ImGui::DockBuilderFinish(dockspace_id);
 }
 
-// Identify whether a registered panel belongs to the collapsible bottom drawer for the active preset.
-// In Scripting, Python is the primary center editor while Console/AssetBrowser/SceneBundle form the
-// collapsible bottom strip; in all L-shaped presets, all four bottom-drawer panels participate.
-inline bool IsPanelInBottomDrawerSlot(EditorWorkspacePreset preset, std::string_view canonical_id) {
-    const std::string_view slug = ExtractEditorPanelSlug(canonical_id);
-    if (preset == EditorWorkspacePreset::Scripting) {
-        return slug == "console" || slug == "asset_browser" || slug == "scene_bundle";
+namespace detail {
+
+inline void CollectDockSubtreeIds(const ImGuiDockNode* node,
+                                  ImGuiID excluded_a,
+                                  ImGuiID excluded_b,
+                                  std::vector<ImGuiID>* out_ids) {
+    if (node == nullptr || out_ids == nullptr) {
+        return;
     }
-    return slug == "asset_browser" || slug == "console" ||
-           slug == "scene_bundle" || slug == "python";
+    if (node->ID != 0 && node->ID != excluded_a && node->ID != excluded_b) {
+        if (std::find(out_ids->begin(), out_ids->end(), node->ID) == out_ids->end()) {
+            out_ids->push_back(node->ID);
+        }
+    }
+    if (node->ChildNodes[0] != nullptr) {
+        CollectDockSubtreeIds(node->ChildNodes[0], excluded_a, excluded_b, out_ids);
+    }
+    if (node->ChildNodes[1] != nullptr) {
+        CollectDockSubtreeIds(node->ChildNodes[1], excluded_a, excluded_b, out_ids);
+    }
+}
+
+inline bool HasBottomSplitAncestor(ImGuiID start_node_id, ImGuiID dockspace_id) {
+    ImGuiDockNode* cur = ImGui::DockBuilderGetNode(start_node_id);
+    while (cur != nullptr && cur->ParentNode != nullptr) {
+        ImGuiDockNode* parent = cur->ParentNode;
+        if (parent->SplitAxis == ImGuiAxis_Y &&
+            parent->ChildNodes[0] == cur &&
+            parent->ChildNodes[1] != nullptr) {
+            return true;
+        }
+        if (parent->ID == dockspace_id) {
+            break;
+        }
+        cur = parent;
+    }
+    return false;
+}
+
+} // namespace detail
+
+// Inspect the actual live ImGui DockNode tree rooted at `dockspace_id` to identify all dock nodes
+// located in the collapsible bottom drawer region beneath the primary workspace pane.
+// Does NOT depend on a hardcoded panel-name allowlist, so redocked panels and custom workspaces
+// preserve exact user layout semantics (S2.4.7c P2).
+inline std::vector<ImGuiID> CollectBottomDrawerDockNodeIds(
+        ImGuiID dockspace_id,
+        EditorWorkspacePreset preset = EditorWorkspacePreset::Default) {
+    std::vector<ImGuiID> bottom_ids;
+    if (dockspace_id == 0) {
+        return bottom_ids;
+    }
+
+    const ImGuiID viewport_dock_id = detail::FindLiveDockNodeForPanel("###scene_view3d", dockspace_id);
+    ImGuiID anchor_dock_id = viewport_dock_id;
+
+    // In Scripting, Python is the primary center pane above the collapsible console/asset strip,
+    // while the right column stacks 3D Viewport above Inspector. Prefer Python as anchor when it
+    // actually sits above a Y-split inside this dockspace; otherwise anchor on the 3D viewport.
+    if (preset == EditorWorkspacePreset::Scripting) {
+        const ImGuiID python_dock_id = detail::FindLiveDockNodeForPanel("###python", dockspace_id);
+        if (python_dock_id != 0 && detail::HasBottomSplitAncestor(python_dock_id, dockspace_id)) {
+            anchor_dock_id = python_dock_id;
+        }
+    }
+    if (anchor_dock_id == 0) {
+        if (ImGuiDockNode* central = ImGui::DockBuilderGetCentralNode(dockspace_id)) {
+            anchor_dock_id = central->ID;
+        }
+    }
+    if (anchor_dock_id == 0) {
+        return bottom_ids;
+    }
+
+    ImGuiDockNode* cur = ImGui::DockBuilderGetNode(anchor_dock_id);
+    while (cur != nullptr && cur->ParentNode != nullptr) {
+        ImGuiDockNode* parent = cur->ParentNode;
+        if (parent->SplitAxis == ImGuiAxis_Y &&
+            parent->ChildNodes[0] == cur &&
+            parent->ChildNodes[1] != nullptr) {
+            detail::CollectDockSubtreeIds(
+                    parent->ChildNodes[1], anchor_dock_id, viewport_dock_id, &bottom_ids);
+        }
+        if (parent->ID == dockspace_id) {
+            break;
+        }
+        cur = parent;
+    }
+    return bottom_ids;
+}
+
+// Return whether `canonical_id` is currently docked inside the live bottom-drawer dock subtree.
+// Always returns false for the non-collapsible 3D Viewport or any panel docked in Left/Right/floating.
+inline bool IsPanelDockedInBottomDrawer(ImGuiID dockspace_id,
+                                        EditorWorkspacePreset preset,
+                                        std::string_view canonical_id) {
+    const EditorPanelDescriptor* desc = FindEditorPanelDescriptor(canonical_id);
+    if (desc == nullptr || !desc->closable) {
+        return false;
+    }
+    const ImGuiID panel_dock_id = detail::FindLiveDockNodeForPanel(desc->id, dockspace_id);
+    if (panel_dock_id == 0) {
+        return false;
+    }
+    const std::vector<ImGuiID> bottom_ids = CollectBottomDrawerDockNodeIds(dockspace_id, preset);
+    return std::find(bottom_ids.begin(), bottom_ids.end(), panel_dock_id) != bottom_ids.end();
 }
 
 namespace detail {
