@@ -1462,4 +1462,57 @@ TEST(TestEditorWorkspacePersistence,
     }
 }
 
+TEST(TestEditorWorkspacePersistence, DisablingOsFloatingViewportsPreservesMainViewportPlatformHandle) {
+    gobot::ImGuiManager manager(nullptr);
+    ImGuiViewport* main_viewport = ImGui::GetMainViewport();
+    ASSERT_NE(main_viewport, nullptr);
+
+    static int destroy_main_calls = 0;
+    destroy_main_calls = 0;
+    int fake_platform_user_data = 42;
+    void* const fake_window_id = reinterpret_cast<void*>(static_cast<std::uintptr_t>(7));
+
+    main_viewport->PlatformHandle = fake_window_id;
+    main_viewport->PlatformUserData = &fake_platform_user_data;
+
+    ImGuiPlatformIO& platform_io = ImGui::GetPlatformIO();
+    auto* prev_destroy = platform_io.Platform_DestroyWindow;
+    auto* prev_get_pos = platform_io.Platform_GetWindowPos;
+    platform_io.Platform_DestroyWindow = [](ImGuiViewport* vp) {
+        if (vp == ImGui::GetMainViewport()) {
+            ++destroy_main_calls;
+        }
+        vp->PlatformUserData = nullptr;
+        vp->PlatformHandle = nullptr;
+    };
+    platform_io.Platform_GetWindowPos = [](ImGuiViewport*) { return ImVec2(100.0f, 80.0f); };
+
+    // Startup default path: disabling OS floating viewports must NOT tear down the main viewport.
+    gobot::ImGuiManager::ApplyOsFloatingViewportsConfig(false);
+    EXPECT_EQ(ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable, 0);
+    EXPECT_EQ(destroy_main_calls, 0);
+    EXPECT_EQ(main_viewport->PlatformHandle, fake_window_id);
+    EXPECT_EQ(main_viewport->PlatformUserData, &fake_platform_user_data);
+    EXPECT_EQ(ImGui::FindViewportByPlatformHandle(fake_window_id), main_viewport);
+
+    // Runtime toggle cycle: false -> true -> false -> true must preserve main viewport handles.
+    gobot::ImGuiManager::ApplyOsFloatingViewportsConfig(true);
+    EXPECT_NE(ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable, 0);
+    EXPECT_EQ(main_viewport->PlatformHandle, fake_window_id);
+    EXPECT_EQ(main_viewport->PlatformUserData, &fake_platform_user_data);
+
+    gobot::ImGuiManager::ApplyOsFloatingViewportsConfig(false);
+    EXPECT_EQ(ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable, 0);
+    EXPECT_EQ(destroy_main_calls, 0);
+    EXPECT_EQ(main_viewport->PlatformHandle, fake_window_id);
+    EXPECT_EQ(main_viewport->PlatformUserData, &fake_platform_user_data);
+    EXPECT_EQ(ImGui::FindViewportByPlatformHandle(fake_window_id), main_viewport);
+
+    // Restore simulated platform hooks/handles cleanly before ImGuiManager teardown.
+    platform_io.Platform_DestroyWindow = prev_destroy;
+    platform_io.Platform_GetWindowPos = prev_get_pos;
+    main_viewport->PlatformHandle = nullptr;
+    main_viewport->PlatformUserData = nullptr;
+}
+
 } // namespace
