@@ -2817,10 +2817,7 @@ void MuJoCoPhysicsWorld::SyncAttachmentPadStatesFromMuJoCo(std::size_t environme
             if (runtime_pad.overload.observation_fault_active || !frame_ok) {
                 runtime_pad.overload.status = AttachmentPadLoadStatus::InvalidObservation;
                 runtime_pad.overload.overload_elapsed_s = 0.0;
-                runtime_pad.overload.normal_tension_exceeded = false;
-                runtime_pad.overload.tangential_shear_exceeded = false;
-                runtime_pad.overload.peel_moment_exceeded = false;
-                runtime_pad.overload.twist_moment_exceeded = false;
+                ClearAttachmentPadOverloadFlags(runtime_pad.overload);
             } else if (runtime_pad.overload.status != AttachmentPadLoadStatus::BrokenOverload) {
                 runtime_pad.overload.status = AttachmentPadLoadStatus::Unattached;
             }
@@ -2993,10 +2990,7 @@ void MuJoCoPhysicsWorld::NotifyDynamicAttachmentReleasedOrCleared(
                             ? AttachmentPadLoadStatus::InvalidObservation
                             : AttachmentPadLoadStatus::Unattached;
             runtime_pad.overload.overload_elapsed_s = 0.0;
-            runtime_pad.overload.normal_tension_exceeded = false;
-            runtime_pad.overload.tangential_shear_exceeded = false;
-            runtime_pad.overload.peel_moment_exceeded = false;
-            runtime_pad.overload.twist_moment_exceeded = false;
+            ClearAttachmentPadOverloadFlags(runtime_pad.overload);
             if (p < state.attachment_pads.size()) {
                 auto& pub = state.attachment_pads[p];
                 pub.attached = false;
@@ -3056,10 +3050,7 @@ void MuJoCoPhysicsWorld::NotifyDynamicAttachmentRebound(
                             ? AttachmentPadLoadStatus::InvalidObservation
                             : AttachmentPadLoadStatus::PendingFirstStep;
             runtime_pad.overload.overload_elapsed_s = 0.0;
-            runtime_pad.overload.normal_tension_exceeded = false;
-            runtime_pad.overload.tangential_shear_exceeded = false;
-            runtime_pad.overload.peel_moment_exceeded = false;
-            runtime_pad.overload.twist_moment_exceeded = false;
+            ClearAttachmentPadOverloadFlags(runtime_pad.overload);
         } else {
             runtime_pad.attached = false;
             runtime_pad.active_handle = {};
@@ -3086,10 +3077,7 @@ void MuJoCoPhysicsWorld::NotifyDynamicAttachmentRebound(
                             ? AttachmentPadLoadStatus::InvalidObservation
                             : AttachmentPadLoadStatus::Unattached;
             runtime_pad.overload.overload_elapsed_s = 0.0;
-            runtime_pad.overload.normal_tension_exceeded = false;
-            runtime_pad.overload.tangential_shear_exceeded = false;
-            runtime_pad.overload.peel_moment_exceeded = false;
-            runtime_pad.overload.twist_moment_exceeded = false;
+            ClearAttachmentPadOverloadFlags(runtime_pad.overload);
         }
         if (p < state.attachment_pads.size()) {
             auto& pub = state.attachment_pads[p];
@@ -3682,10 +3670,7 @@ DynamicAttachmentHandle MuJoCoPhysicsWorld::AttachAttachmentPad(
     runtime_pad.overload.status = AttachmentPadLoadStatus::PendingFirstStep;
     runtime_pad.overload.overload_elapsed_s = 0.0;
     runtime_pad.overload.overload_break_time_s = binding.overload_limits.overload_break_time_s;
-    runtime_pad.overload.normal_tension_exceeded = false;
-    runtime_pad.overload.tangential_shear_exceeded = false;
-    runtime_pad.overload.peel_moment_exceeded = false;
-    runtime_pad.overload.twist_moment_exceeded = false;
+    ClearAttachmentPadOverloadFlags(runtime_pad.overload);
 
     PhysicsSceneState& state = EnvironmentState(environment_index);
     if (pad_idx < state.attachment_pads.size()) {
@@ -4050,10 +4035,7 @@ bool MuJoCoPhysicsWorld::SetAttachmentPadObservationFault(
         runtime_pad.overload.observation_fault_reason = effective_reason;
         runtime_pad.overload.status = AttachmentPadLoadStatus::InvalidObservation;
         runtime_pad.overload.overload_elapsed_s = 0.0;
-        runtime_pad.overload.normal_tension_exceeded = false;
-        runtime_pad.overload.tangential_shear_exceeded = false;
-        runtime_pad.overload.peel_moment_exceeded = false;
-        runtime_pad.overload.twist_moment_exceeded = false;
+        ClearAttachmentPadOverloadFlags(runtime_pad.overload);
 
         AttachmentPadWrench invalid;
         invalid.constraint_type = runtime_pad.wrench.constraint_type;
@@ -4071,10 +4053,7 @@ bool MuJoCoPhysicsWorld::SetAttachmentPadObservationFault(
         if (!runtime_pad.attached) {
             runtime_pad.overload.status = AttachmentPadLoadStatus::Unattached;
             runtime_pad.overload.overload_elapsed_s = 0.0;
-            runtime_pad.overload.normal_tension_exceeded = false;
-            runtime_pad.overload.tangential_shear_exceeded = false;
-            runtime_pad.overload.peel_moment_exceeded = false;
-            runtime_pad.overload.twist_moment_exceeded = false;
+            ClearAttachmentPadOverloadFlags(runtime_pad.overload);
         }
         mujoco_detail::MuJoCoBatch::Lease runtime_access(
                 batch_runtime_.get(), static_cast<int>(environment_index));

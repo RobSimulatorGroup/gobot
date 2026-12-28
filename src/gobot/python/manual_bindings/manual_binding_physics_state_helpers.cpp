@@ -781,9 +781,11 @@ py::dict AttachmentPadWrenchToPythonDict(const AttachmentPadWrench& wrench) {
     out["normal_force_signed_n"] = wrench.normal_force_signed_n;
     out["normal_tension_n"] = wrench.normal_tension_n;
     out["tangential_shear_n"] = wrench.tangential_shear_n;
+    out["total_force_n"] = wrench.total_force_n;
     out["twist_moment_signed_nm"] = wrench.twist_moment_signed_nm;
     out["twist_moment_nm"] = wrench.twist_moment_nm;
     out["peel_moment_nm"] = wrench.peel_moment_nm;
+    out["total_torque_nm"] = wrench.total_torque_nm;
     out["direct_contact_observable"] = wrench.direct_contact_observable;
     out["direct_contact_count"] = wrench.direct_contact_count;
     out["direct_contact_force_world"] = Vector3dToPythonList(wrench.direct_contact_force_world);
@@ -808,8 +810,10 @@ py::dict AttachmentPadOverloadStateToPythonDict(const AttachmentPadOverloadState
     out["overload_break_time_s"] = overload.overload_break_time_s;
     out["normal_tension_exceeded"] = overload.normal_tension_exceeded;
     out["tangential_shear_exceeded"] = overload.tangential_shear_exceeded;
+    out["total_force_exceeded"] = overload.total_force_exceeded;
     out["peel_moment_exceeded"] = overload.peel_moment_exceeded;
     out["twist_moment_exceeded"] = overload.twist_moment_exceeded;
+    out["total_torque_exceeded"] = overload.total_torque_exceeded;
     out["overload_break_count"] = overload.overload_break_count;
     out["last_overload_break_time_s"] = overload.last_overload_break_time_s;
     out["observation_fault_active"] = overload.observation_fault_active;

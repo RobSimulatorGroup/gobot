@@ -58,11 +58,21 @@ public:
     void SetMaxTangentialShearN(RealType max_shear_n);
     [[nodiscard]] RealType GetMaxTangentialShearN() const;
 
+    // Optional combined total force magnitude limit ||F|| (N), including compressive normal force.
+    // 0.0 disables the total-force limit while keeping per-component limits active.
+    void SetMaxTotalForceN(RealType max_total_force_n);
+    [[nodiscard]] RealType GetMaxTotalForceN() const;
+
     void SetMaxPeelMomentNm(RealType max_peel_nm);
     [[nodiscard]] RealType GetMaxPeelMomentNm() const;
 
     void SetMaxTwistMomentNm(RealType max_twist_nm);
     [[nodiscard]] RealType GetMaxTwistMomentNm() const;
+
+    // Optional combined total torque magnitude limit ||tau|| (N*m) about the pad reference point.
+    // 0.0 disables the total-torque limit while keeping per-component limits active.
+    void SetMaxTotalTorqueNm(RealType max_total_torque_nm);
+    [[nodiscard]] RealType GetMaxTotalTorqueNm() const;
 
     void SetOverloadBreakTimeS(RealType break_time_s);
     [[nodiscard]] RealType GetOverloadBreakTimeS() const;
@@ -99,8 +109,10 @@ private:
     std::uint32_t min_engaged_points_{1};
     RealType max_normal_tension_n_{80.0};
     RealType max_tangential_shear_n_{40.0};
+    RealType max_total_force_n_{0.0};
     RealType max_peel_moment_nm_{4.0};
     RealType max_twist_moment_nm_{4.0};
+    RealType max_total_torque_nm_{0.0};
     RealType overload_break_time_s_{0.05};
     RealType constraint_time_constant_{0.008};
     RealType constraint_damping_ratio_{1.0};

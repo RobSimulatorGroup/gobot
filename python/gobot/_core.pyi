@@ -658,8 +658,10 @@ class AttachmentPad3D(Node3D):
     min_engaged_points: int
     max_normal_tension_n: float
     max_tangential_shear_n: float
+    max_total_force_n: float
     max_peel_moment_nm: float
     max_twist_moment_nm: float
+    max_total_torque_nm: float
     overload_break_time_s: float
     constraint_time_constant: float
     constraint_damping_ratio: float

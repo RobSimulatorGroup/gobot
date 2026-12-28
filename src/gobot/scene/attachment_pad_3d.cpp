@@ -141,6 +141,18 @@ RealType AttachmentPad3D::GetMaxTangentialShearN() const {
     return max_tangential_shear_n_;
 }
 
+void AttachmentPad3D::SetMaxTotalForceN(RealType max_total_force_n) {
+    if (!std::isfinite(max_total_force_n) || max_total_force_n < 0.0) {
+        LOG_ERROR("AttachmentPad3D max_total_force_n must be finite and non-negative (0 disables).");
+        return;
+    }
+    max_total_force_n_ = max_total_force_n;
+}
+
+RealType AttachmentPad3D::GetMaxTotalForceN() const {
+    return max_total_force_n_;
+}
+
 void AttachmentPad3D::SetMaxPeelMomentNm(RealType max_peel_nm) {
     if (!std::isfinite(max_peel_nm) || max_peel_nm <= 0.0) {
         LOG_ERROR("AttachmentPad3D max_peel_moment_nm must be finite and positive.");
@@ -163,6 +175,18 @@ void AttachmentPad3D::SetMaxTwistMomentNm(RealType max_twist_nm) {
 
 RealType AttachmentPad3D::GetMaxTwistMomentNm() const {
     return max_twist_moment_nm_;
+}
+
+void AttachmentPad3D::SetMaxTotalTorqueNm(RealType max_total_torque_nm) {
+    if (!std::isfinite(max_total_torque_nm) || max_total_torque_nm < 0.0) {
+        LOG_ERROR("AttachmentPad3D max_total_torque_nm must be finite and non-negative (0 disables).");
+        return;
+    }
+    max_total_torque_nm_ = max_total_torque_nm;
+}
+
+RealType AttachmentPad3D::GetMaxTotalTorqueNm() const {
+    return max_total_torque_nm_;
 }
 
 void AttachmentPad3D::SetOverloadBreakTimeS(RealType break_time_s) {
@@ -273,7 +297,9 @@ bool AttachmentPad3D::ValidatePropertyValue(
         return true;
     }
 
-    if (property_name == "overload_break_time_s") {
+    if (property_name == "overload_break_time_s" ||
+        property_name == "max_total_force_n" ||
+        property_name == "max_total_torque_nm") {
         bool ok = false;
         const RealType number = value.convert<RealType>(&ok);
         if (!ok || !std::isfinite(number) || number < 0.0) {
@@ -417,6 +443,14 @@ GOBOT_REGISTRATION {
                                 .SetGroup("Holding Limits")
                                 .SetUnit("N")
                                 .SetRange(1.0e-3, std::nullopt, 0.5, false, true)))
+            .property("max_total_force_n",
+                      &gobot::AttachmentPad3D::GetMaxTotalForceN,
+                      &gobot::AttachmentPad3D::SetMaxTotalForceN)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Holding Limits")
+                                .SetUnit("N")
+                                .SetRange(0.0, std::nullopt, 0.5, false, true)))
             .property("max_peel_moment_nm",
                       &gobot::AttachmentPad3D::GetMaxPeelMomentNm,
                       &gobot::AttachmentPad3D::SetMaxPeelMomentNm)(
@@ -433,6 +467,14 @@ GOBOT_REGISTRATION {
                                 .SetGroup("Holding Limits")
                                 .SetUnit("N*m")
                                 .SetRange(1.0e-3, std::nullopt, 0.1, false, true)))
+            .property("max_total_torque_nm",
+                      &gobot::AttachmentPad3D::GetMaxTotalTorqueNm,
+                      &gobot::AttachmentPad3D::SetMaxTotalTorqueNm)(
+                    AddMetaPropertyInfo(
+                            PropertyInfo()
+                                .SetGroup("Holding Limits")
+                                .SetUnit("N*m")
+                                .SetRange(0.0, std::nullopt, 0.1, false, true)))
             .property("overload_break_time_s",
                       &gobot::AttachmentPad3D::GetOverloadBreakTimeS,
                       &gobot::AttachmentPad3D::SetOverloadBreakTimeS)(

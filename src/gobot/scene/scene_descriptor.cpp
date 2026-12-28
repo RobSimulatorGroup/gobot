@@ -2586,8 +2586,10 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
             p.min_engaged_points = src_pad.min_engaged_points;
             p.overload_limits.max_normal_tension_n = src_pad.max_normal_tension_n;
             p.overload_limits.max_tangential_shear_n = src_pad.max_tangential_shear_n;
+            p.overload_limits.max_total_force_n = src_pad.max_total_force_n;
             p.overload_limits.max_peel_moment_nm = src_pad.max_peel_moment_nm;
             p.overload_limits.max_twist_moment_nm = src_pad.max_twist_moment_nm;
+            p.overload_limits.max_total_torque_nm = src_pad.max_total_torque_nm;
             p.overload_limits.overload_break_time_s = src_pad.overload_break_time_s;
             p.compliance.solref = src_pad.compliance.solref;
             p.compliance.solimp = src_pad.compliance.solimp;
@@ -2599,8 +2601,10 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
                 !std::isfinite(p.max_alignment_angle_deg) || p.max_alignment_angle_deg < 0.0 ||
                 !std::isfinite(p.overload_limits.max_normal_tension_n) || p.overload_limits.max_normal_tension_n <= 0.0 ||
                 !std::isfinite(p.overload_limits.max_tangential_shear_n) || p.overload_limits.max_tangential_shear_n <= 0.0 ||
+                !std::isfinite(p.overload_limits.max_total_force_n) || p.overload_limits.max_total_force_n < 0.0 ||
                 !std::isfinite(p.overload_limits.max_peel_moment_nm) || p.overload_limits.max_peel_moment_nm <= 0.0 ||
                 !std::isfinite(p.overload_limits.max_twist_moment_nm) || p.overload_limits.max_twist_moment_nm <= 0.0 ||
+                !std::isfinite(p.overload_limits.max_total_torque_nm) || p.overload_limits.max_total_torque_nm < 0.0 ||
                 !std::isfinite(p.overload_limits.overload_break_time_s) || p.overload_limits.overload_break_time_s < 0.0 ||
                 !ValidateDynamicAttachmentCompliance(src_pad.compliance, src_pad.constraint_type, &comp_err)) {
                 return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
@@ -3381,6 +3385,8 @@ Json ReadOnlySceneExtractor::ToJson(const ReadOnlySceneDescriptor& d) {
                     {"max_normal_tension_n", p.overload_limits.max_normal_tension_n},
                     {"max_peel_moment_nm", p.overload_limits.max_peel_moment_nm},
                     {"max_tangential_shear_n", p.overload_limits.max_tangential_shear_n},
+                    {"max_total_force_n", p.overload_limits.max_total_force_n},
+                    {"max_total_torque_nm", p.overload_limits.max_total_torque_nm},
                     {"max_twist_moment_nm", p.overload_limits.max_twist_moment_nm},
                     {"overload_break_time_s", p.overload_limits.overload_break_time_s},
             };

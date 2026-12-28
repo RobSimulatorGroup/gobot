@@ -325,6 +325,14 @@ bool ValidateDescriptorJsonSemantics(const Json& desc,
                             return fail(pctx + ".overload_limits." + k + " must be positive.");
                         }
                     }
+                    for (const char* k : {"max_total_force_n", "max_total_torque_nm"}) {
+                        if (lim.contains(k)) {
+                            if (!lim[k].is_number() || !std::isfinite(lim[k].get<double>()) ||
+                                lim[k].get<double>() < 0.0) {
+                                return fail(pctx + ".overload_limits." + k + " must be finite and non-negative.");
+                            }
+                        }
+                    }
                     if (!lim.contains("overload_break_time_s") || !lim["overload_break_time_s"].is_number() ||
                         lim["overload_break_time_s"].get<double>() < 0.0) {
                         return fail(pctx + ".overload_limits.overload_break_time_s must be non-negative.");
@@ -1498,8 +1506,9 @@ void CompareMatchedEntity(const FlattenedEntity& before,
         }
         const Json la = a.value("overload_limits", Json::object());
         const Json lb = b.value("overload_limits", Json::object());
-        for (const char* k : {"max_normal_tension_n", "max_tangential_shear_n", "max_peel_moment_nm",
-                              "max_twist_moment_nm", "overload_break_time_s"}) {
+        for (const char* k : {"max_normal_tension_n", "max_tangential_shear_n", "max_total_force_n",
+                              "max_peel_moment_nm", "max_twist_moment_nm", "max_total_torque_nm",
+                              "overload_break_time_s"}) {
             CompareScalarField(std::string("overload_limits.") + k, la.value(k, 0.0), lb.value(k, 0.0),
                                opts.param_tolerance, &phys_deltas);
         }

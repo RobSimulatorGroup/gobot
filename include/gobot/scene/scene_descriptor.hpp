@@ -210,8 +210,10 @@ struct JointDescriptor {
 struct AttachmentPadOverloadLimitsDescriptor {
     double max_normal_tension_n{80.0};
     double max_tangential_shear_n{40.0};
+    double max_total_force_n{0.0};
     double max_peel_moment_nm{4.0};
     double max_twist_moment_nm{4.0};
+    double max_total_torque_nm{0.0};
     double overload_break_time_s{0.05};
 };
 

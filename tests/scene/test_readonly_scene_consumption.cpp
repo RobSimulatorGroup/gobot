@@ -497,6 +497,8 @@ TEST(TestReadOnlySceneConsumption, modular_scene_extraction_precision_gate_deter
     EXPECT_EQ(bot->attachment_pads[0].host_link_name, "left_mount/palm");
     EXPECT_EQ(bot->attachment_pads[1].host_link_name, "right_mount/palm");
     EXPECT_NEAR(bot->attachment_pads[0].overload_limits.max_peel_moment_nm, 4.0, real_tol);
+    EXPECT_DOUBLE_EQ(bot->attachment_pads[0].overload_limits.max_total_force_n, 0.0);
+    EXPECT_DOUBLE_EQ(bot->attachment_pads[0].overload_limits.max_total_torque_nm, 0.0);
     EXPECT_NEAR(bot->attachment_pads[0].overload_limits.overload_break_time_s, 0.05, real_tol);
 
     // Three cameras: stereo head + left wrist + right wrist (all with exact host link ownership)

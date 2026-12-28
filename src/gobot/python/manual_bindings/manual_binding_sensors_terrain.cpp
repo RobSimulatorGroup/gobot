@@ -569,6 +569,14 @@ void RegisterManualAttachmentPadBindings(PyAttachmentPad3DClass& attachment_pad3
                               ExecuteSetNodeProperty(
                                       handle.ResolveAs<AttachmentPad3D>(), "max_tangential_shear_n", Variant(value));
                           })
+            .def_property("max_total_force_n",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return handle.ResolveAs<AttachmentPad3D>()->GetMaxTotalForceN();
+                          },
+                          [](PyAttachmentPad3DHandle& handle, RealType value) {
+                              ExecuteSetNodeProperty(
+                                      handle.ResolveAs<AttachmentPad3D>(), "max_total_force_n", Variant(value));
+                          })
             .def_property("max_peel_moment_nm",
                           [](const PyAttachmentPad3DHandle& handle) {
                               return handle.ResolveAs<AttachmentPad3D>()->GetMaxPeelMomentNm();
@@ -584,6 +592,14 @@ void RegisterManualAttachmentPadBindings(PyAttachmentPad3DClass& attachment_pad3
                           [](PyAttachmentPad3DHandle& handle, RealType value) {
                               ExecuteSetNodeProperty(
                                       handle.ResolveAs<AttachmentPad3D>(), "max_twist_moment_nm", Variant(value));
+                          })
+            .def_property("max_total_torque_nm",
+                          [](const PyAttachmentPad3DHandle& handle) {
+                              return handle.ResolveAs<AttachmentPad3D>()->GetMaxTotalTorqueNm();
+                          },
+                          [](PyAttachmentPad3DHandle& handle, RealType value) {
+                              ExecuteSetNodeProperty(
+                                      handle.ResolveAs<AttachmentPad3D>(), "max_total_torque_nm", Variant(value));
                           })
             .def_property("overload_break_time_s",
                           [](const PyAttachmentPad3DHandle& handle) {

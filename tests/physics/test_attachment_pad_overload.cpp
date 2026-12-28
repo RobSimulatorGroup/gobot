@@ -90,8 +90,10 @@ PhysicsAttachmentPadSnapshot MakePadSnapshot(
     pad.min_engaged_points = 1;
     pad.max_normal_tension_n = limits.max_normal_tension_n;
     pad.max_tangential_shear_n = limits.max_tangential_shear_n;
+    pad.max_total_force_n = limits.max_total_force_n;
     pad.max_peel_moment_nm = limits.max_peel_moment_nm;
     pad.max_twist_moment_nm = limits.max_twist_moment_nm;
+    pad.max_total_torque_nm = limits.max_total_torque_nm;
     pad.overload_break_time_s = limits.overload_break_time_s;
     pad.compliance.solref = {0.004, 1.0};
     pad.compliance.solimp = {0.95, 0.99, 0.001, 0.5, 2.0};
@@ -759,7 +761,394 @@ TEST(TestAttachmentPadOverload, S32d_MuJoCoConnectPadIgnoresUnobservableMomentsB
     EXPECT_TRUE(broken->overload.normal_tension_exceeded);
     EXPECT_FALSE(broken->overload.peel_moment_exceeded);
     EXPECT_FALSE(broken->overload.twist_moment_exceeded);
+    EXPECT_FALSE(broken->overload.total_torque_exceeded);
     EXPECT_EQ(broken->overload.overload_break_count, 1u);
+}
+
+TEST(TestAttachmentPadOverload, S45h_TotalForceAndTorqueSixFlagSharedTimerAndCompressionSemantics) {
+    AttachmentPadOverloadLimits limits;
+    limits.max_normal_tension_n = 80.0;
+    limits.max_tangential_shear_n = 80.0;
+    limits.max_total_force_n = 0.0; // Default disabled
+    limits.max_peel_moment_nm = 4.0;
+    limits.max_twist_moment_nm = 4.0;
+    limits.max_total_torque_nm = 0.0; // Default disabled
+    limits.overload_break_time_s = 0.050;
+
+    const auto make_decomposed_weld = [](const Vector3d& f_world, const Vector3d& tau_world) {
+        return DecomposeAttachmentPadWrench(
+                DynamicAttachmentType::Weld,
+                AttachmentWrenchValidity::Valid,
+                AttachmentWrenchInvalidReason::None,
+                0.002,
+                Vector3d::Zero(),
+                Eigen::Matrix3d::Identity(),
+                Vector3d(0.0, 0.0, -1.0),
+                Vector3d::Zero(),
+                f_world,
+                tau_world);
+    };
+
+    // 1. Default disabled (0.0) preserves backward-compatible 4-component behavior:
+    //    peel = 3.2 N*m < 4.0, twist = 3.2 N*m < 4.0, total_torque = 4.525 N*m,
+    //    plus pure compression F*n = -90 N (normal_tension = 0, total_force = 90 N) -> Normal!
+    {
+        const auto w = make_decomposed_weld(Vector3d(0.0, 0.0, 90.0), Vector3d(3.2, 0.0, 3.2));
+        EXPECT_NEAR(w.normal_force_signed_n, -90.0, 1e-12);
+        EXPECT_DOUBLE_EQ(w.normal_tension_n, 0.0);
+        EXPECT_DOUBLE_EQ(w.tangential_shear_n, 0.0);
+        EXPECT_NEAR(w.total_force_n, 90.0, 1e-12);
+        EXPECT_NEAR(w.peel_moment_nm, 3.2, 1e-12);
+        EXPECT_NEAR(w.twist_moment_nm, 3.2, 1e-12);
+        EXPECT_NEAR(w.total_torque_nm, std::hypot(3.2, 3.2), 1e-12);
+
+        AttachmentPadOverloadState st;
+        for (int tick = 1; tick <= 40; ++tick) {
+            EXPECT_FALSE(EvaluateAttachmentPadOverloadStep(true, w, limits, 0.002, tick * 0.002, st));
+            EXPECT_EQ(st.status, AttachmentPadLoadStatus::Normal);
+            EXPECT_FALSE(st.normal_tension_exceeded);
+            EXPECT_FALSE(st.tangential_shear_exceeded);
+            EXPECT_FALSE(st.total_force_exceeded);
+            EXPECT_FALSE(st.peel_moment_exceeded);
+            EXPECT_FALSE(st.twist_moment_exceeded);
+            EXPECT_FALSE(st.total_torque_exceeded);
+            EXPECT_DOUBLE_EQ(st.overload_elapsed_s, 0.0);
+        }
+    }
+
+    // Enable both combined limits (6-flag semantics).
+    limits.max_total_force_n = 80.0;
+    limits.max_total_torque_nm = 4.0;
+
+    // 2. Combined torque only (peel=3.2, twist=3.2 -> total_torque=4.525 > 4.0):
+    //    only total_torque_exceeded is true; breaks at exactly tick 25 (0.050 s).
+    {
+        const auto w = make_decomposed_weld(Vector3d::Zero(), Vector3d(3.2, 0.0, 3.2));
+        AttachmentPadOverloadState st;
+        for (int tick = 1; tick <= 24; ++tick) {
+            EXPECT_FALSE(EvaluateAttachmentPadOverloadStep(true, w, limits, 0.002, tick * 0.002, st));
+            EXPECT_EQ(st.status, AttachmentPadLoadStatus::OverloadedPendingBreak);
+            EXPECT_FALSE(st.peel_moment_exceeded);
+            EXPECT_FALSE(st.twist_moment_exceeded);
+            EXPECT_TRUE(st.total_torque_exceeded);
+            EXPECT_FALSE(st.total_force_exceeded);
+        }
+        EXPECT_TRUE(EvaluateAttachmentPadOverloadStep(true, w, limits, 0.002, 25 * 0.002, st));
+        EXPECT_EQ(st.status, AttachmentPadLoadStatus::BrokenOverload);
+        EXPECT_TRUE(st.total_torque_exceeded);
+        EXPECT_FALSE(st.peel_moment_exceeded);
+        EXPECT_FALSE(st.twist_moment_exceeded);
+        EXPECT_EQ(st.overload_break_count, 1u);
+    }
+
+    // 3. Combined tension + shear AND pure compression both trigger total_force_exceeded!
+    {
+        const auto w_tens_shear = make_decomposed_weld(Vector3d(60.0, 0.0, -60.0), Vector3d::Zero());
+        EXPECT_NEAR(w_tens_shear.normal_tension_n, 60.0, 1e-12);
+        EXPECT_NEAR(w_tens_shear.tangential_shear_n, 60.0, 1e-12);
+        EXPECT_NEAR(w_tens_shear.total_force_n, std::hypot(60.0, 60.0), 1e-12);
+
+        AttachmentPadOverloadState st1;
+        EXPECT_FALSE(EvaluateAttachmentPadOverloadStep(true, w_tens_shear, limits, 0.002, 0.002, st1));
+        EXPECT_FALSE(st1.normal_tension_exceeded);
+        EXPECT_FALSE(st1.tangential_shear_exceeded);
+        EXPECT_TRUE(st1.total_force_exceeded);
+
+        // Pure compression (F*n = -90 N): normal_tension_n == 0, total_force_n == 90 N > 80 N.
+        const auto w_comp = make_decomposed_weld(Vector3d(0.0, 0.0, 90.0), Vector3d::Zero());
+        AttachmentPadOverloadState st2;
+        for (int tick = 1; tick <= 24; ++tick) {
+            EXPECT_FALSE(EvaluateAttachmentPadOverloadStep(true, w_comp, limits, 0.002, tick * 0.002, st2));
+            EXPECT_FALSE(st2.normal_tension_exceeded);
+            EXPECT_FALSE(st2.tangential_shear_exceeded);
+            EXPECT_TRUE(st2.total_force_exceeded);
+        }
+        EXPECT_TRUE(EvaluateAttachmentPadOverloadStep(true, w_comp, limits, 0.002, 25 * 0.002, st2));
+        EXPECT_EQ(st2.status, AttachmentPadLoadStatus::BrokenOverload);
+        EXPECT_TRUE(st2.total_force_exceeded);
+        EXPECT_FALSE(st2.normal_tension_exceeded);
+    }
+
+    // 4. Alternating across all 6 distinct exceeded flags shares ONE continuous overload timer!
+    {
+        // Use separate component limits slightly below total limits where needed so we can trigger
+        // each of the 6 flags individually on consecutive slices.
+        AttachmentPadOverloadLimits alt_limits = limits;
+        alt_limits.max_normal_tension_n = 70.0;
+        alt_limits.max_tangential_shear_n = 70.0;
+        alt_limits.max_total_force_n = 80.0;
+        alt_limits.max_peel_moment_nm = 3.5;
+        alt_limits.max_twist_moment_nm = 3.5;
+        alt_limits.max_total_torque_nm = 4.0;
+
+        const auto w_pull_only = make_decomposed_weld(Vector3d(0.0, 0.0, -75.0), Vector3d::Zero());
+        const auto w_shear_only = make_decomposed_weld(Vector3d(75.0, 0.0, 0.0), Vector3d::Zero());
+        const auto w_totf_only = make_decomposed_weld(Vector3d(0.0, 0.0, 85.0), Vector3d::Zero());
+        const auto w_peel_only = make_decomposed_weld(Vector3d::Zero(), Vector3d(3.8, 0.0, 0.0));
+        const auto w_twist_only = make_decomposed_weld(Vector3d::Zero(), Vector3d(0.0, 0.0, 3.8));
+        const auto w_tott_only = make_decomposed_weld(Vector3d::Zero(), Vector3d(3.0, 0.0, 3.0)); // 4.24 > 4.0
+
+        AttachmentPadOverloadState st;
+        for (int tick = 1; tick <= 25; ++tick) {
+            const AttachmentPadWrench* w = nullptr;
+            if (tick <= 4) w = &w_pull_only;
+            else if (tick <= 8) w = &w_shear_only;
+            else if (tick <= 12) w = &w_totf_only;
+            else if (tick <= 16) w = &w_peel_only;
+            else if (tick <= 20) w = &w_twist_only;
+            else w = &w_tott_only;
+
+            const bool broke = EvaluateAttachmentPadOverloadStep(true, *w, alt_limits, 0.002, tick * 0.002, st);
+            if (tick < 25) {
+                EXPECT_FALSE(broke) << "tick=" << tick;
+                EXPECT_EQ(st.status, AttachmentPadLoadStatus::OverloadedPendingBreak);
+                EXPECT_NEAR(st.overload_elapsed_s, tick * 0.002, 1e-12);
+            } else {
+                EXPECT_TRUE(broke);
+                EXPECT_EQ(st.status, AttachmentPadLoadStatus::BrokenOverload);
+                EXPECT_NEAR(st.overload_elapsed_s, 0.050, 1e-12);
+                EXPECT_TRUE(st.total_torque_exceeded);
+                EXPECT_FALSE(st.peel_moment_exceeded);
+                EXPECT_FALSE(st.twist_moment_exceeded);
+                EXPECT_FALSE(st.total_force_exceeded);
+                EXPECT_FALSE(st.normal_tension_exceeded);
+                EXPECT_FALSE(st.tangential_shear_exceeded);
+            }
+        }
+    }
+
+    // 5. Single normal tick at exact threshold boundary (==) resets the shared timer completely!
+    {
+        const auto w_over_t = make_decomposed_weld(Vector3d::Zero(), Vector3d(3.2, 0.0, 3.2));
+        const auto w_exact_boundary = make_decomposed_weld(Vector3d(0.0, 0.0, 80.0), Vector3d(4.0, 0.0, 0.0));
+        const auto w_over_f = make_decomposed_weld(Vector3d(0.0, 0.0, 85.0), Vector3d::Zero());
+
+        AttachmentPadOverloadState st;
+        for (int tick = 1; tick <= 24; ++tick) {
+            EXPECT_FALSE(EvaluateAttachmentPadOverloadStep(true, w_over_t, limits, 0.002, tick * 0.002, st));
+        }
+        EXPECT_NEAR(st.overload_elapsed_s, 0.048, 1e-12);
+
+        // Single tick at exact == boundary must NOT exceed (strict >) and must reset timer to 0!
+        EXPECT_FALSE(EvaluateAttachmentPadOverloadStep(true, w_exact_boundary, limits, 0.002, 0.050, st));
+        EXPECT_EQ(st.status, AttachmentPadLoadStatus::Normal);
+        EXPECT_DOUBLE_EQ(st.overload_elapsed_s, 0.0);
+        EXPECT_FALSE(st.total_force_exceeded);
+        EXPECT_FALSE(st.total_torque_exceeded);
+
+        // Next 24 ticks of total_force overload stay attached; 25th tick breaks.
+        for (int tick = 1; tick <= 24; ++tick) {
+            EXPECT_FALSE(EvaluateAttachmentPadOverloadStep(true, w_over_f, limits, 0.002, 0.050 + tick * 0.002, st));
+        }
+        EXPECT_TRUE(EvaluateAttachmentPadOverloadStep(true, w_over_f, limits, 0.002, 0.100, st));
+        EXPECT_EQ(st.status, AttachmentPadLoadStatus::BrokenOverload);
+    }
+
+    // 6. Connect constraint ignores max_total_torque_nm while still enforcing max_total_force_n,
+    //    and negative/NaN total limits or negative/NaN total magnitudes fail closed.
+    {
+        const auto w_conn = DecomposeAttachmentPadWrench(
+                DynamicAttachmentType::Connect,
+                AttachmentWrenchValidity::Valid,
+                AttachmentWrenchInvalidReason::None,
+                0.002,
+                Vector3d::Zero(),
+                Eigen::Matrix3d::Identity(),
+                Vector3d(0.0, 0.0, -1.0),
+                Vector3d::Zero(),
+                Vector3d(0.0, 0.0, 50.0),
+                Vector3d(100.0, 100.0, 100.0));
+        EXPECT_FALSE(w_conn.rotational_moments_observable);
+        EXPECT_DOUBLE_EQ(w_conn.total_torque_nm, 0.0);
+        EXPECT_NEAR(w_conn.total_force_n, 50.0, 1e-12);
+
+        AttachmentPadOverloadState st_conn;
+        AttachmentPadOverloadLimits conn_limits = limits;
+        conn_limits.max_total_torque_nm = 0.01;
+        EXPECT_FALSE(EvaluateAttachmentPadOverloadStep(true, w_conn, conn_limits, 0.100, 0.100, st_conn));
+        EXPECT_EQ(st_conn.status, AttachmentPadLoadStatus::Normal);
+        EXPECT_FALSE(st_conn.total_torque_exceeded);
+
+        const double kNaN = std::numeric_limits<double>::quiet_NaN();
+        AttachmentPadOverloadLimits bad_f = limits;
+        bad_f.max_total_force_n = -1.0;
+        AttachmentPadOverloadState st_bad;
+        st_bad.overload_elapsed_s = 0.048;
+        EXPECT_FALSE(EvaluateAttachmentPadOverloadStep(true, w_conn, bad_f, 0.010, 0.2, st_bad));
+        EXPECT_EQ(st_bad.status, AttachmentPadLoadStatus::InvalidObservation);
+        EXPECT_DOUBLE_EQ(st_bad.overload_elapsed_s, 0.0);
+
+        AttachmentPadOverloadLimits bad_t = limits;
+        bad_t.max_total_torque_nm = kNaN;
+        EXPECT_FALSE(EvaluateAttachmentPadOverloadStep(true, w_conn, bad_t, 0.010, 0.3, st_bad));
+        EXPECT_EQ(st_bad.status, AttachmentPadLoadStatus::InvalidObservation);
+
+        auto bad_w = make_decomposed_weld(Vector3d::Zero(), Vector3d(3.2, 0.0, 3.2));
+        bad_w.total_torque_nm = -0.5;
+        EXPECT_FALSE(EvaluateAttachmentPadOverloadStep(true, bad_w, limits, 0.100, 0.4, st_bad));
+        EXPECT_EQ(st_bad.status, AttachmentPadLoadStatus::InvalidObservation);
+        EXPECT_EQ(st_bad.overload_break_count, 0u);
+    }
+}
+
+TEST(TestAttachmentPadOverload, S45h_MuJoCoCombinedTorqueAndCompressionTotalLoadOverload) {
+    if (!MuJoCoPhysicsWorld::IsBackendAvailable()) GTEST_SKIP();
+
+    constexpr double dt = 0.002;
+    const AttachmentPadRef pad_ref{"gantry", "pad"};
+
+    // (a) Combined Peel + Twist below individual 4.0 N*m limits, total_torque > 4.0 N*m.
+    //     1.5 kg box with com_offset_x = 0.215 m -> gravity peel ~ 3.16 N*m < 4.0 N*m;
+    //     plus horizontal external force F = (0, 8.0, 0) N applied at (0.4, 0, 0.935) ->
+    //     twist ~ 3.20 N*m < 4.0 N*m, total peel ~ 3.21 N*m < 4.0 N*m,
+    //     total_torque ~ sqrt(3.21^2 + 3.20^2) ~ 4.53 N*m > 4.0 N*m (total_force ~ 16.8 N << 80 N)!
+    auto build_combined_torque_world = [&](double max_total_torque_nm) {
+        AttachmentPadOverloadLimits limits;
+        limits.max_normal_tension_n = 80.0;
+        limits.max_tangential_shear_n = 80.0;
+        limits.max_total_force_n = 80.0;
+        limits.max_peel_moment_nm = 4.0;
+        limits.max_twist_moment_nm = 4.0;
+        limits.max_total_torque_nm = max_total_torque_nm;
+        limits.overload_break_time_s = 0.050;
+
+        PhysicsSceneSnapshot snap;
+        snap.scene_name = "s45h_combined_torque";
+        auto pad = MakePadSnapshot("gantry", "tool_link", "pad", Vector3::Zero(), limits);
+        snap.robots.push_back(MakeFixedGantry("gantry", Vector3(0.0, 0.0, 1.0), {pad}));
+        snap.robots.push_back(MakeDynamicBox(
+                "payload",
+                Vector3(0.0, 0.0, 0.935),
+                Vector3(0.20, 0.20, 0.12),
+                1.5,
+                Vector3(static_cast<RealType>(0.215), 0.0, 0.0)));
+        return BuildWorld(snap, dt);
+    };
+
+    // Control: max_total_torque_nm == 0.0 (disabled) -> stays attached under combined peel+twist!
+    {
+        auto world = build_combined_torque_world(0.0);
+        ASSERT_TRUE(world.IsValid());
+        std::string err;
+        ASSERT_TRUE(world->AttachAttachmentPad(pad_ref, {}, 0, nullptr, &err).IsValid()) << err;
+        for (int i = 0; i < 40; ++i) ASSERT_TRUE(world->Step(dt).completed); // settle
+        ASSERT_TRUE(world->SetLinkExternalForce(
+                "payload", "payload", Vector3(0.4, 0.0, 0.935), Vector3(0.0, 8.0, 0.0)));
+        for (int i = 0; i < 120; ++i) ASSERT_TRUE(world->Step(dt).completed);
+
+        const auto* ps = world->GetAttachmentPadState(pad_ref);
+        ASSERT_NE(ps, nullptr);
+        EXPECT_TRUE(ps->attached);
+        EXPECT_EQ(ps->overload.status, AttachmentPadLoadStatus::Normal);
+        EXPECT_FALSE(ps->overload.peel_moment_exceeded);
+        EXPECT_FALSE(ps->overload.twist_moment_exceeded);
+        EXPECT_FALSE(ps->overload.total_torque_exceeded);
+        EXPECT_LT(ps->wrench.peel_moment_nm, 4.0);
+        EXPECT_LT(ps->wrench.twist_moment_nm, 4.0);
+        EXPECT_GT(ps->wrench.total_torque_nm, 4.3);
+        EXPECT_NEAR(ps->wrench.total_torque_nm,
+                    std::hypot(ps->wrench.peel_moment_nm, ps->wrench.twist_moment_nm),
+                    1e-9);
+    }
+
+    // Experiment: max_total_torque_nm == 4.0 (enabled) -> breaks on total_torque_exceeded alone!
+    {
+        auto world = build_combined_torque_world(4.0);
+        ASSERT_TRUE(world.IsValid());
+        std::string err;
+        ASSERT_TRUE(world->AttachAttachmentPad(pad_ref, {}, 0, nullptr, &err).IsValid()) << err;
+        for (int i = 0; i < 40; ++i) ASSERT_TRUE(world->Step(dt).completed); // settle under peel only (~3.16 < 4.0)
+        EXPECT_EQ(world->GetAttachmentPadState(pad_ref)->overload.status, AttachmentPadLoadStatus::Normal);
+
+        ASSERT_TRUE(world->SetLinkExternalForce(
+                "payload", "payload", Vector3(0.4, 0.0, 0.935), Vector3(0.0, 8.0, 0.0)));
+        bool saw_total_torque_pending = false;
+        int break_tick = -1;
+        for (int tick = 1; tick <= 80; ++tick) {
+            ASSERT_TRUE(world->Step(dt).completed);
+            const auto* ps = world->GetAttachmentPadState(pad_ref);
+            ASSERT_NE(ps, nullptr);
+            if (ps->overload.status == AttachmentPadLoadStatus::OverloadedPendingBreak &&
+                ps->overload.total_torque_exceeded &&
+                !ps->overload.peel_moment_exceeded &&
+                !ps->overload.twist_moment_exceeded) {
+                saw_total_torque_pending = true;
+            }
+            if (ps->overload.status == AttachmentPadLoadStatus::BrokenOverload) {
+                break_tick = tick;
+                EXPECT_FALSE(ps->attached);
+                EXPECT_TRUE(ps->overload.total_torque_exceeded);
+                EXPECT_FALSE(ps->overload.peel_moment_exceeded);
+                EXPECT_FALSE(ps->overload.twist_moment_exceeded);
+                EXPECT_EQ(ps->overload.overload_break_count, 1u);
+                break;
+            }
+        }
+        EXPECT_TRUE(saw_total_torque_pending);
+        EXPECT_GE(break_tick, 25);
+        EXPECT_LE(break_tick, 40);
+    }
+
+    // (b) Pure compression pushed into pad (normal_force_signed_n < -20 N, normal_tension_n == 0):
+    //     disabled (0.0) stays Normal; enabled (20.0 N) breaks via total_force_exceeded!
+    auto build_compression_world = [&](double max_total_force_n) {
+        AttachmentPadOverloadLimits limits;
+        limits.max_normal_tension_n = 80.0;
+        limits.max_tangential_shear_n = 80.0;
+        limits.max_total_force_n = max_total_force_n;
+        limits.max_peel_moment_nm = 4.0;
+        limits.max_twist_moment_nm = 4.0;
+        limits.max_total_torque_nm = 4.0;
+        limits.overload_break_time_s = 0.050;
+
+        PhysicsSceneSnapshot snap;
+        snap.scene_name = "s45h_compression_total_force";
+        auto pad = MakePadSnapshot("gantry", "tool_link", "pad", Vector3::Zero(), limits);
+        snap.robots.push_back(MakeFixedGantry("gantry", Vector3(0.0, 0.0, 1.0), {pad}));
+        snap.robots.push_back(MakeDynamicBox(
+                "payload", Vector3(0.0, 0.0, 0.935), Vector3(0.20, 0.20, 0.12), 1.0));
+        return BuildWorld(snap, dt);
+    };
+
+    for (bool enable_total_force : {false, true}) {
+        auto world = build_compression_world(enable_total_force ? 20.0 : 0.0);
+        ASSERT_TRUE(world.IsValid());
+        std::string err;
+        ASSERT_TRUE(world->AttachAttachmentPad(pad_ref, {}, 0, nullptr, &err).IsValid()) << err;
+        for (int i = 0; i < 40; ++i) ASSERT_TRUE(world->Step(dt).completed);
+
+        const auto* link = FindLink(world->GetSceneState(), "payload", "payload");
+        ASSERT_NE(link, nullptr);
+        ASSERT_TRUE(world->SetLinkExternalForce(
+                "payload", "payload", link->global_transform.translation(), Vector3(0.0, 0.0, 35.0)));
+
+        bool broke = false;
+        for (int tick = 1; tick <= 80; ++tick) {
+            ASSERT_TRUE(world->Step(dt).completed);
+            const auto* ps = world->GetAttachmentPadState(pad_ref);
+            ASSERT_NE(ps, nullptr);
+            if (ps->overload.status == AttachmentPadLoadStatus::BrokenOverload) {
+                broke = true;
+                EXPECT_TRUE(ps->overload.total_force_exceeded);
+                EXPECT_FALSE(ps->overload.normal_tension_exceeded);
+                EXPECT_FALSE(ps->overload.tangential_shear_exceeded);
+                break;
+            }
+        }
+        if (enable_total_force) {
+            EXPECT_TRUE(broke);
+        } else {
+            EXPECT_FALSE(broke);
+            const auto* ps = world->GetAttachmentPadState(pad_ref);
+            ASSERT_NE(ps, nullptr);
+            EXPECT_TRUE(ps->attached);
+            EXPECT_LT(ps->wrench.normal_force_signed_n, -20.0);
+            EXPECT_DOUBLE_EQ(ps->wrench.normal_tension_n, 0.0);
+            EXPECT_GT(ps->wrench.total_force_n, 20.0);
+            EXPECT_EQ(ps->overload.status, AttachmentPadLoadStatus::Normal);
+            EXPECT_FALSE(ps->overload.total_force_exceeded);
+        }
+    }
 }
 
 } // namespace

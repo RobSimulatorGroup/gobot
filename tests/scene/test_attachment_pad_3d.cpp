@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <vector>
@@ -86,8 +87,10 @@ TEST(TestAttachmentPad3D, DefaultsValidationAndPropertyGuards) {
     EXPECT_EQ(pad->GetMinEngagedPoints(), 1u);
     EXPECT_GT(pad->GetMaxNormalTensionN(), 0.0);
     EXPECT_GT(pad->GetMaxTangentialShearN(), 0.0);
+    EXPECT_DOUBLE_EQ(static_cast<double>(pad->GetMaxTotalForceN()), 0.0);
     EXPECT_GT(pad->GetMaxPeelMomentNm(), 0.0);
     EXPECT_GT(pad->GetMaxTwistMomentNm(), 0.0);
+    EXPECT_DOUBLE_EQ(static_cast<double>(pad->GetMaxTotalTorqueNm()), 0.0);
     EXPECT_GE(pad->GetOverloadBreakTimeS(), 0.0);
     EXPECT_EQ(pad->GetConstraintImpedance().size(), 5u);
 
@@ -113,8 +116,16 @@ TEST(TestAttachmentPad3D, DefaultsValidationAndPropertyGuards) {
             "contact_point_offsets", Variant(std::vector<Vector3>{Vector3(nan_val, 0.0, 0.0)})));
     EXPECT_FALSE(pad->ValidatePropertyValue("max_normal_tension_n", Variant(RealType(0.0))));
     EXPECT_FALSE(pad->ValidatePropertyValue("max_tangential_shear_n", Variant(RealType(-1.0))));
+    EXPECT_TRUE(pad->ValidatePropertyValue("max_total_force_n", Variant(RealType(0.0))));
+    EXPECT_TRUE(pad->ValidatePropertyValue("max_total_force_n", Variant(RealType(80.0))));
+    EXPECT_FALSE(pad->ValidatePropertyValue("max_total_force_n", Variant(RealType(-0.1))));
+    EXPECT_FALSE(pad->ValidatePropertyValue("max_total_force_n", Variant(nan_val)));
     EXPECT_FALSE(pad->ValidatePropertyValue("max_peel_moment_nm", Variant(RealType(0.0))));
     EXPECT_FALSE(pad->ValidatePropertyValue("max_twist_moment_nm", Variant(RealType(-2.0))));
+    EXPECT_TRUE(pad->ValidatePropertyValue("max_total_torque_nm", Variant(RealType(0.0))));
+    EXPECT_TRUE(pad->ValidatePropertyValue("max_total_torque_nm", Variant(RealType(4.0))));
+    EXPECT_FALSE(pad->ValidatePropertyValue("max_total_torque_nm", Variant(RealType(-0.1))));
+    EXPECT_FALSE(pad->ValidatePropertyValue("max_total_torque_nm", Variant(nan_val)));
     EXPECT_FALSE(pad->ValidatePropertyValue("overload_break_time_s", Variant(RealType(-0.001))));
     EXPECT_TRUE(pad->ValidatePropertyValue("overload_break_time_s", Variant(RealType(0.0))));
     EXPECT_FALSE(pad->ValidatePropertyValue("constraint_time_constant", Variant(RealType(0.0))));
@@ -134,6 +145,18 @@ TEST(TestAttachmentPad3D, DefaultsValidationAndPropertyGuards) {
     pad->SetPadRadius(0.04);
     pad->SetPadRadius(-1.0);
     EXPECT_NEAR(pad->GetPadRadius(), 0.04, 1e-6);
+
+    pad->SetMaxTotalForceN(80.0);
+    pad->SetMaxTotalForceN(-5.0);
+    EXPECT_NEAR(pad->GetMaxTotalForceN(), 80.0, 1e-6);
+    pad->SetMaxTotalForceN(0.0);
+    EXPECT_DOUBLE_EQ(static_cast<double>(pad->GetMaxTotalForceN()), 0.0);
+
+    pad->SetMaxTotalTorqueNm(4.0);
+    pad->SetMaxTotalTorqueNm(-1.0);
+    EXPECT_NEAR(pad->GetMaxTotalTorqueNm(), 4.0, 1e-6);
+    pad->SetMaxTotalTorqueNm(0.0);
+    EXPECT_DOUBLE_EQ(static_cast<double>(pad->GetMaxTotalTorqueNm()), 0.0);
 
     Object::Delete(pad);
 }
@@ -171,8 +194,10 @@ TEST(TestAttachmentPad3D, JscnPackedSceneRoundTripAndMultiReloadStability) {
     pad->SetMinEngagedPoints(3);
     pad->SetMaxNormalTensionN(120.0);
     pad->SetMaxTangentialShearN(65.0);
+    pad->SetMaxTotalForceN(95.0);
     pad->SetMaxPeelMomentNm(6.5);
     pad->SetMaxTwistMomentNm(5.2);
+    pad->SetMaxTotalTorqueNm(7.25);
     pad->SetOverloadBreakTimeS(0.08);
     pad->SetConstraintTimeConstant(0.006);
     pad->SetConstraintDampingRatio(0.95);
@@ -220,8 +245,10 @@ TEST(TestAttachmentPad3D, JscnPackedSceneRoundTripAndMultiReloadStability) {
     EXPECT_EQ(reloaded_pad->GetMinEngagedPoints(), 3u);
     EXPECT_NEAR(reloaded_pad->GetMaxNormalTensionN(), 120.0, 1e-4);
     EXPECT_NEAR(reloaded_pad->GetMaxTangentialShearN(), 65.0, 1e-4);
+    EXPECT_NEAR(reloaded_pad->GetMaxTotalForceN(), 95.0, 1e-4);
     EXPECT_NEAR(reloaded_pad->GetMaxPeelMomentNm(), 6.5, 1e-4);
     EXPECT_NEAR(reloaded_pad->GetMaxTwistMomentNm(), 5.2, 1e-4);
+    EXPECT_NEAR(reloaded_pad->GetMaxTotalTorqueNm(), 7.25, 1e-4);
     EXPECT_NEAR(reloaded_pad->GetOverloadBreakTimeS(), 0.08, 1e-5);
     EXPECT_NEAR(reloaded_pad->GetConstraintTimeConstant(), 0.006, 1e-5);
     EXPECT_NEAR(reloaded_pad->GetConstraintDampingRatio(), 0.95, 1e-5);
@@ -232,6 +259,34 @@ TEST(TestAttachmentPad3D, JscnPackedSceneRoundTripAndMultiReloadStability) {
     EXPECT_FALSE(reloaded_pad->ShouldVisualizeDebug());
 
     Object::Delete(inst2);
+
+    // Backward compatibility: legacy .jscn without max_total_force_n / max_total_torque_nm loads cleanly as 0.0.
+    {
+        std::ifstream in(path_v1);
+        gobot::Json doc;
+        in >> doc;
+        for (auto& node : doc["__NODES__"]) {
+            if (node.value("type", "") == "AttachmentPad3D" && node.contains("properties")) {
+                node["properties"].erase("max_total_force_n");
+                node["properties"].erase("max_total_torque_nm");
+            }
+        }
+        const std::string legacy_path = (tmp.dir / "pad_scene_legacy.jscn").string();
+        std::ofstream out(legacy_path);
+        out << doc.dump(2);
+        out.close();
+
+        auto loaded_legacy = dynamic_pointer_cast<PackedScene>(ResourceLoader::Load(legacy_path));
+        ASSERT_TRUE(loaded_legacy.IsValid());
+        Node* legacy_inst = loaded_legacy->Instantiate();
+        ASSERT_NE(legacy_inst, nullptr);
+        auto* legacy_pad = Object::PointerCastTo<AttachmentPad3D>(
+                legacy_inst->GetNode(NodePath("ArmBot/flange/QuadPad")));
+        ASSERT_NE(legacy_pad, nullptr);
+        EXPECT_DOUBLE_EQ(static_cast<double>(legacy_pad->GetMaxTotalForceN()), 0.0);
+        EXPECT_DOUBLE_EQ(static_cast<double>(legacy_pad->GetMaxTotalTorqueNm()), 0.0);
+        Object::Delete(legacy_inst);
+    }
 }
 
 TEST(TestAttachmentPad3D, PhysicsSceneCompilerScopingAutoPoolDemandAndDiagnostics) {
