@@ -1218,7 +1218,9 @@ fn declarative_contract_verification_passes_and_binds_caller_roles() {
                 .with_constraint_type("weld")
                 .min_contact_points(2)
                 .with_max_normal_tension_n(ScalarBounds::exact(80.0, 1e-6))
+                .with_max_total_force_n(ScalarBounds::exact(0.0, 1e-6))
                 .with_max_peel_moment_nm(ScalarBounds::exact(4.0, 1e-6))
+                .with_max_total_torque_nm(ScalarBounds::exact(0.0, 1e-6))
                 .with_overload_break_time_s(ScalarBounds::exact(0.05, 1e-6))
                 .with_group("active_pads"),
         )
@@ -1304,7 +1306,8 @@ fn contract_verification_aggregates_all_violations_and_fails_closed() {
             )
             .require_attachment_pad(
                 AttachmentPadRequirement::by_stable_key("tool_a::pad")
-                    .with_max_peel_moment_nm(ScalarBounds::at_most(2.0)),
+                    .with_max_peel_moment_nm(ScalarBounds::at_most(2.0))
+                    .with_max_total_torque_nm(ScalarBounds::at_least(3.5)),
             )
             .require_camera(
                 CameraRequirement::by_stable_key("tool_a::wrist_cam").require_stereo(true),

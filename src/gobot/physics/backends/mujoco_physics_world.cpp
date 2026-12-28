@@ -1466,8 +1466,10 @@ void MuJoCoPhysicsWorld::BuildAttachmentPadBindings() {
             binding.min_engaged_points = pad.min_engaged_points;
             binding.overload_limits.max_normal_tension_n = pad.max_normal_tension_n;
             binding.overload_limits.max_tangential_shear_n = pad.max_tangential_shear_n;
+            binding.overload_limits.max_total_force_n = pad.max_total_force_n;
             binding.overload_limits.max_peel_moment_nm = pad.max_peel_moment_nm;
             binding.overload_limits.max_twist_moment_nm = pad.max_twist_moment_nm;
+            binding.overload_limits.max_total_torque_nm = pad.max_total_torque_nm;
             binding.overload_limits.overload_break_time_s = pad.overload_break_time_s;
             binding.compliance = pad.compliance;
 

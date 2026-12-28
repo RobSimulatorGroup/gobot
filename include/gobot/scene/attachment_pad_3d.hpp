@@ -58,11 +58,21 @@ public:
     void SetMaxTangentialShearN(RealType max_shear_n);
     [[nodiscard]] RealType GetMaxTangentialShearN() const;
 
+    // Optional combined total force magnitude limit ||F|| (N), including compressive normal force.
+    // 0.0 disables the total-force limit while keeping per-component limits active.
+    void SetMaxTotalForceN(RealType max_total_force_n);
+    [[nodiscard]] RealType GetMaxTotalForceN() const;
+
     void SetMaxPeelMomentNm(RealType max_peel_nm);
     [[nodiscard]] RealType GetMaxPeelMomentNm() const;
 
     void SetMaxTwistMomentNm(RealType max_twist_nm);
     [[nodiscard]] RealType GetMaxTwistMomentNm() const;
+
+    // Optional combined total torque magnitude limit ||tau|| (N*m) about the pad reference point.
+    // 0.0 disables the total-torque limit while keeping per-component limits active.
+    void SetMaxTotalTorqueNm(RealType max_total_torque_nm);
+    [[nodiscard]] RealType GetMaxTotalTorqueNm() const;
 
     void SetOverloadBreakTimeS(RealType break_time_s);
     [[nodiscard]] RealType GetOverloadBreakTimeS() const;
@@ -107,6 +117,8 @@ private:
     std::vector<RealType> constraint_impedance_{0.9, 0.95, 0.001, 0.5, 2.0};
     RealType constraint_torque_scale_{1.0};
     bool visualize_debug_{true};
+    RealType max_total_force_n_{0.0};
+    RealType max_total_torque_nm_{0.0};
 };
 
 } // namespace gobot

@@ -1294,6 +1294,20 @@ fn req_f64(
     })
 }
 
+fn opt_f64_or(
+    obj: &BTreeMap<String, JsonValue>,
+    key: &str,
+    default: f64,
+    ctx: &str,
+) -> Result<f64, SceneManifestError> {
+    match obj.get(key) {
+        None => Ok(default),
+        Some(v) => v.as_f64().ok_or_else(|| {
+            SceneManifestError::ValidationError(format!("{}.{}: expected finite f64", ctx, key))
+        }),
+    }
+}
+
 fn req_arr<'a>(
     obj: &'a BTreeMap<String, JsonValue>,
     key: &str,
@@ -1960,8 +1974,10 @@ fn parse_robot(v: &JsonValue) -> Result<RobotDescriptor, SceneManifestError> {
             overload_limits: AttachmentPadOverloadLimits {
                 max_normal_tension_n: req_f64(ov, "max_normal_tension_n", "pad.overload")?,
                 max_tangential_shear_n: req_f64(ov, "max_tangential_shear_n", "pad.overload")?,
+                max_total_force_n: opt_f64_or(ov, "max_total_force_n", 0.0, "pad.overload")?,
                 max_peel_moment_nm: req_f64(ov, "max_peel_moment_nm", "pad.overload")?,
                 max_twist_moment_nm: req_f64(ov, "max_twist_moment_nm", "pad.overload")?,
+                max_total_torque_nm: opt_f64_or(ov, "max_total_torque_nm", 0.0, "pad.overload")?,
                 overload_break_time_s: req_f64(ov, "overload_break_time_s", "pad.overload")?,
             },
             compliance: AttachmentPadCompliance {
@@ -2198,8 +2214,12 @@ fn validate_descriptor_semantics(d: &SceneDescriptor) -> Result<(), SceneManifes
                 || pad.engagement_distance_m <= 0.0
                 || lim.max_normal_tension_n <= 0.0
                 || lim.max_tangential_shear_n <= 0.0
+                || !lim.max_total_force_n.is_finite()
+                || lim.max_total_force_n < 0.0
                 || lim.max_peel_moment_nm <= 0.0
                 || lim.max_twist_moment_nm <= 0.0
+                || !lim.max_total_torque_nm.is_finite()
+                || lim.max_total_torque_nm < 0.0
                 || lim.overload_break_time_s < 0.0
             {
                 return Err(SceneManifestError::ValidationError(format!(

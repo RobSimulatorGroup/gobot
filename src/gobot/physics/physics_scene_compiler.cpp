@@ -534,8 +534,10 @@ PhysicsAttachmentPadSnapshot CaptureAttachmentPadSnapshot(
     snapshot.min_engaged_points = pad->GetMinEngagedPoints();
     snapshot.max_normal_tension_n = static_cast<double>(pad->GetMaxNormalTensionN());
     snapshot.max_tangential_shear_n = static_cast<double>(pad->GetMaxTangentialShearN());
+    snapshot.max_total_force_n = static_cast<double>(pad->GetMaxTotalForceN());
     snapshot.max_peel_moment_nm = static_cast<double>(pad->GetMaxPeelMomentNm());
     snapshot.max_twist_moment_nm = static_cast<double>(pad->GetMaxTwistMomentNm());
+    snapshot.max_total_torque_nm = static_cast<double>(pad->GetMaxTotalTorqueNm());
     snapshot.overload_break_time_s = static_cast<double>(pad->GetOverloadBreakTimeS());
     snapshot.compliance.solref = {
             static_cast<double>(pad->GetConstraintTimeConstant()),
@@ -1776,13 +1778,15 @@ bool ValidateCompiledScene(CompiledPhysicsScene* compiled_scene) {
             }
             if (!std::isfinite(pad.max_normal_tension_n) || pad.max_normal_tension_n <= 0.0 ||
                 !std::isfinite(pad.max_tangential_shear_n) || pad.max_tangential_shear_n <= 0.0 ||
+                !std::isfinite(pad.max_total_force_n) || pad.max_total_force_n < 0.0 ||
                 !std::isfinite(pad.max_peel_moment_nm) || pad.max_peel_moment_nm <= 0.0 ||
                 !std::isfinite(pad.max_twist_moment_nm) || pad.max_twist_moment_nm <= 0.0 ||
+                !std::isfinite(pad.max_total_torque_nm) || pad.max_total_torque_nm < 0.0 ||
                 !std::isfinite(pad.overload_break_time_s) || pad.overload_break_time_s < 0.0) {
                 AddDiagnostic(compiled_scene,
                               PhysicsSceneCompileSeverity::Error,
                               pad_path,
-                              "AttachmentPad3D holding limits must be positive and overload_break_time_s must be finite and non-negative.");
+                              "AttachmentPad3D component holding limits must be positive, optional total limits and overload_break_time_s must be finite and non-negative.");
                 valid = false;
             }
             std::string comp_err;

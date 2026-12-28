@@ -431,6 +431,8 @@ pub struct AttachmentPadOverloadLimits {
     pub max_peel_moment_nm: f64,
     pub max_twist_moment_nm: f64,
     pub overload_break_time_s: f64,
+    pub max_total_force_n: f64,
+    pub max_total_torque_nm: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]

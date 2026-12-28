@@ -502,6 +502,8 @@ TEST(TestReadOnlySceneConsumption, modular_scene_extraction_precision_gate_deter
     EXPECT_EQ(bot->attachment_pads[0].host_link_name, "left_mount/palm");
     EXPECT_EQ(bot->attachment_pads[1].host_link_name, "right_mount/palm");
     EXPECT_NEAR(bot->attachment_pads[0].overload_limits.max_peel_moment_nm, 4.0, real_tol);
+    EXPECT_DOUBLE_EQ(bot->attachment_pads[0].overload_limits.max_total_force_n, 0.0);
+    EXPECT_DOUBLE_EQ(bot->attachment_pads[0].overload_limits.max_total_torque_nm, 0.0);
     EXPECT_NEAR(bot->attachment_pads[0].overload_limits.overload_break_time_s, 0.05, real_tol);
 
     // Three cameras: stereo head + left wrist + right wrist (all with exact host link ownership)
@@ -1656,6 +1658,21 @@ TEST(TestReadOnlySceneConsumption, cli_exporter_end_to_end) {
     EXPECT_EQ(overwrite_rc, 0);
     const Json overwrite_summary = Json::parse(ReadWholeFile(overwrite_stdout));
     EXPECT_TRUE(overwrite_summary.at("ok").get<bool>());
+}
+
+TEST(TestReadOnlySceneConsumption, legacy_five_arg_overload_limits_descriptor_aggregate_init) {
+    const AttachmentPadOverloadLimitsDescriptor legacy{80.0, 40.0, 4.0, 3.5, 0.05};
+    EXPECT_DOUBLE_EQ(legacy.max_normal_tension_n, 80.0);
+    EXPECT_DOUBLE_EQ(legacy.max_tangential_shear_n, 40.0);
+    EXPECT_DOUBLE_EQ(legacy.max_peel_moment_nm, 4.0);
+    EXPECT_DOUBLE_EQ(legacy.max_twist_moment_nm, 3.5);
+    EXPECT_DOUBLE_EQ(legacy.overload_break_time_s, 0.05);
+    EXPECT_DOUBLE_EQ(legacy.max_total_force_n, 0.0);
+    EXPECT_DOUBLE_EQ(legacy.max_total_torque_nm, 0.0);
+
+    const AttachmentPadOverloadLimitsDescriptor full{80.0, 40.0, 4.0, 3.5, 0.05, 80.0, 4.0};
+    EXPECT_DOUBLE_EQ(full.max_total_force_n, 80.0);
+    EXPECT_DOUBLE_EQ(full.max_total_torque_nm, 4.0);
 }
 
 #ifndef _WIN32

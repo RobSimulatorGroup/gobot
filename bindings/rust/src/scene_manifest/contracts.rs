@@ -418,8 +418,10 @@ pub struct AttachmentPadRequirement {
     pub min_contact_points: Option<usize>,
     pub max_normal_tension_n: Option<ScalarBounds>,
     pub max_tangential_shear_n: Option<ScalarBounds>,
+    pub max_total_force_n: Option<ScalarBounds>,
     pub max_peel_moment_nm: Option<ScalarBounds>,
     pub max_twist_moment_nm: Option<ScalarBounds>,
+    pub max_total_torque_nm: Option<ScalarBounds>,
     pub overload_break_time_s: Option<ScalarBounds>,
     pub required_groups: Vec<String>,
     pub expected_semantic_label: Option<String>,
@@ -458,8 +460,10 @@ impl AttachmentPadRequirement {
             min_contact_points: None,
             max_normal_tension_n: None,
             max_tangential_shear_n: None,
+            max_total_force_n: None,
             max_peel_moment_nm: None,
             max_twist_moment_nm: None,
+            max_total_torque_nm: None,
             overload_break_time_s: None,
             required_groups: Vec::new(),
             expected_semantic_label: None,
@@ -502,6 +506,11 @@ impl AttachmentPadRequirement {
         self
     }
 
+    pub fn with_max_total_force_n(mut self, bounds: ScalarBounds) -> Self {
+        self.max_total_force_n = Some(bounds);
+        self
+    }
+
     pub fn with_max_peel_moment_nm(mut self, bounds: ScalarBounds) -> Self {
         self.max_peel_moment_nm = Some(bounds);
         self
@@ -509,6 +518,11 @@ impl AttachmentPadRequirement {
 
     pub fn with_max_twist_moment_nm(mut self, bounds: ScalarBounds) -> Self {
         self.max_twist_moment_nm = Some(bounds);
+        self
+    }
+
+    pub fn with_max_total_torque_nm(mut self, bounds: ScalarBounds) -> Self {
+        self.max_total_torque_nm = Some(bounds);
         self
     }
 
@@ -1583,6 +1597,13 @@ pub(crate) fn evaluate_contract(bundle: &SceneBundle, contract: &SceneContract) 
         );
         check_pad_scalar_bound(
             &subject,
+            "max_total_force_n",
+            pad.overload_limits.max_total_force_n,
+            req.max_total_force_n,
+            &mut violations,
+        );
+        check_pad_scalar_bound(
+            &subject,
             "max_peel_moment_nm",
             pad.overload_limits.max_peel_moment_nm,
             req.max_peel_moment_nm,
@@ -1593,6 +1614,13 @@ pub(crate) fn evaluate_contract(bundle: &SceneBundle, contract: &SceneContract) 
             "max_twist_moment_nm",
             pad.overload_limits.max_twist_moment_nm,
             req.max_twist_moment_nm,
+            &mut violations,
+        );
+        check_pad_scalar_bound(
+            &subject,
+            "max_total_torque_nm",
+            pad.overload_limits.max_total_torque_nm,
+            req.max_total_torque_nm,
             &mut violations,
         );
         check_pad_scalar_bound(

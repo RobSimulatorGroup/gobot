@@ -138,7 +138,9 @@ def test_python_attachment_pad_3d_roundtrip_and_auto_pool_allocation():
         pad.contact_point_offsets = [(-0.02, 0.0, 0.0), (0.02, 0.0, 0.0)]
         pad.min_engaged_points = 2
         pad.max_normal_tension_n = 95.0
+        pad.max_total_force_n = 80.0
         pad.max_peel_moment_nm = 4.5
+        pad.max_total_torque_nm = 4.0
         link.add_child(pad)
         robot.add_child(link)
         root.add_child(robot)
@@ -162,7 +164,9 @@ def test_python_attachment_pad_3d_roundtrip_and_auto_pool_allocation():
         assert loaded_pad.constraint_type == gobot.AttachmentPadConstraintType.Weld
         assert loaded_pad.min_engaged_points == 2
         assert math.isclose(loaded_pad.max_normal_tension_n, 95.0, abs_tol=1e-4)
+        assert math.isclose(loaded_pad.max_total_force_n, 80.0, abs_tol=1e-4)
         assert math.isclose(loaded_pad.max_peel_moment_nm, 4.5, abs_tol=1e-4)
+        assert math.isclose(loaded_pad.max_total_torque_nm, 4.0, abs_tol=1e-4)
         assert len(loaded_pad.contact_point_offsets) == 2
         pads_by_type = ctx.nodes_by_type("AttachmentPad3D")
         assert len(pads_by_type) == 1
@@ -407,4 +411,73 @@ def test_attachment_pad_overload_and_invalid_observation_python():
         assert pad_broken["attached"] is False
         assert pad_broken["overload"]["status"] == "broken_overload"
         assert pad_broken["overload"]["normal_tension_exceeded"] is True
+        assert pad_broken["overload"]["total_force_exceeded"] is False
+        assert pad_broken["overload"]["total_torque_exceeded"] is False
         assert pad_broken["overload"]["overload_break_count"] == 1
+        assert pad_broken["wrench"]["total_force_n"] >= 0.0
+        assert pad_broken["wrench"]["total_torque_nm"] >= 0.0
+
+
+def test_attachment_pad_optional_total_force_and_torque_limits_python():
+    infos = gobot.backend_infos()
+    if not any(info["name"] == "MuJoCo CPU" and info["available"] for info in infos):
+        pytest.skip("MuJoCo CPU backend unavailable")
+
+    with TemporaryDirectory() as tmp:
+        tmpdir = Path(tmp)
+        root = gobot.create_node("Node3D", "world")
+        gantry = gobot.create_node("Robot3D", "gantry")
+        gantry.position = (0.0, 0.0, 1.0)
+        tool = gobot.create_node("Link3D", "tool_link")
+        tool.has_inertial = True
+        tool.mass = 2.0
+        tool.inertia_diagonal = (0.02, 0.02, 0.02)
+
+        pad = gobot.create_node("AttachmentPad3D", "vac_pad")
+        assert pad.max_total_force_n == 0.0
+        assert pad.max_total_torque_nm == 0.0
+        pad.mechanism = gobot.AttachmentPadMechanism.Vacuum
+        pad.constraint_type = gobot.AttachmentPadConstraintType.Weld
+        pad.pad_normal = (0.0, 0.0, -1.0)
+        pad.contact_point_offsets = [(0.0, 0.0, 0.0)]
+        pad.engagement_distance = 0.02
+        pad.max_normal_tension_n = 80.0
+        pad.max_tangential_shear_n = 80.0
+        pad.max_total_force_n = 15.0  # 2.0 kg => ~19.62 N > 15.0 N while normal_tension < 80 N
+        pad.max_peel_moment_nm = 4.0
+        pad.max_twist_moment_nm = 4.0
+        pad.max_total_torque_nm = 4.0
+        pad.overload_break_time_s = 0.04
+        tool.add_child(pad)
+        gantry.add_child(tool)
+        root.add_child(gantry)
+
+        box = gobot.create_node("RigidBody3D", "payload")
+        box.position = (0.0, 0.0, 0.935)
+        box.mass = 2.0
+        box.inertia_diagonal = (0.015, 0.015, 0.015)
+        box.add_child(gobot.create_box_collision("box_shape", (0.20, 0.20, 0.12)))
+        root.add_child(box)
+
+        gobot.save_scene(root, str(tmpdir / "total_overload.jscn"))
+        ctx = gobot.app.create_context()
+        ctx.set_project_path(str(tmpdir))
+        ctx.load_scene("res://total_overload.jscn")
+        ctx.fixed_time_step = 0.002
+        ctx.build_world(gobot.PhysicsBackendType.MuJoCoCpu)
+        ctx.attach_attachment_pad("gantry", "vac_pad")
+        ctx.step(5)
+        mid = ctx.get_attachment_pads()[0]
+        assert mid["attached"] is True
+        assert mid["overload"]["status"] == "overloaded_pending_break"
+        assert mid["overload"]["normal_tension_exceeded"] is False
+        assert mid["overload"]["total_force_exceeded"] is True
+        assert mid["wrench"]["total_force_n"] > 15.0
+
+        ctx.step(25)
+        broken = ctx.get_attachment_pads()[0]
+        assert broken["attached"] is False
+        assert broken["overload"]["status"] == "broken_overload"
+        assert broken["overload"]["total_force_exceeded"] is True
+        assert broken["overload"]["normal_tension_exceeded"] is False
+        assert broken["overload"]["overload_break_count"] == 1

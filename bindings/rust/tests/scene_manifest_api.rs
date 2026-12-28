@@ -402,6 +402,8 @@ fn load_verified_bundle_queries_and_control_sdk_coexistence() {
     assert_eq!(owner.identity.name, "DualArmBot");
     assert_eq!(pad.identity.stable_id, 2001);
     assert!((pad.overload_limits.max_peel_moment_nm - 4.0).abs() < 1e-12);
+    assert!((pad.overload_limits.max_total_force_n - 0.0).abs() < 1e-12);
+    assert!((pad.overload_limits.max_total_torque_nm - 0.0).abs() < 1e-12);
     assert!((pad.overload_limits.overload_break_time_s - 0.05).abs() < 1e-12);
 
     // Full u64 precision (> 2^53) preserved for camera stable_id!
@@ -642,6 +644,60 @@ fn fail_closed_on_tamper_precision_schema_path_traversal_and_invalid_geometry() 
             matches!(err, SceneManifestError::ValidationError(ref m) if m.contains(bad_jtype)),
             "expected ValidationError for robots[].joints[] joint_type={}, got {:?}",
             bad_jtype,
+            err
+        );
+    }
+}
+
+#[test]
+fn attachment_pad_optional_total_limits_parse_and_reject_negative() {
+    let tmp = TempDirGuard::new("pad_total_limits");
+    write_bundle_fixture(&tmp.path, "f64", false, 1, 2002, 1.0, 1.0);
+    let desc_path = tmp.path.join("scene_descriptor.v1.json");
+    let orig = fs::read_to_string(&desc_path).unwrap();
+
+    // Explicit non-negative total limits parse accurately.
+    let with_totals = orig.replace(
+        "\"max_peel_moment_nm\": 4.0,",
+        "\"max_peel_moment_nm\": 4.0,\n            \"max_total_force_n\": 80.0,\n            \"max_total_torque_nm\": 4.25,",
+    );
+    fs::write(&desc_path, &with_totals).unwrap();
+    let bundle = SceneBundle::load_verified(
+        &tmp.path,
+        VerifyOptions {
+            require_double_precision: true,
+            verify_sha256: false,
+        },
+    )
+    .expect("valid optional total limits must parse");
+    let (_, pad) = bundle
+        .find_attachment_pad_by_stable_key("left_tool::main_pad")
+        .unwrap();
+    assert!((pad.overload_limits.max_total_force_n - 80.0).abs() < 1e-12);
+    assert!((pad.overload_limits.max_total_torque_nm - 4.25).abs() < 1e-12);
+
+    // Negative optional total limits MUST be rejected fail-closed.
+    for bad_field in [
+        "\"max_total_force_n\": -1.0,",
+        "\"max_total_torque_nm\": -0.5,",
+    ] {
+        let bad_desc = orig.replace(
+            "\"max_peel_moment_nm\": 4.0,",
+            &format!("\"max_peel_moment_nm\": 4.0,\n            {}", bad_field),
+        );
+        fs::write(&desc_path, &bad_desc).unwrap();
+        let err = SceneBundle::load_verified(
+            &tmp.path,
+            VerifyOptions {
+                require_double_precision: true,
+                verify_sha256: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SceneManifestError::ValidationError(_)),
+            "expected ValidationError for {}, got {:?}",
+            bad_field,
             err
         );
     }

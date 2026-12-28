@@ -213,6 +213,10 @@ struct AttachmentPadOverloadLimitsDescriptor {
     double max_peel_moment_nm{4.0};
     double max_twist_moment_nm{4.0};
     double overload_break_time_s{0.05};
+
+    // Appended at tail to preserve legacy 5-argument C++ positional aggregate initialization.
+    double max_total_force_n{0.0};
+    double max_total_torque_nm{0.0};
 };
 
 struct AttachmentPadComplianceDescriptor {
