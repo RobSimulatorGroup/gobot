@@ -626,12 +626,12 @@ SceneState::NodeData MakeCollisionNode(const LinkImportData& link,
         AddProperty(node_data, "shape", dynamic_pointer_cast<Shape3D>(shape));
     } else if (collision.geometry_type == CollisionGeometryType::Sphere) {
         Ref<SphereShape3D> shape = MakeRef<SphereShape3D>();
-        shape->SetRadius(static_cast<float>(collision.radius));
+        shape->SetRadius(static_cast<RealType>(collision.radius));
         AddProperty(node_data, "shape", dynamic_pointer_cast<Shape3D>(shape));
     } else if (collision.geometry_type == CollisionGeometryType::Cylinder) {
         Ref<CylinderShape3D> shape = MakeRef<CylinderShape3D>();
-        shape->SetRadius(static_cast<float>(collision.radius));
-        shape->SetHeight(static_cast<float>(collision.height));
+        shape->SetRadius(static_cast<RealType>(collision.radius));
+        shape->SetHeight(static_cast<RealType>(collision.height));
         AddProperty(node_data, "shape", dynamic_pointer_cast<Shape3D>(shape));
     }
 

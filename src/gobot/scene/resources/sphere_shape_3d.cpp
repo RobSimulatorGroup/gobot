@@ -15,15 +15,15 @@ namespace gobot {
 
 SphereShape3D::SphereShape3D() = default;
 
-void SphereShape3D::SetRadius(float radius) {
-    if (radius < 0) {
+void SphereShape3D::SetRadius(RealType radius) {
+    if (radius < static_cast<RealType>(0.0)) {
         LOG_ERROR("SphereShape3D radius cannot be negative.");
         return;
     }
     radius_ = radius;
 }
 
-float SphereShape3D::GetRadius() const {
+RealType SphereShape3D::GetRadius() const {
     return radius_;
 }
 
@@ -36,8 +36,8 @@ bool SphereShape3D::ValidatePropertyValue(
     }
     if (property_name == "radius") {
         bool ok = false;
-        const float number = value.convert<float>(&ok);
-        if (!ok || !std::isfinite(number) || number < 0.0f) {
+        const RealType number = value.convert<RealType>(&ok);
+        if (!ok || !std::isfinite(number) || number < static_cast<RealType>(0.0)) {
             return false;
         }
         if (out_accepted_value != nullptr) {

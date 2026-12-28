@@ -24,7 +24,9 @@
 #include <gobot/scene/light_3d.hpp>
 #include <gobot/scene/scene_command.hpp>
 #include <gobot/scene/scene_tree.hpp>
+#include <gobot/scene/resources/capsule_shape_3d.hpp>
 #include <gobot/scene/resources/cylinder_shape_3d.hpp>
+#include <gobot/scene/resources/sphere_shape_3d.hpp>
 #include <gobot/scene/resources/joint_actuator_config.hpp>
 #include <gobot/scene/resources/physics_material_3d.hpp>
 #include <gobot/scene/resources/sensor_noise_model.hpp>
@@ -110,7 +112,73 @@ TEST_F(TestResourceFormatScene, test_save_load) {
     gobot::Ref<gobot::Resource> cylinder = gobot::ResourceLoader::Load("res://cyl.jres");
     ASSERT_TRUE(cylinder->get_type().get_name() == "CylinderShape3D");
     cy = gobot::dynamic_pointer_cast<gobot::CylinderShape3D>(cylinder);
-    ASSERT_TRUE(cy->GetRadius() ==  1.1f);
+    ASSERT_EQ(cy->GetRadius(), static_cast<gobot::RealType>(1.1));
+}
+
+TEST_F(TestResourceFormatScene, primitive_shapes_roundtrip_preserves_real_type_precision) {
+    constexpr double kCylRadius = 0.018;
+    constexpr double kCylHeight = 0.019;
+    constexpr double kCapRadius = 0.0123456789012345;
+    constexpr double kCapHeight = 0.0987654321098765;
+    constexpr double kSphRadius = 0.0314159265358979;
+
+    auto cyl = gobot::MakeRef<gobot::CylinderShape3D>();
+    cyl->SetRadius(static_cast<gobot::RealType>(kCylRadius));
+    cyl->SetHeight(static_cast<gobot::RealType>(kCylHeight));
+
+    auto cap = gobot::MakeRef<gobot::CapsuleShape3D>();
+    cap->SetRadius(static_cast<gobot::RealType>(kCapRadius));
+    cap->SetHeight(static_cast<gobot::RealType>(kCapHeight));
+
+    auto sph = gobot::MakeRef<gobot::SphereShape3D>();
+    sph->SetRadius(static_cast<gobot::RealType>(kSphRadius));
+
+    USING_ENUM_BITWISE_OPERATORS;
+    const auto flags = gobot::ResourceSaverFlags::ReplaceSubResourcePaths |
+                       gobot::ResourceSaverFlags::ChangePath;
+    ASSERT_TRUE(gobot::ResourceSaver::Save(cyl, "res://cyl_prec.jres", flags));
+    ASSERT_TRUE(gobot::ResourceSaver::Save(cap, "res://cap_prec.jres", flags));
+    ASSERT_TRUE(gobot::ResourceSaver::Save(sph, "res://sph_prec.jres", flags));
+
+    auto loaded_cyl = gobot::dynamic_pointer_cast<gobot::CylinderShape3D>(
+            gobot::ResourceLoader::Load("res://cyl_prec.jres"));
+    auto loaded_cap = gobot::dynamic_pointer_cast<gobot::CapsuleShape3D>(
+            gobot::ResourceLoader::Load("res://cap_prec.jres"));
+    auto loaded_sph = gobot::dynamic_pointer_cast<gobot::SphereShape3D>(
+            gobot::ResourceLoader::Load("res://sph_prec.jres"));
+    ASSERT_TRUE(loaded_cyl.IsValid());
+    ASSERT_TRUE(loaded_cap.IsValid());
+    ASSERT_TRUE(loaded_sph.IsValid());
+
+    if constexpr (std::is_same_v<gobot::RealType, double>) {
+        // Distinguish double from float32 truncation without loose tolerances.
+        EXPECT_DOUBLE_EQ(loaded_cyl->GetRadius(), kCylRadius);
+        EXPECT_DOUBLE_EQ(loaded_cyl->GetHeight(), kCylHeight);
+        EXPECT_DOUBLE_EQ(loaded_cap->GetRadius(), kCapRadius);
+        EXPECT_DOUBLE_EQ(loaded_cap->GetHeight(), kCapHeight);
+        EXPECT_DOUBLE_EQ(loaded_sph->GetRadius(), kSphRadius);
+
+        EXPECT_NE(loaded_cyl->GetRadius(), static_cast<double>(static_cast<float>(kCylRadius)));
+        EXPECT_NE(loaded_cyl->GetHeight(), static_cast<double>(static_cast<float>(kCylHeight)));
+        EXPECT_NE(loaded_cap->GetRadius(), static_cast<double>(static_cast<float>(kCapRadius)));
+        EXPECT_NE(loaded_cap->GetHeight(), static_cast<double>(static_cast<float>(kCapHeight)));
+        EXPECT_NE(loaded_sph->GetRadius(), static_cast<double>(static_cast<float>(kSphRadius)));
+
+        const auto cyl_json = LoadJsonFile("/tmp/test_project/cyl_prec.jres");
+        const auto cap_json = LoadJsonFile("/tmp/test_project/cap_prec.jres");
+        const auto sph_json = LoadJsonFile("/tmp/test_project/sph_prec.jres");
+        EXPECT_DOUBLE_EQ(cyl_json["__RESOURCE__"]["radius"].get<double>(), kCylRadius);
+        EXPECT_DOUBLE_EQ(cyl_json["__RESOURCE__"]["height"].get<double>(), kCylHeight);
+        EXPECT_DOUBLE_EQ(cap_json["__RESOURCE__"]["radius"].get<double>(), kCapRadius);
+        EXPECT_DOUBLE_EQ(cap_json["__RESOURCE__"]["height"].get<double>(), kCapHeight);
+        EXPECT_DOUBLE_EQ(sph_json["__RESOURCE__"]["radius"].get<double>(), kSphRadius);
+    } else {
+        EXPECT_FLOAT_EQ(loaded_cyl->GetRadius(), static_cast<float>(kCylRadius));
+        EXPECT_FLOAT_EQ(loaded_cyl->GetHeight(), static_cast<float>(kCylHeight));
+        EXPECT_FLOAT_EQ(loaded_cap->GetRadius(), static_cast<float>(kCapRadius));
+        EXPECT_FLOAT_EQ(loaded_cap->GetHeight(), static_cast<float>(kCapHeight));
+        EXPECT_FLOAT_EQ(loaded_sph->GetRadius(), static_cast<float>(kSphRadius));
+    }
 }
 
 TEST_F(TestResourceFormatScene, test_subresource) {

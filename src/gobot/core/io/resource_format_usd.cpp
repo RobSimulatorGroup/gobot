@@ -1132,7 +1132,7 @@ Ref<PackedScene> ImportPhysicsArticulation(const pxr::UsdStageRefPtr& stage,
                 double radius = 0.5;
                 sphere.GetRadiusAttr().Get(&radius);
                 Ref<SphereShape3D> sphere_shape = MakeRef<SphereShape3D>();
-                sphere_shape->SetRadius(static_cast<float>(radius * scale.maxCoeff() * meters_per_unit));
+                sphere_shape->SetRadius(static_cast<RealType>(radius * scale.maxCoeff() * meters_per_unit));
                 shape = dynamic_pointer_cast<Shape3D>(sphere_shape);
             } else if (const pxr::UsdGeomCylinder cylinder(prim); cylinder) {
                 double radius = 0.5;
@@ -1153,8 +1153,8 @@ Ref<PackedScene> ImportPhysicsArticulation(const pxr::UsdStageRefPtr& stage,
                     std::swap(scale.y(), scale.z());
                 }
                 Ref<CylinderShape3D> cylinder_shape = MakeRef<CylinderShape3D>();
-                cylinder_shape->SetRadius(static_cast<float>(radius * std::max(scale.x(), scale.y()) * meters_per_unit));
-                cylinder_shape->SetHeight(static_cast<float>(height * scale.z() * meters_per_unit));
+                cylinder_shape->SetRadius(static_cast<RealType>(radius * std::max(scale.x(), scale.y()) * meters_per_unit));
+                cylinder_shape->SetHeight(static_cast<RealType>(height * scale.z() * meters_per_unit));
                 shape = dynamic_pointer_cast<Shape3D>(cylinder_shape);
             } else if (const pxr::UsdGeomCube cube(prim); cube) {
                 double size = 2.0;

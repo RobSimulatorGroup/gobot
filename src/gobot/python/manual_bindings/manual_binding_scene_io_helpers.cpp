@@ -238,8 +238,8 @@ CollisionShape3D* CreateCylinderCollision(const std::string& name,
     collision_shape->SetName(name);
     collision_shape->SetPosition(position);
     auto cylinder = MakeRef<CylinderShape3D>();
-    cylinder->SetRadius(static_cast<float>(radius));
-    cylinder->SetHeight(static_cast<float>(height));
+    cylinder->SetRadius(radius);
+    cylinder->SetHeight(height);
     collision_shape->SetShape(cylinder);
     return collision_shape;
 }
@@ -269,7 +269,7 @@ CollisionShape3D* CreateSphereCollision(const std::string& name,
     collision_shape->SetName(name);
     collision_shape->SetPosition(position);
     auto sphere = MakeRef<SphereShape3D>();
-    sphere->SetRadius(static_cast<float>(radius));
+    sphere->SetRadius(radius);
     collision_shape->SetShape(sphere);
     return collision_shape;
 }

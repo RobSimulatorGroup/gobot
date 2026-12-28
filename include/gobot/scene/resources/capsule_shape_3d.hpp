@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "gobot/core/math/geometry.hpp"
 #include "gobot/scene/resources/shape_3d.hpp"
 
 namespace gobot {
@@ -16,13 +17,13 @@ class GOBOT_EXPORT CapsuleShape3D : public Shape3D {
 public:
     CapsuleShape3D();
 
-    void SetRadius(float radius);
+    void SetRadius(RealType radius);
 
-    float GetRadius() const;
+    RealType GetRadius() const;
 
-    void SetHeight(float height);
+    void SetHeight(RealType height);
 
-    float GetHeight() const;
+    RealType GetHeight() const;
 
     [[nodiscard]] bool ShouldCloneForRuntimeScene() const override { return true; }
 
@@ -32,8 +33,8 @@ public:
             Variant* out_accepted_value = nullptr) const override;
 
 private:
-    float radius_{0.5f};
-    float height_{1.0f};
+    RealType radius_{0.5};
+    RealType height_{1.0};
 };
 
 } // namespace gobot

@@ -24,6 +24,7 @@
 #include "gobot/core/io/resource_loader.hpp"
 #include "gobot/core/io/resource_saver.hpp"
 #include "gobot/core/sha256.hpp"
+#include "gobot/physics/physics_server.hpp"
 #include "gobot/scene/attachment_pad_3d.hpp"
 #include "gobot/scene/camera_3d.hpp"
 #include "gobot/scene/collision_shape_3d.hpp"
@@ -33,8 +34,12 @@
 #include "gobot/scene/physics_settings.hpp"
 #include "gobot/scene/resources/array_mesh.hpp"
 #include "gobot/scene/resources/box_shape_3d.hpp"
+#include "gobot/scene/resources/capsule_shape_3d.hpp"
 #include "gobot/scene/resources/convex_mesh_shape_3d.hpp"
+#include "gobot/scene/resources/cylinder_shape_3d.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
+#include "gobot/scene/resources/physics_material_3d.hpp"
+#include "gobot/scene/resources/sphere_shape_3d.hpp"
 #include "gobot/scene/rigid_body_3d.hpp"
 #include "gobot/scene/robot_3d.hpp"
 #include "gobot/scene/scene_descriptor.hpp"
@@ -876,9 +881,9 @@ TEST(TestReadOnlySceneConsumption, compiled_mjcf_initial_state_keyframe_matches_
     mj_resetDataKeyframe(m.get(), d_key.get(), key_id);
 
     // Exact equivalence across qpos, qvel, ctrl immediately after restore!
-    // Note: mj_saveXMLString serializes XML numeric attributes to 6 significant digits (~5e-7 rel),
-    // while scene_descriptor.v1.json preserves full IEEE-754 f64 precision (authoritative source).
-    const double xml_tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 2e-6 : 1e-5;
+    // Lossless IEEE-754 MJCF serialization preserves full f64 precision in compiled_model.xml,
+    // matching scene_descriptor.v1.json to machine precision on f64 builds.
+    const double xml_tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 1e-14 : 1e-5;
     for (int i = 0; i < m->nq; ++i) {
         EXPECT_NEAR(d_key->qpos[i], d_desc->qpos[i], xml_tol) << "qpos[" << i << "]";
     }
@@ -896,7 +901,7 @@ TEST(TestReadOnlySceneConsumption, compiled_mjcf_initial_state_keyframe_matches_
         mj_step(m.get(), d_desc.get());
         mj_step(m.get(), d_key.get());
     }
-    const double post_step_tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 5e-6 : 2e-5;
+    const double post_step_tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 1e-13 : 2e-5;
     for (int i = 0; i < m->nq; ++i) {
         EXPECT_NEAR(d_key->qpos[i], d_desc->qpos[i], post_step_tol) << "post-step qpos[" << i << "]";
     }
@@ -1738,5 +1743,381 @@ TEST(TestReadOnlySceneConsumption, cli_exporter_unwritable_home_keeps_stdout_pur
 }
 #endif
 #endif
+
+TEST(TestReadOnlySceneConsumption, primitive_collision_shapes_preserve_real_type_precision_across_jscn_and_mjcf_import) {
+    TempProject project("shape_precision");
+    ProjectSettings::Scope scope(&project.settings);
+
+    constexpr double kCylRadius = 0.018;
+    constexpr double kCylHeight = 0.019;
+    constexpr double kCapRadius = 0.0123456789012345;
+    constexpr double kCapHeight = 0.0987654321098765;
+    constexpr double kSphRadius = 0.0314159265358979;
+
+    auto cyl = MakeRef<CylinderShape3D>();
+    cyl->SetRadius(static_cast<RealType>(kCylRadius));
+    cyl->SetHeight(static_cast<RealType>(kCylHeight));
+    auto cap = MakeRef<CapsuleShape3D>();
+    cap->SetRadius(static_cast<RealType>(kCapRadius));
+    cap->SetHeight(static_cast<RealType>(kCapHeight));
+    auto sph = MakeRef<SphereShape3D>();
+    sph->SetRadius(static_cast<RealType>(kSphRadius));
+
+    Variant accepted;
+    ASSERT_TRUE(cyl->ValidatePropertyValue("radius", Variant(kCylRadius), &accepted));
+    const double tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 1e-15 : 1e-6;
+    EXPECT_NEAR(accepted.convert<double>(), kCylRadius, tol);
+
+    auto* root = Object::New<Node3D>();
+    root->SetName("PrecisionShapes");
+    auto add_col = [&](const char* name, Ref<Shape3D> s) {
+        auto* col = Object::New<CollisionShape3D>();
+        col->SetName(name);
+        col->SetShape(std::move(s));
+        root->AddChild(col);
+    };
+    add_col("cyl_col", cyl);
+    add_col("cap_col", cap);
+    add_col("sph_col", sph);
+
+    const std::string jscn_res = "res://precision_shapes.jscn";
+    auto packed = MakeRef<PackedScene>();
+    ASSERT_TRUE(packed->Pack(root));
+    ASSERT_TRUE(ResourceSaver::Save(packed, jscn_res));
+    Object::Delete(root);
+
+    auto loaded_packed = dynamic_pointer_cast<PackedScene>(ResourceLoader::Load(jscn_res));
+    ASSERT_TRUE(loaded_packed.IsValid());
+    Node* reloaded = loaded_packed->Instantiate();
+    ASSERT_NE(reloaded, nullptr);
+    auto* r_cyl = dynamic_cast<CollisionShape3D*>(reloaded->GetNode(NodePath("cyl_col")));
+    auto* r_cap = dynamic_cast<CollisionShape3D*>(reloaded->GetNode(NodePath("cap_col")));
+    auto* r_sph = dynamic_cast<CollisionShape3D*>(reloaded->GetNode(NodePath("sph_col")));
+    ASSERT_NE(r_cyl, nullptr);
+    ASSERT_NE(r_cap, nullptr);
+    ASSERT_NE(r_sph, nullptr);
+    auto cyl_out = dynamic_pointer_cast<CylinderShape3D>(r_cyl->GetShape());
+    auto cap_out = dynamic_pointer_cast<CapsuleShape3D>(r_cap->GetShape());
+    auto sph_out = dynamic_pointer_cast<SphereShape3D>(r_sph->GetShape());
+    ASSERT_TRUE(cyl_out.IsValid());
+    ASSERT_TRUE(cap_out.IsValid());
+    ASSERT_TRUE(sph_out.IsValid());
+    EXPECT_NEAR(static_cast<double>(cyl_out->GetRadius()), kCylRadius, tol);
+    EXPECT_NEAR(static_cast<double>(cyl_out->GetHeight()), kCylHeight, tol);
+    EXPECT_NEAR(static_cast<double>(cap_out->GetRadius()), kCapRadius, tol);
+    EXPECT_NEAR(static_cast<double>(cap_out->GetHeight()), kCapHeight, tol);
+    EXPECT_NEAR(static_cast<double>(sph_out->GetRadius()), kSphRadius, tol);
+    Object::Delete(reloaded);
+
+#ifdef GOBOT_HAS_MUJOCO
+    // Also verify MJCF importer preserves full RealType precision for sphere/cylinder/capsule geoms.
+    const std::filesystem::path mjcf_path = project.dir / "precision_geoms.xml";
+    {
+        std::ofstream ofs(mjcf_path);
+        ofs << R"(<mujoco model="prec_geoms">
+  <compiler angle="radian"/>
+  <worldbody>
+    <body name="base_link" pos="0 0 0">
+      <inertial pos="0 0 0" mass="1" diaginertia="0.01 0.01 0.01"/>
+      <geom name="cup_cyl" type="cylinder" size="0.018 0.0095" contype="1" conaffinity="1"/>
+      <geom name="cap_geom" type="capsule" size="0.0123456789012345 0.04938271605493825" contype="1" conaffinity="1"/>
+      <geom name="sph_geom" type="sphere" size="0.0314159265358979" contype="1" conaffinity="1"/>
+    </body>
+  </worldbody>
+</mujoco>)";
+    }
+    auto mj_packed = dynamic_pointer_cast<PackedScene>(ResourceLoader::Load("res://precision_geoms.xml"));
+    ASSERT_TRUE(mj_packed.IsValid());
+    Node* mj_root = mj_packed->Instantiate();
+    ASSERT_NE(mj_root, nullptr);
+    auto find_col = [&](const std::string& target) -> CollisionShape3D* {
+        std::vector<Node*> stack{mj_root};
+        while (!stack.empty()) {
+            Node* cur = stack.back();
+            stack.pop_back();
+            if (auto* c = dynamic_cast<CollisionShape3D*>(cur); c != nullptr && c->GetName() == target) {
+                return c;
+            }
+            for (std::size_t idx = 0; idx < cur->GetChildCount(); ++idx) stack.push_back(cur->GetChild(idx));
+        }
+        return nullptr;
+    };
+    auto* mj_cyl = find_col("cup_cyl");
+    auto* mj_cap = find_col("cap_geom");
+    auto* mj_sph = find_col("sph_geom");
+    ASSERT_NE(mj_cyl, nullptr);
+    ASSERT_NE(mj_cap, nullptr);
+    ASSERT_NE(mj_sph, nullptr);
+    EXPECT_NEAR(static_cast<double>(dynamic_pointer_cast<CylinderShape3D>(mj_cyl->GetShape())->GetRadius()), 0.018, tol);
+    EXPECT_NEAR(static_cast<double>(dynamic_pointer_cast<CylinderShape3D>(mj_cyl->GetShape())->GetHeight()), 0.019, tol);
+    EXPECT_NEAR(static_cast<double>(dynamic_pointer_cast<CapsuleShape3D>(mj_cap->GetShape())->GetRadius()), kCapRadius, tol);
+    EXPECT_NEAR(static_cast<double>(dynamic_pointer_cast<CapsuleShape3D>(mj_cap->GetShape())->GetHeight()), kCapHeight, tol);
+    EXPECT_NEAR(static_cast<double>(dynamic_pointer_cast<SphereShape3D>(mj_sph->GetShape())->GetRadius()), kSphRadius, tol);
+    Object::Delete(mj_root);
+#endif
+}
+
+TEST(TestReadOnlySceneConsumption, compiled_mjcf_preserves_full_ieee754_precision_across_model_keyframe_and_hfield) {
+#ifdef GOBOT_HAS_MUJOCO
+    TempProject project("mjcf_high_precision");
+    ProjectSettings::Scope scope(&project.settings);
+
+    constexpr double kJawLimit = 3.7524578917878086;
+    constexpr double kBodyPosX = 0.1234567890123456;
+    constexpr double kBodyMass = 1.234567890123456;
+    constexpr double kInertiaX = 0.0123456789012345;
+    constexpr double kDamping = 0.0234567890123456;
+    constexpr double kArmature = 0.00123456789012345;
+    constexpr double kGainKp = 12.34567890123456;
+    constexpr double kGainKv = 0.2567890123456789;
+    constexpr double kTimestep = 0.002000123456789;
+    constexpr double kGravityZ = -9.80665123456789;
+
+    auto* root = Object::New<Node3D>();
+    root->SetName("HighPrecisionWorld");
+
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetFixedTimeStep(static_cast<RealType>(kTimestep));
+    ps->SetGravity(Vector3(0.0, 0.0, static_cast<RealType>(kGravityZ)));
+    ps->SetTolerance(static_cast<RealType>(1.234567890123e-8));
+    ps->SetImpedanceRatio(static_cast<RealType>(1.123456789012345));
+    root->AddChild(ps);
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("prec_bot");
+    robot->SetStableId("prec_bot");
+    root->AddChild(robot);
+
+    auto* base = Object::New<Link3D>();
+    base->SetName("base_link");
+    base->SetStableId("base_link");
+    base->SetHasInertial(true);
+    base->SetMass(static_cast<RealType>(kBodyMass));
+    base->SetCenterOfMass(Vector3(static_cast<RealType>(0.00123456789012345), 0.0, 0.0));
+    base->SetInertiaDiagonal(Vector3(static_cast<RealType>(kInertiaX),
+                                     static_cast<RealType>(0.0234567890123456),
+                                     static_cast<RealType>(0.0345678901234567)));
+    robot->AddChild(base);
+
+    auto* cup_col = Object::New<CollisionShape3D>();
+    cup_col->SetName("cup_cyl");
+    auto cyl = MakeRef<CylinderShape3D>();
+    cyl->SetRadius(static_cast<RealType>(0.018));
+    cyl->SetHeight(static_cast<RealType>(0.019));
+    cup_col->SetShape(cyl);
+    auto mat = MakeRef<PhysicsMaterial3D>();
+    mat->SetSlidingFriction(static_cast<RealType>(0.8123456789012345));
+    mat->SetContactCompliance(static_cast<RealType>(0.0123456789012345 * 0.0123456789012345));
+    mat->SetContactDamping(static_cast<RealType>(1.0123456789012345));
+    cup_col->SetPhysicsMaterial(mat);
+    base->AddChild(cup_col);
+
+    auto* jaw = Object::New<Link3D>();
+    jaw->SetName("jaw_link");
+    jaw->SetStableId("jaw_link");
+    jaw->SetPosition(Vector3(static_cast<RealType>(kBodyPosX), 0.0, 0.0));
+    jaw->SetHasInertial(true);
+    jaw->SetMass(static_cast<RealType>(0.1023456789012345));
+    jaw->SetInertiaDiagonal(Vector3(static_cast<RealType>(0.00018997123456789),
+                                    static_cast<RealType>(0.00017712345678901),
+                                    static_cast<RealType>(0.00001866941234567)));
+    base->AddChild(jaw);
+
+    auto* j1 = Object::New<Joint3D>();
+    j1->SetName("jaw_joint");
+    j1->SetStableId("jaw_joint");
+    j1->SetParentLink("base_link");
+    j1->SetChildLink("jaw_link");
+    j1->SetJointType(JointType::Revolute);
+    Vector3 axis(static_cast<RealType>(0.1234567890123456),
+                 static_cast<RealType>(0.9876543210987654),
+                 static_cast<RealType>(0.0976543210987654));
+    axis.normalize();
+    j1->SetAxis(axis);
+    j1->SetLowerLimit(static_cast<RealType>(0.0));
+    j1->SetUpperLimit(static_cast<RealType>(kJawLimit));
+    j1->SetControlLowerLimit(static_cast<RealType>(0.0));
+    j1->SetControlUpperLimit(static_cast<RealType>(kJawLimit));
+    j1->SetForceLowerLimit(static_cast<RealType>(-2.123456789012345));
+    j1->SetForceUpperLimit(static_cast<RealType>(2.123456789012345));
+    j1->SetDamping(static_cast<RealType>(kDamping));
+    j1->SetArmature(static_cast<RealType>(kArmature));
+    j1->SetDriveMode(JointDriveMode::Position);
+    j1->SetDriveStiffness(static_cast<RealType>(kGainKp));
+    j1->SetDriveDamping(static_cast<RealType>(kGainKv));
+    j1->SetInitialPosition(static_cast<RealType>(kJawLimit));
+    j1->SetInitialVelocity(static_cast<RealType>(0.05123456789012345));
+    jaw->AddChild(j1);
+
+    ReadOnlySceneExportOptions opts;
+    opts.require_double_precision = false;
+    opts.include_compiled_mujoco_artifact = true;
+    opts.check_initial_self_contacts = false;
+    const ReadOnlySceneExportResult res =
+            ReadOnlySceneExtractor::Extract(root, "res://high_prec.jscn", opts);
+    Object::Delete(root);
+    ASSERT_TRUE(res.ok) << res.error;
+    ASSERT_TRUE(res.mujoco_artifact.has_value());
+
+    const std::string& xml = res.mujoco_artifact->content;
+    if (ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
+        // Must NOT be truncated to 6 significant digits (3.75246)!
+        EXPECT_NE(xml.find("3.7524578917878086"), std::string::npos) << xml;
+    }
+
+    char mj_err[1024] = {};
+    mjSpec* parsed_spec = mj_parseXMLString(xml.c_str(), nullptr, mj_err, sizeof(mj_err));
+    ASSERT_NE(parsed_spec, nullptr) << mj_err;
+    std::unique_ptr<mjSpec, decltype(&mj_deleteSpec)> spec_guard(parsed_spec, mj_deleteSpec);
+    std::unique_ptr<mjModel, decltype(&mj_deleteModel)> m(mj_compile(parsed_spec, nullptr), mj_deleteModel);
+    ASSERT_NE(m, nullptr) << (mjs_getError(parsed_spec) ? mjs_getError(parsed_spec) : "compile failed");
+
+    const double tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 1e-14 : 1e-5;
+    EXPECT_NEAR(m->opt.timestep, kTimestep, tol);
+    EXPECT_NEAR(m->opt.gravity[2], kGravityZ, tol);
+    EXPECT_NEAR(m->opt.tolerance, 1.234567890123e-8, tol);
+    EXPECT_NEAR(m->opt.impratio, 1.123456789012345, tol);
+
+    const int base_bid = mj_name2id(m.get(), mjOBJ_BODY, "prec_bot_base_link");
+    const int jaw_bid = mj_name2id(m.get(), mjOBJ_BODY, "prec_bot_jaw_link");
+    const int jid = mj_name2id(m.get(), mjOBJ_JOINT, "prec_bot_jaw_joint");
+    const int gid = mj_name2id(m.get(), mjOBJ_GEOM, "prec_bot_cup_cyl");
+    const int key_id = mj_name2id(m.get(), mjOBJ_KEY, "initial_state");
+    ASSERT_GE(base_bid, 0);
+    ASSERT_GE(jaw_bid, 0);
+    ASSERT_GE(jid, 0);
+    ASSERT_GE(gid, 0);
+    ASSERT_GE(key_id, 0);
+
+    EXPECT_NEAR(m->body_mass[base_bid], kBodyMass, tol);
+    EXPECT_NEAR(m->body_inertia[3 * base_bid + 0], kInertiaX, tol);
+    EXPECT_NEAR(m->body_pos[3 * jaw_bid + 0], kBodyPosX, tol);
+    EXPECT_NEAR(m->jnt_range[2 * jid + 1], kJawLimit, tol);
+    EXPECT_NEAR(m->jnt_axis[3 * jid + 0], static_cast<double>(axis.x()), tol);
+    EXPECT_NEAR(m->jnt_axis[3 * jid + 1], static_cast<double>(axis.y()), tol);
+    EXPECT_NEAR(m->jnt_axis[3 * jid + 2], static_cast<double>(axis.z()), tol);
+    EXPECT_NEAR(m->dof_damping[m->jnt_dofadr[jid]], kDamping, tol);
+    EXPECT_NEAR(m->dof_armature[m->jnt_dofadr[jid]], kArmature, tol);
+    EXPECT_NEAR(m->geom_size[3 * gid + 0], 0.018, tol);
+    EXPECT_NEAR(m->geom_size[3 * gid + 1], 0.0095, tol);
+    EXPECT_NEAR(m->geom_friction[3 * gid + 0], 0.8123456789012345, tol);
+    EXPECT_NEAR(m->geom_solref[2 * gid + 0], 0.0123456789012345, tol);
+    EXPECT_NEAR(m->geom_solref[2 * gid + 1], 1.0123456789012345, tol);
+    ASSERT_EQ(m->nu, 1);
+    EXPECT_NEAR(m->actuator_ctrlrange[1], kJawLimit, tol);
+    EXPECT_NEAR(m->actuator_forcerange[1], 2.123456789012345, tol);
+    EXPECT_NEAR(m->actuator_gainprm[0], kGainKp, tol);
+    EXPECT_NEAR(m->actuator_biasprm[1], -kGainKp, tol);
+    EXPECT_NEAR(m->actuator_biasprm[2], -kGainKv, tol);
+    EXPECT_NEAR(m->key_qpos[m->jnt_qposadr[jid]], kJawLimit, tol);
+    EXPECT_NEAR(m->key_qvel[m->jnt_dofadr[jid]], 0.05123456789012345, tol);
+    EXPECT_NEAR(m->key_ctrl[0], kJawLimit, tol);
+
+    // Also verify PhysicsTerrainSnapshot heightfield row-reversed elevation lossless round-trip!
+    PhysicsSceneSnapshot hf_snap;
+    PhysicsRobotSnapshot dummy_robot;
+    dummy_robot.name = "ball";
+    dummy_robot.standalone_rigid_body = true;
+    PhysicsLinkSnapshot dummy_link;
+    dummy_link.name = "ball";
+    dummy_link.mass = static_cast<RealType>(1.0);
+    dummy_link.inertia_diagonal = Vector3(0.01, 0.01, 0.01);
+    dummy_link.global_transform.translation() = Vector3(0.0, 0.0, 2.0);
+    dummy_robot.links.push_back(dummy_link);
+    hf_snap.robots.push_back(dummy_robot);
+
+    PhysicsTerrainSnapshot terrain;
+    terrain.name = "asym_hf";
+    PhysicsTerrainHeightFieldSnapshot hf;
+    hf.rows = 2;
+    hf.cols = 3;
+    hf.size = Vector2(static_cast<RealType>(2.123456789012345), static_cast<RealType>(3.234567890123456));
+    hf.base_thickness = static_cast<RealType>(0.1234567890123456);
+    // Asymmetric 2x3 matrix so row-flip bugs would immediately fail!
+    hf.heights = {
+            static_cast<RealType>(0.0), static_cast<RealType>(0.1234567), static_cast<RealType>(0.2345678),
+            static_cast<RealType>(0.5432109), static_cast<RealType>(0.8765432), static_cast<RealType>(1.0)};
+    terrain.heightfields.push_back(hf);
+    hf_snap.terrains.push_back(terrain);
+
+    PhysicsSceneArtifact hf_artifact;
+    std::string hf_err;
+    ASSERT_TRUE(PhysicsServer::CompileSceneArtifact(
+            PhysicsBackendType::MuJoCoCpu, hf_snap, PhysicsWorldSettings{}, &hf_artifact, &hf_err))
+            << hf_err;
+    mjSpec* hf_spec = mj_parseXMLString(hf_artifact.content.c_str(), nullptr, mj_err, sizeof(mj_err));
+    ASSERT_NE(hf_spec, nullptr) << mj_err;
+    std::unique_ptr<mjSpec, decltype(&mj_deleteSpec)> hf_spec_guard(hf_spec, mj_deleteSpec);
+    std::unique_ptr<mjModel, decltype(&mj_deleteModel)> m_hf(mj_compile(hf_spec, nullptr), mj_deleteModel);
+    ASSERT_NE(m_hf, nullptr);
+    ASSERT_EQ(m_hf->nhfield, 1);
+    EXPECT_NEAR(m_hf->hfield_size[0], 2.123456789012345 * 0.5, tol);
+    EXPECT_NEAR(m_hf->hfield_size[1], 3.234567890123456 * 0.5, tol);
+    EXPECT_NEAR(m_hf->hfield_size[3], 0.1234567890123456, tol);
+    ASSERT_EQ(m_hf->nhfielddata, 6);
+    // NormalizeHeightFieldData flips source_row -> MuJoCo row 0 = bottom (source row 1), row 1 = top (source row 0)
+    const std::array<float, 6> expected_hf = {0.5432109f, 0.8765432f, 1.0f, 0.0f, 0.1234567f, 0.2345678f};
+    for (int i = 0; i < 6; ++i) {
+        EXPECT_NEAR(m_hf->hfield_data[i], expected_hf[static_cast<std::size_t>(i)], 1e-7f) << "hfield_data[" << i << "]";
+    }
+
+    // Also verify near-default 1e-16 pose residuals (which mj_saveXMLString omits) survive round-trip bit-exact.
+    if (ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
+        PhysicsSceneSnapshot eps_snap;
+        PhysicsRobotSnapshot eps_robot;
+        eps_robot.name = "eps_bot";
+        PhysicsLinkSnapshot base_l;
+        base_l.name = "base";
+        base_l.has_inertial = true;
+        base_l.mass = static_cast<RealType>(1.0);
+        base_l.inertia_diagonal = Vector3(0.01, 0.01, 0.01);
+        eps_robot.links.push_back(base_l);
+
+        PhysicsLinkSnapshot child_l;
+        child_l.name = "child";
+        child_l.has_inertial = true;
+        child_l.mass = static_cast<RealType>(1.0);
+        child_l.inertia_diagonal = Vector3(0.01, 0.01, 0.01);
+        constexpr double kTinyPos = 1.25e-16;
+        constexpr double kTinyAngle = -2.4492935982947064e-16; // sin(angle/2) == -1.2246467991473532e-16
+        child_l.global_transform = Affine3::Identity();
+        child_l.global_transform.translation() = Vector3(kTinyPos, 0.0, 0.0);
+        child_l.global_transform.linear() =
+                AngleAxis(static_cast<RealType>(kTinyAngle), Vector3::UnitX()).toRotationMatrix();
+        eps_robot.links.push_back(child_l);
+
+        PhysicsJointSnapshot j;
+        j.name = "j";
+        j.parent_link = "base";
+        j.child_link = "child";
+        j.joint_type = static_cast<int>(JointType::Revolute);
+        j.global_transform = child_l.global_transform;
+        j.axis = Vector3(0.0, 1.25e-16, 1.0);
+        eps_robot.joints.push_back(j);
+        eps_snap.robots.push_back(eps_robot);
+
+        PhysicsSceneArtifact eps_artifact;
+        std::string eps_err;
+        ASSERT_TRUE(PhysicsServer::CompileSceneArtifact(
+                PhysicsBackendType::MuJoCoCpu, eps_snap, PhysicsWorldSettings{}, &eps_artifact, &eps_err))
+                << eps_err;
+        mjSpec* eps_spec = mj_parseXMLString(eps_artifact.content.c_str(), nullptr, mj_err, sizeof(mj_err));
+        ASSERT_NE(eps_spec, nullptr) << mj_err;
+        std::unique_ptr<mjSpec, decltype(&mj_deleteSpec)> eps_spec_guard(eps_spec, mj_deleteSpec);
+        std::unique_ptr<mjModel, decltype(&mj_deleteModel)> m_eps(mj_compile(eps_spec, nullptr), mj_deleteModel);
+        ASSERT_NE(m_eps, nullptr);
+        const int eps_bid = mj_name2id(m_eps.get(), mjOBJ_BODY, "eps_bot_child");
+        const int eps_jid = mj_name2id(m_eps.get(), mjOBJ_JOINT, "eps_bot_j");
+        ASSERT_GE(eps_bid, 0);
+        ASSERT_GE(eps_jid, 0);
+        EXPECT_DOUBLE_EQ(m_eps->body_pos[3 * eps_bid + 0], kTinyPos);
+        EXPECT_NEAR(m_eps->body_quat[4 * eps_bid + 1], -1.2246467991473532e-16, 1e-30);
+        EXPECT_NEAR(m_eps->jnt_axis[3 * eps_jid + 1], 1.25e-16, 1e-30);
+    }
+#else
+    GTEST_SKIP() << "MuJoCo backend disabled in this build.";
+#endif
+}
 
 } // namespace

@@ -1,5 +1,6 @@
 import math
 import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import numpy as np
@@ -66,13 +67,16 @@ def test_physics_settings_roundtrip_effective_query_and_partial_merge():
         ctx.load_scene("res://world_with_settings.jscn")
         artifact = ctx.compile_scene_artifact(gobot.PhysicsBackendType.MuJoCoCpu)
         xml = artifact["content"]
-        assert 'integrator="implicitfast"' in xml
-        assert 'cone="elliptic"' in xml
-        assert 'impratio="10"' in xml
-        assert 'timestep="0.001"' in xml
+        option = ET.fromstring(xml).find("option")
+        assert option is not None
+        assert option.attrib.get("integrator") == "implicitfast"
+        assert option.attrib.get("cone") == "elliptic"
+        assert math.isclose(float(option.attrib["impratio"]), 10.0, rel_tol=1e-6, abs_tol=1e-9)
+        assert math.isclose(float(option.attrib["timestep"]), 0.001, rel_tol=1e-6, abs_tol=1e-9)
 
         ctx.build_world(gobot.PhysicsBackendType.MuJoCoCpu)
         eff = ctx.get_effective_physics_settings()
+        assert math.isclose(float(option.attrib["timestep"]), eff["fixed_time_step"], rel_tol=0.0, abs_tol=1e-15)
         assert eff["has_scene_authored_settings"] is True
         assert eff["source_scene_path"].endswith("/world/PhysicsSettings"), eff["source_scene_path"]
         assert eff["imperative_overrides"] == []
