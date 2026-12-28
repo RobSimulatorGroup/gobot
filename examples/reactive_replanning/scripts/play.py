@@ -51,6 +51,9 @@ IK_SEED = np.array([0.0, -0.5, 0.0, -2.0, 0.0, 1.5, -2.3], dtype=np.float64)
 
 REPLAN_HZ = 20.0
 DT_TICK = 1.0 / REPLAN_HZ
+REPLAN_TIME_BUDGET_S = 0.85 * DT_TICK
+REPLAN_FALLBACK_TIME_BUDGET_S = 0.12
+MAX_REPLAN_TIME_BUDGET_S = 5.0
 TIME_EPS = 1e-9
 # Demo motion limit (rad/s^3), before applying the planner's speed scales.
 JOINT_JERK_LIMIT = 150.0
@@ -67,6 +70,19 @@ GHOST_HIT_FLASH_S = 0.55
 HOLD_PAUSE_S = 0.35
 HOLD_RETRACT_S = 0.50
 HOLD_DURATION = HOLD_PAUSE_S + HOLD_RETRACT_S
+
+
+def _validate_replan_budget_s(value: float, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.floating, np.integer)):
+        raise ValueError(
+            f"{name} must be a finite number in (0, {MAX_REPLAN_TIME_BUDGET_S}] s, got {value!r}"
+        )
+    budget = float(value)
+    if not np.isfinite(budget) or budget <= 0.0 or budget > MAX_REPLAN_TIME_BUDGET_S:
+        raise ValueError(
+            f"{name} must be finite and in (0, {MAX_REPLAN_TIME_BUDGET_S}] s, got {value!r}"
+        )
+    return budget
 
 
 def _smoothstep(u: float) -> float:
@@ -151,6 +167,34 @@ def _create_ghost_visuals(parent, links):
 
 class Script(gobot.NodeScript):
     play_backend = gobot.PhysicsBackendType.Null
+    replan_time_budget_s: float = REPLAN_TIME_BUDGET_S
+    replan_fallback_time_budget_s: float = REPLAN_FALLBACK_TIME_BUDGET_S
+
+    def set_replan_time_budgets(
+        self,
+        *,
+        primary_s: float | None = None,
+        fallback_s: float | None = None,
+    ) -> None:
+        """Override per-replan wall-clock budgets within strict finite bounds.
+
+        Production runs keep the real-time 20 Hz defaults (REPLAN_TIME_BUDGET_S
+        and REPLAN_FALLBACK_TIME_BUDGET_S). Functional regression tests on shared
+        runners may pass explicit finite overrides without relaxing strict CCD or
+        safe-stop checks.
+        """
+        new_primary = (
+            self.replan_time_budget_s
+            if primary_s is None
+            else _validate_replan_budget_s(primary_s, "primary_s")
+        )
+        new_fallback = (
+            self.replan_fallback_time_budget_s
+            if fallback_s is None
+            else _validate_replan_budget_s(fallback_s, "fallback_s")
+        )
+        self.replan_time_budget_s = new_primary
+        self.replan_fallback_time_budget_s = new_fallback
 
     def _ready(self):
         self.ready = False
@@ -587,6 +631,13 @@ class Script(gobot.NodeScript):
         t_clamped = float(np.clip(t_switch, 0.0, prev_traj.duration))
         q_sw, dq_sw, ddq_sw = prev_traj.sample(t_clamped)
 
+        primary_budget_s = _validate_replan_budget_s(
+            self.replan_time_budget_s, "replan_time_budget_s"
+        )
+        fallback_budget_s = _validate_replan_budget_s(
+            self.replan_fallback_time_budget_s, "replan_fallback_time_budget_s"
+        )
+
         t0 = perf_counter()
         res = self.planner.replan(
             q_sw,
@@ -596,7 +647,7 @@ class Script(gobot.NodeScript):
             goal=goal_q,
             t_on_prev=t_clamped,
             reuse_if_valid=True,
-            time_budget_s=0.85 * DT_TICK,
+            time_budget_s=primary_budget_s,
             config=cfg,
         )
         elapsed_ms = (perf_counter() - t0) * 1000.0
@@ -611,7 +662,7 @@ class Script(gobot.NodeScript):
                 goal=goal_q,
                 t_on_prev=t_clamped,
                 reuse_if_valid=False,
-                time_budget_s=0.12,
+                time_budget_s=fallback_budget_s,
                 config=replace(cfg, first_feasible=True),
             )
             elapsed_ms = (perf_counter() - t0) * 1000.0
