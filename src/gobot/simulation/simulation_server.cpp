@@ -414,6 +414,12 @@ void SimulationServer::RecomputeEffectivePhysicsWorldSettings() {
             }
         }
     }
+    if (external_driver_.IsValid() && external_fixed_time_step_.has_value()) {
+        // An active external simulation session owns the effective step size; debug visualization
+        // or other setting recomputations must never overwrite it with the underlying imperative
+        // or scene-authored fixed_time_step.
+        active.fixed_time_step = *external_fixed_time_step_;
+    }
     pending_rebuild_fields_ = std::move(next_pending);
     physics_world_settings_ = std::move(active);
     if (world_.IsValid()) {
@@ -1178,6 +1184,7 @@ std::uint64_t SimulationServer::BeginExternalSession(Ref<ExternalSimulationDrive
     saved_fixed_time_step_ = physics_world_settings_.fixed_time_step;
     saved_max_sub_steps_ = max_sub_steps_;
     external_timing_saved_ = true;
+    external_fixed_time_step_ = fixed_time_step;
     physics_world_settings_.fixed_time_step = fixed_time_step;
     max_sub_steps_ = max_sub_steps;
     external_driver_ = std::move(driver);
@@ -2333,6 +2340,7 @@ void SimulationServer::ClearExternalSession() {
     external_diagnostics_ = {};
     external_step_latency_sum_ms_ = 0.0;
     external_step_latency_count_ = 0;
+    external_fixed_time_step_.reset();
     if (external_timing_saved_) {
         physics_world_settings_.fixed_time_step = saved_fixed_time_step_;
         max_sub_steps_ = saved_max_sub_steps_;

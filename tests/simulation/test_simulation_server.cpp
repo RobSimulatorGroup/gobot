@@ -45,6 +45,7 @@ public:
     bool Step(RealType fixed_delta) override {
         ++step_count;
         last_fixed_delta = fixed_delta;
+        step_deltas.push_back(fixed_delta);
         if (asynchronous) ready = false;
         return step_result;
     }
@@ -117,6 +118,7 @@ public:
     std::uint64_t notified_clock_epoch{0};
     int epoch_notification_count{0};
     RealType last_fixed_delta{0.0};
+    std::vector<RealType> step_deltas;
     std::string last_error;
     bool step_result{true};
     bool sync_result{true};
@@ -3330,4 +3332,301 @@ TEST(TestSimulationServer, pre_step_callback_rejects_recursive_stepping_and_pres
     }
 
     Object::Delete(robot);
+}
+
+TEST(TestSimulationServer, external_session_fixed_dt_survives_debug_visualization_and_settings_updates) {
+    using namespace gobot;
+    constexpr RealType kUnderlyingDt = static_cast<RealType>(0.005); // 200 Hz underlying physics_dt
+    constexpr RealType kExternalDt1 = static_cast<RealType>(0.02);   // 50 Hz external policy step_dt
+    constexpr RealType kExternalDt2 = static_cast<RealType>(0.01);   // 100 Hz second external session
+    constexpr RealType kEps = static_cast<RealType>(1e-6);
+
+    SimulationServer server(PhysicsBackendType::Null, false);
+    server.SetFixedTimeStep(kUnderlyingDt);
+    server.SetMaxSubSteps(6);
+    server.SetSyncSceneOnFixedStep(false);
+
+    auto* root = Object::New<Node>();
+    auto driver1 = MakeRef<TestExternalSimulationDriver>();
+    const std::uint64_t token1 = server.BeginExternalSession(driver1, root, kExternalDt1, 8);
+    ASSERT_NE(token1, 0u);
+    EXPECT_NEAR(server.GetFixedTimeStep(), kExternalDt1, kEps);
+    EXPECT_EQ(server.GetMaxSubSteps(), 8);
+
+    // 1. Toggle Contact points / normals ON and OFF -> stays 50 Hz.
+    server.SetDebugVisualizationSettings(true, false, static_cast<RealType>(0.08), static_cast<RealType>(0.8));
+    EXPECT_NEAR(server.GetFixedTimeStep(), kExternalDt1, kEps);
+    EXPECT_TRUE(server.GetPhysicsWorldSettings().debug_draw_contacts);
+    EXPECT_FALSE(server.GetPhysicsWorldSettings().debug_draw_contact_forces);
+    EXPECT_TRUE(server.GetConfiguredPhysicsSettings().debug_draw_contacts);
+
+    server.SetDebugVisualizationSettings(false, false, static_cast<RealType>(0.08), static_cast<RealType>(0.8));
+    EXPECT_NEAR(server.GetFixedTimeStep(), kExternalDt1, kEps);
+    EXPECT_FALSE(server.GetPhysicsWorldSettings().debug_draw_contacts);
+
+    // 2. Toggle Contact force arrows ON and OFF -> stays 50 Hz.
+    server.SetDebugVisualizationSettings(false, true, static_cast<RealType>(0.08), static_cast<RealType>(0.8));
+    EXPECT_NEAR(server.GetFixedTimeStep(), kExternalDt1, kEps);
+    EXPECT_TRUE(server.GetPhysicsWorldSettings().debug_draw_contact_forces);
+
+    server.SetDebugVisualizationSettings(true, true, static_cast<RealType>(0.08), static_cast<RealType>(0.8));
+    EXPECT_NEAR(server.GetFixedTimeStep(), kExternalDt1, kEps);
+    EXPECT_TRUE(server.GetPhysicsWorldSettings().debug_draw_contacts);
+    EXPECT_TRUE(server.GetPhysicsWorldSettings().debug_draw_contact_forces);
+
+    // 3. Continuous Force scale and Max force length adjustments -> stays 50 Hz.
+    for (int i = 1; i <= 5; ++i) {
+        const RealType scale = static_cast<RealType>(0.01 * i);
+        const RealType max_len = static_cast<RealType>(0.5 + 0.1 * i);
+        server.SetDebugVisualizationSettings(true, true, scale, max_len);
+        EXPECT_NEAR(server.GetFixedTimeStep(), kExternalDt1, kEps);
+        EXPECT_NEAR(server.GetPhysicsWorldSettings().debug_contact_force_scale, scale, kEps);
+        EXPECT_NEAR(server.GetPhysicsWorldSettings().debug_contact_force_max_length, max_len, kEps);
+    }
+
+    // 4. Gravity, solver, default gains, and SetPhysicsWorldSettings -> external dt stays 50 Hz.
+    const Vector3 custom_gravity(0.0, 0.0, -3.71);
+    server.SetGravity(custom_gravity);
+    EXPECT_NEAR(server.GetFixedTimeStep(), kExternalDt1, kEps);
+    EXPECT_NEAR(server.GetPhysicsWorldSettings().gravity.z(), static_cast<RealType>(-3.71), kEps);
+
+    MuJoCoSolverSettings solver_settings = server.GetPhysicsWorldSettings().mujoco_solver;
+    solver_settings.iterations = 25;
+    server.SetMuJoCoSolverSettings(solver_settings);
+    EXPECT_NEAR(server.GetFixedTimeStep(), kExternalDt1, kEps);
+    EXPECT_EQ(server.GetPhysicsWorldSettings().mujoco_solver.iterations, 25);
+
+    JointControllerGains gains = server.GetDefaultJointGains();
+    gains.position_stiffness = static_cast<RealType>(42.0);
+    server.SetDefaultJointGains(gains);
+    EXPECT_NEAR(server.GetFixedTimeStep(), kExternalDt1, kEps);
+
+    PhysicsWorldSettings current_settings = server.GetPhysicsWorldSettings();
+    current_settings.debug_draw_contacts = false;
+    server.SetPhysicsWorldSettings(current_settings);
+    EXPECT_NEAR(server.GetFixedTimeStep(), kExternalDt1, kEps);
+    EXPECT_FALSE(server.GetPhysicsWorldSettings().debug_draw_contacts);
+
+    // 5. Pause, resume, and Reset preserve external dt and reset clocks cleanly.
+    server.SetPaused(false);
+    EXPECT_EQ(server.Step(static_cast<RealType>(0.05)), 2);
+    EXPECT_EQ(driver1->step_count, 2);
+    EXPECT_EQ(server.GetFrameCount(), 2u);
+    EXPECT_NEAR(server.GetSimulationTime(), static_cast<RealType>(0.04), kEps);
+    EXPECT_NEAR(server.GetAccumulator(), static_cast<RealType>(0.01), kEps);
+
+    server.SetPaused(true);
+    server.SetDebugVisualizationSettings(true, true, static_cast<RealType>(0.08), static_cast<RealType>(0.8));
+    EXPECT_NEAR(server.GetFixedTimeStep(), kExternalDt1, kEps);
+    EXPECT_EQ(server.Step(static_cast<RealType>(0.04)), 0);
+    EXPECT_EQ(driver1->step_count, 2);
+
+    server.SetPaused(false);
+    EXPECT_EQ(server.Step(static_cast<RealType>(0.02)), 1);
+    EXPECT_EQ(driver1->step_count, 3);
+    EXPECT_NEAR(server.GetSimulationTime(), static_cast<RealType>(0.06), kEps);
+
+    ASSERT_TRUE(server.ResetExternalSession(token1));
+    EXPECT_NEAR(server.GetFixedTimeStep(), kExternalDt1, kEps);
+    EXPECT_EQ(server.GetFrameCount(), 0u);
+    EXPECT_NEAR(server.GetSimulationTime(), static_cast<RealType>(0.0), kEps);
+    EXPECT_NEAR(server.GetAccumulator(), static_cast<RealType>(0.0), kEps);
+    server.SetDebugVisualizationSettings(false, true, static_cast<RealType>(0.08), static_cast<RealType>(0.8));
+    EXPECT_NEAR(server.GetFixedTimeStep(), kExternalDt1, kEps);
+
+    // 6. End external session -> restores original 200 Hz and max_sub_steps = 6.
+    ASSERT_TRUE(server.EndExternalSession(token1));
+    EXPECT_FALSE(server.HasExternalSession());
+    EXPECT_NEAR(server.GetFixedTimeStep(), kUnderlyingDt, kEps);
+    EXPECT_EQ(server.GetMaxSubSteps(), 6);
+
+    // 7. Consecutive external sessions with different step sizes (direct replace + explicit end) leave no residue.
+    auto driver2 = MakeRef<TestExternalSimulationDriver>();
+    const std::uint64_t token2 = server.BeginExternalSession(driver2, root, kExternalDt1, 4);
+    ASSERT_NE(token2, 0u);
+    server.SetDebugVisualizationSettings(true, true, static_cast<RealType>(0.05), static_cast<RealType>(0.6));
+    EXPECT_NEAR(server.GetFixedTimeStep(), kExternalDt1, kEps);
+    EXPECT_EQ(server.GetMaxSubSteps(), 4);
+
+    auto driver3 = MakeRef<TestExternalSimulationDriver>();
+    const std::uint64_t token3 = server.BeginExternalSession(driver3, root, kExternalDt2, 3);
+    ASSERT_NE(token3, 0u);
+    EXPECT_EQ(driver2->close_count, 1);
+    EXPECT_NEAR(server.GetFixedTimeStep(), kExternalDt2, kEps);
+    EXPECT_EQ(server.GetMaxSubSteps(), 3);
+    server.SetDebugVisualizationSettings(false, false, static_cast<RealType>(0.05), static_cast<RealType>(0.6));
+    EXPECT_NEAR(server.GetFixedTimeStep(), kExternalDt2, kEps);
+    EXPECT_EQ(server.GetMaxSubSteps(), 3);
+
+    ASSERT_TRUE(server.EndExternalSession(token3));
+    EXPECT_NEAR(server.GetFixedTimeStep(), kUnderlyingDt, kEps);
+    EXPECT_EQ(server.GetMaxSubSteps(), 6);
+
+    // 8. Normal non-external simulation preserves standard fixed_time_step ownership and debug toggles.
+    auto* normal_root = Object::New<Node3D>();
+    ASSERT_TRUE(server.BuildWorldFromScene(normal_root));
+    EXPECT_NEAR(server.GetFixedTimeStep(), kUnderlyingDt, kEps);
+    server.SetDebugVisualizationSettings(true, true, static_cast<RealType>(0.08), static_cast<RealType>(0.8));
+    EXPECT_NEAR(server.GetFixedTimeStep(), kUnderlyingDt, kEps);
+    server.SetFixedTimeStep(static_cast<RealType>(0.004));
+    EXPECT_NEAR(server.GetFixedTimeStep(), static_cast<RealType>(0.004), kEps);
+    server.SetDebugVisualizationSettings(false, false, static_cast<RealType>(0.08), static_cast<RealType>(0.8));
+    EXPECT_NEAR(server.GetFixedTimeStep(), static_cast<RealType>(0.004), kEps);
+
+    server.ClearWorld();
+    Object::Delete(normal_root);
+    Object::Delete(root);
+}
+
+TEST(TestSimulationServer, debug_visualization_does_not_alter_external_mock_driver_scheduling) {
+    using namespace gobot;
+    constexpr RealType kUnderlyingDt = static_cast<RealType>(0.005); // 200 Hz
+    constexpr RealType kExternalDt = static_cast<RealType>(0.02);    // 50 Hz
+    constexpr int kMaxSubSteps = 4;
+    constexpr RealType kEps = static_cast<RealType>(1e-6);
+
+    // Deterministic schedule covering sub-dt, normal 60 Hz frames, multi-step frames, and
+    // overload frames exceeding max_sub_steps * kExternalDt (0.08 s).
+    const std::vector<RealType> frame_deltas = {
+            static_cast<RealType>(0.016),
+            static_cast<RealType>(0.016),
+            static_cast<RealType>(0.017),
+            static_cast<RealType>(0.033),
+            static_cast<RealType>(0.005),
+            static_cast<RealType>(0.095), // exceeds max_sub_steps * 0.02 -> clamps at 4 & clears accumulator
+            static_cast<RealType>(0.025),
+            static_cast<RealType>(0.016),
+            static_cast<RealType>(0.064),
+            static_cast<RealType>(0.110), // second max_sub_steps clamp
+            static_cast<RealType>(0.018),
+            static_cast<RealType>(0.016),
+    };
+
+    struct ScheduleTrace {
+        int total_driver_calls{0};
+        std::vector<RealType> driver_deltas;
+        std::vector<int> steps_per_frame;
+        std::vector<std::uint64_t> ticks_per_frame;
+        std::vector<RealType> sim_times;
+        std::vector<RealType> accumulators;
+        RealType final_dt{0};
+        int final_max_sub_steps{0};
+    };
+
+    auto run_schedule = [&](bool toggle_debug_viz) -> ScheduleTrace {
+        SimulationServer server(PhysicsBackendType::Null, false);
+        server.SetFixedTimeStep(kUnderlyingDt);
+        server.SetMaxSubSteps(6);
+        server.SetSyncSceneOnFixedStep(false);
+
+        auto* root = Object::New<Node>();
+        auto driver = MakeRef<TestExternalSimulationDriver>();
+        const std::uint64_t token = server.BeginExternalSession(driver, root, kExternalDt, kMaxSubSteps);
+        EXPECT_NE(token, 0u);
+        server.SetPaused(false);
+
+        ScheduleTrace trace;
+        for (std::size_t i = 0; i < frame_deltas.size(); ++i) {
+            if (toggle_debug_viz) {
+                if (i == 0) {
+                    server.SetDebugVisualizationSettings(true, false, static_cast<RealType>(0.08), static_cast<RealType>(0.8));
+                } else if (i == 2) {
+                    server.SetDebugVisualizationSettings(true, true, static_cast<RealType>(0.12), static_cast<RealType>(1.0));
+                } else if (i == 5) {
+                    server.SetDebugVisualizationSettings(false, true, static_cast<RealType>(0.04), static_cast<RealType>(0.6));
+                } else if (i == 8) {
+                    server.SetDebugVisualizationSettings(false, false, static_cast<RealType>(0.08), static_cast<RealType>(0.8));
+                } else if (i == 10) {
+                    server.SetDebugVisualizationSettings(true, true, static_cast<RealType>(0.08), static_cast<RealType>(0.8));
+                }
+            }
+            const int stepped = server.Step(frame_deltas[i]);
+            EXPECT_LE(stepped, kMaxSubSteps);
+            EXPECT_EQ(server.GetLastStepCount(), stepped);
+            EXPECT_NEAR(server.GetFixedTimeStep(), kExternalDt, kEps);
+            EXPECT_EQ(server.GetMaxSubSteps(), kMaxSubSteps);
+
+            trace.steps_per_frame.push_back(stepped);
+            trace.ticks_per_frame.push_back(server.GetFrameCount());
+            trace.sim_times.push_back(server.GetSimulationTime());
+            trace.accumulators.push_back(server.GetAccumulator());
+        }
+
+        trace.total_driver_calls = driver->step_count;
+        trace.driver_deltas = driver->step_deltas;
+        trace.final_dt = server.GetFixedTimeStep();
+        trace.final_max_sub_steps = server.GetMaxSubSteps();
+
+        EXPECT_TRUE(server.EndExternalSession(token));
+        EXPECT_NEAR(server.GetFixedTimeStep(), kUnderlyingDt, kEps);
+        EXPECT_EQ(server.GetMaxSubSteps(), 6);
+        Object::Delete(root);
+        return trace;
+    };
+
+    const ScheduleTrace baseline = run_schedule(false);
+    const ScheduleTrace with_debug_viz = run_schedule(true);
+
+    // Exact scheduling invariance: debug visualization must never alter driver calls, ticks,
+    // simulation time, accumulator remainder, or max_sub_steps clamping.
+    ASSERT_GT(baseline.total_driver_calls, 0);
+    EXPECT_EQ(with_debug_viz.total_driver_calls, baseline.total_driver_calls);
+    EXPECT_EQ(with_debug_viz.steps_per_frame, baseline.steps_per_frame);
+    EXPECT_EQ(with_debug_viz.ticks_per_frame, baseline.ticks_per_frame);
+    ASSERT_EQ(with_debug_viz.driver_deltas.size(), baseline.driver_deltas.size());
+    for (std::size_t i = 0; i < baseline.driver_deltas.size(); ++i) {
+        EXPECT_NEAR(with_debug_viz.driver_deltas[i], kExternalDt, kEps);
+        EXPECT_NEAR(with_debug_viz.driver_deltas[i], baseline.driver_deltas[i], kEps);
+    }
+    ASSERT_EQ(with_debug_viz.sim_times.size(), baseline.sim_times.size());
+    for (std::size_t i = 0; i < baseline.sim_times.size(); ++i) {
+        EXPECT_NEAR(with_debug_viz.sim_times[i], baseline.sim_times[i], kEps);
+        EXPECT_NEAR(with_debug_viz.accumulators[i], baseline.accumulators[i], kEps);
+    }
+    // Verify the overload frame (index 5, delta=0.095 > 4*0.02) actually exercised max_sub_steps clamp.
+    EXPECT_EQ(baseline.steps_per_frame[5], kMaxSubSteps);
+    EXPECT_NEAR(baseline.accumulators[5], static_cast<RealType>(0.0), kEps);
+    EXPECT_EQ(with_debug_viz.steps_per_frame[5], kMaxSubSteps);
+    EXPECT_NEAR(with_debug_viz.accumulators[5], static_cast<RealType>(0.0), kEps);
+}
+
+TEST(TestSimulationServer, async_external_session_fixed_dt_survives_debug_visualization) {
+    using namespace gobot;
+    constexpr RealType kUnderlyingDt = static_cast<RealType>(0.005);
+    constexpr RealType kExternalDt = static_cast<RealType>(0.02);
+    constexpr RealType kEps = static_cast<RealType>(1e-6);
+
+    SimulationServer server(PhysicsBackendType::Null, false);
+    server.SetFixedTimeStep(kUnderlyingDt);
+    server.SetMaxSubSteps(6);
+
+    auto* root = Object::New<Node>();
+    auto driver = MakeRef<TestExternalSimulationDriver>();
+    driver->asynchronous = true;
+    driver->ready = true;
+    const std::uint64_t token = server.BeginExternalSession(driver, root, kExternalDt, 4);
+    ASSERT_NE(token, 0u);
+    server.SetPaused(false);
+
+    // Mark async session ready via install completion.
+    driver->completion = ExternalSimulationCompletion{.step = {.completed = true}};
+    server.SetDebugVisualizationSettings(true, true, static_cast<RealType>(0.08), static_cast<RealType>(0.8));
+    EXPECT_NEAR(server.GetFixedTimeStep(), kExternalDt, kEps);
+
+    // 0.015 s is below kExternalDt (0.02 s) but above kUnderlyingDt (0.005 s): must NOT dispatch a step!
+    EXPECT_EQ(server.AdvanceRealtime(static_cast<RealType>(0.015)), 0);
+    EXPECT_EQ(driver->step_count, 0);
+    EXPECT_NEAR(server.GetAccumulator(), static_cast<RealType>(0.015), kEps);
+
+    // Adding 0.006 s crosses 0.02 s -> dispatches exactly 1 step with dt == 0.02 s.
+    EXPECT_EQ(server.AdvanceRealtime(static_cast<RealType>(0.006)), 0);
+    EXPECT_EQ(driver->step_count, 1);
+    ASSERT_EQ(driver->step_deltas.size(), 1u);
+    EXPECT_NEAR(driver->step_deltas[0], kExternalDt, kEps);
+    EXPECT_NEAR(server.GetAccumulator(), static_cast<RealType>(0.001), kEps);
+
+    ASSERT_TRUE(server.EndExternalSession(token));
+    EXPECT_NEAR(server.GetFixedTimeStep(), kUnderlyingDt, kEps);
+    EXPECT_EQ(server.GetMaxSubSteps(), 6);
+    Object::Delete(root);
 }

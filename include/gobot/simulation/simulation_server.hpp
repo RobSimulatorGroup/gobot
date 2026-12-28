@@ -347,6 +347,7 @@ private:
     RealType saved_fixed_time_step_{1.0 / 60.0};
     int saved_max_sub_steps_{8};
     bool external_timing_saved_{false};
+    std::optional<RealType> external_fixed_time_step_;
     ExternalSessionDiagnostics external_diagnostics_;
     double external_step_latency_sum_ms_{0.0};
     std::uint64_t external_step_latency_count_{0};
