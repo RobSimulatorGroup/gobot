@@ -3278,6 +3278,17 @@ def test_reactive_replanning_editor_budget_exhaustion_safe_stop():
         pairs = [i for i, pair in enumerate(observer.collision_pairs) if script.obs_shape in pair]
         assert pairs
 
+        last_applied: dict[str, object] = {"calls": 0}
+        orig_apply = script._apply_robot_ghost_and_obstacle
+
+        def spy_apply(q_live, q_orig, obs_pos, *args, **kwargs):
+            orig_apply(q_live, q_orig, obs_pos, *args, **kwargs)
+            last_applied["calls"] = int(last_applied["calls"]) + 1
+            last_applied["q_live"] = np.asarray(q_live, dtype=np.float64).copy()
+            last_applied["obs_pos"] = np.asarray(obs_pos, dtype=np.float64).copy()
+
+        script._apply_robot_ghost_and_obstacle = spy_apply
+
         for _ in range(160):
             if script._pending_replan is not None:
                 script._pending_replan["future"].result(timeout=10)
@@ -3321,11 +3332,33 @@ def test_reactive_replanning_editor_budget_exhaustion_safe_stop():
 
         script.planner.replan = spy_replan
 
+        def capture_link_local_poses() -> list[tuple[np.ndarray, np.ndarray]]:
+            return [
+                (
+                    np.asarray(link.position, dtype=np.float64).copy(),
+                    np.asarray(link.rotation_degrees, dtype=np.float64).copy(),
+                )
+                for link in script.links
+            ]
+
+        t_pre = float(script.t_on_active)
+        t_leg_pre = float(script.t_leg)
         expected_verified_until = float(script.verified_until)
-        expected_t_leg_boundary = float(script.t_leg + (script.verified_until - script.t_on_active))
+        expected_t_leg_boundary = float(t_leg_pre + (expected_verified_until - t_pre))
         source_traj = script.active_traj
         pre_obs = np.asarray(script.obstacle_node.position, dtype=np.float64).copy()
-        q_pre, _, _ = source_traj.sample(script.t_on_active)
+        pre_obs_state = np.asarray(script.obs_pos, dtype=np.float64).copy()
+        pre_link_poses = capture_link_local_poses()
+        apply_calls_before = int(last_applied["calls"])
+        q_pre, _, _ = source_traj.sample(t_pre)
+        assert apply_calls_before > 0
+        np.testing.assert_allclose(last_applied["q_live"], q_pre, atol=1e-9)
+        np.testing.assert_allclose(last_applied["obs_pos"], pre_obs, atol=1e-6)
+        np.testing.assert_allclose(
+            pre_obs,
+            script._leg_obstacle_center(script.leg_index, t_leg_pre),
+            atol=1e-6,
+        )
 
         script._submit_replan_job(
             leg_index=script.leg_index,
@@ -3359,14 +3392,28 @@ def test_reactive_replanning_editor_budget_exhaustion_safe_stop():
 
         assert script.active_traj is source_traj
         assert script._pending_replan is None
-        assert script.t_on_active <= expected_verified_until + 1e-9
-        assert script.t_leg <= expected_t_leg_boundary + 1e-9
-        np.testing.assert_allclose(script.obstacle_node.position, pre_obs, atol=1e-9)
+        assert script.t_on_active == pytest.approx(expected_verified_until, abs=1e-9)
+        assert script.t_leg == pytest.approx(expected_t_leg_boundary, abs=1e-9)
 
-        # Exact mesh clearance remains safe at both the frozen scene pose and verified boundary pose.
+        # 1) Actual frozen scene state: neither the obstacle nor rendered robot links updated on the failing tick.
+        assert int(last_applied["calls"]) == apply_calls_before
+        np.testing.assert_allclose(last_applied["q_live"], q_pre, atol=1e-9)
+        np.testing.assert_allclose(script.obstacle_node.position, pre_obs, atol=1e-9)
+        np.testing.assert_allclose(script.obs_pos, pre_obs_state, atol=1e-9)
+        post_link_poses = capture_link_local_poses()
+        assert len(post_link_poses) == len(pre_link_poses)
+        for (pre_pos, pre_rot), (post_pos, post_rot) in zip(pre_link_poses, post_link_poses, strict=True):
+            np.testing.assert_allclose(post_pos, pre_pos, atol=1e-9)
+            np.testing.assert_allclose(post_rot, pre_rot, atol=1e-9)
         observer.update_obstacle_pose(script.obs_shape, script.obstacle_node.position)
         assert np.min(observer.collision_distances(q_pre, verify_original=True)[pairs]) >= script.cfg.world_margin - 1e-6
-        q_boundary, _, _ = source_traj.sample(script.t_on_active)
+
+        # 2) Theoretical verified safety boundary: verified_until robot pose vs synchronized obstacle pose at t_leg_boundary.
+        q_boundary, _, _ = source_traj.sample(expected_verified_until)
+        obs_boundary = script._leg_obstacle_center(script.leg_index, expected_t_leg_boundary)
+        assert float(np.linalg.norm(q_boundary - q_pre)) > 1e-3
+        assert float(np.linalg.norm(obs_boundary - pre_obs)) > 1e-4
+        observer.update_obstacle_pose(script.obs_shape, obs_boundary)
         assert np.min(observer.collision_distances(q_boundary, verify_original=True)[pairs]) >= script.cfg.world_margin - 1e-6
 
         # Direct attribute tampering with 0.0 (which would disable C++ deadlines) must still be rejected.
