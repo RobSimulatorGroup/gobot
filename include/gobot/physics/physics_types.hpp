@@ -452,20 +452,14 @@ struct AttachmentPadWrench {
     Vector3d total_torque_at_ref_world{Vector3d::Zero()};      // direct + lever_arm (Weld only)
     Vector3d torque_pad{Vector3d::Zero()};                     // R_world_pad^T * total_torque_at_ref_world (Weld only)
 
-    // Pad-frame decomposition & total magnitudes of the pure constraint wrench (explicit double precision).
+    // Pad-frame decomposition of the pure constraint wrench (explicit double precision).
     // Overload break evaluation ALWAYS uses these pure constraint quantities, never unilateral pushing.
-    // total_force_n = ||force_world|| = sqrt(normal_force_signed_n^2 + tangential_shear_n^2),
-    // which explicitly includes compressive normal force (normal_force_signed_n < 0).
-    // total_torque_nm = ||total_torque_at_ref_world|| = sqrt(peel_moment_nm^2 + twist_moment_nm^2)
-    // for Weld constraints (strictly 0.0 when rotational_moments_observable == false).
     double normal_force_signed_n{0.0};
     double normal_tension_n{0.0};
     double tangential_shear_n{0.0};
-    double total_force_n{0.0};
     double twist_moment_signed_nm{0.0};
     double twist_moment_nm{0.0};
     double peel_moment_nm{0.0};
-    double total_torque_nm{0.0};
 
     // Direct unilateral contact wrench between this pad's owned host subtree and the attached payload
     // body (PayloadOnPad, resolved about reference_point_world, double precision).
@@ -490,6 +484,15 @@ struct AttachmentPadWrench {
     Vector3d combined_force_pad{Vector3d::Zero()};
     Vector3d combined_torque_at_ref_world{Vector3d::Zero()};
     Vector3d combined_torque_pad{Vector3d::Zero()};
+
+    // Appended at tail to preserve legacy C++ positional aggregate initialization order.
+    // Total pure-constraint magnitudes (explicit double precision):
+    //   total_force_n = ||force_world|| = sqrt(normal_force_signed_n^2 + tangential_shear_n^2),
+    //                   explicitly including compressive normal force (normal_force_signed_n < 0).
+    //   total_torque_nm = ||total_torque_at_ref_world|| = sqrt(peel_moment_nm^2 + twist_moment_nm^2)
+    //                     for Weld constraints (strictly 0.0 when rotational_moments_observable == false).
+    double total_force_n{0.0};
+    double total_torque_nm{0.0};
 };
 
 inline AttachmentPadWrench DecomposeAttachmentPadWrench(
@@ -796,15 +799,17 @@ inline constexpr const char* AttachmentPadLoadStatusToString(
 struct AttachmentPadOverloadLimits {
     double max_normal_tension_n{80.0};
     double max_tangential_shear_n{40.0};
+    double max_peel_moment_nm{4.0};
+    double max_twist_moment_nm{4.0};
+    double overload_break_time_s{0.05};
+
+    // Appended at tail to preserve legacy 5-argument C++ positional aggregate initialization.
     // Optional combined total force magnitude limit ||F|| (N), including compressive normal force.
     // 0.0 disables this check (default, backward compatible).
     double max_total_force_n{0.0};
-    double max_peel_moment_nm{4.0};
-    double max_twist_moment_nm{4.0};
     // Optional combined total torque magnitude limit ||tau|| (N*m) about the pad reference point.
     // 0.0 disables this check (default, backward compatible).
     double max_total_torque_nm{0.0};
-    double overload_break_time_s{0.05};
 };
 
 struct AttachmentPadOverloadState {
@@ -813,14 +818,16 @@ struct AttachmentPadOverloadState {
     double overload_break_time_s{0.05};
     bool normal_tension_exceeded{false};
     bool tangential_shear_exceeded{false};
-    bool total_force_exceeded{false};
     bool peel_moment_exceeded{false};
     bool twist_moment_exceeded{false};
-    bool total_torque_exceeded{false};
     std::uint64_t overload_break_count{0};
     double last_overload_break_time_s{0.0};
     bool observation_fault_active{false};
     AttachmentWrenchInvalidReason observation_fault_reason{AttachmentWrenchInvalidReason::None};
+
+    // Appended at tail to preserve legacy 11-argument C++ positional aggregate initialization.
+    bool total_force_exceeded{false};
+    bool total_torque_exceeded{false};
 };
 
 inline void ClearAttachmentPadOverloadFlags(AttachmentPadOverloadState& state) noexcept {
@@ -951,6 +958,11 @@ inline bool EvaluateAttachmentPadOverloadStep(
     }
 
     state.overload_elapsed_s += sim_dt_s;
+    // Relative tolerance max(1e-12, 1e-6 * break_time) (= 50 ns at 50 ms) absorbs both f64 and
+    // f32 RealType step-size quantization (e.g. 10 * float(0.005) = 0.0499999988824..., short by
+    // 1.12 ns) so exact integer-multiple step schedules do not slip by one full tick.
+    // Note: external f64-only evaluators using a fixed 1e-9 s tolerance differ only when
+    // overload_elapsed_s falls inside (break_time - 50 ns, break_time - 1 ns).
     const double sim_time_eps = std::max(1.0e-12, 1.0e-6 * limits.overload_break_time_s);
     if (state.overload_elapsed_s + sim_time_eps >= limits.overload_break_time_s) {
         state.status = AttachmentPadLoadStatus::BrokenOverload;
@@ -1487,13 +1499,15 @@ struct PhysicsAttachmentPadSnapshot {
     std::uint32_t min_engaged_points{1};
     double max_normal_tension_n{80.0};
     double max_tangential_shear_n{40.0};
-    double max_total_force_n{0.0};
     double max_peel_moment_nm{4.0};
     double max_twist_moment_nm{4.0};
-    double max_total_torque_nm{0.0};
     double overload_break_time_s{0.05};
     DynamicAttachmentCompliance compliance;
     bool visualize_debug{true};
+
+    // Appended at tail to preserve legacy C++ positional aggregate initialization order.
+    double max_total_force_n{0.0};
+    double max_total_torque_nm{0.0};
 };
 
 struct PhysicsRobotSnapshot {

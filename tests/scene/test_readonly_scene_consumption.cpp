@@ -1655,6 +1655,21 @@ TEST(TestReadOnlySceneConsumption, cli_exporter_end_to_end) {
     EXPECT_TRUE(overwrite_summary.at("ok").get<bool>());
 }
 
+TEST(TestReadOnlySceneConsumption, legacy_five_arg_overload_limits_descriptor_aggregate_init) {
+    const AttachmentPadOverloadLimitsDescriptor legacy{80.0, 40.0, 4.0, 3.5, 0.05};
+    EXPECT_DOUBLE_EQ(legacy.max_normal_tension_n, 80.0);
+    EXPECT_DOUBLE_EQ(legacy.max_tangential_shear_n, 40.0);
+    EXPECT_DOUBLE_EQ(legacy.max_peel_moment_nm, 4.0);
+    EXPECT_DOUBLE_EQ(legacy.max_twist_moment_nm, 3.5);
+    EXPECT_DOUBLE_EQ(legacy.overload_break_time_s, 0.05);
+    EXPECT_DOUBLE_EQ(legacy.max_total_force_n, 0.0);
+    EXPECT_DOUBLE_EQ(legacy.max_total_torque_nm, 0.0);
+
+    const AttachmentPadOverloadLimitsDescriptor full{80.0, 40.0, 4.0, 3.5, 0.05, 80.0, 4.0};
+    EXPECT_DOUBLE_EQ(full.max_total_force_n, 80.0);
+    EXPECT_DOUBLE_EQ(full.max_total_torque_nm, 4.0);
+}
+
 #ifndef _WIN32
 TEST(TestReadOnlySceneConsumption, cli_exporter_unwritable_home_keeps_stdout_pure_json) {
     TempProject project("cli_ro_home");

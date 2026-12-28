@@ -1151,4 +1151,216 @@ TEST(TestAttachmentPadOverload, S45h_MuJoCoCombinedTorqueAndCompressionTotalLoad
     }
 }
 
+TEST(TestAttachmentPadOverload, S45h_LegacyAggregateInitCompatibilityAndTimerTolerance) {
+    // 1. Legacy 5-argument positional aggregate init of AttachmentPadOverloadLimits MUST keep
+    //    every legacy parameter in its exact slot and default optional total limits to 0.0 (disabled).
+    {
+        const AttachmentPadOverloadLimits legacy_limits{80.0, 40.0, 4.0, 4.0, 0.05};
+        EXPECT_DOUBLE_EQ(legacy_limits.max_normal_tension_n, 80.0);
+        EXPECT_DOUBLE_EQ(legacy_limits.max_tangential_shear_n, 40.0);
+        EXPECT_DOUBLE_EQ(legacy_limits.max_peel_moment_nm, 4.0);
+        EXPECT_DOUBLE_EQ(legacy_limits.max_twist_moment_nm, 4.0);
+        EXPECT_DOUBLE_EQ(legacy_limits.overload_break_time_s, 0.05);
+        EXPECT_DOUBLE_EQ(legacy_limits.max_total_force_n, 0.0);
+        EXPECT_DOUBLE_EQ(legacy_limits.max_total_torque_nm, 0.0);
+
+        // Behavioral regression: combined peel=3.2 + twist=3.2 (total_torque=4.525) and compressive
+        // force=-25 N (total_force=25 N) MUST stay Normal under legacy 5-arg init (never silently
+        // misbind max_total_force_n=4.0 or max_twist_moment_nm=0.05!).
+        const AttachmentPadWrench w = DecomposeAttachmentPadWrench(
+                DynamicAttachmentType::Weld,
+                AttachmentWrenchValidity::Valid,
+                AttachmentWrenchInvalidReason::None,
+                0.01,
+                Vector3d::Zero(),
+                Eigen::Matrix3d::Identity(),
+                Vector3d(0.0, 0.0, 1.0),
+                Vector3d::Zero(),
+                Vector3d(0.0, 0.0, -25.0),
+                Vector3d(3.2, 0.0, 3.2));
+        AttachmentPadOverloadState st;
+        for (int i = 0; i < 40; ++i) {
+            EXPECT_FALSE(EvaluateAttachmentPadOverloadStep(true, w, legacy_limits, 0.002, i * 0.002, st));
+            EXPECT_EQ(st.status, AttachmentPadLoadStatus::Normal);
+            EXPECT_FALSE(st.total_force_exceeded);
+            EXPECT_FALSE(st.total_torque_exceeded);
+            EXPECT_FALSE(st.twist_moment_exceeded);
+        }
+
+        // Full 7-argument positional init explicitly enables optional total limits at tail.
+        const AttachmentPadOverloadLimits full_limits{80.0, 40.0, 4.0, 4.0, 0.05, 80.0, 4.0};
+        EXPECT_DOUBLE_EQ(full_limits.max_total_force_n, 80.0);
+        EXPECT_DOUBLE_EQ(full_limits.max_total_torque_nm, 4.0);
+    }
+
+    // 2. Legacy 11-argument positional aggregate init of AttachmentPadOverloadState preserves all
+    //    existing fields and defaults appended total_* flags to false.
+    {
+        const AttachmentPadOverloadState legacy_state{
+                AttachmentPadLoadStatus::OverloadedPendingBreak,
+                0.024,
+                0.050,
+                true,
+                false,
+                true,
+                false,
+                3u,
+                1.75,
+                false,
+                AttachmentWrenchInvalidReason::None,
+        };
+        EXPECT_EQ(legacy_state.status, AttachmentPadLoadStatus::OverloadedPendingBreak);
+        EXPECT_DOUBLE_EQ(legacy_state.overload_elapsed_s, 0.024);
+        EXPECT_DOUBLE_EQ(legacy_state.overload_break_time_s, 0.050);
+        EXPECT_TRUE(legacy_state.normal_tension_exceeded);
+        EXPECT_FALSE(legacy_state.tangential_shear_exceeded);
+        EXPECT_TRUE(legacy_state.peel_moment_exceeded);
+        EXPECT_FALSE(legacy_state.twist_moment_exceeded);
+        EXPECT_EQ(legacy_state.overload_break_count, 3u);
+        EXPECT_DOUBLE_EQ(legacy_state.last_overload_break_time_s, 1.75);
+        EXPECT_FALSE(legacy_state.observation_fault_active);
+        EXPECT_EQ(legacy_state.observation_fault_reason, AttachmentWrenchInvalidReason::None);
+        EXPECT_FALSE(legacy_state.total_force_exceeded);
+        EXPECT_FALSE(legacy_state.total_torque_exceeded);
+    }
+
+    // 3. Legacy positional aggregate init of AttachmentPadWrench preserves exact prefix layout
+    //    through peel_moment_nm and combined_torque_pad, defaulting appended totals to 0.0.
+    {
+        const AttachmentPadWrench legacy_wrench{
+                AttachmentWrenchValidity::Valid,
+                AttachmentWrenchInvalidReason::None,
+                DynamicAttachmentType::Weld,
+                1.25,
+                true,
+                true,
+                Vector3d(1.0, 2.0, 3.0),
+                Vector3d(0.0, 0.0, -1.0),
+                Vector3d(1.0, 2.0, 3.0),
+                Vector3d(1.0, 2.0, 3.0),
+                Vector3d::Zero(),
+                Vector3d(0.0, 3.0, -4.0),
+                Vector3d(0.0, 3.0, 4.0),
+                Vector3d::Zero(),
+                Vector3d(1.0, 2.0, 0.5),
+                Vector3d(1.0, 2.0, 0.5),
+                Vector3d(1.0, 2.0, -0.5),
+                4.0,
+                4.0,
+                3.0,
+                -0.5,
+                0.5,
+                2.236,
+                true,
+                2u,
+                Vector3d(0.0, 0.0, 1.0),
+                Vector3d(0.0, 0.0, -1.0),
+                Vector3d::Zero(),
+                Vector3d::Zero(),
+                true,
+                true,
+                Vector3d(0.0, 3.0, -3.0),
+                Vector3d(0.0, 3.0, 3.0),
+                Vector3d(1.0, 2.0, 0.5),
+                Vector3d(1.0, 2.0, -0.5),
+        };
+        EXPECT_DOUBLE_EQ(legacy_wrench.normal_force_signed_n, 4.0);
+        EXPECT_DOUBLE_EQ(legacy_wrench.normal_tension_n, 4.0);
+        EXPECT_DOUBLE_EQ(legacy_wrench.tangential_shear_n, 3.0);
+        EXPECT_DOUBLE_EQ(legacy_wrench.twist_moment_signed_nm, -0.5);
+        EXPECT_DOUBLE_EQ(legacy_wrench.twist_moment_nm, 0.5);
+        EXPECT_DOUBLE_EQ(legacy_wrench.peel_moment_nm, 2.236);
+        EXPECT_TRUE(legacy_wrench.direct_contact_observable);
+        EXPECT_EQ(legacy_wrench.direct_contact_count, 2u);
+        EXPECT_TRUE(legacy_wrench.combined_force_observable);
+        EXPECT_TRUE(legacy_wrench.combined_torque_observable);
+        EXPECT_DOUBLE_EQ(legacy_wrench.total_force_n, 0.0);
+        EXPECT_DOUBLE_EQ(legacy_wrench.total_torque_nm, 0.0);
+    }
+
+    // 4. Legacy positional aggregate init of PhysicsAttachmentPadSnapshot preserves exact prefix
+    //    layout through visualize_debug and defaults appended total limits to 0.0.
+    {
+        const DynamicAttachmentCompliance custom_comp{
+                {0.008, 1.0}, {0.9, 0.95, 0.001, 0.5, 2.0}, 1.25};
+        const PhysicsAttachmentPadSnapshot legacy_snap{
+                "pad",
+                "/bot/tool/pad",
+                42u,
+                "bot",
+                "tool",
+                Affine3::Identity(),
+                Affine3::Identity(),
+                true,
+                AttachmentPadMechanism::Vacuum,
+                DynamicAttachmentType::Weld,
+                Vector3d(0.0, 0.0, -1.0),
+                0.03,
+                {Vector3d::Zero()},
+                0.015,
+                20.0,
+                2u,
+                80.0,
+                40.0,
+                4.0,
+                3.5,
+                0.05,
+                custom_comp,
+                false,
+        };
+        EXPECT_DOUBLE_EQ(legacy_snap.max_normal_tension_n, 80.0);
+        EXPECT_DOUBLE_EQ(legacy_snap.max_tangential_shear_n, 40.0);
+        EXPECT_DOUBLE_EQ(legacy_snap.max_peel_moment_nm, 4.0);
+        EXPECT_DOUBLE_EQ(legacy_snap.max_twist_moment_nm, 3.5);
+        EXPECT_DOUBLE_EQ(legacy_snap.overload_break_time_s, 0.05);
+        EXPECT_DOUBLE_EQ(legacy_snap.compliance.torquescale, 1.25);
+        EXPECT_FALSE(legacy_snap.visualize_debug);
+        EXPECT_DOUBLE_EQ(legacy_snap.max_total_force_n, 0.0);
+        EXPECT_DOUBLE_EQ(legacy_snap.max_total_torque_nm, 0.0);
+    }
+
+    // 5. Explicit overload timer tolerance semantics:
+    //    sim_time_eps = max(1e-12, 1e-6 * break_time) = 50 ns at 50 ms.
+    {
+        const AttachmentPadOverloadLimits limits{80.0, 80.0, 4.0, 4.0, 0.050, 80.0, 4.0};
+        const AttachmentPadWrench overloaded = DecomposeAttachmentPadWrench(
+                DynamicAttachmentType::Weld,
+                AttachmentWrenchValidity::Valid,
+                AttachmentWrenchInvalidReason::None,
+                0.01,
+                Vector3d::Zero(),
+                Eigen::Matrix3d::Identity(),
+                Vector3d(0.0, 0.0, 1.0),
+                Vector3d::Zero(),
+                Vector3d(0.0, 0.0, 90.0),
+                Vector3d::Zero());
+
+        // 100 ns below break_time -> outside 50 ns tolerance -> stays pending.
+        AttachmentPadOverloadState st_outside;
+        EXPECT_FALSE(EvaluateAttachmentPadOverloadStep(
+                true, overloaded, limits, 0.050 - 1.0e-7, 0.050, st_outside));
+        EXPECT_EQ(st_outside.status, AttachmentPadLoadStatus::OverloadedPendingBreak);
+
+        // 25 ns below break_time -> inside 50 ns relative tolerance -> breaks.
+        AttachmentPadOverloadState st_inside;
+        EXPECT_TRUE(EvaluateAttachmentPadOverloadStep(
+                true, overloaded, limits, 0.050 - 2.5e-8, 0.050, st_inside));
+        EXPECT_EQ(st_inside.status, AttachmentPadLoadStatus::BrokenOverload);
+
+        // f32 dt quantization: 10 x double(float(0.005)) = 0.0499999988824... (1.12 ns short of 0.050 s)
+        // MUST break cleanly on step 10 without slipping to step 11.
+        const double f32_dt = static_cast<double>(static_cast<float>(0.005));
+        ASSERT_LT(10.0 * f32_dt, 0.050 - 1.0e-9);
+        AttachmentPadOverloadState st_f32;
+        for (int tick = 1; tick <= 9; ++tick) {
+            EXPECT_FALSE(EvaluateAttachmentPadOverloadStep(
+                    true, overloaded, limits, f32_dt, tick * f32_dt, st_f32));
+            EXPECT_EQ(st_f32.status, AttachmentPadLoadStatus::OverloadedPendingBreak);
+        }
+        EXPECT_TRUE(EvaluateAttachmentPadOverloadStep(
+                true, overloaded, limits, f32_dt, 10.0 * f32_dt, st_f32));
+        EXPECT_EQ(st_f32.status, AttachmentPadLoadStatus::BrokenOverload);
+    }
+}
+
 } // namespace
