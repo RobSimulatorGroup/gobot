@@ -38,6 +38,8 @@ public:
 
     void SetOsFloatingViewportsEnabled(bool enabled);
 
+    static void ApplyOsFloatingViewportsConfig(bool enabled);
+
     static bool IsOsFloatingViewportsEnabledByDefault() { return false; }
 
     static std::filesystem::path ResolveConfigDirectory();

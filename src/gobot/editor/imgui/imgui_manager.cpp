@@ -133,20 +133,31 @@ ImGuiManager::ImGuiManager(WindowInterface* host_window)
              IMGUI_VERSION, ui_scale_, font_size_, os_floating_viewports_enabled_);
 }
 
+void ImGuiManager::ApplyOsFloatingViewportsConfig(bool enabled) {
+    if (ImGui::GetCurrentContext() == nullptr) {
+        return;
+    }
+    ImGuiIO& io = ImGui::GetIO();
+    if (enabled) {
+        io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
+        ImGui::GetStyle().Colors[ImGuiCol_WindowBg].w = 1.0f;
+    } else {
+        // Only clear ViewportsEnable and let Dear ImGui's UpdateViewportsNewFrame() re-home
+        // windows and destroy secondary viewports (index > 0). Never call
+        // ImGui::DestroyPlatformWindows() here: it is a shutdown-only API that also clears
+        // main_viewport->PlatformHandle and PlatformUserData, causing ImGui_ImplSDL2_ProcessEvent
+        // to drop all mouse, wheel, keyboard, and window events on the main editor window.
+        io.ConfigFlags &= ~ImGuiConfigFlags_ViewportsEnable;
+    }
+}
+
 void ImGuiManager::SetOsFloatingViewportsEnabled(bool enabled) {
     if (host_window_ == nullptr) {
         os_floating_viewports_enabled_ = false;
         return;
     }
     os_floating_viewports_enabled_ = enabled;
-    ImGuiIO& io = ImGui::GetIO();
-    if (enabled) {
-        io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
-        ImGui::GetStyle().Colors[ImGuiCol_WindowBg].w = 1.0f;
-    } else {
-        io.ConfigFlags &= ~ImGuiConfigFlags_ViewportsEnable;
-        ImGui::DestroyPlatformWindows();
-    }
+    ApplyOsFloatingViewportsConfig(enabled);
 }
 
 ImGuiManager::~ImGuiManager()
