@@ -142,6 +142,9 @@ const char* CategoryIcon(RoboticsAssetCategory cat) noexcept {
 }
 
 const char* CategoryShortTag(const AssetMetadataEntry& e) noexcept {
+    if (!e.parse_ok) {
+        return "ERR";
+    }
     switch (e.category) {
         case RoboticsAssetCategory::Robot: return "ROBOT";
         case RoboticsAssetCategory::EndEffectorTool: return "TOOL";
@@ -178,6 +181,14 @@ ImU32 CategoryAccentColorU32(RoboticsAssetCategory cat) noexcept {
     return IM_COL32(148, 156, 168, 255);
 }
 
+const char* EntryIcon(const AssetMetadataEntry& e) noexcept {
+    return e.parse_ok ? CategoryIcon(e.category) : ICON_MDI_ALERT_CIRCLE;
+}
+
+ImU32 EntryAccentColorU32(const AssetMetadataEntry& e) noexcept {
+    return e.parse_ok ? CategoryAccentColorU32(e.category) : IM_COL32(236, 92, 86, 255);
+}
+
 std::string FormatByteSize(std::uint64_t bytes) {
     char buf[64];
     if (bytes < 1024u) {
@@ -191,6 +202,9 @@ std::string FormatByteSize(std::uint64_t bytes) {
 }
 
 std::string BuildCardSubtitle(const AssetMetadataEntry& e) {
+    if (!e.parse_ok) {
+        return "Parse error";
+    }
     std::ostringstream oss;
     if (e.category == RoboticsAssetCategory::Robot) {
         oss << e.actuated_dof_count << " DOF";
@@ -621,14 +635,39 @@ void AssetBrowserPanel::ResetMainThreadTickTimingStats() {
     tick_duration_samples_ms_.clear();
 }
 
+bool AssetBrowserPanel::CanRequestThumbnail(const AssetMetadataEntry& entry) {
+    if (!entry.parse_ok) {
+        return false;
+    }
+    switch (entry.file_kind) {
+        case AssetFileKind::SceneJscn:
+        case AssetFileKind::UrdfModel:
+        case AssetFileKind::MjcfModel:
+        case AssetFileKind::Mesh:
+        case AssetFileKind::ImageTexture:
+            return true;
+        case AssetFileKind::ResourceJres:
+            return ProjectAssetIndex::IsMaterialResourceType(entry.root_type);
+        case AssetFileKind::Unknown:
+        case AssetFileKind::PythonScript:
+        case AssetFileKind::Shader:
+        case AssetFileKind::Other:
+            return false;
+    }
+    return false;
+}
+
 const char* AssetBrowserPanel::DragDropPayloadTypeForEntry(const AssetMetadataEntry& entry) noexcept {
+    if (!entry.parse_ok) {
+        return "AssetFile";
+    }
     switch (entry.file_kind) {
         case AssetFileKind::SceneJscn:
             return "GobotSceneResource";
         case AssetFileKind::Mesh:
             return "GobotMeshResource";
         case AssetFileKind::ResourceJres:
-            if (entry.category == RoboticsAssetCategory::Material) {
+            if (entry.default_drop_behavior == AssetDropBehavior::ApplyMaterialResource) {
                 return "GobotMaterialResource";
             }
             return "AssetFile";
@@ -648,6 +687,14 @@ const char* AssetBrowserPanel::DragDropPayloadTypeForEntry(const AssetMetadataEn
 
 bool AssetBrowserPanel::IsAssetDragSupported(const AssetMetadataEntry& entry,
                                              std::string* out_disabled_reason) {
+    if (!entry.parse_ok) {
+        if (out_disabled_reason != nullptr) {
+            *out_disabled_reason = entry.parse_error.empty()
+                    ? "This asset failed to parse and cannot be used."
+                    : ("Invalid asset: " + entry.parse_error);
+        }
+        return false;
+    }
     if (entry.file_kind == AssetFileKind::MjcfModel &&
         !ResourceFormatLoaderMJCF::IsMuJoCoAvailable()) {
         if (out_disabled_reason != nullptr) {
@@ -1118,15 +1165,17 @@ void AssetBrowserPanel::DrawAssetContextMenu(const AssetMetadataEntry& entry) {
     const bool read_only = (editor == nullptr || editor->IsSceneTreeReadOnly());
 
     if (entry.file_kind == AssetFileKind::SceneJscn) {
-        if (ImGui::MenuItem(ICON_MDI_OPEN_IN_NEW " Open Scene")) {
+        const bool can_scene_open = entry.parse_ok;
+        const bool can_scene_edit = !read_only && entry.parse_ok;
+        if (ImGui::MenuItem(ICON_MDI_OPEN_IN_NEW " Open Scene", nullptr, false, can_scene_open)) {
             ExecuteDefaultOpenAction(entry);
         }
-        if (ImGui::MenuItem(ICON_MDI_PLUS " Add / Mount into Scene", nullptr, false, !read_only)) {
+        if (ImGui::MenuItem(ICON_MDI_PLUS " Add / Mount into Scene", nullptr, false, can_scene_edit)) {
             ExecutePrimaryInsertOrMountAction(entry);
         }
         if (selection_context_.selected_is_scene_instance) {
             if (ImGui::MenuItem(ICON_MDI_SWAP_HORIZONTAL " Replace Selected Instance",
-                                nullptr, false, !read_only)) {
+                                nullptr, false, can_scene_edit)) {
                 ExecuteReplaceSelectedAction(entry);
             }
         }
@@ -1151,8 +1200,10 @@ void AssetBrowserPanel::DrawAssetContextMenu(const AssetMetadataEntry& entry) {
                                : (ICON_MDI_STAR " Add to Favorites"))) {
         ToggleFavorite(entry.res_path);
     }
-    if (ImGui::MenuItem(ICON_MDI_REFRESH " Rebuild Thumbnail") && thumbnail_service_) {
-        thumbnail_service_->InvalidateAsset(entry.res_path);
+    if (thumbnail_service_ && CanRequestThumbnail(entry)) {
+        if (ImGui::MenuItem(ICON_MDI_REFRESH " Rebuild Thumbnail")) {
+            thumbnail_service_->InvalidateAsset(entry.res_path);
+        }
     }
     ImGui::EndPopup();
 }
@@ -1276,7 +1327,7 @@ void AssetBrowserPanel::DrawGridView() {
                         ItemRect{card_min.x, card_min.y, card_max.x, card_max.y};
 
                 AssetThumbnailView thumb;
-                if (thumbnail_service_) {
+                if (thumbnail_service_ && CanRequestThumbnail(entry)) {
                     thumb = thumbnail_service_->RequestOrGet(
                             entry.res_path, entry.file_kind, ThumbnailPriority::Visible);
                 }
@@ -1318,7 +1369,7 @@ void AssetBrowserPanel::DrawGridView() {
                 const ImVec2 thumb_max(thumb_min.x + tile_size_, thumb_min.y + tile_size_);
                 draw_list->AddRectFilled(thumb_min, thumb_max, IM_COL32(22, 25, 31, 255), 4.0f);
 
-                const ImU32 accent = CategoryAccentColorU32(entry.category);
+                const ImU32 accent = EntryAccentColorU32(entry);
                 if (thumb.HasGpuTexture()) {
                     const auto tex_id =
                             static_cast<ImTextureID>(reinterpret_cast<std::uintptr_t>(thumb.native_handle));
@@ -1326,7 +1377,7 @@ void AssetBrowserPanel::DrawGridView() {
                             tex_id, thumb_min, thumb_max, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
                             IM_COL32_WHITE, 4.0f);
                 } else {
-                    const char* icon = CategoryIcon(entry.category);
+                    const char* icon = EntryIcon(entry);
                     const ImVec2 icon_sz = ImGui::CalcTextSize(icon);
                     const ImVec2 center((thumb_min.x + thumb_max.x - icon_sz.x) * 0.5f,
                                         (thumb_min.y + thumb_max.y - icon_sz.y) * 0.5f - 4.0f);
@@ -1398,7 +1449,7 @@ void AssetBrowserPanel::DrawGridView() {
 
                 if (hovered && ImGui::GetDragDropPayload() == nullptr) {
                     ImGui::BeginTooltip();
-                    ImGui::Text("%s %s", CategoryIcon(entry.category), entry.file_name.c_str());
+                    ImGui::Text("%s %s", EntryIcon(entry), entry.file_name.c_str());
                     ImGui::TextDisabled("%s", entry.res_path.c_str());
                     ImGui::Text("Category: %s | %s",
                                 CategoryDisplayName(entry.category),
@@ -1435,7 +1486,9 @@ void AssetBrowserPanel::DrawGridView() {
         for (std::size_t i = prefetch_start; i < prefetch_end; ++i) {
             if (i >= vis_first && i < vis_last) continue;
             const auto& e = snapshot_->entries[filtered_indices_[i]];
-            thumbnail_service_->RequestOrGet(e.res_path, e.file_kind, ThumbnailPriority::Prefetch);
+            if (CanRequestThumbnail(e)) {
+                thumbnail_service_->RequestOrGet(e.res_path, e.file_kind, ThumbnailPriority::Prefetch);
+            }
         }
     }
 }
@@ -1469,7 +1522,7 @@ void AssetBrowserPanel::DrawListView() {
             ImGui::TableSetColumnIndex(0);
             char row_label[256];
             std::snprintf(row_label, sizeof(row_label), "%s %s%s##AssetListRow",
-                          CategoryIcon(entry.category),
+                          EntryIcon(entry),
                           IsFavorite(entry.res_path) ? (ICON_MDI_STAR " ") : "",
                           entry.file_name.c_str());
             if (ImGui::Selectable(row_label, is_selected,
@@ -1484,7 +1537,7 @@ void AssetBrowserPanel::DrawListView() {
             last_rendered_item_rects_[entry.res_path] = ItemRect{rmin.x, rmin.y, rmax.x, rmax.y};
 
             AssetThumbnailView thumb;
-            if (thumbnail_service_) {
+            if (thumbnail_service_ && CanRequestThumbnail(entry)) {
                 thumb = thumbnail_service_->RequestOrGet(
                         entry.res_path, entry.file_kind, ThumbnailPriority::Visible);
             }
@@ -1529,7 +1582,7 @@ void AssetBrowserPanel::DrawDetailsDrawer(float pane_width) {
     // so Preview, Type, Mount, Action Buttons, Dependencies, and Used By stay visible above the fold.
     const float preview_px = 64.0f;
     AssetThumbnailView thumb;
-    if (thumbnail_service_) {
+    if (thumbnail_service_ && CanRequestThumbnail(*entry)) {
         thumb = thumbnail_service_->RequestOrGet(
                 entry->res_path, entry->file_kind, ThumbnailPriority::Visible);
     }
@@ -1543,10 +1596,10 @@ void AssetBrowserPanel::DrawDetailsDrawer(float pane_width) {
         dl->AddImageRounded(tex_id, pmin, pmax, ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f),
                             IM_COL32_WHITE, 5.0f);
     } else {
-        const char* icon = CategoryIcon(entry->category);
+        const char* icon = EntryIcon(*entry);
         const ImVec2 isz = ImGui::CalcTextSize(icon);
         dl->AddText(ImVec2((pmin.x + pmax.x - isz.x) * 0.5f, (pmin.y + pmax.y - isz.y) * 0.5f),
-                    CategoryAccentColorU32(entry->category), icon);
+                    EntryAccentColorU32(*entry), icon);
     }
     dl->AddRect(pmin, pmax, IM_COL32(66, 74, 88, 255), 5.0f);
     ImGui::Dummy(ImVec2(preview_px, preview_px));
@@ -1555,7 +1608,7 @@ void AssetBrowserPanel::DrawDetailsDrawer(float pane_width) {
     ImGui::BeginGroup();
     const float header_text_w = std::max(60.0f, ImGui::GetContentRegionAvail().x - 28.0f);
     const std::string header_name = TruncateLabelForWidth(entry->file_name, header_text_w);
-    ImGui::Text("%s %s", CategoryIcon(entry->category), header_name.c_str());
+    ImGui::Text("%s %s", EntryIcon(*entry), header_name.c_str());
     if (ImGui::IsItemHovered() && header_name != entry->file_name) {
         ImGui::SetTooltip("%s", entry->file_name.c_str());
     }
@@ -1611,7 +1664,8 @@ void AssetBrowserPanel::DrawDetailsDrawer(float pane_width) {
                 (compat.compatible && compat.kind == AssetMountCompatibilityKind::MountableOnJoint)
                         ? (ICON_MDI_LINK_VARIANT " Mount")
                         : (ICON_MDI_PLUS " Add");
-        if (read_only) ImGui::BeginDisabled();
+        const bool can_scene_edit = !read_only && entry->parse_ok;
+        if (!can_scene_edit) ImGui::BeginDisabled();
         if (ImGui::SmallButton(primary_label)) {
             ExecutePrimaryInsertOrMountAction(*entry);
         }
@@ -1621,18 +1675,22 @@ void AssetBrowserPanel::DrawDetailsDrawer(float pane_width) {
                 ExecuteReplaceSelectedAction(*entry);
             }
         }
-        if (read_only) ImGui::EndDisabled();
+        if (!can_scene_edit) ImGui::EndDisabled();
 
         ImGui::SameLine(0.0f, 4.0f);
+        if (!entry->parse_ok) ImGui::BeginDisabled();
         if (ImGui::SmallButton(ICON_MDI_OPEN_IN_NEW " Open")) {
             ExecuteDefaultOpenAction(*entry);
         }
-        ImGui::SameLine(0.0f, 4.0f);
-        if (ImGui::SmallButton(ICON_MDI_REFRESH "##RebuildThumb") && thumbnail_service_) {
-            thumbnail_service_->InvalidateAsset(entry->res_path);
-        }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Rebuild Thumbnail");
+        if (!entry->parse_ok) ImGui::EndDisabled();
+        if (thumbnail_service_ && CanRequestThumbnail(*entry)) {
+            ImGui::SameLine(0.0f, 4.0f);
+            if (ImGui::SmallButton(ICON_MDI_REFRESH "##RebuildThumb")) {
+                thumbnail_service_->InvalidateAsset(entry->res_path);
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Rebuild Thumbnail");
+            }
         }
     } else if (entry->file_kind == AssetFileKind::PythonScript) {
         if (ImGui::SmallButton(ICON_MDI_OPEN_IN_NEW " Open Script")) {
@@ -1643,14 +1701,15 @@ void AssetBrowserPanel::DrawDetailsDrawer(float pane_width) {
         if (!can_exec) ImGui::BeginDisabled();
         const char* action_label = "Add";
         if (entry->file_kind == AssetFileKind::Mesh) action_label = ICON_MDI_CUBE " Add Mesh";
-        else if (entry->category == RoboticsAssetCategory::Material) action_label = ICON_MDI_PALETTE " Apply";
+        else if (entry->file_kind == AssetFileKind::ResourceJres &&
+                 ProjectAssetIndex::IsMaterialResourceType(entry->root_type)) action_label = ICON_MDI_PALETTE " Apply";
         else if (entry->file_kind == AssetFileKind::UrdfModel ||
                  entry->file_kind == AssetFileKind::MjcfModel) action_label = ICON_MDI_ROBOT " Import";
         if (ImGui::SmallButton(action_label)) {
             ExecutePrimaryInsertOrMountAction(*entry);
         }
         if (!can_exec) ImGui::EndDisabled();
-        if (thumbnail_service_) {
+        if (thumbnail_service_ && CanRequestThumbnail(*entry)) {
             ImGui::SameLine(0.0f, 4.0f);
             if (ImGui::SmallButton(ICON_MDI_REFRESH "##RebuildThumb")) {
                 thumbnail_service_->InvalidateAsset(entry->res_path);
@@ -1755,7 +1814,7 @@ void AssetBrowserPanel::DrawDetailsDrawer(float pane_width) {
 
 void AssetBrowserPanel::ExecuteDefaultOpenAction(const AssetMetadataEntry& entry) {
     auto* editor = Editor::GetInstanceOrNull();
-    if (editor == nullptr) return;
+    if (editor == nullptr || !entry.parse_ok) return;
     if (entry.file_kind == AssetFileKind::SceneJscn) {
         editor->RequestOpenSceneFromPath(entry.res_path);
     } else if (entry.file_kind == AssetFileKind::PythonScript) {
@@ -1765,7 +1824,7 @@ void AssetBrowserPanel::ExecuteDefaultOpenAction(const AssetMetadataEntry& entry
 
 void AssetBrowserPanel::ExecutePrimaryInsertOrMountAction(const AssetMetadataEntry& entry) {
     auto* editor = Editor::GetInstanceOrNull();
-    if (editor == nullptr || editor->IsSceneTreeReadOnly()) return;
+    if (editor == nullptr || editor->IsSceneTreeReadOnly() || !entry.parse_ok) return;
 
     if (entry.file_kind == AssetFileKind::SceneJscn) {
         Node* parent = editor->GetEditedSceneRoot();
@@ -1778,8 +1837,8 @@ void AssetBrowserPanel::ExecutePrimaryInsertOrMountAction(const AssetMetadataEnt
     } else if (entry.file_kind == AssetFileKind::Mesh) {
         editor->AddMeshToEditedSceneAtTransform(
                 entry.res_path, editor->GetEditedSceneRoot(), Affine3::Identity(), false);
-    } else if (entry.category == RoboticsAssetCategory::Material &&
-               entry.file_kind == AssetFileKind::ResourceJres) {
+    } else if (entry.file_kind == AssetFileKind::ResourceJres &&
+               ProjectAssetIndex::IsMaterialResourceType(entry.root_type)) {
         editor->ApplyMaterialToNode(editor->GetSelected(), entry.res_path);
     } else if (entry.file_kind == AssetFileKind::UrdfModel ||
                entry.file_kind == AssetFileKind::MjcfModel) {
@@ -1790,7 +1849,7 @@ void AssetBrowserPanel::ExecutePrimaryInsertOrMountAction(const AssetMetadataEnt
 
 void AssetBrowserPanel::ExecuteReplaceSelectedAction(const AssetMetadataEntry& entry) {
     auto* editor = Editor::GetInstanceOrNull();
-    if (editor == nullptr || editor->IsSceneTreeReadOnly()) return;
+    if (editor == nullptr || editor->IsSceneTreeReadOnly() || !entry.parse_ok) return;
     if (entry.file_kind != AssetFileKind::SceneJscn) return;
     Node* sel = editor->GetSelected();
     if (sel == nullptr) return;

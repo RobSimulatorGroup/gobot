@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <set>
 #include <string>
 
@@ -1048,6 +1049,266 @@ TEST(TestEditorAssetBrowser, S246d_5_ExternalModificationDeleteRecreateRefreshIn
         EXPECT_NE(get_key(p), keys_v3[p]) << p;
     }
     EXPECT_EQ(render_counts[f.box_path], 1) << "Unchanged asset must hit cache with zero re-renders on forced refresh!";
+}
+
+TEST(TestEditorAssetBrowser, AssetCompatibilityThumbnailFilteringAndZeroRepeatedLoadErrors) {
+    AssetBrowserFixture f("gobot_asset_compat_thumbnail_filter");
+    ImGuiIO& io = ImGui::GetIO();
+    const bool prev_conflicts = io.ConfigDebugHighlightIdConflicts;
+    io.ConfigDebugHighlightIdConflicts = true;
+
+    // Add valid Material base resource, non-Material .jres resources (including Texture2D & Shader
+    // which share RoboticsAssetCategory::Material), invalid v3 .jres/.jscn, and enough entries to
+    // require multi-row Grid and List scrolling + prefetch across all four thumbnail entry points.
+    const std::string base_mat_res = "res://materials/base_material.jres";
+    const std::string tex_jres_res = "res://materials/albedo_tex.jres";
+    const std::string shader_jres_res = "res://materials/custom_shader.jres";
+    const std::string phys_mat_res = "res://materials/friction_phys.jres";
+    const std::string terrain_jres_res = "res://terrain/rough_terrain.jres";
+    const std::string img_jres_res = "res://textures/parcel_img.jres";
+    const std::string png_res = "res://textures/checker.png";
+    const std::string invalid_v3_jres_res = "res://evaluation/eval_00.jres";
+    const std::string invalid_v3_jscn_res = "res://evaluation/eval_00.jscn";
+
+    WriteTextFile(f.project_dir / "materials/base_material.jres",
+                  R"({"__VERSION__":1,"__META_TYPE__":"RESOURCE","__TYPE__":"Material","__RESOURCE__":{"resource_name":"BaseMat"}})");
+    WriteTextFile(f.project_dir / "materials/albedo_tex.jres",
+                  R"({"__VERSION__":1,"__META_TYPE__":"RESOURCE","__TYPE__":"Texture2D","__RESOURCE__":{"resource_name":"AlbedoTex"}})");
+    WriteTextFile(f.project_dir / "materials/custom_shader.jres",
+                  R"({"__VERSION__":1,"__META_TYPE__":"RESOURCE","__TYPE__":"Shader","__RESOURCE__":{"resource_name":"CustomShader"}})");
+    WriteTextFile(f.project_dir / "materials/friction_phys.jres",
+                  R"({"__VERSION__":1,"__META_TYPE__":"RESOURCE","__TYPE__":"PhysicsMaterial3D","__RESOURCE__":{"resource_name":"FrictionPhys"}})");
+    WriteTextFile(f.project_dir / "terrain/rough_terrain.jres",
+                  R"({"__VERSION__":1,"__META_TYPE__":"RESOURCE","__TYPE__":"TerrainGeneratorConfig","__RESOURCE__":{"seed":71}})");
+    WriteTextFile(f.project_dir / "textures/parcel_img.jres",
+                  R"({"__VERSION__":1,"__META_TYPE__":"RESOURCE","__TYPE__":"Image","__RESOURCE__":{}})");
+    WriteTextFile(f.project_dir / "textures/checker.png", "PNG_STUB");
+
+    std::vector<std::string> blocked_paths = {
+            tex_jres_res,
+            shader_jres_res,
+            phys_mat_res,
+            terrain_jres_res,
+            img_jres_res,
+            f.script_path,
+    };
+    for (int i = 0; i < 12; ++i) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "evaluation/eval_%02d.jres", i);
+        WriteTextFile(f.project_dir / buf,
+                      R"({"__VERSION__":3,"__META_TYPE__":"RESOURCE","__TYPE__":"TerrainGeneratorConfig","__RESOURCE__":{"seed":71}})");
+        blocked_paths.push_back(std::string("res://") + buf);
+
+        std::snprintf(buf, sizeof(buf), "evaluation/eval_%02d.jscn", i);
+        WriteTextFile(f.project_dir / buf,
+                      R"({"__VERSION__":3,"__META_TYPE__":"SCENE","__TYPE__":"PackedScene","__NODES__":[{"type":"Node3D","name":"Eval","parent":-1,"properties":{}}]})");
+        blocked_paths.push_back(std::string("res://") + buf);
+    }
+
+    const auto project_before = SnapshotProjectFiles(f.project_dir);
+
+    AssetThumbnailServiceOptions thumb_opts;
+    thumb_opts.disk_cache_options.cache_root_dir = (f.base_dir / "compat_thumb_cache").string();
+    thumb_opts.render_config.resolution_px = 32;
+    thumb_opts.main_thread_frame_budget_ms = 0.0;
+    thumb_opts.max_gpu_renders_per_tick = 16u;
+    f.Browser()->ReconfigureThumbnailService(thumb_opts);
+
+    std::mutex counts_mutex;
+    std::map<std::string, int> lookup_counts;
+    std::map<std::string, int> render_counts;
+    f.Browser()->GetThumbnailService().SetLookupStartHookForTesting(
+            [&](const ThumbnailLookupRequest& req) {
+                std::lock_guard<std::mutex> lock(counts_mutex);
+                ++lookup_counts[req.res_path];
+            });
+    f.Browser()->GetThumbnailService().SetPixelRendererOverrideForTesting(
+            [&](const std::string&,
+                const std::string& res_path,
+                AssetFileKind,
+                const ThumbnailRenderConfig& cfg,
+                ThumbnailPixelBuffer* out,
+                std::string*) -> bool {
+                {
+                    std::lock_guard<std::mutex> lock(counts_mutex);
+                    ++render_counts[res_path];
+                }
+                const int px = static_cast<int>(cfg.ClampedResolutionPx());
+                out->width = px;
+                out->height = px;
+                out->channels = 3;
+                out->pixels.assign(static_cast<std::size_t>(px) * static_cast<std::size_t>(px) * 3u, 180u);
+                return true;
+            });
+
+    f.Browser()->SetCategoryFilter(RoboticsAssetCategory::All);
+    f.Browser()->SetSortField(AssetSortField::NameAsc);
+    f.Browser()->SetTileSize(72.0f);
+    f.Browser()->SetShowDetailsDrawer(true);
+    f.Browser()->RefreshIndex(/*force_reparse=*/false);
+    ASSERT_TRUE(f.Browser()->WaitForIndexIdleForTesting());
+
+    const auto snap = f.Browser()->GetSnapshot();
+    ASSERT_NE(snap, nullptr);
+
+    // 1. Direct contract assertions on CanRequestThumbnail / IsAssetDragSupported / DragDropPayloadTypeForEntry.
+    const auto* pbr_entry = snap->FindByResPath(f.mat_path);
+    const auto* base_mat_entry = snap->FindByResPath(base_mat_res);
+    const auto* tex_entry = snap->FindByResPath(tex_jres_res);
+    const auto* shader_entry = snap->FindByResPath(shader_jres_res);
+    const auto* phys_entry = snap->FindByResPath(phys_mat_res);
+    const auto* terrain_entry = snap->FindByResPath(terrain_jres_res);
+    const auto* img_jres_entry = snap->FindByResPath(img_jres_res);
+    const auto* png_entry = snap->FindByResPath(png_res);
+    const auto* mesh_entry = snap->FindByResPath(f.mesh_path);
+    const auto* scene_entry = snap->FindByResPath(f.box_path);
+    const auto* bad_jres_entry = snap->FindByResPath(invalid_v3_jres_res);
+    const auto* bad_jscn_entry = snap->FindByResPath(invalid_v3_jscn_res);
+    ASSERT_NE(pbr_entry, nullptr);
+    ASSERT_NE(base_mat_entry, nullptr);
+    ASSERT_NE(tex_entry, nullptr);
+    ASSERT_NE(shader_entry, nullptr);
+    ASSERT_NE(phys_entry, nullptr);
+    ASSERT_NE(terrain_entry, nullptr);
+    ASSERT_NE(img_jres_entry, nullptr);
+    ASSERT_NE(png_entry, nullptr);
+    ASSERT_NE(mesh_entry, nullptr);
+    ASSERT_NE(scene_entry, nullptr);
+    ASSERT_NE(bad_jres_entry, nullptr);
+    ASSERT_NE(bad_jscn_entry, nullptr);
+
+    // Allowed thumbnail candidates: valid scenes, meshes, images, and Material/derived .jres.
+    EXPECT_TRUE(AssetBrowserPanel::CanRequestThumbnail(*pbr_entry));
+    EXPECT_TRUE(AssetBrowserPanel::CanRequestThumbnail(*base_mat_entry));
+    EXPECT_TRUE(AssetBrowserPanel::CanRequestThumbnail(*scene_entry));
+    EXPECT_TRUE(AssetBrowserPanel::CanRequestThumbnail(*mesh_entry));
+    EXPECT_TRUE(AssetBrowserPanel::CanRequestThumbnail(*png_entry));
+
+    // Blocked thumbnail candidates: Texture/Shader .jres (despite Material category!), TerrainGeneratorConfig,
+    // PhysicsMaterial3D, Image .jres, and every parse_ok=false document.
+    EXPECT_EQ(tex_entry->category, RoboticsAssetCategory::Material);
+    EXPECT_EQ(shader_entry->category, RoboticsAssetCategory::Material);
+    EXPECT_FALSE(AssetBrowserPanel::CanRequestThumbnail(*tex_entry));
+    EXPECT_FALSE(AssetBrowserPanel::CanRequestThumbnail(*shader_entry));
+    EXPECT_FALSE(AssetBrowserPanel::CanRequestThumbnail(*phys_entry));
+    EXPECT_FALSE(AssetBrowserPanel::CanRequestThumbnail(*terrain_entry));
+    EXPECT_FALSE(AssetBrowserPanel::CanRequestThumbnail(*img_jres_entry));
+    EXPECT_FALSE(bad_jres_entry->parse_ok);
+    EXPECT_FALSE(bad_jscn_entry->parse_ok);
+    EXPECT_FALSE(AssetBrowserPanel::CanRequestThumbnail(*bad_jres_entry));
+    EXPECT_FALSE(AssetBrowserPanel::CanRequestThumbnail(*bad_jscn_entry));
+
+    std::string reason;
+    EXPECT_FALSE(AssetBrowserPanel::IsAssetDragSupported(*bad_jres_entry, &reason));
+    EXPECT_FALSE(reason.empty());
+    reason.clear();
+    EXPECT_FALSE(AssetBrowserPanel::IsAssetDragSupported(*bad_jscn_entry, &reason));
+    EXPECT_FALSE(reason.empty());
+    EXPECT_STREQ(AssetBrowserPanel::DragDropPayloadTypeForEntry(*pbr_entry), "GobotMaterialResource");
+    EXPECT_STREQ(AssetBrowserPanel::DragDropPayloadTypeForEntry(*tex_entry), "AssetFile");
+    EXPECT_STREQ(AssetBrowserPanel::DragDropPayloadTypeForEntry(*shader_entry), "AssetFile");
+    EXPECT_STREQ(AssetBrowserPanel::DragDropPayloadTypeForEntry(*phys_entry), "AssetFile");
+    EXPECT_STREQ(AssetBrowserPanel::DragDropPayloadTypeForEntry(*bad_jscn_entry), "AssetFile");
+
+    auto scroll_asset_browser = [&](float scroll_fraction) {
+        ImGuiContext* ctx = ImGui::GetCurrentContext();
+        if (ctx == nullptr) return;
+        for (::ImGuiWindow* win : ctx->Windows) {
+            if (win == nullptr || win->Name == nullptr) continue;
+            const std::string_view name(win->Name);
+            if (name.find("##AssetBrowserCenterPane") != std::string_view::npos ||
+                name.find("##AssetBrowserListTable") != std::string_view::npos) {
+                ImGui::SetScrollY(win, win->ScrollMax.y * scroll_fraction);
+            }
+        }
+    };
+
+    // 2. Continuous Grid scrolling (exercising both Visible cards and Prefetch rows),
+    //    List view switching + scrolling, and Details preview selection across ALL blocked & valid assets.
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        f.Browser()->SetViewMode(AssetBrowserPanel::ViewMode::Grid);
+        for (float frac : {0.0f, 0.25f, 0.5f, 0.75f, 1.0f, 0.5f, 0.0f}) {
+            scroll_asset_browser(frac);
+            RenderEditorPanels(f);
+            ASSERT_TRUE(f.Browser()->WaitForThumbnailsIdleForTesting());
+            RenderEditorPanels(f);
+        }
+
+        f.Browser()->SetViewMode(AssetBrowserPanel::ViewMode::List);
+        for (float frac : {0.0f, 0.35f, 0.7f, 1.0f, 0.0f}) {
+            scroll_asset_browser(frac);
+            RenderEditorPanels(f);
+            ASSERT_TRUE(f.Browser()->WaitForThumbnailsIdleForTesting());
+            RenderEditorPanels(f);
+        }
+
+        for (const std::string& p : {invalid_v3_jres_res,
+                                     invalid_v3_jscn_res,
+                                     tex_jres_res,
+                                     shader_jres_res,
+                                     phys_mat_res,
+                                     terrain_jres_res,
+                                     img_jres_res,
+                                     f.mat_path,
+                                     base_mat_res,
+                                     f.box_path,
+                                     f.mesh_path,
+                                     png_res}) {
+            f.Browser()->SetSelectedAssetPath(p);
+            RenderEditorPanels(f);
+            ASSERT_TRUE(f.Browser()->WaitForThumbnailsIdleForTesting());
+            RenderEditorPanels(f);
+        }
+    }
+
+    // 3. Verify ZERO thumbnail lookup/render requests ever reached the service for invalid or unsupported assets,
+    //    while valid Material, PBRMaterial3D, scene, mesh, and image assets reached Ready cleanly.
+    {
+        std::lock_guard<std::mutex> lock(counts_mutex);
+        for (const std::string& p : blocked_paths) {
+            EXPECT_EQ(lookup_counts[p], 0) << "Blocked asset must NEVER enter thumbnail queue: " << p;
+            EXPECT_EQ(render_counts[p], 0) << "Blocked asset must NEVER be rendered: " << p;
+        }
+        for (const std::string& p : {f.mat_path, base_mat_res, f.box_path, f.mesh_path, png_res}) {
+            EXPECT_GE(lookup_counts[p], 1) << "Valid asset should request thumbnail: " << p;
+            EXPECT_GE(render_counts[p], 1) << "Valid asset should render thumbnail: " << p;
+        }
+    }
+    for (const std::string& p : {f.mat_path, base_mat_res, f.box_path, f.mesh_path, png_res}) {
+        const auto* e = snap->FindByResPath(p);
+        ASSERT_NE(e, nullptr) << p;
+        EXPECT_EQ(f.Browser()->GetThumbnailService().RequestOrGet(p, e->file_kind).state,
+                  AssetThumbnailState::Ready) << p;
+    }
+
+    // 4. Fixing an invalid v3 .jres into a valid v1 PBRMaterial3D on disk + Refresh transitions cleanly to Ready.
+    EXPECT_EQ(SnapshotProjectFiles(f.project_dir), project_before);
+    WriteTextFile(f.project_dir / "evaluation/eval_00.jres",
+                  R"({"__VERSION__":1,"__META_TYPE__":"RESOURCE","__TYPE__":"PBRMaterial3D","__RESOURCE__":{"resource_name":"FixedMat"}})");
+    std::filesystem::last_write_time(
+            f.project_dir / "evaluation/eval_00.jres",
+            std::filesystem::last_write_time(f.project_dir / "evaluation/eval_00.jres") +
+                    std::chrono::seconds(2));
+    f.Browser()->RefreshIndex(/*force_reparse=*/false);
+    ASSERT_TRUE(f.Browser()->WaitForIndexIdleForTesting());
+    const auto snap_fixed = f.Browser()->GetSnapshot();
+    ASSERT_NE(snap_fixed, nullptr);
+    const auto* fixed_entry = snap_fixed->FindByResPath(invalid_v3_jres_res);
+    ASSERT_NE(fixed_entry, nullptr);
+    EXPECT_TRUE(fixed_entry->parse_ok);
+    EXPECT_TRUE(AssetBrowserPanel::CanRequestThumbnail(*fixed_entry));
+    f.Browser()->SetSelectedAssetPath(invalid_v3_jres_res);
+    for (int iter = 0; iter < 8; ++iter) {
+        RenderEditorPanels(f);
+        ASSERT_TRUE(f.Browser()->WaitForThumbnailsIdleForTesting());
+        RenderEditorPanels(f);
+    }
+    EXPECT_EQ(f.Browser()->GetThumbnailService()
+                      .RequestOrGet(invalid_v3_jres_res, fixed_entry->file_kind)
+                      .state,
+              AssetThumbnailState::Ready);
+
+    io.ConfigDebugHighlightIdConflicts = prev_conflicts;
 }
 
 } // namespace

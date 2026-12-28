@@ -11,8 +11,6 @@ import hashlib
 import json
 from pathlib import Path
 import numpy as np
-from pxr import Usd, UsdGeom
-from scipy.ndimage import gaussian_filter
 import sys
 
 sys.path.insert(
@@ -21,6 +19,7 @@ sys.path.insert(
 from press_geometry import replace_press
 
 REVISION = "0dafa10262e22f486f160a55d6f11aeab12d8e7b"
+SCENE_DOCUMENT_VERSION = 1
 
 
 def matrix(value):
@@ -36,7 +35,172 @@ def matrix(value):
     }
 
 
+def build_gelsight_scene(
+    *,
+    vertices,
+    tets,
+    surface,
+    coat,
+    stick,
+    markers,
+    marker_tets,
+    weights,
+    coefficients,
+    background,
+    pixel_size,
+    case_vertices,
+    case_indices,
+    camera_z=-0.0283,
+    fx=320 * 0.0283 / 0.0266,
+    fy=240 * 0.0283 / 0.0209,
+    bins=125,
+    image_width=320,
+    image_height=240,
+    calibration_width=640,
+    calibration_height=480,
+):
+    resources = []
+
+    def resource(kind, name, **values):
+        resources.append({"__TYPE__": kind, "__ID__": name, **values})
+        return f"SubResource({name})"
+
+    def color(r, g, b):
+        return dict(red=r, green=g, blue=b, alpha=1.0)
+
+    optical = resource(
+        "TactileOpticalCalibration",
+        "gsmini_taxim",
+        width=image_width,
+        height=image_height,
+        bins=bins,
+        calibration_width=calibration_width,
+        calibration_height=calibration_height,
+        pixel_size=pixel_size,
+        coefficients=np.asarray(coefficients, dtype=float).ravel().tolist(),
+        background=np.asarray(background, dtype=float).ravel().tolist(),
+    )
+    tetmesh = resource(
+        "TetrahedralMesh",
+        "gsmini_fem",
+        vertices=[matrix(v) for v in vertices],
+        tetrahedra=np.asarray(tets, dtype=np.int64).ravel().tolist(),
+        surface_triangles=np.asarray(surface, dtype=int).ravel().tolist(),
+    )
+    camera = np.eye(4)
+    camera[2, 3] = camera_z
+    config = resource(
+        "TactileSensorConfig",
+        "gsmini",
+        image_width=image_width,
+        image_height=image_height,
+        near_plane=0.020,
+        far_plane=0.034,
+        pixel_size=0.0266 / image_width,
+        camera_intrinsics=matrix([fx, fy, image_width / 2.0, image_height / 2.0]),
+        camera_transform={"matrix_data": camera.flatten(order="F").tolist()},
+        density=10000.0,
+        young_modulus=100000.0,
+        poisson_ratio=0.49,
+        damping=0.0,
+        friction_coefficient=1.0,
+        attachment_strength=10000.0,
+        coat_vertex_indices=np.asarray(coat, dtype=int).tolist(),
+        stick_vertex_indices=np.asarray(stick, dtype=int).tolist(),
+        marker_positions=markers,
+        marker_tetrahedra=marker_tets,
+        marker_barycentric=weights,
+        rgb_model="taxim_v1",
+        optical_calibration=optical,
+    )
+    case = resource(
+        "ArrayMesh",
+        "gsmini_case",
+        surfaces=[
+            dict(
+                vertices=[matrix(v) for v in case_vertices],
+                indices=case_indices,
+                normals=[],
+                tangents=[],
+                uv0=[],
+                colors=[],
+                material=None,
+            )
+        ],
+    )
+    sphere = resource(
+        "SphereMesh", "press_visual", radius=0.005, radial_segments=32, rings=16
+    )
+    shape = resource("SphereShape3D", "press_shape", radius=0.005)
+    material = resource(
+        "PhysicsMaterial3D",
+        "press_material",
+        sliding_friction=1.0,
+        torsional_friction=0.0,
+        rolling_friction=0.0,
+    )
+    nodes = []
+
+    def node(kind, name, parent, **properties):
+        nodes.append(dict(type=kind, name=name, parent=parent, properties=properties))
+        return len(nodes) - 1
+
+    world = node("Node3D", "TactileBench", -1, script="ExtResource(play)")
+    sensor = node(
+        "TactileSensor3D",
+        "GelSightMini",
+        world,
+        config=config,
+        gel_mesh=tetmesh,
+        sensor_period=0.0,
+        visualize_debug=True,
+    )
+    node(
+        "MeshInstance3D",
+        "Case",
+        sensor,
+        mesh=case,
+        surface_color=color(0.07, 0.075, 0.09),
+    )
+    press = node(
+        "RigidBody3D",
+        "PressHead",
+        world,
+        position=matrix([0, 0, 0.007]),
+        has_inertial=True,
+        mass=0.05,
+        inertia_diagonal=matrix([5e-7] * 3),
+    )
+    node(
+        "MeshInstance3D",
+        "Sphere",
+        press,
+        mesh=sphere,
+        surface_color=color(0.92, 0.45, 0.12),
+    )
+    node("CollisionShape3D", "Collision", press, shape=shape, physics_material=material)
+    scene = {
+        "__VERSION__": SCENE_DOCUMENT_VERSION,
+        "__META_TYPE__": "SCENE",
+        "__TYPE__": "PackedScene",
+        "__EXT_RESOURCES__": [
+            {
+                "__ID__": "play",
+                "__TYPE__": "PythonScript",
+                "__PATH__": "res://tactile_play.py",
+            }
+        ],
+        "__SUB_RESOURCES__": resources,
+        "__NODES__": nodes,
+    }
+    replace_press(scene)
+    return scene
+
+
 def convert(source, case_path, gel_path, output):
+    from pxr import Usd, UsdGeom
+    from scipy.ndimage import gaussian_filter
+
     stage = Usd.Stage.Open(str(gel_path))
     prim = stage.GetPrimAtPath("/Gelpad_high_res/mesh")
     vertices = np.asarray(prim.GetAttribute("tet_points").Get(), dtype=float)
@@ -136,141 +300,24 @@ def convert(source, case_path, gel_path, output):
         start += n
         for i in range(1, n - 1):
             ci.extend([int(polygon[0]), int(polygon[i]), int(polygon[i + 1])])
-    resources = []
-
-    def resource(kind, name, **values):
-        resources.append({"__TYPE__": kind, "__ID__": name, **values})
-        return f"SubResource({name})"
-
-    def color(r, g, b):
-        return dict(red=r, green=g, blue=b, alpha=1.0)
-
-    optical = resource(
-        "TactileOpticalCalibration",
-        "gsmini_taxim",
-        width=320,
-        height=240,
-        bins=125,
-        calibration_width=640,
-        calibration_height=480,
-        pixel_size=params["sensor"]["pixmm"] / 1000.,
-        coefficients=coefficients.ravel().tolist(),
-        background=background.ravel().tolist(),
+    scene = build_gelsight_scene(
+        vertices=vertices,
+        tets=tets,
+        surface=surface,
+        coat=coat,
+        stick=stick,
+        markers=markers,
+        marker_tets=marker_tets,
+        weights=weights,
+        coefficients=coefficients,
+        background=background,
+        pixel_size=params["sensor"]["pixmm"] / 1000.0,
+        case_vertices=cv,
+        case_indices=ci,
+        camera_z=camera_z,
+        fx=fx,
+        fy=fy,
     )
-    tetmesh = resource(
-        "TetrahedralMesh",
-        "gsmini_fem",
-        vertices=[matrix(v) for v in vertices],
-        tetrahedra=tets.ravel().tolist(),
-        surface_triangles=surface.ravel().tolist(),
-    )
-    camera = np.eye(4)
-    camera[2, 3] = camera_z
-    config = resource(
-        "TactileSensorConfig",
-        "gsmini",
-        image_width=320,
-        image_height=240,
-        near_plane=0.020,
-        far_plane=0.034,
-        pixel_size=0.0266 / 320,
-        camera_intrinsics=matrix([fx, fy, 160, 120]),
-        camera_transform={"matrix_data": camera.flatten(order="F").tolist()},
-        density=10000.0,
-        young_modulus=100000.0,
-        poisson_ratio=0.49,
-        damping=0.0,
-        friction_coefficient=1.0,
-        attachment_strength=10000.0,
-        coat_vertex_indices=coat.tolist(),
-        stick_vertex_indices=stick.tolist(),
-        marker_positions=markers,
-        marker_tetrahedra=marker_tets,
-        marker_barycentric=weights,
-        rgb_model="taxim_v1",
-        optical_calibration=optical,
-    )
-    case = resource(
-        "ArrayMesh",
-        "gsmini_case",
-        surfaces=[
-            dict(
-                vertices=[matrix(v) for v in cv],
-                indices=ci,
-                normals=[],
-                tangents=[],
-                uv0=[],
-                colors=[],
-                material=None,
-            )
-        ],
-    )
-    sphere = resource(
-        "SphereMesh", "press_visual", radius=0.005, radial_segments=32, rings=16
-    )
-    shape = resource("SphereShape3D", "press_shape", radius=0.005)
-    material = resource(
-        "PhysicsMaterial3D",
-        "press_material",
-        sliding_friction=1.0,
-        torsional_friction=0.0,
-        rolling_friction=0.0,
-    )
-    nodes = []
-
-    def node(kind, name, parent, **properties):
-        nodes.append(dict(type=kind, name=name, parent=parent, properties=properties))
-        return len(nodes) - 1
-
-    world = node("Node3D", "TactileBench", -1, script="ExtResource(play)")
-    sensor = node(
-        "TactileSensor3D",
-        "GelSightMini",
-        world,
-        config=config,
-        gel_mesh=tetmesh,
-        sensor_period=0.0,
-        visualize_debug=True,
-    )
-    node(
-        "MeshInstance3D",
-        "Case",
-        sensor,
-        mesh=case,
-        surface_color=color(0.07, 0.075, 0.09),
-    )
-    press = node(
-        "RigidBody3D",
-        "PressHead",
-        world,
-        position=matrix([0, 0, 0.007]),
-        has_inertial=True,
-        mass=0.05,
-        inertia_diagonal=matrix([5e-7] * 3),
-    )
-    node(
-        "MeshInstance3D",
-        "Sphere",
-        press,
-        mesh=sphere,
-        surface_color=color(0.92, 0.45, 0.12),
-    )
-    node("CollisionShape3D", "Collision", press, shape=shape, physics_material=material)
-    scene = {
-        "__VERSION__": 3,
-        "__META_TYPE__": "SCENE",
-        "__TYPE__": "PackedScene",
-        "__EXT_RESOURCES__": [
-            {
-                "__ID__": "play",
-                "__TYPE__": "PythonScript",
-                "__PATH__": "res://tactile_play.py",
-            }
-        ],
-        "__SUB_RESOURCES__": resources,
-        "__NODES__": nodes,
-    }
-    replace_press(scene)
     output.mkdir(parents=True, exist_ok=True)
     (output / "gelsight_press.jscn").write_text(
         json.dumps(scene, separators=(",", ":")) + "\n"

@@ -103,3 +103,66 @@ except RuntimeError as error:
     assert "TriangleMeshShape3D" in str(error)
 else:
     raise AssertionError("MuJoCo silently convexified the torus")
+
+# Offline GelSight importer must generate canonical current-version scenes that load cleanly.
+import importlib.util
+
+importer_path = root / "tools/import_gelsight_mini.py"
+importer_spec = importlib.util.spec_from_file_location("import_gelsight_mini", importer_path)
+importer = importlib.util.module_from_spec(importer_spec)
+importer_spec.loader.exec_module(importer)
+assert importer.SCENE_DOCUMENT_VERSION == gobot.SCENE_DOCUMENT_VERSION == 1
+
+synth_vertices = np.array(
+    [
+        [-0.005, -0.005, 0.0],
+        [0.005, -0.005, 0.0],
+        [0.0, 0.005, 0.0],
+        [0.0, 0.0, -0.004],
+    ],
+    dtype=float,
+)
+synth_tets = np.array([[0, 2, 1, 3]], dtype=np.int64)
+synth_surface = np.array([[0, 1, 2], [0, 3, 1], [1, 3, 2], [2, 3, 0]], dtype=int)
+synth_coat = np.array([0, 1, 2], dtype=int)
+synth_stick = np.array([3], dtype=int)
+synth_w, synth_h, synth_bins = 16, 12, 4
+synth_scene = importer.build_gelsight_scene(
+    vertices=synth_vertices,
+    tets=synth_tets,
+    surface=synth_surface,
+    coat=synth_coat,
+    stick=synth_stick,
+    markers=[importer.matrix([synth_w / 2.0, synth_h / 2.0])],
+    marker_tets=[0],
+    weights=[importer.matrix([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, 0.0])],
+    coefficients=np.zeros((3, synth_bins, synth_bins, 6), dtype=float),
+    background=np.full((synth_h, synth_w, 3), 0.5, dtype=float),
+    pixel_size=0.0001,
+    case_vertices=np.array([[0.0, 0.0, -0.01], [0.01, 0.0, -0.01], [0.0, 0.01, -0.01]], dtype=float),
+    case_indices=[0, 1, 2],
+    bins=synth_bins,
+    image_width=synth_w,
+    image_height=synth_h,
+    calibration_width=synth_w * 2,
+    calibration_height=synth_h * 2,
+)
+assert synth_scene["__VERSION__"] == gobot.SCENE_DOCUMENT_VERSION == 1
+
+with tempfile.TemporaryDirectory(prefix="gobot-gelsight-importer-") as gen_dir:
+    gen_root = Path(gen_dir)
+    (gen_root / "tactile_play.py").write_text("# test stub script\n", encoding="utf-8")
+    (gen_root / "gelsight_press.jscn").write_text(
+        json.dumps(synth_scene, separators=(",", ":")) + "\n", encoding="utf-8"
+    )
+    gen_ctx = gobot.app.create_context()
+    gen_ctx.set_project_path(str(gen_root))
+    gen_ctx.load_scene("res://gelsight_press.jscn")
+    gen_manifest = json.loads(gen_ctx.compile_ipc_scene_artifact()["manifest"])
+    assert len(gen_manifest["tactile_sensors"]) == 1
+    gen_sensor = gen_manifest["tactile_sensors"][0]
+    assert gen_sensor["resolution"] == [synth_h, synth_w]
+    assert gen_sensor["gel_vertex_count"] == 4
+    assert gen_sensor["gel_tetrahedron_count"] == 1
+    assert len(gen_sensor["marker_positions"]) == 1
+print("GelSight importer generated-scene v1 load contract passed.")

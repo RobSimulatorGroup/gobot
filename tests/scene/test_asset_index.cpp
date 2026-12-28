@@ -169,8 +169,10 @@ TEST(TestAssetIndex, ClassifiesRoboticsAssetsDropBehaviorsAndReverseRefsHeadless
     proj.WriteFile("models/arm.xml", "<mujoco model=\"mj_arm\"><worldbody><body name=\"b0\"><joint name=\"j0\"/></body></worldbody></mujoco>");
     proj.WriteFile("models/plain.xml", "<config><item value=\"1\"/></config>");
     proj.WriteFile("meshes/palm.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
-    proj.WriteFile("materials/aluminum.jres", R"({"__META_TYPE__":"RESOURCE","__RESOURCE__":{"__TYPE__":"PBRMaterial3D","resource_name":"BrushedAlu"}})");
-    proj.WriteFile("materials/safety_orange.jres", R"({"__TYPE__":"PBRMaterial3D","__RESOURCE__":{"resource_name":"SafetyOrange"}})");
+    proj.WriteFile("materials/aluminum.jres",
+                   R"({"__VERSION__":1,"__META_TYPE__":"RESOURCE","__TYPE__":"PBRMaterial3D","__RESOURCE__":{"resource_name":"BrushedAlu"}})");
+    proj.WriteFile("materials/safety_orange.jres",
+                   R"({"__VERSION__":1,"__META_TYPE__":"RESOURCE","__TYPE__":"PBRMaterial3D","__RESOURCE__":{"resource_name":"SafetyOrange"}})");
     proj.WriteFile("scripts/controller.py", "print('hello')\n");
 
     const AssetIndexSnapshot snap = ProjectAssetIndex::ScanProjectSync(proj.root.string());
@@ -676,6 +678,130 @@ TEST(TestAssetIndex, DiffSnapshotsAndTransitiveReverseDependenciesHandleMultiHop
     cyc_b.RebuildDerivedTables();
     const AssetIndexDiff cyc_diff = ProjectAssetIndex::DiffSnapshots(&cyc_a, &cyc_b);
     EXPECT_EQ(cyc_diff.affected_paths, std::vector<std::string>({"res://a.jscn", "res://b.jscn"}));
+}
+
+TEST(TestAssetIndex, ValidatesJresHeaderVersionMetaTypeAndDistinguishesMaterialSubtypes) {
+    TempProjectDir proj("gobot_asset_compat_jres_validation");
+
+    // Valid canonical v1 resources covering Material hierarchy vs non-Material categories.
+    proj.WriteFile("materials/base_mat.jres",
+                   R"({"__VERSION__":1,"__META_TYPE__":"RESOURCE","__TYPE__":"Material","__RESOURCE__":{"resource_name":"BaseMat"}})");
+    proj.WriteFile("materials/pbr_mat.jres",
+                   R"({"__VERSION__":1,"__META_TYPE__":"RESOURCE","__TYPE__":"PBRMaterial3D","__RESOURCE__":{"resource_name":"PbrMat"}})");
+    proj.WriteFile("materials/tex_res.jres",
+                   R"({"__VERSION__":1,"__META_TYPE__":"RESOURCE","__TYPE__":"Texture2D","__RESOURCE__":{"resource_name":"TexRes"}})");
+    proj.WriteFile("materials/shader_res.jres",
+                   R"({"__VERSION__":1,"__META_TYPE__":"RESOURCE","__TYPE__":"Shader","__RESOURCE__":{"resource_name":"ShaderRes"}})");
+    proj.WriteFile("materials/phys_mat.jres",
+                   R"({"__VERSION__":1,"__META_TYPE__":"RESOURCE","__TYPE__":"PhysicsMaterial3D","__RESOURCE__":{"resource_name":"PhysMat"}})");
+    proj.WriteFile("terrain/rough_terrain.jres",
+                   R"({"__VERSION__":1,"__META_TYPE__":"RESOURCE","__TYPE__":"TerrainGeneratorConfig","__RESOURCE__":{"seed":7}})");
+    proj.WriteFile("textures/carton_img.jres",
+                   R"({"__VERSION__":1,"__META_TYPE__":"RESOURCE","__TYPE__":"Image","__RESOURCE__":{}})");
+
+    // Invalid .jres and .jscn documents: retained in index with parse_ok=false and diagnostic errors.
+    proj.WriteFile("bad/future_v3.jres",
+                   R"({"__VERSION__":3,"__META_TYPE__":"RESOURCE","__TYPE__":"TerrainGeneratorConfig","__RESOURCE__":{}})");
+    proj.WriteFile("bad/legacy_v0.jres",
+                   R"({"__VERSION__":0,"__META_TYPE__":"RESOURCE","__TYPE__":"PBRMaterial3D","__RESOURCE__":{}})");
+    proj.WriteFile("bad/missing_version.jres",
+                   R"({"__META_TYPE__":"RESOURCE","__TYPE__":"PBRMaterial3D","__RESOURCE__":{}})");
+    proj.WriteFile("bad/scene_in_jres.jres",
+                   R"({"__VERSION__":1,"__META_TYPE__":"SCENE","__TYPE__":"PackedScene","__NODES__":[]})");
+    proj.WriteFile("bad/missing_type.jres",
+                   R"({"__VERSION__":1,"__META_TYPE__":"RESOURCE","__RESOURCE__":{"__TYPE__":"PBRMaterial3D"}})");
+    proj.WriteFile("bad/missing_resource_obj.jres",
+                   R"({"__VERSION__":1,"__META_TYPE__":"RESOURCE","__TYPE__":"PBRMaterial3D"})");
+    proj.WriteFile("bad/future_v3_scene.jscn",
+                   R"({"__VERSION__":3,"__META_TYPE__":"SCENE","__TYPE__":"PackedScene","__NODES__":[{"type":"Node3D","name":"Root","parent":-1,"properties":{}}]})");
+
+    const AssetIndexSnapshot snap = ProjectAssetIndex::ScanProjectSync(proj.root.string());
+    ASSERT_TRUE(snap.ok) << snap.error;
+
+    // Reflection-based Material subtype check.
+    EXPECT_TRUE(ProjectAssetIndex::IsMaterialResourceType("Material"));
+    EXPECT_TRUE(ProjectAssetIndex::IsMaterialResourceType("PBRMaterial3D"));
+    EXPECT_FALSE(ProjectAssetIndex::IsMaterialResourceType("PhysicsMaterial3D"));
+    EXPECT_FALSE(ProjectAssetIndex::IsMaterialResourceType("Texture2D"));
+    EXPECT_FALSE(ProjectAssetIndex::IsMaterialResourceType("Shader"));
+    EXPECT_FALSE(ProjectAssetIndex::IsMaterialResourceType("TerrainGeneratorConfig"));
+    EXPECT_FALSE(ProjectAssetIndex::IsMaterialResourceType("Image"));
+    EXPECT_FALSE(ProjectAssetIndex::IsMaterialResourceType(""));
+
+    // Valid Material and PBRMaterial3D get ApplyMaterialResource.
+    for (const char* path : {"res://materials/base_mat.jres", "res://materials/pbr_mat.jres"}) {
+        const auto* e = snap.FindByResPath(path);
+        ASSERT_NE(e, nullptr) << path;
+        EXPECT_TRUE(e->parse_ok) << path << ": " << e->parse_error;
+        EXPECT_TRUE(e->parse_error.empty()) << path;
+        EXPECT_EQ(e->category, RoboticsAssetCategory::Material) << path;
+        EXPECT_EQ(e->default_drop_behavior, AssetDropBehavior::ApplyMaterialResource) << path;
+    }
+
+    // Texture2D and Shader belong to Material category for browsing, but are NOT render Material resources.
+    for (const char* path : {"res://materials/tex_res.jres", "res://materials/shader_res.jres"}) {
+        const auto* e = snap.FindByResPath(path);
+        ASSERT_NE(e, nullptr) << path;
+        EXPECT_TRUE(e->parse_ok) << path << ": " << e->parse_error;
+        EXPECT_EQ(e->category, RoboticsAssetCategory::Material) << path;
+        EXPECT_EQ(e->default_drop_behavior, AssetDropBehavior::None) << path;
+    }
+
+    // PhysicsMaterial3D, TerrainGeneratorConfig, and Image are valid non-Material resources.
+    for (const char* path : {"res://materials/phys_mat.jres",
+                             "res://terrain/rough_terrain.jres",
+                             "res://textures/carton_img.jres"}) {
+        const auto* e = snap.FindByResPath(path);
+        ASSERT_NE(e, nullptr) << path;
+        EXPECT_TRUE(e->parse_ok) << path << ": " << e->parse_error;
+        EXPECT_EQ(e->category, RoboticsAssetCategory::Other) << path;
+        EXPECT_EQ(e->default_drop_behavior, AssetDropBehavior::None) << path;
+    }
+
+    // Every invalid document is retained with parse_ok=false, diagnostic parse_error, and DropBehavior::None.
+    const auto* future_jres = snap.FindByResPath("res://bad/future_v3.jres");
+    ASSERT_NE(future_jres, nullptr);
+    EXPECT_FALSE(future_jres->parse_ok);
+    EXPECT_NE(future_jres->parse_error.find("version 3"), std::string::npos) << future_jres->parse_error;
+    EXPECT_EQ(future_jres->category, RoboticsAssetCategory::Other);
+    EXPECT_EQ(future_jres->default_drop_behavior, AssetDropBehavior::None);
+
+    const auto* legacy_jres = snap.FindByResPath("res://bad/legacy_v0.jres");
+    ASSERT_NE(legacy_jres, nullptr);
+    EXPECT_FALSE(legacy_jres->parse_ok);
+    EXPECT_NE(legacy_jres->parse_error.find("version 0"), std::string::npos) << legacy_jres->parse_error;
+    EXPECT_EQ(legacy_jres->default_drop_behavior, AssetDropBehavior::None);
+
+    const auto* missing_ver = snap.FindByResPath("res://bad/missing_version.jres");
+    ASSERT_NE(missing_ver, nullptr);
+    EXPECT_FALSE(missing_ver->parse_ok);
+    EXPECT_NE(missing_ver->parse_error.find("__VERSION__"), std::string::npos) << missing_ver->parse_error;
+    EXPECT_EQ(missing_ver->default_drop_behavior, AssetDropBehavior::None);
+
+    const auto* scene_in_jres = snap.FindByResPath("res://bad/scene_in_jres.jres");
+    ASSERT_NE(scene_in_jres, nullptr);
+    EXPECT_FALSE(scene_in_jres->parse_ok);
+    EXPECT_NE(scene_in_jres->parse_error.find("RESOURCE"), std::string::npos) << scene_in_jres->parse_error;
+    EXPECT_EQ(scene_in_jres->default_drop_behavior, AssetDropBehavior::None);
+
+    const auto* missing_type = snap.FindByResPath("res://bad/missing_type.jres");
+    ASSERT_NE(missing_type, nullptr);
+    EXPECT_FALSE(missing_type->parse_ok);
+    EXPECT_NE(missing_type->parse_error.find("__TYPE__"), std::string::npos) << missing_type->parse_error;
+    EXPECT_EQ(missing_type->default_drop_behavior, AssetDropBehavior::None);
+
+    const auto* missing_res_obj = snap.FindByResPath("res://bad/missing_resource_obj.jres");
+    ASSERT_NE(missing_res_obj, nullptr);
+    EXPECT_FALSE(missing_res_obj->parse_ok);
+    EXPECT_NE(missing_res_obj->parse_error.find("__RESOURCE__"), std::string::npos) << missing_res_obj->parse_error;
+    EXPECT_EQ(missing_res_obj->default_drop_behavior, AssetDropBehavior::None);
+
+    const auto* future_jscn = snap.FindByResPath("res://bad/future_v3_scene.jscn");
+    ASSERT_NE(future_jscn, nullptr);
+    EXPECT_FALSE(future_jscn->parse_ok);
+    EXPECT_NE(future_jscn->parse_error.find("version 3"), std::string::npos) << future_jscn->parse_error;
+    EXPECT_EQ(future_jscn->category, RoboticsAssetCategory::Other);
+    EXPECT_EQ(future_jscn->default_drop_behavior, AssetDropBehavior::None);
 }
 
 } // namespace
