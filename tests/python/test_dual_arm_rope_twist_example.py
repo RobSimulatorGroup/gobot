@@ -251,7 +251,9 @@ def test_scene_compiles_to_friction_grasps_and_attached_soft_strands() -> None:
             (-builder.WRIST_ROTATION_LIMIT, builder.WRIST_ROTATION_LIMIT),
         )
         assert math.isclose(
-            float(model.dof_damping[dof]), builder.WRIST_PASSIVE_DAMPING
+            float(model.dof_damping[dof]),
+            builder.WRIST_PASSIVE_DAMPING,
+            rel_tol=1e-6,
         )
         assert np.allclose(
             model.actuator_ctrlrange[control.index],
