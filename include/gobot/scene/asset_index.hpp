@@ -260,6 +260,10 @@ class GOBOT_EXPORT ProjectAssetIndex {
 public:
     static std::string NormalizeResPath(std::string_view path);
 
+    // Returns true iff type_name is Material or a reflected subtype derived from Material
+    // (excluding non-render resources such as PhysicsMaterial3D, Texture, Shader, TerrainGeneratorConfig).
+    static bool IsMaterialResourceType(std::string_view type_name);
+
     static AssetCompatibilityResult EvaluateCompatibility(
             const AssetMetadataEntry& entry,
             const AssetSelectionContext& selection);

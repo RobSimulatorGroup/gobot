@@ -246,7 +246,7 @@ void FinalizeSearchHaystack(AssetMetadataEntry& entry) {
 
 void ParseJscnMetadata(const std::filesystem::path& abs_path, AssetMetadataEntry& entry) {
     entry.file_kind = AssetFileKind::SceneJscn;
-    entry.default_drop_behavior = AssetDropBehavior::InstantiateSceneReference;
+    entry.default_drop_behavior = AssetDropBehavior::None;
 
     std::string raw_text;
     std::string io_err;
@@ -581,6 +581,7 @@ void ParseJscnMetadata(const std::filesystem::path& abs_path, AssetMetadataEntry
 void ParseJresMetadata(const std::filesystem::path& abs_path, AssetMetadataEntry& entry) {
     entry.file_kind = AssetFileKind::ResourceJres;
     entry.category = RoboticsAssetCategory::Other;
+    entry.default_drop_behavior = AssetDropBehavior::None;
 
     std::string raw_text;
     std::string io_err;
@@ -597,22 +598,53 @@ void ParseJresMetadata(const std::filesystem::path& abs_path, AssetMetadataEntry
         entry.parse_error = std::string("Invalid JSON: ") + e.what();
         return;
     }
-    if (!doc.is_object()) {
+
+    SceneDocumentKind kind = SceneDocumentKind::Resource;
+    int version = 0;
+    std::string header_err;
+    if (!ValidateSceneDocumentHeader(
+                doc, entry.res_path, kSceneDocumentMinSupportedVersion,
+                kSceneDocumentCurrentVersion, &kind, &version, &header_err)) {
         entry.parse_ok = false;
-        entry.parse_error = "Resource JSON root must be an object.";
+        entry.parse_error = header_err;
+        entry.category = RoboticsAssetCategory::Other;
+        entry.default_drop_behavior = AssetDropBehavior::None;
         return;
     }
-    if (doc.contains("__TYPE__") && doc["__TYPE__"].is_string()) {
-        entry.root_type = doc["__TYPE__"].get<std::string>();
+    if (kind != SceneDocumentKind::Resource) {
+        entry.parse_ok = false;
+        entry.parse_error = "Expected RESOURCE document in .jres file.";
+        entry.category = RoboticsAssetCategory::Other;
+        entry.default_drop_behavior = AssetDropBehavior::None;
+        return;
     }
-    if (doc.contains("__RESOURCE__") && doc["__RESOURCE__"].is_object()) {
-        const Json& res = doc["__RESOURCE__"];
-        if (entry.root_type.empty() && res.contains("__TYPE__") && res["__TYPE__"].is_string()) {
-            entry.root_type = res["__TYPE__"].get<std::string>();
-        }
-        if (res.contains("resource_name") && res["resource_name"].is_string()) {
-            entry.root_name = res["resource_name"].get<std::string>();
-        }
+    if (doc.contains("__NODES__")) {
+        entry.parse_ok = false;
+        entry.parse_error = "__NODES__ requires __META_TYPE__: SCENE.";
+        entry.category = RoboticsAssetCategory::Other;
+        entry.default_drop_behavior = AssetDropBehavior::None;
+        return;
+    }
+    const auto type_it = doc.find("__TYPE__");
+    if (type_it == doc.end() || !type_it->is_string() || type_it->get<std::string>().empty()) {
+        entry.parse_ok = false;
+        entry.parse_error = "Resource document must contain non-empty string __TYPE__.";
+        entry.category = RoboticsAssetCategory::Other;
+        entry.default_drop_behavior = AssetDropBehavior::None;
+        return;
+    }
+    const auto res_it = doc.find("__RESOURCE__");
+    if (res_it == doc.end() || !res_it->is_object()) {
+        entry.parse_ok = false;
+        entry.parse_error = "Resource document must contain object __RESOURCE__.";
+        entry.category = RoboticsAssetCategory::Other;
+        entry.default_drop_behavior = AssetDropBehavior::None;
+        return;
+    }
+
+    entry.root_type = type_it->get<std::string>();
+    if (res_it->contains("resource_name") && (*res_it)["resource_name"].is_string()) {
+        entry.root_name = (*res_it)["resource_name"].get<std::string>();
     }
     std::vector<SceneDocumentExternalResourceEntry> ext_resources;
     std::string ext_err;
@@ -635,7 +667,7 @@ void ParseJresMetadata(const std::filesystem::path& abs_path, AssetMetadataEntry
         entry.referenced_resource_paths.assign(res_refs.begin(), res_refs.end());
     }
     const std::string lower_type = ToLowerAscii(entry.root_type);
-    if (lower_type.find("material") != std::string::npos) {
+    if (ProjectAssetIndex::IsMaterialResourceType(entry.root_type)) {
         entry.category = RoboticsAssetCategory::Material;
         entry.default_drop_behavior = AssetDropBehavior::ApplyMaterialResource;
     } else if (lower_type.find("mesh") != std::string::npos) {
@@ -1030,6 +1062,13 @@ std::string ProjectAssetIndex::NormalizeResPath(std::string_view path) {
         return rest.empty() ? "res://" : ("res://" + rest);
     }
     return s;
+}
+
+bool ProjectAssetIndex::IsMaterialResourceType(std::string_view type_name) {
+    if (type_name.empty()) {
+        return false;
+    }
+    return IsSceneDocumentResourceTypeCompatible(std::string(type_name), "Material");
 }
 
 AssetCompatibilityResult ProjectAssetIndex::EvaluateCompatibility(

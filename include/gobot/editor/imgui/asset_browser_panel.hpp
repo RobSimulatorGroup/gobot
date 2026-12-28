@@ -153,8 +153,9 @@ public:
     [[nodiscard]] AssetBrowserTickTimingStats GetMainThreadTickTimingStats() const;
     void ResetMainThreadTickTimingStats();
 
-    // Shared drag-and-drop payload contract helper (aligned across AssetBrowserPanel, SceneEditorPanel,
-    // SceneView3DPanel, and InspectorPanel).
+    // Shared drag-and-drop payload and thumbnail capability contract helpers (aligned across
+    // AssetBrowserPanel, SceneEditorPanel, SceneView3DPanel, and InspectorPanel).
+    static bool CanRequestThumbnail(const AssetMetadataEntry& entry);
     static const char* DragDropPayloadTypeForEntry(const AssetMetadataEntry& entry) noexcept;
     static bool IsAssetDragSupported(const AssetMetadataEntry& entry, std::string* out_disabled_reason = nullptr);
     static AssetSelectionContext BuildSelectionContextFromEditor(const Editor* editor);
