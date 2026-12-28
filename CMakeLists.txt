@@ -1287,12 +1287,18 @@ add_executable(gobot_scene_export
 target_link_libraries(gobot_scene_export PRIVATE
         gobot
         cxxopts::cxxopts)
+set(GOBOT_SCENE_EXPORT_INSTALL_RPATH "$ORIGIN")
+if(GOB_BUILD_OPENUSD AND GOB_BUNDLE_OPENUSD_RUNTIME)
+    list(APPEND GOBOT_SCENE_EXPORT_INSTALL_RPATH "$ORIGIN/openusd/lib")
+endif()
 set_target_properties(gobot_scene_export
     PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
         BUILD_RPATH "${CMAKE_BINARY_DIR};${CMAKE_BINARY_DIR}/lib;${CMAKE_BINARY_DIR}/python/gobot"
-        INSTALL_RPATH "$ORIGIN/../lib;$ORIGIN"
+        INSTALL_RPATH "${GOBOT_SCENE_EXPORT_INSTALL_RPATH}"
 )
+install(TARGETS gobot_scene_export
+        RUNTIME DESTINATION "gobot" COMPONENT python)
 
 if(GOB_BUILD_LUISA_RENDERER)
     add_subdirectory(modules/luisa_renderer)

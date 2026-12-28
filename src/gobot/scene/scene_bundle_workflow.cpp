@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "gobot/core/config/engine.hpp"
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/sha256.hpp"
 
@@ -284,6 +285,42 @@ bool ValidateDescriptorJsonSemantics(const Json& desc,
                     !l.contains("world_pose") || !ValidatePoseJson(l["world_pose"], lctx + ".world_pose", out_error)) {
                     return false;
                 }
+                if (l.contains("inertial")) {
+                    if (!l["inertial"].is_object()) {
+                        return fail(lctx + ".inertial must be an object.");
+                    }
+                    const Json& in = l["inertial"];
+                    if (in.contains("mass_kg")) {
+                        if (!in["mass_kg"].is_number() || !std::isfinite(in["mass_kg"].get<double>()) ||
+                            in["mass_kg"].get<double>() < 0.0) {
+                            return fail(lctx + ".inertial.mass_kg must be finite and non-negative.");
+                        }
+                    }
+                    for (const char* vec_key : {"com_m", "diagonal", "off_diagonal"}) {
+                        if (in.contains(vec_key)) {
+                            std::vector<double> tmp;
+                            if (!ExtractFiniteDoubleArray(in[vec_key], 3, &tmp)) {
+                                return fail(lctx + ".inertial." + vec_key + " must contain 3 finite numbers.");
+                            }
+                        }
+                    }
+                    if (in.contains("inertia_quat_wxyz")) {
+                        std::vector<double> iq;
+                        if (!ExtractFiniteDoubleArray(in["inertia_quat_wxyz"], 4, &iq)) {
+                            return fail(lctx + ".inertial.inertia_quat_wxyz must contain 4 finite numbers.");
+                        }
+                        const double norm =
+                                std::sqrt(iq[0] * iq[0] + iq[1] * iq[1] + iq[2] * iq[2] + iq[3] * iq[3]);
+                        if (!std::isfinite(norm) || std::abs(norm - 1.0) > kQuatNormTolerance) {
+                            return fail(lctx + ".inertial.inertia_quat_wxyz must be unit length.");
+                        }
+                    }
+                    if (in.contains("gravity_compensation") &&
+                        (!in["gravity_compensation"].is_number() ||
+                         !std::isfinite(in["gravity_compensation"].get<double>()))) {
+                        return fail(lctx + ".inertial.gravity_compensation must be finite.");
+                    }
+                }
                 if (l.contains("collision_shapes") && l["collision_shapes"].is_array()) {
                     for (std::size_t si = 0; si < l["collision_shapes"].size(); ++si) {
                         if (!check_shape(l["collision_shapes"][si], lctx + ".collision_shapes[" + std::to_string(si) + "]")) {
@@ -305,6 +342,37 @@ bool ValidateDescriptorJsonSemantics(const Json& desc,
                 if (!j.contains("local_pose") || !ValidatePoseJson(j["local_pose"], jctx + ".local_pose", out_error) ||
                     !j.contains("world_pose") || !ValidatePoseJson(j["world_pose"], jctx + ".world_pose", out_error)) {
                     return false;
+                }
+                if (j.contains("axis")) {
+                    std::vector<double> axis;
+                    if (!ExtractFiniteDoubleArray(j["axis"], 3, &axis)) {
+                        return fail(jctx + ".axis must contain 3 finite numbers.");
+                    }
+                }
+                if (j.contains("limits")) {
+                    if (!j["limits"].is_object()) {
+                        return fail(jctx + ".limits must be an object.");
+                    }
+                    const Json& lim = j["limits"];
+                    for (const char* k : {"lower", "upper", "effort", "velocity",
+                                          "stiffness", "damping", "compliance", "damping_ratio"}) {
+                        if (lim.contains(k) &&
+                            (!lim[k].is_number() || !std::isfinite(lim[k].get<double>()))) {
+                            return fail(jctx + ".limits." + k + " must be finite.");
+                        }
+                    }
+                }
+                if (j.contains("dynamics")) {
+                    if (!j["dynamics"].is_object()) {
+                        return fail(jctx + ".dynamics must be an object.");
+                    }
+                    const Json& dyn = j["dynamics"];
+                    for (const char* k : {"damping", "armature", "friction_loss"}) {
+                        if (dyn.contains(k) &&
+                            (!dyn[k].is_number() || !std::isfinite(dyn[k].get<double>()))) {
+                            return fail(jctx + ".dynamics." + k + " must be finite.");
+                        }
+                    }
                 }
             }
         }
@@ -1677,6 +1745,41 @@ const char* ToString(SceneCatalogBatchMode mode) noexcept {
     return "validate";
 }
 
+SceneWorkflowInfoReport SceneBundleWorkflow::GetWorkflowInfo() {
+    SceneWorkflowInfoReport report;
+    const bool is_f64 = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    const bool mujoco_ok = ReadOnlySceneExtractor::IsMuJoCoArtifactSupported();
+
+    report.schema_version = kSceneWorkflowToolSchemaVersion;
+    report.ok = true;
+    report.gobot_version = Engine::GetVersionString();
+    report.gobot_version_commit = Engine::GetBuildCommit();
+    report.bundle_format_version = kReadOnlySceneDescriptorSchemaVersion;
+    report.descriptor_schema_version = kReadOnlySceneDescriptorSchemaVersion;
+    report.workflow_schema_version = kSceneWorkflowToolSchemaVersion;
+    report.build_real_precision = ReadOnlySceneExtractor::GetBuildRealPrecision();
+    report.is_double_precision_build = is_f64;
+    report.real_t_bytes = static_cast<std::uint32_t>(sizeof(RealType));
+    report.mujoco_enabled = mujoco_ok;
+    report.strict_export_default_precision = "f64";
+
+    report.capabilities.info = true;
+    report.capabilities.strict_f64_export = is_f64;
+    report.capabilities.strict_f64_validate = is_f64;
+    report.capabilities.f32_preview_export = true;
+    report.capabilities.f32_preview_validate = true;
+    report.capabilities.verify_bundle = true;
+    report.capabilities.verify_bundle_against_project = true;
+    report.capabilities.verify_f64_bundle = true;
+    report.capabilities.diff_bundles = true;
+    report.capabilities.diff_f64_bundle = true;
+    report.capabilities.batch_verify = true;
+    report.capabilities.batch_strict_f64_export = is_f64;
+    report.capabilities.batch_strict_f64_validate = is_f64;
+    report.capabilities.mujoco_artifact_export = mujoco_ok;
+    return report;
+}
+
 SceneValidationReport SceneBundleWorkflow::ValidateSceneFromPath(
         const std::string& scene_path,
         const ReadOnlySceneExportOptions& options) {
@@ -2712,6 +2815,39 @@ SceneCatalogBatchReport SceneBundleWorkflow::RunSceneCatalogBatch(
                        std::to_string(report.stale_count) + " stale.";
     }
     return report;
+}
+
+Json SceneBundleWorkflow::ToJson(const SceneWorkflowInfoReport& r) {
+    return Json{
+            {"build_real_precision", r.build_real_precision},
+            {"bundle_format_version", r.bundle_format_version},
+            {"capabilities", {
+                    {"batch_strict_f64_export", r.capabilities.batch_strict_f64_export},
+                    {"batch_strict_f64_validate", r.capabilities.batch_strict_f64_validate},
+                    {"batch_verify", r.capabilities.batch_verify},
+                    {"diff_bundles", r.capabilities.diff_bundles},
+                    {"diff_f64_bundle", r.capabilities.diff_f64_bundle},
+                    {"f32_preview_export", r.capabilities.f32_preview_export},
+                    {"f32_preview_validate", r.capabilities.f32_preview_validate},
+                    {"info", r.capabilities.info},
+                    {"mujoco_artifact_export", r.capabilities.mujoco_artifact_export},
+                    {"strict_f64_export", r.capabilities.strict_f64_export},
+                    {"strict_f64_validate", r.capabilities.strict_f64_validate},
+                    {"verify_bundle", r.capabilities.verify_bundle},
+                    {"verify_bundle_against_project", r.capabilities.verify_bundle_against_project},
+                    {"verify_f64_bundle", r.capabilities.verify_f64_bundle},
+            }},
+            {"descriptor_schema_version", r.descriptor_schema_version},
+            {"gobot_version", r.gobot_version},
+            {"gobot_version_commit", r.gobot_version_commit},
+            {"is_double_precision_build", r.is_double_precision_build},
+            {"mujoco_enabled", r.mujoco_enabled},
+            {"ok", r.ok},
+            {"real_t_bytes", r.real_t_bytes},
+            {"schema_version", r.schema_version},
+            {"strict_export_default_precision", r.strict_export_default_precision},
+            {"workflow_schema_version", r.workflow_schema_version},
+    };
 }
 
 Json SceneBundleWorkflow::ToJson(const SceneValidationReport& r) {

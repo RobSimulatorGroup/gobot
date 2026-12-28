@@ -118,6 +118,31 @@ class ReleaseWheelTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "g1_velocity.onnx"):
             smoke_installed_wheel.verify_payload(self.installed_payload(wheel))
 
+    def test_scene_export_cli_and_wrapper_are_required_and_executable(self):
+        for missing in ("gobot/gobot_scene_export", "gobot_cli/scene_export.py"):
+            wheel = self.make_wheel(omit=(missing,))
+            self.assertIn("missing payload: " + missing, verify_release_wheel.verify_wheel(wheel))
+        wheel_no_cli = self.make_wheel(omit=("gobot/gobot_scene_export",))
+        with self.assertRaisesRegex(RuntimeError, "gobot_scene_export"):
+            smoke_installed_wheel.verify_payload(self.installed_payload(wheel_no_cli))
+
+        non_exec_wheel = self.root / "non_exec.whl"
+        base_wheel = self.make_wheel()
+        with ZipFile(base_wheel) as src, ZipFile(non_exec_wheel, "w") as dst:
+            for item in src.infolist():
+                data = src.read(item.filename)
+                info = ZipInfo(item.filename)
+                info.external_attr = (
+                    (stat.S_IFREG | 0o644) << 16
+                    if item.filename == "gobot/gobot_scene_export"
+                    else item.external_attr
+                )
+                dst.writestr(info, data)
+        self.assertIn(
+            "gobot/gobot_scene_export is not executable",
+            verify_release_wheel.verify_wheel(non_exec_wheel),
+        )
+
     def test_cmake_installs_current_example_and_excludes_retired_local_policies(self):
         # Exercise the production examples install rule without building native
         # runtimes or copying unrelated large sample assets.
