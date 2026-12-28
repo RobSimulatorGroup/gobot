@@ -5,6 +5,7 @@
  */
 
 #include "editor_test_helpers.hpp"
+#include "gobot/core/io/resource_format_urdf.hpp"
 #include "gobot/core/io/scene_document_migration.hpp"
 #include "gobot/editor/imgui/imgui_utilities.hpp"
 #include "gobot/editor/property_inspector/editor_property_math.hpp"
@@ -5486,4 +5487,358 @@ TEST(TestEditorInteractions, QuaternionEditorPrecisionAndAdaptiveLayout) {
     ImGui::DestroyContext(imgui_ctx);
     Object::Delete(quat_editor);
     Object::Delete(link);
+}
+
+TEST(TestEditorInteractions, s46b_import_robot_marks_dirty_baseline_and_failure_preserves_scene) {
+    using namespace gobot;
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_s46b_import_robot_dirty";
+    std::error_code ec;
+    std::filesystem::remove_all(project_dir, ec);
+    std::filesystem::create_directories(project_dir, ec);
+    ASSERT_FALSE(ec);
+
+    struct ScopedCleanup {
+        std::filesystem::path dir;
+        Ref<ResourceFormatSaverScene> scene_saver;
+        Ref<ResourceFormatLoaderScene> scene_loader;
+        Ref<ResourceFormatLoaderURDF> urdf_loader;
+        ~ScopedCleanup() {
+            if (urdf_loader.IsValid()) ResourceLoader::RemoveResourceFormatLoader(urdf_loader);
+            if (scene_loader.IsValid()) ResourceLoader::RemoveResourceFormatLoader(scene_loader);
+            if (scene_saver.IsValid()) ResourceSaver::RemoveResourceFormatSaver(scene_saver);
+            std::error_code rm_ec;
+            std::filesystem::remove_all(dir, rm_ec);
+        }
+    } cleanup{project_dir, {}, {}, {}};
+
+    cleanup.scene_saver = MakeRef<ResourceFormatSaverScene>();
+    cleanup.scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    cleanup.urdf_loader = MakeRef<ResourceFormatLoaderURDF>();
+    ResourceSaver::AddResourceFormatSaver(cleanup.scene_saver);
+    ResourceLoader::AddResourceFormatLoader(cleanup.scene_loader);
+    ResourceLoader::AddResourceFormatLoader(cleanup.urdf_loader);
+
+    const std::filesystem::path urdf_file = project_dir / "imported_arm.urdf";
+    {
+        std::ofstream ofs(urdf_file);
+        ASSERT_TRUE(ofs.is_open());
+        ofs << R"XML(<?xml version="1.0"?>
+<robot name="imported_arm">
+  <link name="base_link">
+    <inertial>
+      <mass value="1.0"/>
+      <inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/>
+    </inertial>
+  </link>
+  <link name="arm_link">
+    <inertial>
+      <mass value="0.5"/>
+      <inertia ixx="0.01" ixy="0" ixz="0" iyy="0.01" iyz="0" izz="0.01"/>
+    </inertial>
+  </link>
+  <joint name="joint1" type="revolute">
+    <parent link="base_link"/>
+    <child link="arm_link"/>
+    <origin xyz="0 0 0.2" rpy="0 0 0"/>
+    <axis xyz="0 0 1"/>
+    <limit lower="-1.5" upper="1.5" effort="10" velocity="2"/>
+  </joint>
+</robot>
+)XML";
+    }
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>();
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    tree->GetRoot()->AddChild(editor);
+
+    auto* context = editor->GetEngineContext();
+    ASSERT_NE(context, nullptr);
+
+    // 1. Prepare a clean saved scene with an anchor node and an existing undoable command.
+    auto* anchor = Object::New<Node3D>();
+    anchor->SetName("OriginalAnchor");
+    ASSERT_TRUE(context->ExecuteSceneCommand(std::make_unique<AddChildNodeCommand>(
+            editor->GetEditedSceneRoot()->GetInstanceId(), anchor->GetInstanceId(), true)));
+    ASSERT_TRUE(editor->SaveEditedScene("res://original_scene.jscn"));
+    ASSERT_TRUE(editor->OpenSceneFromPath("res://original_scene.jscn"));
+    ASSERT_TRUE(context->ExecuteSceneCommand(std::make_unique<RenameNodeCommand>(
+            editor->GetEditedSceneRoot()->GetNodeOrNull(NodePath("OriginalAnchor"))->GetInstanceId(),
+            "OriginalAnchorRenamed")));
+    ASSERT_TRUE(editor->SaveCurrentScene());
+    ASSERT_FALSE(editor->IsSceneDirty());
+    ASSERT_TRUE(context->CanUndoSceneCommand());
+
+    const ObjectID orig_root_id = editor->GetEditedSceneRoot()->GetInstanceId();
+    const std::uint64_t orig_version = editor->GetSceneChangeVersion();
+    const std::string orig_path = editor->GetCurrentScenePath();
+
+    // 2. Empty/cancelled path and nonexistent URDF path MUST NOT pollute original scene.
+    editor->RequestImportSceneFromPath("");
+    EXPECT_EQ(editor->GetEditedSceneRoot()->GetInstanceId(), orig_root_id);
+    EXPECT_FALSE(editor->IsSceneDirty());
+    EXPECT_EQ(editor->GetSceneChangeVersion(), orig_version);
+    EXPECT_EQ(editor->GetCurrentScenePath(), orig_path);
+    EXPECT_TRUE(context->CanUndoSceneCommand());
+
+    editor->RequestImportSceneFromPath("res://does_not_exist.urdf");
+    EXPECT_EQ(editor->GetEditedSceneRoot()->GetInstanceId(), orig_root_id);
+    EXPECT_NE(editor->GetEditedSceneRoot()->GetNodeOrNull(NodePath("OriginalAnchorRenamed")), nullptr);
+    EXPECT_FALSE(editor->IsSceneDirty());
+    EXPECT_EQ(editor->GetSceneChangeVersion(), orig_version);
+    EXPECT_EQ(editor->GetCurrentScenePath(), orig_path);
+    EXPECT_TRUE(context->CanUndoSceneCommand());
+    EXPECT_TRUE(editor->GetAuthoringStatusNotice().active);
+    EXPECT_TRUE(editor->GetAuthoringStatusNotice().is_error);
+
+    // In-memory drop import failure also leaves original scene clean and undo stack untouched.
+    std::string drop_err;
+    EXPECT_FALSE(editor->ImportRobotModelToEditedSceneAtTransform(
+            "res://does_not_exist.urdf", editor->GetEditedSceneRoot(), Affine3::Identity(), false, &drop_err));
+    EXPECT_FALSE(drop_err.empty());
+    EXPECT_FALSE(editor->IsSceneDirty());
+    EXPECT_EQ(editor->GetSceneChangeVersion(), orig_version);
+
+    // 3. Valid RequestImportSceneFromPath marks the newly imported scene dirty with a clean
+    //    empty undo history, stays dirty after edit+undo, and clears only on explicit save.
+    editor->RequestImportSceneFromPath("res://imported_arm.urdf");
+    EXPECT_TRUE(editor->IsSceneDirty());
+    EXPECT_EQ(editor->GetCurrentScenePath(), "res://imported_arm.jscn");
+    EXPECT_NE(editor->GetSceneViewTitle().find("(*)"), std::string::npos);
+    EXPECT_FALSE(context->CanUndoSceneCommand());
+    EXPECT_FALSE(context->CanRedoSceneCommand());
+    auto* imported_robot = Object::PointerCastTo<Robot3D>(editor->GetEditedSceneRoot());
+    ASSERT_NE(imported_robot, nullptr);
+
+    ASSERT_TRUE(context->ExecuteSceneCommand(std::make_unique<SetNodePropertyCommand>(
+            imported_robot->GetInstanceId(), "position", Variant(Vector3(1.0, 0.0, 0.0)))));
+    EXPECT_TRUE(editor->IsSceneDirty());
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_TRUE(editor->IsSceneDirty());
+
+    // Requesting another import while dirty defers behind unsaved-changes confirmation and keeps scene intact.
+    const ObjectID imported_root_id = editor->GetEditedSceneRoot()->GetInstanceId();
+    editor->RequestImportSceneFromPath("res://original_scene.jscn");
+    EXPECT_EQ(editor->GetEditedSceneRoot()->GetInstanceId(), imported_root_id);
+    EXPECT_TRUE(editor->IsSceneDirty());
+
+    // Saving clears dirty state; subsequent edit + undo returns cleanly to saved state.
+    ASSERT_TRUE(editor->SaveCurrentScene());
+    EXPECT_FALSE(editor->IsSceneDirty());
+    EXPECT_EQ(editor->GetSceneViewTitle().find("(*)"), std::string::npos);
+    ASSERT_TRUE(context->ExecuteSceneCommand(std::make_unique<SetNodePropertyCommand>(
+            imported_robot->GetInstanceId(), "position", Variant(Vector3(2.0, 0.0, 0.0)))));
+    EXPECT_TRUE(editor->IsSceneDirty());
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_FALSE(editor->IsSceneDirty());
+
+    tree->Finalize();
+    Object::Delete(tree);
+}
+
+TEST(TestEditorInteractions, s46b_robot_mode_edit_transaction_undo_redo_and_play_isolation) {
+    using namespace gobot;
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_s46b_robot_mode_tx";
+    std::error_code ec;
+    std::filesystem::remove_all(project_dir, ec);
+    std::filesystem::create_directories(project_dir, ec);
+    ASSERT_FALSE(ec);
+
+    struct ScopedCleanup {
+        std::filesystem::path dir;
+        Ref<ResourceFormatSaverScene> scene_saver;
+        Ref<ResourceFormatLoaderScene> scene_loader;
+        ~ScopedCleanup() {
+            if (scene_loader.IsValid()) ResourceLoader::RemoveResourceFormatLoader(scene_loader);
+            if (scene_saver.IsValid()) ResourceSaver::RemoveResourceFormatSaver(scene_saver);
+            std::error_code rm_ec;
+            std::filesystem::remove_all(dir, rm_ec);
+        }
+    } cleanup{project_dir, {}, {}};
+
+    cleanup.scene_saver = MakeRef<ResourceFormatSaverScene>();
+    cleanup.scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    ResourceSaver::AddResourceFormatSaver(cleanup.scene_saver);
+    ResourceLoader::AddResourceFormatLoader(cleanup.scene_loader);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    Input input;
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>();
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    tree->GetRoot()->AddChild(editor);
+
+    auto* context = editor->GetEngineContext();
+    ASSERT_NE(context, nullptr);
+
+    auto make_authored_robot = [](const std::string& name) -> Robot3D* {
+        auto* bot = Object::New<Robot3D>();
+        bot->SetName(name);
+        bot->SetMode(RobotMode::Assembly);
+        auto* base = Object::New<Link3D>();
+        base->SetName("base");
+        bot->AddChild(base);
+        auto* slider = Object::New<Joint3D>();
+        slider->SetName("slider");
+        slider->SetJointType(JointType::Prismatic);
+        slider->SetParentLink("base");
+        slider->SetChildLink("carriage");
+        slider->SetAxis(Vector3(1.0, 0.0, 0.0));
+        slider->SetLowerLimit(static_cast<RealType>(0.0));
+        slider->SetUpperLimit(static_cast<RealType>(5.0));
+        base->AddChild(slider);
+        auto* carriage = Object::New<Link3D>();
+        carriage->SetName("carriage");
+        carriage->SetPosition(Vector3(1.0, 0.0, 0.0));
+        carriage->SetHasInertial(true);
+        carriage->SetMass(static_cast<RealType>(1.0));
+        carriage->SetInertiaDiagonal(Vector3(0.05, 0.05, 0.05));
+        slider->AddChild(carriage);
+        return bot;
+    };
+
+    // Save a modular robot asset so we also test scene-instance property override authoring for mode.
+    {
+        auto* asset_bot = make_authored_robot("ModularBot");
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(asset_bot));
+        ASSERT_TRUE(ResourceSaver::Save(packed, "res://modular_bot.jscn"));
+        Object::Delete(asset_bot);
+    }
+
+    auto* local_bot = make_authored_robot("LocalBot");
+    editor->GetEditedSceneRoot()->AddChild(local_bot);
+    ASSERT_TRUE(editor->AddSceneToEditedScene("res://modular_bot.jscn"));
+    ASSERT_TRUE(editor->SaveEditedScene("res://mode_workcell.jscn"));
+    ASSERT_TRUE(editor->OpenSceneFromPath("res://mode_workcell.jscn"));
+
+    auto* bot = Object::PointerCastTo<Robot3D>(
+            editor->GetEditedSceneRoot()->GetNodeOrNull(NodePath("LocalBot")));
+    auto* slider = Object::PointerCastTo<Joint3D>(
+            editor->GetEditedSceneRoot()->GetNodeOrNull(NodePath("LocalBot/base/slider")));
+    auto* carriage = Object::PointerCastTo<Link3D>(
+            editor->GetEditedSceneRoot()->GetNodeOrNull(NodePath("LocalBot/base/slider/carriage")));
+    auto* inst_bot = Object::PointerCastTo<Robot3D>(
+            editor->GetEditedSceneRoot()->GetNodeOrNull(NodePath("ModularBot")));
+    ASSERT_NE(bot, nullptr);
+    ASSERT_NE(slider, nullptr);
+    ASSERT_NE(carriage, nullptr);
+    ASSERT_NE(inst_bot, nullptr);
+    ASSERT_EQ(bot->GetMode(), RobotMode::Assembly);
+    ASSERT_EQ(inst_bot->GetMode(), RobotMode::Assembly);
+    ASSERT_FALSE(editor->IsSceneDirty());
+
+    // 1. Selecting the already-active mode is a clean no-op (no spurious dirty or Undo entry).
+    const std::uint64_t clean_version = editor->GetSceneChangeVersion();
+    EXPECT_TRUE(editor->SetRobotMode(bot, RobotMode::Assembly));
+    EXPECT_FALSE(editor->IsSceneDirty());
+    EXPECT_EQ(editor->GetSceneChangeVersion(), clean_version);
+    EXPECT_FALSE(context->CanUndoSceneCommand());
+
+    // 2. Switching Assembly -> Motion -> pose joint -> Assembly routes through SceneCommandStack
+    //    and restores kinematic state and dirty flag cleanly across Undo/Redo.
+    ASSERT_TRUE(editor->SetRobotMode(bot, RobotMode::Motion));
+    EXPECT_EQ(bot->GetMode(), RobotMode::Motion);
+    EXPECT_TRUE(editor->IsSceneDirty());
+    EXPECT_GT(editor->GetSceneChangeVersion(), clean_version);
+    EXPECT_TRUE(context->CanUndoSceneCommand());
+    EXPECT_EQ(context->GetUndoSceneCommandName(), "Set Robot Mode (Motion)");
+
+    ASSERT_TRUE(context->ExecuteSceneCommand(std::make_unique<SetNodePropertyCommand>(
+            slider->GetInstanceId(), "joint_position", Variant(static_cast<RealType>(2.0)))));
+    EXPECT_TRUE(carriage->GetPosition().isApprox(Vector3(3.0, 0.0, 0.0), 1.0e-5));
+
+    ASSERT_TRUE(editor->SetRobotMode(bot, RobotMode::Assembly));
+    EXPECT_EQ(bot->GetMode(), RobotMode::Assembly);
+    EXPECT_EQ(context->GetUndoSceneCommandName(), "Set Robot Mode (Assembly)");
+    EXPECT_TRUE(carriage->GetPosition().isApprox(Vector3(1.0, 0.0, 0.0), 1.0e-5));
+
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_EQ(bot->GetMode(), RobotMode::Motion);
+    EXPECT_TRUE(carriage->GetPosition().isApprox(Vector3(3.0, 0.0, 0.0), 1.0e-5));
+
+    ASSERT_TRUE(context->UndoSceneCommand());
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_EQ(bot->GetMode(), RobotMode::Assembly);
+    EXPECT_FALSE(editor->IsSceneDirty());
+
+    // 3. Redo + save + reopen confirms persisted mode round-trips cleanly.
+    ASSERT_TRUE(context->RedoSceneCommand());
+    EXPECT_EQ(bot->GetMode(), RobotMode::Motion);
+    EXPECT_TRUE(editor->IsSceneDirty());
+    ASSERT_TRUE(editor->SaveCurrentScene());
+    ASSERT_TRUE(editor->OpenSceneFromPath("res://mode_workcell.jscn"));
+    bot = Object::PointerCastTo<Robot3D>(
+            editor->GetEditedSceneRoot()->GetNodeOrNull(NodePath("LocalBot")));
+    inst_bot = Object::PointerCastTo<Robot3D>(
+            editor->GetEditedSceneRoot()->GetNodeOrNull(NodePath("ModularBot")));
+    ASSERT_NE(bot, nullptr);
+    ASSERT_NE(inst_bot, nullptr);
+    EXPECT_EQ(bot->GetMode(), RobotMode::Motion);
+
+    // 4. Linked scene-instance Robot3D mode edit authors a PropertyOverride and Undo removes it cleanly.
+    ASSERT_FALSE(editor->IsSceneDirty());
+    ASSERT_TRUE(editor->SetRobotMode(inst_bot, RobotMode::Motion));
+    EXPECT_EQ(inst_bot->GetMode(), RobotMode::Motion);
+    EXPECT_TRUE(inst_bot->HasPropertyOverride(NodePath("."), "mode"));
+    EXPECT_TRUE(editor->IsSceneDirty());
+    ASSERT_TRUE(context->UndoSceneCommand());
+    EXPECT_EQ(inst_bot->GetMode(), RobotMode::Assembly);
+    EXPECT_FALSE(inst_bot->HasPropertyOverride(NodePath("."), "mode"));
+    EXPECT_FALSE(editor->IsSceneDirty());
+
+    // 5. Play Mode isolation: runtime automatic Motion activation on an Assembly robot NEVER
+    //    marks the edited scene dirty or touches Undo/Redo, and SetRobotMode rejects Play writes.
+    ASSERT_TRUE(editor->SetRobotMode(bot, RobotMode::Assembly));
+    ASSERT_TRUE(editor->SaveCurrentScene());
+    ASSERT_TRUE(editor->OpenSceneFromPath("res://mode_workcell.jscn"));
+    bot = Object::PointerCastTo<Robot3D>(
+            editor->GetEditedSceneRoot()->GetNodeOrNull(NodePath("LocalBot")));
+    ASSERT_NE(bot, nullptr);
+    ASSERT_EQ(bot->GetMode(), RobotMode::Assembly);
+    ASSERT_FALSE(editor->IsSceneDirty());
+    ASSERT_FALSE(context->CanUndoSceneCommand());
+    ASSERT_FALSE(context->CanRedoSceneCommand());
+    const std::uint64_t pre_play_version = editor->GetSceneChangeVersion();
+
+    ScenePlayStartOptions opts;
+    opts.run_node_scripts = false;
+    opts.override_backend = PhysicsBackendType::Null;
+    ASSERT_TRUE(editor->PlayScene(opts)) << editor->GetScenePlaySessionLastError();
+    auto* rt_bot = Object::PointerCastTo<Robot3D>(
+            editor->GetActiveSceneRoot()->GetNodeOrNull(NodePath("LocalBot")));
+    ASSERT_NE(rt_bot, nullptr);
+    EXPECT_EQ(rt_bot->GetMode(), RobotMode::Motion);
+    EXPECT_EQ(bot->GetMode(), RobotMode::Assembly);
+    EXPECT_FALSE(editor->SetRobotMode(bot, RobotMode::Motion));
+    EXPECT_FALSE(editor->SetRobotMode(rt_bot, RobotMode::Assembly));
+
+    ASSERT_EQ(editor->ResetScenePlaySessionWithStatus(), ScenePlayResetResult::Completed);
+    rt_bot = Object::PointerCastTo<Robot3D>(
+            editor->GetActiveSceneRoot()->GetNodeOrNull(NodePath("LocalBot")));
+    ASSERT_NE(rt_bot, nullptr);
+    EXPECT_EQ(rt_bot->GetMode(), RobotMode::Motion);
+    ASSERT_TRUE(editor->StopScene());
+
+    EXPECT_EQ(bot->GetMode(), RobotMode::Assembly);
+    EXPECT_FALSE(editor->IsSceneDirty());
+    EXPECT_EQ(editor->GetSceneChangeVersion(), pre_play_version);
+    EXPECT_FALSE(context->CanUndoSceneCommand());
+    EXPECT_FALSE(context->CanRedoSceneCommand());
+
+    tree->Finalize();
+    Object::Delete(tree);
 }

@@ -671,6 +671,11 @@ void SceneCommandStack::MarkClean() {
     ++version_;
 }
 
+void SceneCommandStack::MarkDirtyBaseline() {
+    Clear();
+    unsaved_untracked_changes_ = true;
+}
+
 void SceneCommandStack::SetMaxHistorySize(std::size_t max_history_size) {
     max_history_size_ = max_history_size;
     TrimHistoryToMaxSize();

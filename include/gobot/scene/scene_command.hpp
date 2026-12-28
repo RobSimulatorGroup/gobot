@@ -80,6 +80,7 @@ public:
 
     void Clear();
     void MarkClean();
+    void MarkDirtyBaseline();
     void SetMaxHistorySize(std::size_t max_history_size);
     [[nodiscard]] std::size_t GetMaxHistorySize() const;
     bool BeginTransaction(std::string name);

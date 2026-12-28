@@ -1770,6 +1770,9 @@ void Editor::RequestNewEditedScene() {
 }
 
 void Editor::RequestImportSceneFromPath(const std::string& path) {
+    if (path.empty()) {
+        return;
+    }
     RequestSceneSwitch([this, path]() {
         if (LoadEditedScene(path)) {
             current_scene_path_ = NativeScenePathForImport(std::filesystem::path(path));
@@ -1777,6 +1780,9 @@ void Editor::RequestImportSceneFromPath(const std::string& path) {
             RestoreCurrentSceneViewState();
             if (engine_context_ != nullptr) {
                 engine_context_->MarkSceneDirtyBaseline();
+            } else {
+                scene_dirty_ = true;
+                ++scene_change_version_;
             }
             loaded_dependency_disk_state_.clear();
             if (scene_bundle_panel_ != nullptr) {
@@ -1784,6 +1790,7 @@ void Editor::RequestImportSceneFromPath(const std::string& path) {
             }
             LOG_INFO("Imported scene: {}. Native save target: {}", path, current_scene_path_);
         } else {
+            SetAuthoringStatusNotice(true, "Failed to import scene: " + path);
             LOG_ERROR("Failed to import scene: {}", path);
         }
     });
@@ -2153,6 +2160,31 @@ bool Editor::ImportRobotModelToEditedSceneAtTransform(const std::string& model_p
     SetAuthoringStatusNotice(false, "Imported '" + std::filesystem::path(norm_path).filename().string() +
                                     "' in-memory (undoable; no source directory files written)");
     return true;
+}
+
+bool Editor::SetRobotMode(Robot3D* robot, RobotMode mode) {
+    if (IsPlayActiveOrResetPending()) {
+        LOG_WARN("Cannot change Robot3D mode while Scene Play is active.");
+        return false;
+    }
+    Node3D* edited_root = GetEditedSceneRoot();
+    if (robot == nullptr || edited_root == nullptr || engine_context_ == nullptr ||
+        robot->IsDeletedInUndo() ||
+        (robot != edited_root && !edited_root->IsAncestorOf(robot))) {
+        return false;
+    }
+    if (robot->GetMode() == mode) {
+        return true;
+    }
+    const std::string command_name = mode == RobotMode::Motion
+            ? "Set Robot Mode (Motion)"
+            : "Set Robot Mode (Assembly)";
+    return engine_context_->ExecuteSceneCommand(std::make_unique<SetNodePropertyCommand>(
+            robot->GetInstanceId(),
+            "mode",
+            Variant(mode),
+            /*allow_merge=*/false,
+            command_name));
 }
 
 bool Editor::ReplaceSceneInstance(Node* instance_root,
@@ -7504,8 +7536,8 @@ void Editor::DrawUnsavedSceneDialog() {
     }
     ImGui::SameLine();
     if (ImGui::Button("Don't Save")) {
-        ClearSceneDirty();
         if (pending_quit_request_) {
+            ClearSceneDirty();
             pending_quit_request_ = false;
             SaveCurrentSceneViewState();
             if (SceneTree* scene_tree = GetTreeOrNull(); scene_tree != nullptr) {
