@@ -17,9 +17,11 @@
 #include "gobot/editor/motion_planning_session.hpp"
 #include "gobot/editor/scene_play_session.hpp"
 #include "gobot/physics/backends/null_physics_world.hpp"
+#include "gobot/scene/camera_3d.hpp"
 #include "gobot/scene/collision_shape_3d.hpp"
 #include "gobot/scene/physics_settings.hpp"
 #include "gobot/scene/resources/box_shape_3d.hpp"
+#include "gobot/simulation/external_simulation_driver.hpp"
 
 using gobot::test_editor::ContainsName;
 using gobot::test_editor::FindInspectorPropertyEditor;
@@ -3460,4 +3462,412 @@ class Script(gobot.NodeScript):
     editor_tree->Finalize();
     Object::Delete(editor_tree);
     std::filesystem::remove_all(project_dir);
+}
+
+TEST(TestEditorInteractions,
+     s46b_reset_enables_runtime_motion_pause_syncs_and_stop_preserves_authoring_state) {
+    using namespace gobot;
+
+    ProjectSettings settings;
+    Input input;
+    RenderServer render_server;
+    SimulationServer simulation;
+    simulation.SetFixedTimeStep(static_cast<RealType>(0.002));
+    simulation.SetMaxSubSteps(64);
+
+    auto* editor_tree = Object::New<SceneTree>();
+    editor_tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    editor_tree->GetRoot()->AddChild(editor);
+
+    Node3D* edited_root = editor->GetEditedSceneRoot();
+    auto* context = editor->GetEngineContext();
+    ASSERT_NE(edited_root, nullptr);
+    ASSERT_NE(context, nullptr);
+
+    // Build an articulated robot authored in RobotMode::Assembly with an off-axis pendulum arm
+    // so gravity visibly moves it when MuJoCoCpu is available.
+    auto* edited_robot = Object::New<Robot3D>();
+    edited_robot->SetName("PendulumBot");
+    edited_robot->SetMode(RobotMode::Assembly);
+
+    auto* base_link = Object::New<Link3D>();
+    base_link->SetName("base_link");
+    edited_robot->AddChild(base_link);
+
+    auto* shoulder = Object::New<Joint3D>();
+    shoulder->SetName("shoulder_joint");
+    shoulder->SetJointType(JointType::Revolute);
+    shoulder->SetParentLink("base_link");
+    shoulder->SetChildLink("arm_link");
+    shoulder->SetAxis(Vector3(0.0, 1.0, 0.0));
+    shoulder->SetPosition(Vector3(0.0, 0.0, 1.0));
+    shoulder->SetInitialPosition(static_cast<RealType>(0.25));
+    base_link->AddChild(shoulder);
+
+    auto* arm_link = Object::New<Link3D>();
+    arm_link->SetName("arm_link");
+    arm_link->SetPosition(Vector3(0.5, 0.0, 0.0));
+    arm_link->SetHasInertial(true);
+    arm_link->SetMass(static_cast<RealType>(2.0));
+    arm_link->SetInertiaDiagonal(Vector3(0.05, 0.05, 0.05));
+    shoulder->AddChild(arm_link);
+    edited_root->AddChild(edited_robot);
+
+    // Establish an edited scene state with active Undo AND Redo entries, explicit selection,
+    // and custom editor camera orbit so Stop preservation can be verified strictly.
+    editor->ClearSceneDirty();
+    ASSERT_TRUE(context->ExecuteSceneCommand(std::make_unique<SetNodePropertyCommand>(
+            edited_robot->GetInstanceId(), "position", Variant(Vector3(0.25, 0.0, 0.0)))));
+    auto* marker = Object::New<Node3D>();
+    marker->SetName("UndoRedoMarker");
+    ASSERT_TRUE(context->ExecuteSceneCommand(std::make_unique<AddChildNodeCommand>(
+            edited_root->GetInstanceId(), marker->GetInstanceId(), true)));
+    ASSERT_TRUE(context->UndoSceneCommand());
+
+    editor->SetSelected(arm_link);
+    ASSERT_NE(editor->GetNode3dEditor(), nullptr);
+    editor->GetNode3dEditor()->ApplySceneViewState({
+            .eye = Vector3(2.4, -1.8, 1.6),
+            .at = Vector3(0.25, 0.0, 0.9),
+            .up = Vector3::UnitZ(),
+            .fov_y = 50.0,
+    });
+    ASSERT_NE(editor->GetNode3dEditor()->GetCamera3D(), nullptr);
+    const Matrix4 camera_view_before = editor->GetNode3dEditor()->GetCamera3D()->GetViewMatrix();
+    const bool dirty_before = editor->IsSceneDirty();
+    const std::uint64_t version_before = editor->GetSceneChangeVersion();
+    const std::string undo_name_before = context->GetUndoSceneCommandName();
+    const std::string redo_name_before = context->GetRedoSceneCommandName();
+    ASSERT_TRUE(dirty_before);
+    ASSERT_TRUE(context->CanUndoSceneCommand());
+    ASSERT_TRUE(context->CanRedoSceneCommand());
+
+    const bool has_mujoco = PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu);
+    ScenePlayStartOptions opts;
+    opts.run_node_scripts = false;
+    opts.override_backend = has_mujoco ? PhysicsBackendType::MuJoCoCpu : PhysicsBackendType::Null;
+
+    auto verify_runtime_visual_matches_physics = [&](const char* stage, double* out_q = nullptr) {
+        Node* rt_root = editor->GetActiveSceneRoot();
+        ASSERT_NE(rt_root, nullptr) << stage;
+        auto* rt_robot = Object::PointerCastTo<Robot3D>(rt_root->GetNodeOrNull(NodePath("PendulumBot")));
+        auto* rt_arm = Object::PointerCastTo<Link3D>(
+                rt_root->GetNodeOrNull(NodePath("PendulumBot/base_link/shoulder_joint/arm_link")));
+        ASSERT_NE(rt_robot, nullptr) << stage;
+        ASSERT_NE(rt_arm, nullptr) << stage;
+        EXPECT_EQ(rt_robot->GetMode(), RobotMode::Motion) << stage;
+        EXPECT_EQ(edited_robot->GetMode(), RobotMode::Assembly) << stage;
+
+        const auto frame = simulation.CaptureStateFrame();
+        ASSERT_NE(frame, nullptr) << stage;
+        double q_phys = 0.0;
+        bool found_joint = false;
+        for (const auto& rs : frame->state.robots) {
+            for (const auto& js : rs.joints) {
+                if (js.joint_name == "shoulder_joint") {
+                    q_phys = static_cast<double>(js.position);
+                    found_joint = true;
+                    break;
+                }
+            }
+        }
+        if (has_mujoco) {
+            ASSERT_TRUE(found_joint) << stage;
+        }
+        if (out_q != nullptr) {
+            *out_q = q_phys;
+        }
+
+        if (has_mujoco) {
+            bool found_link = false;
+            Vector3 phys_pos = Vector3::Zero();
+            for (const auto& rs : frame->state.robots) {
+                for (const auto& ls : rs.links) {
+                    if (ls.link_name == "arm_link") {
+                        phys_pos = ls.global_transform.translation();
+                        found_link = true;
+                        break;
+                    }
+                }
+            }
+            ASSERT_TRUE(found_link) << stage;
+            const Vector3 vis_pos = rt_arm->GetGlobalTransform().translation();
+            const double err = static_cast<double>((vis_pos - phys_pos).norm());
+            EXPECT_NEAR(err, 0.0, 1.0e-5) << stage;
+        }
+    };
+
+    // 1. Play #1: advance 24 ticks with deferred per-step sync, then Pause immediately (NO Process() first).
+    //    PauseScene() MUST flush final effective physics state to visuals with zero lag.
+    ASSERT_TRUE(editor->PlayScene(opts)) << editor->GetScenePlaySessionLastError();
+    EXPECT_FALSE(simulation.ShouldSyncSceneOnFixedStep());
+    double q_t0 = 0.0;
+    verify_runtime_visual_matches_physics("play1_t0", &q_t0);
+
+    ASSERT_EQ(editor->AdvancePlayPhysics(24 * 0.002), 24);
+    ASSERT_TRUE(editor->PauseScene());
+    EXPECT_TRUE(simulation.IsPaused());
+    EXPECT_TRUE(simulation.ShouldSyncSceneOnFixedStep());
+    double q_play1_24 = 0.0;
+    verify_runtime_visual_matches_physics("play1_after_pause_24", &q_play1_24);
+    if (has_mujoco) {
+        EXPECT_GT(std::abs(q_play1_24 - q_t0), 1.0e-3);
+    }
+
+    // Process while paused must not drift or regress visual sync.
+    EXPECT_FALSE(editor_tree->Process(1.0 / 60.0));
+    verify_runtime_visual_matches_physics("play1_paused_after_process");
+
+    // 2. StepScene 3x while paused, then Resume via PlayScene, advance, and Pause again.
+    for (int s = 0; s < 3; ++s) {
+        const std::uint64_t f_before = simulation.GetFrameCount();
+        ASSERT_TRUE(editor->StepScene());
+        EXPECT_EQ(simulation.GetFrameCount(), f_before + 1u);
+        EXPECT_TRUE(simulation.IsPaused());
+        verify_runtime_visual_matches_physics("play1_step_while_paused");
+    }
+    ASSERT_TRUE(editor->PlayScene(opts)) << editor->GetScenePlaySessionLastError();
+    EXPECT_FALSE(simulation.IsPaused());
+    ASSERT_EQ(editor->AdvancePlayPhysics(6 * 0.002), 6);
+    ASSERT_TRUE(editor->PauseScene());
+    verify_runtime_visual_matches_physics("play1_after_resume_pause");
+
+    // 3. Reset while paused -> runtime robot MUST enter Motion mode immediately, stay paused,
+    //    and match Play #1 identically when resumed and advanced 24 ticks.
+    const ObjectID prev_rt_root = editor->GetActiveSceneRoot()->GetInstanceId();
+    ASSERT_EQ(editor->ResetScenePlaySessionWithStatus(), ScenePlayResetResult::Completed);
+    EXPECT_EQ(ObjectDB::GetInstance(prev_rt_root), nullptr);
+    EXPECT_TRUE(simulation.IsPaused());
+    EXPECT_EQ(simulation.GetFrameCount(), 0u);
+    verify_runtime_visual_matches_physics("after_paused_reset_t0");
+
+    ASSERT_TRUE(editor->PlayScene(opts)) << editor->GetScenePlaySessionLastError();
+    ASSERT_EQ(editor->AdvancePlayPhysics(24 * 0.002), 24);
+    ASSERT_TRUE(editor->PauseScene());
+    double q_after_reset_24 = 0.0;
+    verify_runtime_visual_matches_physics("after_paused_reset_24", &q_after_reset_24);
+    if (has_mujoco) {
+        EXPECT_NEAR(q_after_reset_24, q_play1_24, 1.0e-6);
+    }
+
+    // 4. 10 consecutive Resets (alternating unpaused and paused) keep runtime Motion mode,
+    //    deterministic physics-to-visual lockstep, and zero leaked runtime clones.
+    for (int round = 0; round < 10; ++round) {
+        const bool start_paused = (round % 2 == 1);
+        if (!start_paused) {
+            ASSERT_TRUE(editor->PlayScene(opts)) << "round " << round;
+            ASSERT_EQ(editor->AdvancePlayPhysics(10 * 0.002), 10);
+        } else {
+            ASSERT_TRUE(editor->PauseScene());
+        }
+        const ObjectID old_tree_id = editor->GetRuntimeSceneTree()->GetInstanceId();
+        const ObjectID old_root_id = editor->GetActiveSceneRoot()->GetInstanceId();
+        ASSERT_EQ(editor->ResetScenePlaySessionWithStatus(), ScenePlayResetResult::Completed)
+                << "round " << round;
+        EXPECT_EQ(ObjectDB::GetInstance(old_tree_id), nullptr);
+        EXPECT_EQ(ObjectDB::GetInstance(old_root_id), nullptr);
+        EXPECT_EQ(simulation.IsPaused(), start_paused);
+        EXPECT_EQ(simulation.GetFrameCount(), 0u);
+        verify_runtime_visual_matches_physics("consecutive_reset_t0");
+
+        if (start_paused) {
+            ASSERT_TRUE(editor->PlayScene(opts)) << "round " << round;
+        }
+        ASSERT_EQ(editor->AdvancePlayPhysics(12 * 0.002), 12);
+        ASSERT_TRUE(editor->PauseScene());
+        verify_runtime_visual_matches_physics("consecutive_reset_after_step_pause");
+    }
+
+    // 5. Stop preserves edited scene, robot Assembly mode, selection, camera, dirty flag, version,
+    //    and Undo/Redo stack intact.
+    ASSERT_TRUE(editor->StopScene());
+    EXPECT_FALSE(editor->IsScenePlaySessionRunning());
+    EXPECT_EQ(edited_robot->GetMode(), RobotMode::Assembly);
+    EXPECT_EQ(editor->GetSelected(), arm_link);
+    EXPECT_TRUE(editor->GetNode3dEditor()->GetCamera3D()->GetViewMatrix().isApprox(camera_view_before, 1.0e-5));
+    EXPECT_EQ(editor->IsSceneDirty(), dirty_before);
+    EXPECT_EQ(editor->GetSceneChangeVersion(), version_before);
+    EXPECT_TRUE(context->CanUndoSceneCommand());
+    EXPECT_TRUE(context->CanRedoSceneCommand());
+    EXPECT_EQ(context->GetUndoSceneCommandName(), undo_name_before);
+    EXPECT_EQ(context->GetRedoSceneCommandName(), redo_name_before);
+
+    editor_tree->Finalize();
+    Object::Delete(editor_tree);
+}
+
+TEST(TestEditorInteractions,
+     s46b_pause_and_reset_preserve_async_external_session_sync_ownership) {
+    using namespace gobot;
+
+    class MockExternalDriver final : public ExternalSimulationDriver {
+        GOBCLASS(MockExternalDriver, ExternalSimulationDriver)
+    public:
+        explicit MockExternalDriver(bool async_mode) : async_mode_(async_mode) {}
+
+        bool Step(RealType fixed_delta) override {
+            ++step_calls;
+            sim_time += fixed_delta;
+            return true;
+        }
+        bool Reset() override {
+            ++reset_calls;
+            sim_time = 0.0;
+            return true;
+        }
+        bool IsAsynchronous() const override { return async_mode_; }
+        bool CanRequestStep() override { return true; }
+        std::optional<ExternalSimulationCompletion> PollCompletion() override {
+            return std::nullopt;
+        }
+        bool SyncScene() override {
+            ++sync_calls;
+            return true;
+        }
+        void Close() override { ++close_calls; }
+        const std::string& GetLastError() const override { return last_error; }
+
+        int step_calls{0};
+        int reset_calls{0};
+        int sync_calls{0};
+        int close_calls{0};
+        RealType sim_time{0.0};
+        std::string last_error;
+
+    private:
+        bool async_mode_{false};
+    };
+
+    ProjectSettings settings;
+    Input input;
+    RenderServer render_server;
+    SimulationServer simulation;
+
+    auto* editor_tree = Object::New<SceneTree>();
+    editor_tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    editor_tree->GetRoot()->AddChild(editor);
+
+    ScenePlayStartOptions opts;
+    opts.run_node_scripts = false;
+
+    // 1. Asynchronous external session: PlayScene and PauseScene MUST NOT invoke SyncScene()
+    //    synchronously on the transition thread, preserving async provider ownership.
+    ASSERT_TRUE(editor->StartScenePlaySession(opts)) << editor->GetScenePlaySessionLastError();
+    Node* async_rt_root = editor->GetActiveSceneRoot();
+    ASSERT_NE(async_rt_root, nullptr);
+    auto async_driver = MakeRef<MockExternalDriver>(true);
+    ASSERT_NE(simulation.BeginExternalSession(async_driver, async_rt_root, 0.02, 4), 0u);
+    ASSERT_TRUE(simulation.HasExternalSession());
+    ASSERT_TRUE(simulation.IsSessionAsynchronous());
+
+    ASSERT_TRUE(editor->PlayScene(opts));
+    EXPECT_FALSE(simulation.IsPaused());
+    EXPECT_FALSE(simulation.ShouldSyncSceneOnFixedStep());
+    EXPECT_EQ(async_driver->sync_calls, 0);
+
+    ASSERT_TRUE(editor->PauseScene());
+    EXPECT_TRUE(simulation.IsPaused());
+    EXPECT_TRUE(simulation.ShouldSyncSceneOnFixedStep());
+    EXPECT_EQ(async_driver->sync_calls, 0);
+
+    // Reset during an active async external session closes the old async provider cleanly
+    // without invoking SyncScene() synchronously on it, and completes fresh session setup.
+    const ScenePlayResetResult async_reset_res = editor->ResetScenePlaySessionWithStatus();
+    EXPECT_NE(async_reset_res, ScenePlayResetResult::Failed);
+    EXPECT_EQ(async_driver->sync_calls, 0);
+    EXPECT_EQ(async_driver->close_calls, 1);
+
+    ASSERT_TRUE(editor->StopScene());
+    EXPECT_EQ(async_driver->close_calls, 1);
+
+    // 2. Synchronous external session: PlayScene syncs initially, AdvancePlayPhysics steps with
+    //    deferred sync, and PauseScene flushes the final effective state via SyncScene().
+    ASSERT_TRUE(editor->StartScenePlaySession(opts)) << editor->GetScenePlaySessionLastError();
+    Node* sync_rt_root = editor->GetActiveSceneRoot();
+    ASSERT_NE(sync_rt_root, nullptr);
+    auto sync_driver = MakeRef<MockExternalDriver>(false);
+    ASSERT_NE(simulation.BeginExternalSession(sync_driver, sync_rt_root, 0.02, 4), 0u);
+    ASSERT_TRUE(simulation.HasExternalSession());
+    ASSERT_FALSE(simulation.IsSessionAsynchronous());
+
+    ASSERT_TRUE(editor->PlayScene(opts));
+    EXPECT_EQ(sync_driver->sync_calls, 1);
+    EXPECT_EQ(editor->AdvancePlayPhysics(0.04), 2);
+    EXPECT_EQ(sync_driver->step_calls, 2);
+    EXPECT_EQ(sync_driver->sync_calls, 1);
+
+    ASSERT_TRUE(editor->PauseScene());
+    EXPECT_TRUE(simulation.IsPaused());
+    EXPECT_TRUE(simulation.ShouldSyncSceneOnFixedStep());
+    EXPECT_EQ(sync_driver->sync_calls, 2);
+
+    ASSERT_TRUE(editor->StopScene());
+    EXPECT_EQ(sync_driver->close_calls, 1);
+
+    // 3. Asynchronous internal physics session: Reset preserves runtime RobotMode::Motion and
+    //    PauseScene() safely syncs the latest published frame on the main thread.
+    auto* edited_root = editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+    auto* async_robot = Object::New<Robot3D>();
+    async_robot->SetName("AsyncMotionBot");
+    async_robot->SetMode(RobotMode::Assembly);
+    auto* base = Object::New<Link3D>();
+    base->SetName("base");
+    async_robot->AddChild(base);
+    auto* hinge = Object::New<Joint3D>();
+    hinge->SetName("hinge");
+    hinge->SetJointType(JointType::Revolute);
+    hinge->SetParentLink("base");
+    hinge->SetChildLink("arm");
+    hinge->SetAxis(Vector3(0.0, 1.0, 0.0));
+    base->AddChild(hinge);
+    auto* arm = Object::New<Link3D>();
+    arm->SetName("arm");
+    arm->SetHasInertial(true);
+    arm->SetMass(static_cast<RealType>(1.0));
+    arm->SetInertiaDiagonal(Vector3(0.05, 0.05, 0.05));
+    hinge->AddChild(arm);
+    edited_root->AddChild(async_robot);
+
+    ASSERT_TRUE(simulation.SetAsyncSteppingEnabled(true));
+    ScenePlayStartOptions async_internal_opts;
+    async_internal_opts.run_node_scripts = false;
+    async_internal_opts.override_backend = PhysicsBackendType::Null;
+    ASSERT_TRUE(editor->PlayScene(async_internal_opts)) << editor->GetScenePlaySessionLastError();
+    auto pump_until = [&](auto predicate) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            editor->AdvancePlayPhysics(0.0);
+            if (predicate()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+    ASSERT_TRUE(pump_until([&]() { return simulation.IsWorldReady() && !simulation.IsAsyncOperationPending(); }));
+    ASSERT_TRUE(editor->PauseScene());
+    EXPECT_TRUE(simulation.IsPaused());
+
+    const ScenePlayResetResult internal_async_reset = editor->ResetScenePlaySessionWithStatus();
+    ASSERT_NE(internal_async_reset, ScenePlayResetResult::Failed);
+    ASSERT_TRUE(pump_until([&]() {
+        return !editor->HasPendingDeferredPlayReset() &&
+               editor->IsScenePlaySessionRunning() &&
+               simulation.IsWorldReady() &&
+               !simulation.IsAsyncOperationPending();
+    }));
+    auto* rt_async_robot = Object::PointerCastTo<Robot3D>(
+            editor->GetActiveSceneRoot()->GetNodeOrNull(NodePath("AsyncMotionBot")));
+    ASSERT_NE(rt_async_robot, nullptr);
+    EXPECT_EQ(rt_async_robot->GetMode(), RobotMode::Motion);
+    EXPECT_EQ(async_robot->GetMode(), RobotMode::Assembly);
+
+    ASSERT_TRUE(editor->StopScene());
+    ASSERT_TRUE(pump_until([&]() { return !simulation.IsWorkerRetiring(); }));
+
+    editor_tree->Finalize();
+    Object::Delete(editor_tree);
 }

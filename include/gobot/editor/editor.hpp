@@ -51,6 +51,7 @@ class PlanningSceneBridge;
 class InteractiveIKGhostSession;
 class MotionPlanningSession;
 class TrajectoryExecutionSession;
+enum class RobotMode;
 class Robot3D;
 class WindowInterface;
 struct FlattenedExportReport;
@@ -199,6 +200,9 @@ public:
                                                   const Affine3& world_transform,
                                                   bool apply_world_transform,
                                                   std::string* out_error = nullptr);
+
+    // Authoring transaction helper for persisted Robot3D::mode (routes through SceneCommandStack).
+    bool SetRobotMode(Robot3D* robot, RobotMode mode);
 
     bool ReplaceSceneInstance(Node* instance_root,
                               const std::string& new_scene_path,

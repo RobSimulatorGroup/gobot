@@ -2133,15 +2133,28 @@ void SceneView3DPanel::ToolBar(const ImVec2& screen_position)
     begin_next_group(4);
 
     {
-        const bool robot_available = active_robot != nullptr;
-        const bool assembly_mode = robot_available && active_robot->GetMode() == RobotMode::Assembly;
-        const bool motion_mode = robot_available && active_robot->GetMode() == RobotMode::Motion;
+        const bool play_active = Editor::GetInstance()->IsPlayActiveOrResetPending();
+        const bool robot_available = active_robot != nullptr && !play_active;
+        const bool assembly_mode = active_robot != nullptr && active_robot->GetMode() == RobotMode::Assembly;
+        const bool motion_mode = active_robot != nullptr && active_robot->GetMode() == RobotMode::Motion;
 
-        draw_toolbar_button("assembly_mode", ICON_MDI_ROBOT_INDUSTRIAL, "Robot assembly mode: edit links and structure", assembly_mode, robot_available, [&]() {
-            active_robot->SetMode(RobotMode::Assembly);
+        draw_toolbar_button("assembly_mode",
+                            ICON_MDI_ROBOT_INDUSTRIAL,
+                            play_active ? "Robot mode is locked while Scene Play is active"
+                                        : "Robot assembly mode: edit links and structure",
+                            assembly_mode,
+                            robot_available,
+                            [&]() {
+            Editor::GetInstance()->SetRobotMode(active_robot, RobotMode::Assembly);
         });
-        draw_toolbar_button("motion_mode", ICON_MDI_AXIS_ARROW, "Robot motion mode: edit joint positions", motion_mode, robot_available, [&]() {
-            active_robot->SetMode(RobotMode::Motion);
+        draw_toolbar_button("motion_mode",
+                            ICON_MDI_AXIS_ARROW,
+                            play_active ? "Robot mode is locked while Scene Play is active"
+                                        : "Robot motion mode: edit joint positions",
+                            motion_mode,
+                            robot_available,
+                            [&]() {
+            Editor::GetInstance()->SetRobotMode(active_robot, RobotMode::Motion);
         });
         auto* ik_session = Editor::GetInstance()->GetIKGhostSession();
         const bool ik_available = ik_session != nullptr && InteractiveIKGhostSession::IsAvailable() &&

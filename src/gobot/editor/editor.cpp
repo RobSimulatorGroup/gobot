@@ -1083,6 +1083,29 @@ void SelectEditorPlayBackend(SimulationServer* simulation) {
     LOG_INFO("Editor Play selected MuJoCo CPU physics backend.");
 }
 
+// Enable Motion mode on top-level runtime Robot3D clones strictly AFTER compiling the
+// physics world (so q=0 assembly geometry compiles cleanly while SyncRuntimeSceneFromSimulation
+// animates authored initial_position and live physics motion in the 3D viewport without
+// mutating the authored edited scene or touching SceneCommandStack).
+void EnableRuntimeRobotMotion(Node* node) {
+    if (node == nullptr) {
+        return;
+    }
+    if (auto* robot = Object::PointerCastTo<Robot3D>(node);
+        robot != nullptr && !robot->IsMountedSubRobot() &&
+        robot->GetMode() != RobotMode::Motion) {
+        robot->SetMode(RobotMode::Motion);
+    }
+    for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+        EnableRuntimeRobotMotion(node->GetChild(static_cast<int>(i)));
+    }
+}
+
+bool ShouldSyncRuntimeSceneOnTransition(const SimulationServer* simulation) {
+    return simulation != nullptr &&
+           (!simulation->HasExternalSession() || !simulation->IsSessionAsynchronous());
+}
+
 } // namespace
 
 Editor* Editor::s_singleton = nullptr;
@@ -1747,6 +1770,9 @@ void Editor::RequestNewEditedScene() {
 }
 
 void Editor::RequestImportSceneFromPath(const std::string& path) {
+    if (path.empty()) {
+        return;
+    }
     RequestSceneSwitch([this, path]() {
         if (LoadEditedScene(path)) {
             current_scene_path_ = NativeScenePathForImport(std::filesystem::path(path));
@@ -1754,6 +1780,9 @@ void Editor::RequestImportSceneFromPath(const std::string& path) {
             RestoreCurrentSceneViewState();
             if (engine_context_ != nullptr) {
                 engine_context_->MarkSceneDirtyBaseline();
+            } else {
+                scene_dirty_ = true;
+                ++scene_change_version_;
             }
             loaded_dependency_disk_state_.clear();
             if (scene_bundle_panel_ != nullptr) {
@@ -1761,6 +1790,7 @@ void Editor::RequestImportSceneFromPath(const std::string& path) {
             }
             LOG_INFO("Imported scene: {}. Native save target: {}", path, current_scene_path_);
         } else {
+            SetAuthoringStatusNotice(true, "Failed to import scene: " + path);
             LOG_ERROR("Failed to import scene: {}", path);
         }
     });
@@ -2130,6 +2160,31 @@ bool Editor::ImportRobotModelToEditedSceneAtTransform(const std::string& model_p
     SetAuthoringStatusNotice(false, "Imported '" + std::filesystem::path(norm_path).filename().string() +
                                     "' in-memory (undoable; no source directory files written)");
     return true;
+}
+
+bool Editor::SetRobotMode(Robot3D* robot, RobotMode mode) {
+    if (IsPlayActiveOrResetPending()) {
+        LOG_WARN("Cannot change Robot3D mode while Scene Play is active.");
+        return false;
+    }
+    Node3D* edited_root = GetEditedSceneRoot();
+    if (robot == nullptr || edited_root == nullptr || engine_context_ == nullptr ||
+        robot->IsDeletedInUndo() ||
+        (robot != edited_root && !edited_root->IsAncestorOf(robot))) {
+        return false;
+    }
+    if (robot->GetMode() == mode) {
+        return true;
+    }
+    const std::string command_name = mode == RobotMode::Motion
+            ? "Set Robot Mode (Motion)"
+            : "Set Robot Mode (Assembly)";
+    return engine_context_->ExecuteSceneCommand(std::make_unique<SetNodePropertyCommand>(
+            robot->GetInstanceId(),
+            "mode",
+            Variant(mode),
+            /*allow_merge=*/false,
+            command_name));
 }
 
 bool Editor::ReplaceSceneInstance(Node* instance_root,
@@ -5654,9 +5709,10 @@ bool Editor::CompletePostResetSetup(
                 RequestPlayError(error.empty() ? "Failed to build the runtime physics world." : error);
                 return false;
             }
+            EnableRuntimeRobotMotion(runtime_root);
         }
         simulation->SetPaused(restore_paused);
-        if ((!simulation->HasExternalSession() || !simulation->IsSessionAsynchronous()) &&
+        if (ShouldSyncRuntimeSceneOnTransition(simulation) &&
             !SyncRuntimeSceneFromSimulation()) {
             return false;
         }
@@ -5889,29 +5945,15 @@ bool Editor::PlayScene(ScenePlayStartOptions options) {
             RequestPlayError(error.empty() ? "Failed to build the runtime physics world." : error);
             return false;
         }
-        // Enable Motion mode on top-level runtime Robot3D clones strictly AFTER compiling the
-        // physics world (so q=0 assembly geometry compiles cleanly while SyncRuntimeSceneFromSimulation
-        // animates authored initial_position and live physics motion in the 3D viewport without
-        // mutating the authored edited scene).
-        auto enable_runtime_robot_motion = [](Node* node, auto&& self_ref) -> void {
-            if (node == nullptr) {
-                return;
-            }
-            if (auto* robot = Object::PointerCastTo<Robot3D>(node);
-                robot != nullptr && !robot->IsMountedSubRobot() &&
-                robot->GetMode() != RobotMode::Motion) {
-                robot->SetMode(RobotMode::Motion);
-            }
-            for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
-                self_ref(node->GetChild(static_cast<int>(i)), self_ref);
-            }
-        };
-        enable_runtime_robot_motion(play_root, enable_runtime_robot_motion);
+        EnableRuntimeRobotMotion(play_root);
     } else {
         simulation->SetSyncSceneOnFixedStep(false);
     }
 
     simulation->SetPaused(false);
+    if (!ShouldSyncRuntimeSceneOnTransition(simulation)) {
+        return true;
+    }
     return SyncRuntimeSceneFromSimulation();
 }
 
@@ -5919,8 +5961,16 @@ bool Editor::PauseScene() {
     if (!SimulationServer::HasInstance()) {
         return false;
     }
-    SimulationServer::GetInstance()->SetPaused(true);
-    SimulationServer::GetInstance()->SetSyncSceneOnFixedStep(true);
+    SimulationServer* simulation = SimulationServer::GetInstance();
+    simulation->SetPaused(true);
+    simulation->SetSyncSceneOnFixedStep(true);
+    if (IsScenePlaySessionRunning() &&
+        simulation->HasActiveSession() &&
+        simulation->GetSceneRoot() == scene_play_session_->GetRuntimeRoot() &&
+        !simulation->IsFaulted() &&
+        ShouldSyncRuntimeSceneOnTransition(simulation)) {
+        return SyncRuntimeSceneFromSimulation();
+    }
     return true;
 }
 
@@ -7486,8 +7536,8 @@ void Editor::DrawUnsavedSceneDialog() {
     }
     ImGui::SameLine();
     if (ImGui::Button("Don't Save")) {
-        ClearSceneDirty();
         if (pending_quit_request_) {
+            ClearSceneDirty();
             pending_quit_request_ = false;
             SaveCurrentSceneViewState();
             if (SceneTree* scene_tree = GetTreeOrNull(); scene_tree != nullptr) {

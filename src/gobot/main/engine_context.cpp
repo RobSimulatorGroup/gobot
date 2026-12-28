@@ -728,7 +728,7 @@ void EngineContext::MarkSceneClean() {
 }
 
 void EngineContext::MarkSceneDirtyBaseline() {
-    scene_command_stack_.Clear();
+    scene_command_stack_.MarkDirtyBaseline();
     NotifySceneMutated();
 }
 

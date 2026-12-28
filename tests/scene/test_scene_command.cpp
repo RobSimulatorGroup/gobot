@@ -6120,3 +6120,42 @@ TEST_F(TestSceneCommand, p3_2b_compound_group_commands_read_live_state_and_prese
     tree->Finalize();
     Object::Delete(tree);
 }
+
+TEST_F(TestSceneCommand, s46b_mark_dirty_baseline_clears_history_and_persists_dirty_until_clean) {
+    using namespace gobot;
+
+    auto* world = Object::New<Node3D>();
+    world->SetName("World");
+    root = world;
+
+    SceneCommandStack stack;
+    stack.MarkClean();
+    ASSERT_FALSE(stack.IsDirty());
+
+    ASSERT_TRUE(stack.Execute(std::make_unique<RenameNodeCommand>(world->GetInstanceId(), "Renamed")));
+    ASSERT_TRUE(stack.CanUndo());
+    ASSERT_TRUE(stack.IsDirty());
+
+    // MarkDirtyBaseline clears undo/redo history while marking the baseline itself unsaved/dirty.
+    const std::size_t version_before = stack.GetVersion();
+    stack.MarkDirtyBaseline();
+    EXPECT_FALSE(stack.CanUndo());
+    EXPECT_FALSE(stack.CanRedo());
+    EXPECT_TRUE(stack.IsDirty());
+    EXPECT_GT(stack.GetVersion(), version_before);
+
+    // Executing and undoing back to the unsaved baseline must remain dirty.
+    ASSERT_TRUE(stack.Execute(std::make_unique<RenameNodeCommand>(world->GetInstanceId(), "AfterImport")));
+    EXPECT_TRUE(stack.IsDirty());
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(world->GetName(), "Renamed");
+    EXPECT_TRUE(stack.IsDirty());
+
+    // Once saved (MarkClean), dirty clears and subsequent edit + undo returns cleanly to saved state.
+    stack.MarkClean();
+    EXPECT_FALSE(stack.IsDirty());
+    ASSERT_TRUE(stack.Execute(std::make_unique<RenameNodeCommand>(world->GetInstanceId(), "PostSave")));
+    EXPECT_TRUE(stack.IsDirty());
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_FALSE(stack.IsDirty());
+}
