@@ -15,6 +15,7 @@ from packaging.requirements import Requirement
 REQUIRED_PAYLOAD = {
     "gobot/__init__.py",
     "gobot/gobot_editor",
+    "gobot/gobot_scene_export",
     "gobot/libgobot.so",
     "gobot/libgobot_editor_runtime.so",
     "gobot/libgobot_planning.so",
@@ -89,6 +90,7 @@ REQUIRED_PAYLOAD = {
     "gobot/examples/g1_velocity/policies/g1_velocity.onnx.manifest.json",
     "gobot/examples/g1_velocity/policies/g1_velocity.verification.json",
     "gobot_cli/editor.py",
+    "gobot_cli/scene_export.py",
 }
 GO1_POLICY_PAYLOAD = {"gobot/examples/go1/policies/go1_velocity.onnx"}
 REQUIRED_DEPENDENCIES = {
@@ -152,11 +154,11 @@ def verify_wheel(path: Path) -> list[str]:
         for module in ("_core", "_coal_native"):
             if not any(name.startswith(f"gobot/{module}.") and name.endswith(".so") for name in names):
                 errors.append(f"missing payload: gobot/{module}.<python-abi>.so")
-        nvrtc_path = "gobot/luisa/luisa_nvrtc"
-        if nvrtc_path in names:
-            nvrtc_mode = wheel.getinfo(nvrtc_path).external_attr >> 16
-            if not nvrtc_mode & stat.S_IXUSR:
-                errors.append("gobot/luisa/luisa_nvrtc is not executable")
+        for executable_path in ("gobot/luisa/luisa_nvrtc", "gobot/gobot_scene_export"):
+            if executable_path in names:
+                mode = wheel.getinfo(executable_path).external_attr >> 16
+                if not mode & stat.S_IXUSR:
+                    errors.append(f"{executable_path} is not executable")
         packaged_cache = sorted(name for name in names if "/luisa/.cache/" in name)
         if packaged_cache:
             errors.append("contains runtime shader cache files")

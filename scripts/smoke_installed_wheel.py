@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 from importlib.metadata import PackageNotFoundError, version
+import json
 import os
 from pathlib import Path
 import runpy
@@ -13,6 +14,7 @@ import tempfile
 
 
 NATIVE_PAYLOAD = (
+    "gobot_scene_export",
     "libgobot_libuipc_solver.so",
     "libgobot.so",
     "libgobot_luisa_renderer.so",
@@ -72,12 +74,13 @@ DEFAULT_DISTRIBUTIONS = (
 )
 
 
-def missing_libraries(path: Path) -> set[str]:
+def missing_libraries(path: Path, *, env: dict[str, str] | None = None) -> set[str]:
     result = subprocess.run(
         ["ldd", str(path)],
         check=True,
         capture_output=True,
         text=True,
+        env=env,
     )
     missing: set[str] = set()
     for line in result.stdout.splitlines():
@@ -120,6 +123,7 @@ def main() -> int:
     import gobot
     from gobot import _coal_native
     from gobot_cli import editor as editor_launcher
+    from gobot_cli import scene_export as scene_export_launcher
 
     package_root = Path(gobot.__file__).resolve().parent
     verify_payload(package_root)
@@ -224,12 +228,32 @@ def Xform "World"
                 "installed wheel cannot import USD with its bundled OpenUSD runtime"
             )
 
+    scene_export_bin = scene_export_launcher._find_scene_export_executable()
+    if scene_export_bin.resolve() != (package_root / "gobot_scene_export").resolve():
+        raise RuntimeError(
+            "gobot-scene-export launcher did not resolve the installed gobot_scene_export binary"
+        )
+    scene_export_env = scene_export_launcher._with_scene_export_environment()
+    scene_export_info = subprocess.run(
+        [str(scene_export_bin), "info", "--json"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=scene_export_env,
+    )
+    info_doc = json.loads(scene_export_info.stdout)
+    if not info_doc.get("ok") or info_doc.get("build_real_precision") not in {"f32", "f64"}:
+        raise RuntimeError(f"unexpected gobot_scene_export info payload: {info_doc!r}")
+
     unexpected_missing: dict[str, set[str]] = {}
     for relative_path in ELF_PAYLOAD:
         missing = missing_libraries(package_root / relative_path)
         unexpected = missing - ALLOWED_MISSING_LIBRARIES
         if unexpected:
             unexpected_missing[relative_path] = unexpected
+    cli_missing = missing_libraries(scene_export_bin, env=scene_export_env) - ALLOWED_MISSING_LIBRARIES
+    if cli_missing:
+        unexpected_missing["gobot_scene_export"] = cli_missing
     if unexpected_missing:
         details = "; ".join(
             f"{path}: {', '.join(sorted(libraries))}"

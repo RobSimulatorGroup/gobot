@@ -56,6 +56,7 @@ void PrintTopLevelHelp() {
     std::cout << "Headless read-only Gobot .jscn scene asset workflow CLI.\n"
               << "\n"
               << "Usage:\n"
+              << "  gobot_scene_export info [--json]\n"
               << "  gobot_scene_export [export] --scene <path> (--out <dir> | --print-json) [options]\n"
               << "  gobot_scene_export validate --scene <path> [options]\n"
               << "  gobot_scene_export verify-bundle --bundle <dir> [--against-project <dir>] [options]\n"
@@ -70,6 +71,39 @@ void PrintTopLevelHelp() {
               << "  4  Breaking semantic diff detected (--fail-on-breaking)\n"
               << "\n"
               << "Run `gobot_scene_export <subcommand> --help` for subcommand options.\n";
+}
+
+int RunInfoCommand(int argc, char** argv) {
+    cxxopts::Options cli(
+            "gobot_scene_export info",
+            "Print build precision, MuJoCo support, bundle format versions, and CLI capabilities as JSON.");
+    cli.add_options()
+            ("json", "Emit machine-readable JSON output (default)",
+             cxxopts::value<bool>()->default_value("true"))
+            ("h,help", "Print usage");
+
+    cxxopts::ParseResult args;
+    try {
+        args = cli.parse(argc, argv);
+    } catch (const std::exception& e) {
+        std::cerr << "Error parsing arguments: " << e.what() << "\n" << cli.help() << std::endl;
+        return static_cast<int>(gobot::SceneWorkflowExitCode::InvalidArguments);
+    }
+
+    if (args.count("help") > 0) {
+        std::cout << cli.help() << std::endl;
+        return static_cast<int>(gobot::SceneWorkflowExitCode::Ok);
+    }
+
+    if (!args.unmatched().empty()) {
+        std::cerr << "Error: unexpected positional argument '" << args.unmatched().front()
+                  << "'.\n" << cli.help() << std::endl;
+        return static_cast<int>(gobot::SceneWorkflowExitCode::InvalidArguments);
+    }
+
+    const gobot::SceneWorkflowInfoReport info = gobot::SceneBundleWorkflow::GetWorkflowInfo();
+    std::cout << gobot::SceneBundleWorkflow::ToJson(info).dump(2) << std::endl;
+    return static_cast<int>(gobot::SceneWorkflowExitCode::Ok);
 }
 
 int RunExportCommand(int argc, char** argv) {
@@ -454,7 +488,7 @@ int main(int argc, char** argv) {
             PrintTopLevelHelp();
             return static_cast<int>(gobot::SceneWorkflowExitCode::Ok);
         }
-        if (cmd == "export" || cmd == "validate" || cmd == "verify-bundle" ||
+        if (cmd == "info" || cmd == "export" || cmd == "validate" || cmd == "verify-bundle" ||
             cmd == "batch" || cmd == "diff-bundles") {
             std::vector<char*> sub_argv;
             sub_argv.reserve(static_cast<std::size_t>(argc - 1));
@@ -463,6 +497,7 @@ int main(int argc, char** argv) {
                 sub_argv.push_back(argv[i]);
             }
             const int sub_argc = static_cast<int>(sub_argv.size());
+            if (cmd == "info") return RunInfoCommand(sub_argc, sub_argv.data());
             if (cmd == "export") return RunExportCommand(sub_argc, sub_argv.data());
             if (cmd == "validate") return RunValidateCommand(sub_argc, sub_argv.data());
             if (cmd == "verify-bundle") return RunVerifyBundleCommand(sub_argc, sub_argv.data());

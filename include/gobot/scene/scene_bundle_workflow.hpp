@@ -268,9 +268,44 @@ struct SceneCatalogBatchReport {
     std::vector<SceneCatalogBatchEntryReport> results;
 };
 
+struct SceneWorkflowCapabilities {
+    bool info{true};
+    bool strict_f64_export{false};
+    bool strict_f64_validate{false};
+    bool f32_preview_export{true};
+    bool f32_preview_validate{true};
+    bool verify_bundle{true};
+    bool verify_bundle_against_project{true};
+    bool verify_f64_bundle{true};
+    bool diff_bundles{true};
+    bool diff_f64_bundle{true};
+    bool batch_verify{true};
+    bool batch_strict_f64_export{false};
+    bool batch_strict_f64_validate{false};
+    bool mujoco_artifact_export{false};
+};
+
+struct SceneWorkflowInfoReport {
+    std::uint32_t schema_version{kSceneWorkflowToolSchemaVersion};
+    bool ok{true};
+    std::string gobot_version;
+    std::string gobot_version_commit;
+    std::uint32_t bundle_format_version{kReadOnlySceneDescriptorSchemaVersion};
+    std::uint32_t descriptor_schema_version{kReadOnlySceneDescriptorSchemaVersion};
+    std::uint32_t workflow_schema_version{kSceneWorkflowToolSchemaVersion};
+    std::string build_real_precision;
+    bool is_double_precision_build{false};
+    std::uint32_t real_t_bytes{0};
+    bool mujoco_enabled{false};
+    std::string strict_export_default_precision{"f64"};
+    SceneWorkflowCapabilities capabilities;
+};
+
 // Single authoritative C++ workflow pipeline shared by Headless CLI, Python bindings, and Editor.
 class GOBOT_EXPORT SceneBundleWorkflow {
 public:
+    static SceneWorkflowInfoReport GetWorkflowInfo();
+
     static SceneValidationReport ValidateSceneFromPath(
             const std::string& scene_path,
             const ReadOnlySceneExportOptions& options = {});
@@ -324,6 +359,7 @@ public:
             const std::string& catalog_path,
             const SceneCatalogBatchOptions& options = {});
 
+    static Json ToJson(const SceneWorkflowInfoReport& report);
     static Json ToJson(const SceneValidationReport& report);
     static Json ToJson(const SceneBundleExportReport& report);
     static Json ToJson(const SceneBundleVerifyReport& report);

@@ -665,6 +665,17 @@ set_tests_properties(test_python_editor_launcher
 )
 
 add_test(
+        NAME test_python_scene_export_cli
+        COMMAND ${Python3_EXECUTABLE} -S
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_scene_export_cli.py
+)
+set_tests_properties(test_python_scene_export_cli
+        PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};GOBOT_SCENE_EXPORT_BIN=$<TARGET_FILE:gobot_scene_export>"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
+
+add_test(
         NAME test_python_build_backend
         COMMAND ${Python3_EXECUTABLE} -S
                 ${CMAKE_CURRENT_SOURCE_DIR}/python/test_build_backend.py

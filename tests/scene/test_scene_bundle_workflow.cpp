@@ -1295,4 +1295,330 @@ TEST(TestSceneBundleWorkflow, initial_self_contact_preflight_aggregates_respects
 #endif
 }
 
+TEST(TestSceneBundleWorkflow, workflow_info_and_precision_capability_contract) {
+    const SceneWorkflowInfoReport info = SceneBundleWorkflow::GetWorkflowInfo();
+    const bool is_f64 = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    EXPECT_TRUE(info.ok);
+    EXPECT_EQ(info.schema_version, kSceneWorkflowToolSchemaVersion);
+    EXPECT_EQ(info.bundle_format_version, kReadOnlySceneDescriptorSchemaVersion);
+    EXPECT_EQ(info.descriptor_schema_version, kReadOnlySceneDescriptorSchemaVersion);
+    EXPECT_EQ(info.workflow_schema_version, kSceneWorkflowToolSchemaVersion);
+    EXPECT_FALSE(info.gobot_version.empty());
+    EXPECT_EQ(info.build_real_precision, is_f64 ? "f64" : "f32");
+    EXPECT_EQ(info.is_double_precision_build, is_f64);
+    EXPECT_EQ(info.real_t_bytes, static_cast<std::uint32_t>(sizeof(RealType)));
+    EXPECT_EQ(info.mujoco_enabled, ReadOnlySceneExtractor::IsMuJoCoArtifactSupported());
+    EXPECT_EQ(info.strict_export_default_precision, "f64");
+    EXPECT_TRUE(info.capabilities.info);
+    EXPECT_EQ(info.capabilities.strict_f64_export, is_f64);
+    EXPECT_EQ(info.capabilities.strict_f64_validate, is_f64);
+    EXPECT_TRUE(info.capabilities.f32_preview_export);
+    EXPECT_TRUE(info.capabilities.f32_preview_validate);
+    EXPECT_TRUE(info.capabilities.verify_bundle);
+    EXPECT_TRUE(info.capabilities.verify_bundle_against_project);
+    EXPECT_TRUE(info.capabilities.verify_f64_bundle);
+    EXPECT_TRUE(info.capabilities.diff_bundles);
+    EXPECT_TRUE(info.capabilities.diff_f64_bundle);
+    EXPECT_TRUE(info.capabilities.batch_verify);
+    EXPECT_EQ(info.capabilities.batch_strict_f64_export, is_f64);
+    EXPECT_EQ(info.capabilities.batch_strict_f64_validate, is_f64);
+    EXPECT_EQ(info.capabilities.mujoco_artifact_export, info.mujoco_enabled);
+
+    const Json info_json = SceneBundleWorkflow::ToJson(info);
+    EXPECT_EQ(info_json.at("build_real_precision").get<std::string>(), info.build_real_precision);
+    EXPECT_EQ(info_json.at("bundle_format_version").get<std::uint32_t>(), 1u);
+    EXPECT_EQ(info_json.at("mujoco_enabled").get<bool>(), info.mujoco_enabled);
+    EXPECT_EQ(info_json.at("capabilities").at("strict_f64_export").get<bool>(), is_f64);
+    EXPECT_TRUE(info_json.at("capabilities").at("verify_bundle_against_project").get<bool>());
+
+    if (!is_f64) {
+        WorkflowTempProject project("f32_gate");
+        ProjectSettings::Scope scope(&project.settings);
+        BuildToolScene(project.dir / "tools" / "tool_v1.jscn", "EndEffector", "suction_pad");
+        const std::string s1 = BuildModularSceneVariant(project, "worlds/s1.jscn", ModularProjectVariant{});
+
+        ReadOnlySceneExportOptions strict_opts;
+        strict_opts.require_double_precision = true;
+        const SceneValidationReport vr = SceneBundleWorkflow::ValidateSceneFromPath(s1, strict_opts);
+        EXPECT_FALSE(vr.ok);
+        EXPECT_EQ(vr.error_code, ReadOnlySceneExportErrorCode::PrecisionMismatch);
+        EXPECT_NE(vr.error.find("-DGOB_REAL_T_IS_DOUBLE=ON"), std::string::npos);
+        EXPECT_NE(vr.error.find("--allow-f32"), std::string::npos);
+        EXPECT_NE(vr.error.find("verify-bundle"), std::string::npos);
+
+        const std::filesystem::path out_dir = project.dir / "blocked_f32_export";
+        const SceneBundleExportReport er =
+                SceneBundleWorkflow::ExportSceneBundleFromPath(s1, out_dir.string(), strict_opts);
+        EXPECT_FALSE(er.ok);
+        EXPECT_EQ(er.error_code, ReadOnlySceneExportErrorCode::PrecisionMismatch);
+        EXPECT_FALSE(std::filesystem::exists(out_dir));
+    }
+
+#ifdef GOBOT_SCENE_EXPORT_BIN
+    WorkflowTempProject cli_project("cli_info");
+    const std::filesystem::path out_file = cli_project.dir / "info_out.json";
+    const std::filesystem::path err_file = cli_project.dir / "info_err.txt";
+    const std::string bin = std::string("\"") + GOBOT_SCENE_EXPORT_BIN + "\"";
+    auto run_raw = [&](const std::string& args) -> int {
+        const std::string cmd = bin + " " + args + " >\"" + out_file.string() +
+                                "\" 2>\"" + err_file.string() + "\"";
+        return ExtractExitCode(std::system(cmd.c_str()));
+    };
+
+    for (const std::string& args : {std::string("info"), std::string("info --json")}) {
+        EXPECT_EQ(run_raw(args), 0);
+        EXPECT_TRUE(ReadFileBytes(err_file).empty());
+        const Json doc = Json::parse(ReadFileBytes(out_file));
+        EXPECT_TRUE(doc.at("ok").get<bool>());
+        EXPECT_EQ(doc.at("build_real_precision").get<std::string>(), info.build_real_precision);
+        EXPECT_EQ(doc.at("bundle_format_version").get<std::uint32_t>(), 1u);
+        EXPECT_EQ(doc.at("mujoco_enabled").get<bool>(), info.mujoco_enabled);
+        EXPECT_EQ(doc.at("capabilities").at("strict_f64_export").get<bool>(), is_f64);
+    }
+
+    EXPECT_EQ(run_raw("info --help"), 0);
+    EXPECT_NE(ReadFileBytes(out_file).find("--json"), std::string::npos);
+    EXPECT_EQ(run_raw("info --unknown-flag"), 2);
+#endif
+}
+
+TEST(TestSceneBundleWorkflow, cross_precision_high_precision_f64_bundle_verify_and_diff) {
+    // Construct a synthetic high-precision f64 Scene Bundle containing double-precision values
+    // that cannot be represented exactly in float32 (ULP differences ~5e-8 < float32 ULP 1.19e-7).
+    // Both f32 and f64 builds must verify, detect tampering, and diff this bundle in full f64 precision.
+    WorkflowTempProject project("cross_prec_f64_bundle");
+    const std::filesystem::path scene_fs = project.dir / "worlds" / "precision_cell.jscn";
+    const std::string scene_bytes =
+            "{\n"
+            "  \"__VERSION__\": 1,\n"
+            "  \"__TYPE__\": \"PackedScene\",\n"
+            "  \"__NODES__\": [],\n"
+            "  \"__PRECISION_MARKER__\": 3.7524578917878086\n"
+            "}\n";
+    WriteFileBytes(scene_fs, scene_bytes);
+    const std::string scene_sha = ReadOnlySceneExtractor::ComputeSha256Hex(scene_bytes);
+
+    auto make_high_precision_descriptor = [&](double inertia_diag_x, double joint_upper) -> Json {
+        // High-precision unit quaternion: normalized (0.9238795325112867, 0.22094238269039457, 0.22094238269039457, 0.22094238269039457)
+        // Check norm: 0.8535533905932737 + 3 * 0.04881553646890876 = 1.0000000000000000.
+        const Json unit_q = Json::array({
+                0.9238795325112867,
+                0.22094238269039457,
+                0.22094238269039457,
+                0.22094238269039457,
+        });
+        const Json hp_pose = {
+                {"position_m", Json::array({1.0000001192092896, -0.5000000596046448, 0.7500000298023224})},
+                {"quaternion_wxyz", unit_q},
+        };
+        return Json{
+                {"schema_version", 1},
+                {"provenance", {
+                        {"allow_f32_preview", false},
+                        {"build_real_precision", "f64"},
+                        {"source_scene_path", "res://worlds/precision_cell.jscn"},
+                        {"referenced_scenes", Json::array({
+                                {{"path", "res://worlds/precision_cell.jscn"}, {"sha256", scene_sha}},
+                        })},
+                        {"referenced_resources", Json::array()},
+                }},
+                {"conventions", {{"frame", "right_handed_z_up"}}},
+                {"physics_settings", {{"fixed_time_step_s", 0.0020000000474974513}}},
+                {"robots", Json::array({
+                        {
+                                {"name", "PrecisionBot"},
+                                {"scene_path", "/PrecisionBot"},
+                                {"stable_id", 1001u},
+                                {"stable_id_source", "authored"},
+                                {"stable_key", "id:1001"},
+                                {"standalone_rigid_body", false},
+                                {"source_scene_path", "res://worlds/precision_cell.jscn"},
+                                {"world_pose", hp_pose},
+                                {"links", Json::array({
+                                        {
+                                                {"name", "base_link"},
+                                                {"scene_path", "/PrecisionBot/base_link"},
+                                                {"stable_id", 1002u},
+                                                {"stable_id_source", "authored"},
+                                                {"stable_key", "id:1002"},
+                                                {"role", "base"},
+                                                {"local_pose", hp_pose},
+                                                {"world_pose", hp_pose},
+                                                {"inertial", {
+                                                        {"has_inertial", true},
+                                                        {"mass_kg", 4.123456789012345},
+                                                        {"com_m", Json::array({0.0123456789012345, -0.0234567890123456, 0.0345678901234567})},
+                                                        {"inertia_quat_wxyz", unit_q},
+                                                        {"diagonal", Json::array({inertia_diag_x, 0.2500000149011612, 0.3750000223517418})},
+                                                        {"off_diagonal", Json::array({1.23456789e-5, -2.34567891e-5, 3.45678912e-5})},
+                                                        {"gravity_compensation", 0.0},
+                                                }},
+                                                {"collision_shapes", Json::array()},
+                                        },
+                                })},
+                                {"joints", Json::array({
+                                        {
+                                                {"name", "j1"},
+                                                {"scene_path", "/PrecisionBot/j1"},
+                                                {"stable_id", 1003u},
+                                                {"stable_id_source", "authored"},
+                                                {"stable_key", "id:1003"},
+                                                {"joint_type", "revolute"},
+                                                {"parent_link", "base_link"},
+                                                {"child_link", "base_link"},
+                                                {"axis", Json::array({0.0, 0.0, 1.0})},
+                                                {"local_pose", hp_pose},
+                                                {"world_pose", hp_pose},
+                                                {"limits", {
+                                                        {"lower", -3.7524578917878086},
+                                                        {"upper", joint_upper},
+                                                        {"effort", 85.00000012345678},
+                                                        {"velocity", 2.500000098765432},
+                                                }},
+                                                {"dynamics", {
+                                                        {"damping", 0.1250000123456789},
+                                                        {"armature", 0.0150000098765432},
+                                                        {"friction_loss", 0.0050000045678901},
+                                                }},
+                                                {"state_separation", {
+                                                        {"reference_position", 0.0},
+                                                        {"initial_position", 3.7524578917878086},
+                                                        {"initial_velocity", 0.0},
+                                                }},
+                                                {"actuator", Json::object()},
+                                        },
+                                })},
+                                {"attachment_pads", Json::array()},
+                                {"sensors", Json::array()},
+                        },
+                })},
+                {"cameras", Json::array()},
+                {"terrains", Json::array()},
+                {"loose_collision_shapes", Json::array()},
+                {"initial_state", Json::object()},
+        };
+    };
+
+    auto write_signed_bundle = [&](const std::filesystem::path& dir, const Json& desc) {
+        std::filesystem::create_directories(dir);
+        const std::string desc_text = desc.dump(2) + "\n";
+        const std::string desc_sha = ReadOnlySceneExtractor::ComputeSha256Hex(desc_text);
+        WriteFileBytes(dir / "scene_descriptor.v1.json", desc_text);
+        Json manifest = {
+                {"schema_version", 1},
+                {"build_real_precision", "f64"},
+                {"allow_f32_preview", false},
+                {"source_scene_path", "res://worlds/precision_cell.jscn"},
+                {"descriptor_relpath", "scene_descriptor.v1.json"},
+                {"descriptor_sha256", desc_sha},
+                {"files", Json::array({
+                        {
+                                {"relpath", "scene_descriptor.v1.json"},
+                                {"sha256", desc_sha},
+                                {"bytes", static_cast<std::uint64_t>(desc_text.size())},
+                        },
+                })},
+        };
+        const std::string manifest_text = manifest.dump(2) + "\n";
+        const std::string manifest_sha = ReadOnlySceneExtractor::ComputeSha256Hex(manifest_text);
+        WriteFileBytes(dir / "manifest.json", manifest_text);
+        WriteFileBytes(dir / "manifest.sha256",
+                       manifest_sha + "  manifest.json\n" +
+                       desc_sha + "  scene_descriptor.v1.json\n");
+    };
+
+    const double base_inertia_x = 1.0000000000000000;
+    const double shifted_inertia_x = 1.0000000500000000; // 5e-8 delta (< float32 ULP 1.19e-7 at 1.0!)
+    const double base_joint_upper = 3.7524578917878086;
+    const double shifted_joint_upper = 3.7524579417878086; // 5e-8 delta (< float32 ULP 2.38e-7 at 3.75!)
+
+    const std::filesystem::path bundle_a = project.dir / "bundle_f64_a";
+    const std::filesystem::path bundle_b = project.dir / "bundle_f64_b";
+    write_signed_bundle(bundle_a, make_high_precision_descriptor(base_inertia_x, base_joint_upper));
+    write_signed_bundle(bundle_b, make_high_precision_descriptor(shifted_inertia_x, shifted_joint_upper));
+
+    // 1. Positive control: strict f64 verification (standalone + --against-project) passes on BOTH f32 & f64 builds.
+    SceneBundleVerifyOptions vopts;
+    vopts.require_double_precision = true;
+    vopts.verify_sha256 = true;
+    const SceneBundleVerifyReport standalone_vr = SceneBundleWorkflow::VerifySceneBundle(bundle_a.string(), vopts);
+    ASSERT_TRUE(standalone_vr.ok) << standalone_vr.error;
+    EXPECT_EQ(standalone_vr.build_real_precision, "f64");
+
+    vopts.against_project_dir = project.dir.string();
+    const SceneBundleVerifyReport project_vr = SceneBundleWorkflow::VerifySceneBundle(bundle_a.string(), vopts);
+    ASSERT_TRUE(project_vr.ok) << project_vr.error;
+    EXPECT_FALSE(project_vr.stale);
+
+    // 2. Cross-precision semantic diff detects sub-float32-ULP (5e-8) inertia & joint deltas in full f64 precision.
+    SceneBundleDiffOptions dopts;
+    dopts.require_double_precision = true;
+    dopts.param_tolerance = 1e-9;
+    const SceneBundleDiffReport diff = SceneBundleWorkflow::DiffSceneBundles(bundle_a.string(), bundle_b.string(), dopts);
+    ASSERT_TRUE(diff.ok) << diff.error;
+    EXPECT_TRUE(diff.has_changes);
+    EXPECT_TRUE(diff.has_breaking_changes);
+    EXPECT_GE(diff.physics_changed_count, 2u);
+    bool saw_inertia_delta = false;
+    bool saw_joint_upper_delta = false;
+    for (const auto& ed : diff.entity_diffs) {
+        for (const auto& fd : ed.field_deltas) {
+            if (fd.field == "inertial.diagonal") saw_inertia_delta = true;
+            if (fd.field == "limits.upper") saw_joint_upper_delta = true;
+        }
+    }
+    EXPECT_TRUE(saw_inertia_delta);
+    EXPECT_TRUE(saw_joint_upper_delta);
+
+    // 3. Negative control A: sub-float32-ULP tamper in scene_descriptor.v1.json is caught by SHA-256 verification.
+    const std::filesystem::path tampered_sha_dir = project.dir / "bundle_tampered_sha";
+    write_signed_bundle(tampered_sha_dir, make_high_precision_descriptor(base_inertia_x, base_joint_upper));
+    std::string raw_desc = ReadFileBytes(tampered_sha_dir / "scene_descriptor.v1.json");
+    const std::size_t pos = raw_desc.find("3.7524578917878086");
+    ASSERT_NE(pos, std::string::npos);
+    raw_desc.replace(pos, 18, "3.7524578917878090");
+    WriteFileBytes(tampered_sha_dir / "scene_descriptor.v1.json", raw_desc);
+    SceneBundleVerifyOptions strict_standalone;
+    strict_standalone.require_double_precision = true;
+    strict_standalone.verify_sha256 = true;
+    const SceneBundleVerifyReport tampered_vr =
+            SceneBundleWorkflow::VerifySceneBundle(tampered_sha_dir.string(), strict_standalone);
+    EXPECT_FALSE(tampered_vr.ok);
+    EXPECT_EQ(tampered_vr.error_code, "integrity_mismatch");
+
+    // 4. Negative control B: re-signed semantic tamper (negative mass or non-unit inertia quaternion) fails validation.
+    {
+        Json bad_mass_desc = make_high_precision_descriptor(base_inertia_x, base_joint_upper);
+        bad_mass_desc["robots"][0]["links"][0]["inertial"]["mass_kg"] = -0.5;
+        const std::filesystem::path bad_mass_dir = project.dir / "bundle_bad_mass";
+        write_signed_bundle(bad_mass_dir, bad_mass_desc);
+        const SceneBundleVerifyReport r = SceneBundleWorkflow::VerifySceneBundle(bad_mass_dir.string(), strict_standalone);
+        EXPECT_FALSE(r.ok);
+        EXPECT_EQ(r.error_code, "validation_error");
+    }
+    {
+        Json bad_iq_desc = make_high_precision_descriptor(base_inertia_x, base_joint_upper);
+        bad_iq_desc["robots"][0]["links"][0]["inertial"]["inertia_quat_wxyz"] = Json::array({1.0, 0.5, 0.0, 0.0});
+        const std::filesystem::path bad_iq_dir = project.dir / "bundle_bad_iq";
+        write_signed_bundle(bad_iq_dir, bad_iq_desc);
+        const SceneBundleVerifyReport r = SceneBundleWorkflow::VerifySceneBundle(bad_iq_dir.string(), strict_standalone);
+        EXPECT_FALSE(r.ok);
+        EXPECT_EQ(r.error_code, "validation_error");
+    }
+
+    // 5. Negative control C: sub-float32-ULP tamper in source .jscn triggers stale_bundle under --against-project.
+    const std::string mutated_scene =
+            "{\n"
+            "  \"__VERSION__\": 1,\n"
+            "  \"__TYPE__\": \"PackedScene\",\n"
+            "  \"__NODES__\": [],\n"
+            "  \"__PRECISION_MARKER__\": 3.7524578917878090\n"
+            "}\n";
+    WriteFileBytes(scene_fs, mutated_scene);
+    const SceneBundleVerifyReport stale_vr = SceneBundleWorkflow::VerifySceneBundle(bundle_a.string(), vopts);
+    EXPECT_FALSE(stale_vr.ok);
+    EXPECT_TRUE(stale_vr.stale);
+    EXPECT_EQ(stale_vr.error_code, "stale_bundle");
+}
+
 } // namespace

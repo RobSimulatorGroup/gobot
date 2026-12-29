@@ -2064,6 +2064,16 @@ void RunInitialSelfContactPreflight(const PhysicsSceneSnapshot& snapshot,
     *out_report = std::move(report);
 }
 
+std::string FormatPrecisionMismatchError(std::string_view operation) {
+    return std::string(operation) +
+           " requires a double-precision Gobot build (GOB_REAL_T_IS_DOUBLE=ON, RealType=f64), "
+           "but this binary was built with RealType=f32. Build an f64 installation or wheel with "
+           "-DGOB_REAL_T_IS_DOUBLE=ON (for Python wheels: CMAKE_ARGS=\"-DGOB_REAL_T_IS_DOUBLE=ON\"), "
+           "or pass require_double_precision=false (--allow-f32) only for non-production preview. "
+           "Note: info, verify-bundle (including --against-project), and diff-bundles support "
+           "existing f64 bundles directly on f32 builds.";
+}
+
 } // namespace
 
 const char* ToString(ReadOnlySceneExportErrorCode code) noexcept {
@@ -2132,9 +2142,7 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
 
     if (options.require_double_precision && !IsDoublePrecisionBuild()) {
         return fail(ReadOnlySceneExportErrorCode::PrecisionMismatch,
-                    "Read-only scene extraction requires a double-precision Gobot build "
-                    "(GOB_REAL_T_IS_DOUBLE=ON), but this binary was built with RealType=f32. "
-                    "Pass require_double_precision=false (--allow-f32) only for non-production preview.");
+                    FormatPrecisionMismatchError("Read-only scene extraction"));
     }
 
     if (options.fail_on_unresolved_overrides) {
@@ -3088,9 +3096,7 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::LoadAndExtractFromPathCore(
 
     if (options.require_double_precision && !IsDoublePrecisionBuild()) {
         result.error_code = ReadOnlySceneExportErrorCode::PrecisionMismatch;
-        result.error = "Read-only scene export requires a double-precision Gobot build "
-                       "(GOB_REAL_T_IS_DOUBLE=ON), but this binary was built with RealType=f32. "
-                       "Pass require_double_precision=false (--allow-f32) only for non-production preview.";
+        result.error = FormatPrecisionMismatchError("Read-only scene export");
         return result;
     }
 
@@ -3134,9 +3140,7 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::LoadAndExtractFromPath(
 
     if (options.require_double_precision && !IsDoublePrecisionBuild()) {
         result.error_code = ReadOnlySceneExportErrorCode::PrecisionMismatch;
-        result.error = "Read-only scene export requires a double-precision Gobot build "
-                       "(GOB_REAL_T_IS_DOUBLE=ON), but this binary was built with RealType=f32. "
-                       "Pass require_double_precision=false (--allow-f32) only for non-production preview.";
+        result.error = FormatPrecisionMismatchError("Read-only scene export");
         return result;
     }
 
