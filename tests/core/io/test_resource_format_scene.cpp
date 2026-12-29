@@ -201,7 +201,10 @@ TEST_F(TestResourceFormatScene, test_subresource) {
     gobot::Ref<gobot::Resource> box = gobot::ResourceLoader::Load("res://box_mesh.jres");
     ASSERT_TRUE(box->get_type().get_name() == "BoxMesh");
     auto box_load = gobot::dynamic_pointer_cast<gobot::BoxMesh>(box);
-    ASSERT_TRUE(box_load->GetWidth() ==  1.1f);
+    ASSERT_EQ(box_load->GetWidth(), static_cast<gobot::RealType>(1.1));
+    if constexpr (std::is_same_v<gobot::RealType, double>) {
+        EXPECT_NE(box_load->GetWidth(), static_cast<double>(1.1f));
+    }
     auto material3d = gobot::dynamic_pointer_cast<gobot::PBRMaterial3D>(box_load->GetMaterial());
     ASSERT_TRUE(material3d.IsValid());
     ASSERT_TRUE(material3d->GetAlbedo().blue() == 0.1f);
@@ -265,7 +268,10 @@ TEST_F(TestResourceFormatScene, test_extresource) {
     gobot::Ref<gobot::Resource> box = gobot::ResourceLoader::Load("res://box_mesh_ext.jres");
     ASSERT_TRUE(box->get_type().get_name() == "BoxMesh");
     auto box_load = gobot::dynamic_pointer_cast<gobot::BoxMesh>(box);
-    ASSERT_TRUE(box_load->GetWidth() ==  1.1f);
+    ASSERT_EQ(box_load->GetWidth(), static_cast<gobot::RealType>(1.1));
+    if constexpr (std::is_same_v<gobot::RealType, double>) {
+        EXPECT_NE(box_load->GetWidth(), static_cast<double>(1.1f));
+    }
     auto material3d = gobot::dynamic_pointer_cast<gobot::PBRMaterial3D>(box_load->GetMaterial());
     ASSERT_TRUE(material3d.IsValid());
     ASSERT_TRUE(material3d->GetAlbedo().blue() == 0.1f);
@@ -3757,8 +3763,10 @@ TEST_F(TestResourceFormatScene, p13d_v4_overflow_or_incompatible_override_preser
         ASSERT_TRUE(ResourceSaver::Save(packed, rig_path));
     }
 
-    // Write a v4 world with an overflowing float override (fov_y = 1e60), mismatched compound
-    // override (Color JSON on Vector3 position), and null scalar override (z_far = null).
+    // Write a v4 world with a large float override (fov_y = 1e60: overflows float in f32,
+    // rejected by Camera3D range validation in f64), an int32 overflow override
+    // (image_width = 4294967296: overflows int32_t in both f32 and f64), a mismatched compound
+    // override (Color JSON on Vector3 position), and a null scalar override (z_far = null).
     {
         const std::string world_json_text = R"JSON({
     "__VERSION__": 1,
@@ -3785,6 +3793,7 @@ TEST_F(TestResourceFormatScene, p13d_v4_overflow_or_incompatible_override_preser
             "overrides": {
                 "Cam": {
                     "fov_y": 1e60,
+                    "image_width": 4294967296,
                     "position": {"red": 1.0, "green": 0.2, "blue": 0.1, "alpha": 1.0},
                     "z_far": null
                 }
@@ -3800,7 +3809,7 @@ TEST_F(TestResourceFormatScene, p13d_v4_overflow_or_incompatible_override_preser
         out << world_json_text;
     }
 
-    // Loads cleanly while Cam is a Node3D: fov_y & z_far are Unresolved; mismatched position is Rejected.
+    // Loads cleanly while Cam is a Node3D: fov_y, image_width & z_far are Unresolved; mismatched position is Rejected.
     {
         auto world_scene = dynamic_pointer_cast<PackedScene>(
                 ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
@@ -3814,10 +3823,14 @@ TEST_F(TestResourceFormatScene, p13d_v4_overflow_or_incompatible_override_preser
         EXPECT_EQ(rec.status, PropertyOverrideStatus::Unresolved);
         ASSERT_TRUE(rec.raw_json.has_value());
         EXPECT_DOUBLE_EQ(rec.raw_json->get<double>(), 1e60);
+        ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "image_width", &rec));
+        EXPECT_EQ(rec.status, PropertyOverrideStatus::Unresolved);
+        ASSERT_TRUE(rec.raw_json.has_value());
+        EXPECT_EQ(rec.raw_json->get<std::int64_t>(), 4294967296LL);
         Object::Delete(world);
     }
 
-    // Step 2: Restore Cam in the source asset to a Camera3D with fov_y = 75.0f and z_far = 1000.0f.
+    // Step 2: Restore Cam in the source asset to a Camera3D with fov_y = 75.0f, z_far = 1000.0f, image_width = 640.
     {
         auto* rig = Object::New<Node3D>();
         rig->SetName("Rig");
@@ -3826,9 +3839,11 @@ TEST_F(TestResourceFormatScene, p13d_v4_overflow_or_incompatible_override_preser
         cam->SetPosition(Vector3(2.0, 3.0, 4.0));
         cam->SetFovy(75.0f);
         cam->SetFar(1000.0f);
+        cam->SetImageWidth(640);
         auto* aux_cam = Object::New<Camera3D>();
         aux_cam->SetName("AuxCam");
         aux_cam->SetFovy(55.0f);
+        aux_cam->SetImageWidth(320);
         rig->AddChild(cam);
         rig->AddChild(aux_cam);
 
@@ -3838,7 +3853,7 @@ TEST_F(TestResourceFormatScene, p13d_v4_overflow_or_incompatible_override_preser
         ASSERT_TRUE(ResourceSaver::Save(packed, rig_path));
     }
 
-    // Step 3: Reloading the v4 world must succeed, preserving all three incompatible payloads as Rejected.
+    // Step 3: Reloading the v4 world must succeed, preserving all four incompatible payloads as Rejected.
     auto reloaded_world_scene = dynamic_pointer_cast<PackedScene>(
             ResourceLoader::Load(world_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
     ASSERT_TRUE(reloaded_world_scene.IsValid());
@@ -3848,6 +3863,9 @@ TEST_F(TestResourceFormatScene, p13d_v4_overflow_or_incompatible_override_preser
     EXPECT_FLOAT_EQ(
             reloaded_world_scene->GetInheritedProperty(NodePath("RigInst/Cam"), "z_far").convert<float>(),
             1000.0f);
+    EXPECT_EQ(
+            reloaded_world_scene->GetInheritedProperty(NodePath("RigInst/Cam"), "image_width").convert<int>(),
+            640);
     EXPECT_TRUE(
             reloaded_world_scene->GetInheritedProperty(NodePath("RigInst/Cam"), "position")
                     .convert<Vector3>()
@@ -3864,14 +3882,37 @@ TEST_F(TestResourceFormatScene, p13d_v4_overflow_or_incompatible_override_preser
 
     EXPECT_FLOAT_EQ(cam->GetFovy(), 75.0f);
     EXPECT_FLOAT_EQ(cam->GetFar(), 1000.0f);
+    EXPECT_EQ(cam->GetImageWidth(), 640);
     EXPECT_TRUE(cam->GetPosition().isApprox(Vector3(2.0, 3.0, 4.0), 1.0e-5));
+
+    auto expect_fov_y_rejected_1e60 = [](const PropertyOverride& r) {
+        EXPECT_EQ(r.status, PropertyOverrideStatus::Rejected);
+        if constexpr (std::is_same_v<RealType, float>) {
+            // 1e60 overflows IEEE-754 float during strict JSON deserialization.
+            EXPECT_FALSE(r.value.is_valid());
+            ASSERT_TRUE(r.raw_json.has_value());
+            EXPECT_DOUBLE_EQ(r.raw_json->get<double>(), 1e60);
+        } else {
+            // 1e60 fits in double and is rejected by Camera3D::ValidatePropertyValue().
+            ASSERT_TRUE(r.value.is_valid());
+            EXPECT_DOUBLE_EQ(r.value.get_value<double>(), 1e60);
+            EXPECT_FALSE(r.raw_json.has_value());
+        }
+    };
+    auto expect_image_width_overflow_rejected = [](const PropertyOverride& r) {
+        // 4294967296 overflows int32_t during strict JSON deserialization in both f32 and f64 builds.
+        EXPECT_EQ(r.status, PropertyOverrideStatus::Rejected);
+        EXPECT_FALSE(r.value.is_valid());
+        ASSERT_TRUE(r.raw_json.has_value());
+        EXPECT_EQ(r.raw_json->get<std::int64_t>(), 4294967296LL);
+    };
 
     PropertyOverride rec;
     ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "fov_y", &rec));
-    EXPECT_EQ(rec.status, PropertyOverrideStatus::Rejected);
-    EXPECT_FALSE(rec.value.is_valid());
-    ASSERT_TRUE(rec.raw_json.has_value());
-    EXPECT_DOUBLE_EQ(rec.raw_json->get<double>(), 1e60);
+    expect_fov_y_rejected_1e60(rec);
+
+    ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "image_width", &rec));
+    expect_image_width_overflow_rejected(rec);
 
     ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "position", &rec));
     EXPECT_EQ(rec.status, PropertyOverrideStatus::Rejected);
@@ -3886,46 +3927,64 @@ TEST_F(TestResourceFormatScene, p13d_v4_overflow_or_incompatible_override_preser
     ASSERT_TRUE(rec.raw_json.has_value());
     EXPECT_TRUE(rec.raw_json->is_null());
 
-    // Re-packing and saving preserves raw rejected JSON payloads verbatim on disk.
+    // Re-packing and saving preserves rejected payloads verbatim on disk.
     auto repacked = MakeRef<PackedScene>();
     ASSERT_TRUE(repacked->Pack(world));
     ASSERT_TRUE(ResourceSaver::Save(repacked, resaved_world_path));
     const Json resaved = LoadJsonFile(project_settings.GlobalizePath(resaved_world_path));
     ASSERT_TRUE(resaved["__NODES__"][1].contains("overrides"));
     EXPECT_DOUBLE_EQ(resaved["__NODES__"][1]["overrides"]["Cam"]["fov_y"].get<double>(), 1e60);
+    EXPECT_EQ(resaved["__NODES__"][1]["overrides"]["Cam"]["image_width"].get<std::int64_t>(), 4294967296LL);
     EXPECT_TRUE(resaved["__NODES__"][1]["overrides"]["Cam"]["position"].contains("red"));
     EXPECT_TRUE(resaved["__NODES__"][1]["overrides"]["Cam"]["z_far"].is_null());
 
-    // Clear + Undo, Overwrite + Undo, and failed Rebind must all preserve Rejected status and raw_json.
+    // Clear + Undo, Overwrite + Undo, and failed Rebind must all preserve Rejected status and payload.
     SceneCommandStack stack;
     EXPECT_FALSE(stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
             rig_inst->GetInstanceId(), NodePath("Cam"), "fov_y", NodePath("AuxCam"), "fov_y")));
     EXPECT_FLOAT_EQ(aux_cam->GetFovy(), 55.0f);
     ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "fov_y", &rec));
-    EXPECT_EQ(rec.status, PropertyOverrideStatus::Rejected);
-    ASSERT_TRUE(rec.raw_json.has_value());
-    EXPECT_DOUBLE_EQ(rec.raw_json->get<double>(), 1e60);
+    expect_fov_y_rejected_1e60(rec);
+
+    EXPECT_FALSE(stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
+            rig_inst->GetInstanceId(), NodePath("Cam"), "image_width", NodePath("AuxCam"), "image_width")));
+    EXPECT_EQ(aux_cam->GetImageWidth(), 320);
+    ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "image_width", &rec));
+    expect_image_width_overflow_rejected(rec);
 
     ASSERT_TRUE(stack.Execute(std::make_unique<ClearPropertyOverrideCommand>(
             rig_inst->GetInstanceId(), NodePath("Cam"), "fov_y")));
     EXPECT_FALSE(rig_inst->HasPropertyOverride(NodePath("Cam"), "fov_y"));
     ASSERT_TRUE(stack.Undo());
     ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "fov_y", &rec));
-    EXPECT_EQ(rec.status, PropertyOverrideStatus::Rejected);
-    ASSERT_TRUE(rec.raw_json.has_value());
-    EXPECT_DOUBLE_EQ(rec.raw_json->get<double>(), 1e60);
+    expect_fov_y_rejected_1e60(rec);
+
+    ASSERT_TRUE(stack.Execute(std::make_unique<ClearPropertyOverrideCommand>(
+            rig_inst->GetInstanceId(), NodePath("Cam"), "image_width")));
+    EXPECT_FALSE(rig_inst->HasPropertyOverride(NodePath("Cam"), "image_width"));
+    ASSERT_TRUE(stack.Undo());
+    ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "image_width", &rec));
+    expect_image_width_overflow_rejected(rec);
 
     ASSERT_TRUE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
-            cam->GetInstanceId(), "fov_y", Variant(60.0f), false)));
+            cam->GetInstanceId(), "fov_y", Variant(static_cast<RealType>(60.0)), false)));
     EXPECT_FLOAT_EQ(cam->GetFovy(), 60.0f);
     ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "fov_y", &rec));
     EXPECT_EQ(rec.status, PropertyOverrideStatus::Applied);
     ASSERT_TRUE(stack.Undo());
     EXPECT_FLOAT_EQ(cam->GetFovy(), 75.0f);
     ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "fov_y", &rec));
-    EXPECT_EQ(rec.status, PropertyOverrideStatus::Rejected);
-    ASSERT_TRUE(rec.raw_json.has_value());
-    EXPECT_DOUBLE_EQ(rec.raw_json->get<double>(), 1e60);
+    expect_fov_y_rejected_1e60(rec);
+
+    ASSERT_TRUE(stack.Execute(std::make_unique<SetObjectPropertyCommand>(
+            cam->GetInstanceId(), "image_width", Variant(800), false)));
+    EXPECT_EQ(cam->GetImageWidth(), 800);
+    ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "image_width", &rec));
+    EXPECT_EQ(rec.status, PropertyOverrideStatus::Applied);
+    ASSERT_TRUE(stack.Undo());
+    EXPECT_EQ(cam->GetImageWidth(), 640);
+    ASSERT_TRUE(rig_inst->TryGetPropertyOverrideRecord(NodePath("Cam"), "image_width", &rec));
+    expect_image_width_overflow_rejected(rec);
 
     Object::Delete(world);
 }
