@@ -1533,16 +1533,33 @@ bool Editor::SaveEditedScene(const std::string& path) const {
 }
 
 bool Editor::ExportFlattenedSnapshot(const std::string& path, FlattenedExportReport* out_report) {
+    if (out_report != nullptr) {
+        *out_report = FlattenedExportReport{};
+    }
     if (IsPlayActiveOrResetPending()) {
-        LOG_WARN("Cannot export flattened snapshot '{}' while Scene Play is active.", path);
+        const std::string msg = fmt::format(
+                "Cannot export flattened snapshot '{}' while Scene Play is active.", path);
+        if (out_report != nullptr) {
+            out_report->error = msg;
+        }
+        LOG_WARN("{}", msg);
         return false;
     }
     if (edited_scene_ == nullptr || edited_scene_->GetRoot() == nullptr) {
-        LOG_ERROR("Cannot export flattened snapshot '{}': edited scene is null.", path);
+        const std::string msg = fmt::format(
+                "Cannot export flattened snapshot '{}': edited scene is null.", path);
+        if (out_report != nullptr) {
+            out_report->error = msg;
+        }
+        LOG_ERROR("{}", msg);
         return false;
     }
     if (path.empty()) {
-        LOG_ERROR("Cannot export flattened snapshot: target path is empty.");
+        const std::string msg = "Cannot export flattened snapshot: target path is empty.";
+        if (out_report != nullptr) {
+            out_report->error = msg;
+        }
+        LOG_ERROR("{}", msg);
         return false;
     }
 
@@ -1550,6 +1567,9 @@ bool Editor::ExportFlattenedSnapshot(const std::string& path, FlattenedExportRep
     if (resolved_target.empty()) {
         const std::string msg = fmt::format(
                 "Failed to resolve target path '{}' for flattened snapshot export.", path);
+        if (out_report != nullptr) {
+            out_report->error = msg;
+        }
         LOG_ERROR("{}", msg);
         RequestExportNotice("Export Flattened Snapshot Failed", msg);
         return false;
@@ -1569,6 +1589,9 @@ bool Editor::ExportFlattenedSnapshot(const std::string& path, FlattenedExportRep
                 "Refusing to overwrite the currently open authored scene '{}' with a flattened snapshot. "
                 "Choose a separate output .jscn file.",
                 current_scene_path_.empty() ? path : current_scene_path_);
+        if (out_report != nullptr) {
+            out_report->error = msg;
+        }
         LOG_ERROR("{}", msg);
         RequestExportNotice("Export Flattened Snapshot Blocked", msg);
         return false;
@@ -1625,6 +1648,9 @@ bool Editor::ExportFlattenedSnapshot(const std::string& path, FlattenedExportRep
                 "Refusing to overwrite referenced source scene asset '{}' with a flattened snapshot. "
                 "Choose a separate output .jscn file.",
                 path);
+        if (out_report != nullptr) {
+            out_report->error = msg;
+        }
         LOG_ERROR("{}", msg);
         RequestExportNotice("Export Flattened Snapshot Blocked", msg);
         return false;
@@ -1637,6 +1663,9 @@ bool Editor::ExportFlattenedSnapshot(const std::string& path, FlattenedExportRep
                 dependency_scan_error.empty()
                         ? "incomplete scene dependency scan"
                         : dependency_scan_error);
+        if (out_report != nullptr) {
+            out_report->error = msg;
+        }
         LOG_ERROR("{}", msg);
         RequestExportNotice("Export Flattened Snapshot Blocked", msg);
         return false;
@@ -1644,7 +1673,12 @@ bool Editor::ExportFlattenedSnapshot(const std::string& path, FlattenedExportRep
 
     FlattenedExportReport report;
     if (!edited_scene_->ExportFlattenedSnapshot(resolved_target, &report)) {
-        const std::string msg = fmt::format("Failed to export flattened snapshot to '{}'.", path);
+        if (out_report != nullptr) {
+            *out_report = report;
+        }
+        const std::string msg = !report.error.empty()
+                ? fmt::format("Failed to export flattened snapshot to '{}':\n\n{}", path, report.error)
+                : fmt::format("Failed to export flattened snapshot to '{}'.", path);
         LOG_ERROR("{}", msg);
         RequestExportNotice("Export Flattened Snapshot Failed", msg);
         return false;

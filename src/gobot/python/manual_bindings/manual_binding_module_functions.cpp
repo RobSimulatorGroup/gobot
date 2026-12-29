@@ -922,8 +922,10 @@ void RegisterManualModuleFunctions(py::module_& module) {
 
     module.def("save_scene", [](PyNodeHandle& root, const std::string& path, bool flatten) {
         EnsureRuntimeContext();
-        if (!SaveSceneRoot(root.Resolve(), path, flatten)) {
-            throw std::runtime_error("failed to save Gobot scene to '" + path + "'");
+        std::string error;
+        if (!SaveSceneRoot(root.Resolve(), path, flatten, &error)) {
+            const std::string detail = error.empty() ? std::string{} : (": " + error);
+            throw std::runtime_error("failed to save Gobot scene to '" + path + "'" + detail);
         }
     }, py::arg("root"), py::arg("path"), py::arg("flatten") = false);
 
