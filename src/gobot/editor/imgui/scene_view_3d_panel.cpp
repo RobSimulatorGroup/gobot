@@ -2058,7 +2058,12 @@ void SceneView3DPanel::ToolBar(const ImVec2& screen_position)
 
         if (hovered) {
             ImGui::BeginTooltip();
+            const float wrap_w = std::min(
+                    ImGui::GetFontSize() * 24.0f,
+                    std::max(200.0f, ImGui::GetIO().DisplaySize.x * 0.45f));
+            ImGui::PushTextWrapPos(wrap_w);
             ImGui::TextUnformatted(tooltip);
+            ImGui::PopTextWrapPos();
             ImGui::EndTooltip();
         }
         if (pressed && enabled) {

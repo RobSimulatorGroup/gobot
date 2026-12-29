@@ -54,6 +54,72 @@ void DrawStatusText(bool ok, const char* available_text, const char* unavailable
     ImGui::TextColored(color, "%s", ok ? available_text : unavailable_text);
 }
 
+float CalcButtonWidth(const char* label) {
+    return ImGui::CalcTextSize(label, nullptr, true).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+}
+
+float EffectivePhysicsPanelUIScale() {
+    if (const Editor* editor = Editor::GetInstanceOrNull(); editor != nullptr) {
+        return editor->GetEffectiveUIScale();
+    }
+    return std::clamp(ImGui::GetFontSize() / 18.0f, 0.75f, 4.0f);
+}
+
+bool ShouldStackLabeledControl(const char* label, float min_input_dp, float* out_inline_input_w) {
+    const float ui_scale = EffectivePhysicsPanelUIScale();
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float avail_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    const float label_w = ImGui::CalcTextSize(label, nullptr, true).x;
+    const float scrollbar_pad = 6.0f * ui_scale;
+    const float inline_w = avail_w - label_w - style.ItemInnerSpacing.x - scrollbar_pad;
+    if (inline_w >= min_input_dp * ui_scale) {
+        if (out_inline_input_w != nullptr) {
+            *out_inline_input_w = inline_w;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool DrawResponsiveInputDouble(const char* label,
+                               const char* hidden_id,
+                               double* value,
+                               double step,
+                               double step_fast,
+                               const char* format) {
+    float inline_w = 0.0f;
+    if (ShouldStackLabeledControl(label, 124.0f, &inline_w)) {
+        ImGui::TextUnformatted(label);
+        ImGui::SetNextItemWidth(-1.0f);
+        return ImGui::InputDouble(hidden_id, value, step, step_fast, format);
+    }
+    ImGui::SetNextItemWidth(inline_w);
+    return ImGui::InputDouble(label, value, step, step_fast, format);
+}
+
+bool DrawResponsiveInputInt(const char* label,
+                            const char* hidden_id,
+                            int* value,
+                            int step,
+                            int step_fast) {
+    float inline_w = 0.0f;
+    if (ShouldStackLabeledControl(label, 112.0f, &inline_w)) {
+        ImGui::TextUnformatted(label);
+        ImGui::SetNextItemWidth(-1.0f);
+        return ImGui::InputInt(hidden_id, value, step, step_fast);
+    }
+    ImGui::SetNextItemWidth(inline_w);
+    return ImGui::InputInt(label, value, step, step_fast);
+}
+
+void SameLineIfFitsScreen(float row_start_screen_x, float row_right_screen_x, float next_item_w) {
+    const float spacing_x = ImGui::GetStyle().ItemSpacing.x;
+    const float cur_right = ImGui::GetItemRectMax().x;
+    if (cur_right > row_start_screen_x && cur_right + spacing_x + next_item_w <= row_right_screen_x) {
+        ImGui::SameLine();
+    }
+}
+
 void DrawTimingControls(SimulationServer* simulation,
                         bool lock_provider_timing,
                         bool lock_trajectory_fixed_dt) {
@@ -64,7 +130,7 @@ void DrawTimingControls(SimulationServer* simulation,
     const RealType fixed_time_step = simulation->GetFixedTimeStep();
     double physics_hz = fixed_time_step > 0.0 ? 1.0 / static_cast<double>(fixed_time_step) : 0.0;
     physics_hz = std::clamp(physics_hz, 1.0, 2000.0);
-    if (ImGui::InputDouble("Physics Hz", &physics_hz, 1.0, 10.0, "%.3f")) {
+    if (DrawResponsiveInputDouble("Physics Hz", "##PhysicsHz", &physics_hz, 1.0, 10.0, "%.3f")) {
         if (physics_hz > 0.0 && std::isfinite(physics_hz)) {
             simulation->SetFixedTimeStep(static_cast<RealType>(1.0 / physics_hz));
         }
@@ -78,7 +144,7 @@ void DrawTimingControls(SimulationServer* simulation,
     }
 
     double fixed_dt = static_cast<double>(simulation->GetFixedTimeStep());
-    if (ImGui::InputDouble("Fixed dt", &fixed_dt, 0.0001, 0.001, "%.6f")) {
+    if (DrawResponsiveInputDouble("Fixed dt", "##FixedDt", &fixed_dt, 0.0001, 0.001, "%.6f")) {
         if (fixed_dt > 0.0 && std::isfinite(fixed_dt)) {
             simulation->SetFixedTimeStep(static_cast<RealType>(fixed_dt));
         }
@@ -95,7 +161,7 @@ void DrawTimingControls(SimulationServer* simulation,
     }
 
     double time_scale = static_cast<double>(simulation->GetTimeScale());
-    if (ImGui::InputDouble("Time scale", &time_scale, 0.05, 0.25, "%.3f")) {
+    if (DrawResponsiveInputDouble("Time scale", "##TimeScale", &time_scale, 0.05, 0.25, "%.3f")) {
         if (time_scale >= 0.0 && std::isfinite(time_scale)) {
             simulation->SetTimeScale(static_cast<RealType>(time_scale));
         }
@@ -105,7 +171,7 @@ void DrawTimingControls(SimulationServer* simulation,
         ImGui::BeginDisabled();
     }
     int max_sub_steps = simulation->GetMaxSubSteps();
-    if (ImGui::InputInt("Max substeps", &max_sub_steps, 1, 4)) {
+    if (DrawResponsiveInputInt("Max substeps", "##MaxSubsteps", &max_sub_steps, 1, 4)) {
         simulation->SetMaxSubSteps(std::max(1, max_sub_steps));
     }
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
@@ -124,9 +190,9 @@ void DrawTimingControls(SimulationServer* simulation,
                               (static_cast<double>(render_fps) * static_cast<double>(simulation->GetFixedTimeStep()))
                     : 0.0;
     ImGui::Text("Render FPS: %.1f", static_cast<double>(render_fps));
-    ImGui::Text("Physics ticks / render: last %d, expected %.2f",
-                simulation->GetLastStepCount(),
-                expected_ticks_per_render);
+    ImGui::TextWrapped("Physics ticks / render: last %d, expected %.2f",
+                       simulation->GetLastStepCount(),
+                       expected_ticks_per_render);
     ImGui::Text("Accumulator: %.6f", static_cast<double>(simulation->GetAccumulator()));
 }
 
@@ -177,7 +243,7 @@ void PhysicsPanel::DrawDebugVisualizationControls(SimulationServer* simulation) 
     }
 
     double next_force_scale = force_scale;
-    if (ImGui::InputDouble("Force scale", &next_force_scale, 0.005, 0.02, "%.4f")) {
+    if (DrawResponsiveInputDouble("Force scale", "##ForceScale", &next_force_scale, 0.005, 0.02, "%.4f")) {
         if (next_force_scale >= 0.0 && std::isfinite(next_force_scale)) {
             force_scale = next_force_scale;
             changed = true;
@@ -188,7 +254,7 @@ void PhysicsPanel::DrawDebugVisualizationControls(SimulationServer* simulation) 
     }
 
     double next_max_force_length = max_force_length;
-    if (ImGui::InputDouble("Max force length", &next_max_force_length, 0.05, 0.2, "%.3f")) {
+    if (DrawResponsiveInputDouble("Max force length", "##MaxForceLength", &next_max_force_length, 0.05, 0.2, "%.3f")) {
         if (next_max_force_length >= 0.0 && std::isfinite(next_max_force_length)) {
             max_force_length = next_max_force_length;
             changed = true;
@@ -247,10 +313,20 @@ void PhysicsPanel::OnImGuiContent() {
                     ? external.provider_name.c_str()
                     : BackendTypeLabel(displayed_backend_);
 
+    const float backend_row_start_x = ImGui::GetCursorScreenPos().x;
+    const float backend_row_right_x = backend_row_start_x + std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    float backend_inline_w = 0.0f;
+    const bool stack_backend_label = ShouldStackLabeledControl("Backend", 104.0f, &backend_inline_w);
     if (script_session_running) {
         ImGui::BeginDisabled();
     }
-    if (ImGui::BeginCombo("Backend", backend_label)) {
+    if (stack_backend_label) {
+        ImGui::TextUnformatted("Backend");
+        ImGui::SetNextItemWidth(-1.0f);
+    } else {
+        ImGui::SetNextItemWidth(backend_inline_w);
+    }
+    if (ImGui::BeginCombo(stack_backend_label ? "##BackendCombo" : "Backend", backend_label)) {
         for (const PhysicsBackendInfo& info : backend_infos) {
             const bool selected = info.type == displayed_backend_;
             std::string label = info.name;
@@ -281,8 +357,11 @@ void PhysicsPanel::OnImGuiContent() {
         }
     }
 
-    ImGui::SameLine();
-    DrawStatusText(external_session || displayed_info.available, "Available", "Unavailable");
+    const bool backend_ok = external_session || displayed_info.available;
+    SameLineIfFitsScreen(backend_row_start_x,
+                         backend_row_right_x,
+                         ImGui::CalcTextSize(backend_ok ? "Available" : "Unavailable").x);
+    DrawStatusText(backend_ok, "Available", "Unavailable");
 
     if (external_session) {
         ImGui::TextWrapped("%s", external.status.empty() ? "External provider active" : external.status.c_str());
@@ -302,11 +381,11 @@ void PhysicsPanel::OnImGuiContent() {
         ImGui::Text("Device: %s", external.device.empty() ? "-" : external.device.c_str());
         ImGui::Text("Environments: %zu", external.environment_count);
         ImGui::Text("Controlled joints: %zu", external.controlled_joint_count);
-        ImGui::Text("Capacities: %s", external.capacities.empty() ? "{}" : external.capacities.c_str());
-        ImGui::Text("CUDA graph: %s", external.graph_status.empty() ? "Unknown" : external.graph_status.c_str());
-        ImGui::Text("Step latency: %.3f ms last, %.3f ms average",
-                    external.last_step_latency_ms,
-                    external.average_step_latency_ms);
+        ImGui::TextWrapped("Capacities: %s", external.capacities.empty() ? "{}" : external.capacities.c_str());
+        ImGui::TextWrapped("CUDA graph: %s", external.graph_status.empty() ? "Unknown" : external.graph_status.c_str());
+        ImGui::TextWrapped("Step latency: %.3f ms last, %.3f ms average",
+                           external.last_step_latency_ms,
+                           external.average_step_latency_ms);
     }
     if (simulation->IsFaulted()) {
         ImGui::SameLine();
@@ -319,17 +398,19 @@ void PhysicsPanel::OnImGuiContent() {
         DrawTimingControls(simulation, external_session, trajectory_execution_active);
     }
     const Vector3& gravity = simulation->GetPhysicsWorldSettings().gravity;
-    ImGui::Text("Gravity: %.3f, %.3f, %.3f m/s^2",
-                static_cast<double>(gravity.x()),
-                static_cast<double>(gravity.y()),
-                static_cast<double>(gravity.z()));
+    ImGui::TextWrapped("Gravity: %.3f, %.3f, %.3f m/s^2",
+                       static_cast<double>(gravity.x()),
+                       static_cast<double>(gravity.y()),
+                       static_cast<double>(gravity.z()));
     const auto physics_frame = simulation->CaptureStateFrame();
     if (ImGui::CollapsingHeader("Debug Visualization")) {
         DrawDebugVisualizationControls(simulation);
         const PhysicsWorldSettings& debug_settings = simulation->GetPhysicsWorldSettings();
         if (simulation->HasExternalSession() && simulation->IsSessionReady() && !physics_frame &&
             (debug_settings.debug_draw_contacts || debug_settings.debug_draw_contact_forces)) {
+            ImGui::PushTextWrapPos(0.0f);
             ImGui::TextDisabled("Active external provider does not publish contact snapshots");
+            ImGui::PopTextWrapPos();
         }
     }
 
@@ -341,19 +422,21 @@ void PhysicsPanel::OnImGuiContent() {
             ++value.contacts;
             value.force += contact.force;
         }
-        ImGui::Text("Contact entries: %zu | sample %.3f s", physics_frame->state.contacts.size(),
-                    static_cast<double>(physics_frame->simulation_time));
+        ImGui::TextWrapped("Contact entries: %zu | sample %.3f s", physics_frame->state.contacts.size(),
+                           static_cast<double>(physics_frame->simulation_time));
         if (forces.empty()) ImGui::TextDisabled("No contacts in this sample");
         for (const auto& [name, value] : forces) {
             ImGui::TextWrapped("%s / %s (%zu)", name.first.c_str(), name.second.c_str(), value.contacts);
-            ImGui::Text("Fx %.1f  Fy %.1f  Fz %.1f | |F| %.1f N",
-                        static_cast<double>(value.force.x()), static_cast<double>(value.force.y()),
-                        static_cast<double>(value.force.z()), static_cast<double>(value.force.norm()));
+            ImGui::TextWrapped("Fx %.1f  Fy %.1f  Fz %.1f | |F| %.1f N",
+                               static_cast<double>(value.force.x()), static_cast<double>(value.force.y()),
+                               static_cast<double>(value.force.z()), static_cast<double>(value.force.norm()));
         }
     }
 
     Node* edited_scene_root = editor != nullptr ? editor->GetEditedSceneRoot() : nullptr;
     Node* scene_root = editor != nullptr ? editor->GetActiveSceneRoot() : nullptr;
+    const float action_row_start_x = ImGui::GetCursorScreenPos().x;
+    const float action_row_right_x = action_row_start_x + std::max(1.0f, ImGui::GetContentRegionAvail().x);
     const bool can_build = scene_root != nullptr && selected_info.available;
     if (!can_build || script_session_running) {
         ImGui::BeginDisabled();
@@ -375,7 +458,6 @@ void PhysicsPanel::OnImGuiContent() {
         ImGui::EndDisabled();
     }
 
-    ImGui::SameLine();
     const bool traj_blocks_play =
             trajectory_execution_active &&
             (trajectory_execution->IsInitializing() ||
@@ -387,11 +469,13 @@ void PhysicsPanel::OnImGuiContent() {
             (scene_root != nullptr && !simulation->IsFaulted() &&
              (!show_play_button || (!simulation->IsWorkerRetiring() && !traj_blocks_play)) &&
              (editor != nullptr || has_active_session || selected_info.available));
+    const char* play_or_stop_label = show_play_button ? (ICON_MDI_PLAY " Play") : (ICON_MDI_STOP " Stop");
+    SameLineIfFitsScreen(action_row_start_x, action_row_right_x, CalcButtonWidth(play_or_stop_label));
     if (!can_play_or_stop) {
         ImGui::BeginDisabled();
     }
     if (show_play_button) {
-        if (ImGui::Button(ICON_MDI_PLAY " Play")) {
+        if (ImGui::Button(play_or_stop_label)) {
             if (!simulation->HasActiveSession() &&
                 (editor == nullptr || !editor->IsPlayActiveOrResetPending())) {
                 simulation->SetBackendType(selected_backend_);
@@ -406,7 +490,7 @@ void PhysicsPanel::OnImGuiContent() {
             }
         }
     } else {
-        if (ImGui::Button(ICON_MDI_STOP " Stop")) {
+        if (ImGui::Button(play_or_stop_label)) {
             if (editor != nullptr) {
                 editor->StopScene();
             } else {
@@ -418,14 +502,17 @@ void PhysicsPanel::OnImGuiContent() {
         ImGui::EndDisabled();
     }
 
-    ImGui::SameLine();
-    const bool can_reset = has_active_session && !reset_pending;
+    const char* reset_label = ICON_MDI_RESTART " Reset";
+    SameLineIfFitsScreen(action_row_start_x, action_row_right_x, CalcButtonWidth(reset_label));
+    const bool can_reset = editor != nullptr
+                                   ? editor->GetPlayToolbarState().can_reset
+                                   : (has_active_session && !reset_pending);
     if (!can_reset) {
         ImGui::BeginDisabled();
     }
-    if (ImGui::Button(ICON_MDI_RESTART " Reset")) {
-        if (editor != nullptr && editor->IsPlayActiveOrResetPending()) {
-            editor->ResetScenePlaySession();
+    if (ImGui::Button(reset_label)) {
+        if (editor != nullptr) {
+            editor->ResetScene();
         } else {
             simulation->Reset();
         }
@@ -436,12 +523,13 @@ void PhysicsPanel::OnImGuiContent() {
     if (!can_reset) {
         ImGui::EndDisabled();
     }
-    ImGui::SameLine();
+    const char* clear_label = ICON_MDI_DELETE " Clear";
+    SameLineIfFitsScreen(action_row_start_x, action_row_right_x, CalcButtonWidth(clear_label));
     const bool can_clear = has_active_session || script_session_running;
     if (!can_clear) {
         ImGui::BeginDisabled();
     }
-    if (ImGui::Button(ICON_MDI_DELETE " Clear")) {
+    if (ImGui::Button(clear_label)) {
         if (editor != nullptr) {
             editor->StopScene();
         } else {
@@ -484,21 +572,32 @@ void PhysicsPanel::OnImGuiContent() {
         ImGui::Text("Links: %zu", scene_state.total_link_count);
         ImGui::Text("Joints: %zu", scene_state.total_joint_count);
 
-        const float table_height = std::max(260.0f, ImGui::GetContentRegionAvail().y);
+        const float ui_scale = EffectivePhysicsPanelUIScale();
+        const float cell_pad = ImGui::GetStyle().CellPadding.x * 2.0f + 8.0f * ui_scale;
+        const float table_height = std::max(180.0f * ui_scale, ImGui::GetContentRegionAvail().y);
         if (ImGui::BeginTable("PhysicsJointStateTable",
                               6,
                               ImGuiTableFlags_Borders |
                                       ImGuiTableFlags_RowBg |
                                       ImGuiTableFlags_Resizable |
+                                      ImGuiTableFlags_ScrollX |
                                       ImGuiTableFlags_ScrollY |
+                                      ImGuiTableFlags_SizingFixedFit |
                                       ImGuiTableFlags_NoSavedSettings,
                               ImVec2(0.0f, table_height))) {
-            ImGui::TableSetupColumn("Robot");
-            ImGui::TableSetupColumn("Joint");
-            ImGui::TableSetupColumn("Position");
-            ImGui::TableSetupColumn("Velocity");
-            ImGui::TableSetupColumn("Control");
-            ImGui::TableSetupColumn("Target");
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableSetupColumn("Robot", ImGuiTableColumnFlags_WidthFixed,
+                                    std::max(64.0f * ui_scale, ImGui::CalcTextSize("Robot").x + cell_pad));
+            ImGui::TableSetupColumn("Joint", ImGuiTableColumnFlags_WidthFixed,
+                                    std::max(108.0f * ui_scale, ImGui::CalcTextSize("joint_name_00").x + cell_pad));
+            ImGui::TableSetupColumn("Position", ImGuiTableColumnFlags_WidthFixed,
+                                    std::max(84.0f * ui_scale, ImGui::CalcTextSize("-0.000000").x + cell_pad));
+            ImGui::TableSetupColumn("Velocity", ImGuiTableColumnFlags_WidthFixed,
+                                    std::max(84.0f * ui_scale, ImGui::CalcTextSize("-0.000000").x + cell_pad));
+            ImGui::TableSetupColumn("Control", ImGuiTableColumnFlags_WidthFixed,
+                                    std::max(72.0f * ui_scale, ImGui::CalcTextSize("Position").x + cell_pad));
+            ImGui::TableSetupColumn("Target", ImGuiTableColumnFlags_WidthFixed,
+                                    std::max(84.0f * ui_scale, ImGui::CalcTextSize("-0.000000").x + cell_pad));
             ImGui::TableHeadersRow();
 
             for (const PhysicsRobotState& robot_state : scene_state.robots) {

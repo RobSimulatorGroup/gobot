@@ -6079,6 +6079,19 @@ bool Editor::StepScene() {
     return stepped;
 }
 
+bool Editor::ResetScene() {
+    if (!GetPlayToolbarState().can_reset) {
+        return false;
+    }
+    if (IsPlayActiveOrResetPending()) {
+        return ResetScenePlaySession();
+    }
+    if (SimulationServer::HasInstance()) {
+        return SimulationServer::GetInstance()->Reset();
+    }
+    return false;
+}
+
 int Editor::AdvancePlayPhysics(double delta_time) {
     if (pending_deferred_play_reset_) {
         (void)FlushPendingPlayReset();
@@ -6609,7 +6622,7 @@ void Editor::DrawMenuBar() {
             if (ImGui::MenuItem("Undo", "CTRL+Z", false, can_undo)) {
                 UndoSceneCommand();
             }
-            if (ImGui::MenuItem("Redo", "CTRL+Y", false, can_redo)) {
+            if (ImGui::MenuItem("Redo", "CTRL+SHIFT+Z / CTRL+Y", false, can_redo)) {
                 RedoSceneCommand();
             }
             ImGui::Separator();
@@ -6638,20 +6651,30 @@ Editor::PlayToolbarState Editor::GetPlayToolbarState() const {
                                            : nullptr;
     const bool has_scene = GetEditedSceneRoot() != nullptr;
     const bool reset_pending = HasPendingDeferredPlayReset();
+    const bool restart_pending = IsTrajectoryExecutionRestartPending();
     const bool worker_retiring = simulation != nullptr && simulation->IsWorkerRetiring();
+    const bool play_transitioning =
+            scene_play_session_ != nullptr &&
+            (scene_play_session_->IsStarting() || scene_play_session_->IsStopping());
+    const bool traj_initializing =
+            trajectory_execution_session_ != nullptr &&
+            trajectory_execution_session_->IsInitializing();
     const bool traj_blocks_stepping =
             trajectory_execution_session_ != nullptr &&
-            (trajectory_execution_session_->IsInitializing() ||
+            (traj_initializing ||
              trajectory_execution_session_->GetState() == TrajectoryExecutionState::Aborted ||
              trajectory_execution_session_->GetState() == TrajectoryExecutionState::Faulted);
     const bool play_active = IsPlayActiveOrResetPending();
     const bool playing = simulation != nullptr && !simulation->IsPaused();
+    const bool has_active_session = simulation != nullptr && simulation->HasActiveSession();
 
     PlayToolbarState state;
     state.can_play = has_scene && !playing && !reset_pending && !worker_retiring && !traj_blocks_stepping;
     state.can_pause = playing && !reset_pending && !worker_retiring && !traj_blocks_stepping;
     state.can_stop = play_active;
     state.can_step = has_scene && !reset_pending && !worker_retiring && !traj_blocks_stepping;
+    state.can_reset = has_active_session && !reset_pending && !restart_pending &&
+                      !worker_retiring && !play_transitioning && !traj_initializing;
     return state;
 }
 
@@ -6696,6 +6719,13 @@ void Editor::DrawPlayToolbar() {
     draw_button("step_scene", ICON_MDI_STEP_FORWARD, "Step one physics tick", toolbar.can_step, [this]() {
         StepScene();
     });
+    draw_button("reset_scene",
+                ICON_MDI_RESTART,
+                restart_pending ? "Restarting trajectory execution..."
+                                : (reset_pending ? "Resetting scene..."
+                                                 : "Reset scene playback or physics world"),
+                toolbar.can_reset,
+                [this]() { ResetScene(); });
 }
 
 void Editor::DrawWorkspacePopupMenuItems() {
@@ -6749,7 +6779,7 @@ void Editor::DrawWorkspacePopupMenuItems() {
 
 void Editor::DrawWorkspaceSwitcherAndPlayToolbar(float left_menu_end_x) {
     const ImGuiStyle& style = ImGui::GetStyle();
-    const float ui_scale = imgui_manager_ != nullptr ? imgui_manager_->GetUIScale() : 1.0f;
+    const float ui_scale = GetEffectiveUIScale();
     const float window_w = ImGui::GetWindowWidth();
     const float gap = std::max(8.0f * ui_scale, style.ItemSpacing.x * 1.5f);
     const float pill_pad_x = 12.0f * ui_scale;
@@ -6765,7 +6795,8 @@ void Editor::DrawWorkspaceSwitcherAndPlayToolbar(float left_menu_end_x) {
             measure_small_btn(ICON_MDI_PAUSE) +
             measure_small_btn(ICON_MDI_STOP) +
             measure_small_btn(ICON_MDI_STEP_FORWARD) +
-            style.ItemSpacing.x * 3.0f;
+            measure_small_btn(ICON_MDI_RESTART) +
+            style.ItemSpacing.x * 4.0f;
 
     std::string scene_label;
     if (!current_scene_path_.empty()) {
@@ -7405,6 +7436,12 @@ void Editor::HandleGlobalShortcuts() {
     const bool ctrl_down = Input::GetInstance()->GetKeyHeld(KeyCode::LeftCtrl) ||
                            Input::GetInstance()->GetKeyHeld(KeyCode::RightCtrl) ||
                            ImGui::GetIO().KeyCtrl;
+    const bool shift_down = Input::GetInstance()->GetKeyHeld(KeyCode::LeftShift) ||
+                            Input::GetInstance()->GetKeyHeld(KeyCode::RightShift) ||
+                            ImGui::GetIO().KeyShift;
+    const bool alt_down = Input::GetInstance()->GetKeyHeld(KeyCode::LeftAlt) ||
+                          Input::GetInstance()->GetKeyHeld(KeyCode::RightAlt) ||
+                          ImGui::GetIO().KeyAlt;
     const bool s_down = Input::GetInstance()->GetKeyHeld(KeyCode::S) ||
                         ImGui::IsKeyDown(ImGuiKey_S);
     const bool z_down = Input::GetInstance()->GetKeyHeld(KeyCode::Z) ||
@@ -7412,29 +7449,39 @@ void Editor::HandleGlobalShortcuts() {
     const bool y_down = Input::GetInstance()->GetKeyHeld(KeyCode::Y) ||
                         ImGui::IsKeyDown(ImGuiKey_Y);
 
+    if (!z_down) {
+        z_shortcut_consumed_by_undo_ = false;
+        z_shortcut_consumed_by_redo_ = false;
+    }
+
     const bool want_text_input = ImGui::GetIO().WantTextInput;
-    const bool save_shortcut_down = ctrl_down && s_down;
+    const bool save_shortcut_down = ctrl_down && !shift_down && !alt_down && s_down;
     if (save_shortcut_down && !save_shortcut_down_ && !want_text_input) {
         SaveCurrentScene();
     }
     save_shortcut_down_ = save_shortcut_down;
 
-    const bool undo_down = ctrl_down && z_down;
-    if (undo_down && !undo_shortcut_down_ && !want_text_input) {
+    const bool undo_down = ctrl_down && !shift_down && !alt_down && z_down;
+    if (undo_down && !undo_shortcut_down_ && !z_shortcut_consumed_by_redo_ && !want_text_input) {
         UndoSceneCommand();
+        z_shortcut_consumed_by_undo_ = true;
     }
     undo_shortcut_down_ = undo_down;
 
-    const bool redo_down = ctrl_down && y_down;
-    if (redo_down && !redo_shortcut_down_ && !want_text_input) {
+    const bool redo_y_down = ctrl_down && !shift_down && !alt_down && y_down;
+    if (redo_y_down && !redo_shortcut_down_ && !want_text_input) {
         RedoSceneCommand();
     }
-    redo_shortcut_down_ = redo_down;
+    redo_shortcut_down_ = redo_y_down;
+
+    const bool redo_shift_z_down = ctrl_down && shift_down && !alt_down && z_down;
+    if (redo_shift_z_down && !redo_shift_z_shortcut_down_ && !z_shortcut_consumed_by_undo_ && !want_text_input) {
+        RedoSceneCommand();
+        z_shortcut_consumed_by_redo_ = true;
+    }
+    redo_shift_z_shortcut_down_ = redo_shift_z_down;
 
     // Alt+1..5 workspace preset switching (P1-1 non-destructive; ignored while typing in text inputs).
-    const bool alt_down = Input::GetInstance()->GetKeyHeld(KeyCode::LeftAlt) ||
-                          Input::GetInstance()->GetKeyHeld(KeyCode::RightAlt) ||
-                          ImGui::GetIO().KeyAlt;
     static constexpr std::array<KeyCode, 5> kDigitKeyCodes = {
             KeyCode::D1, KeyCode::D2, KeyCode::D3, KeyCode::D4, KeyCode::D5};
     static constexpr std::array<ImGuiKey, 5> kDigitImGuiKeys = {
@@ -7451,9 +7498,6 @@ void Editor::HandleGlobalShortcuts() {
     }
 
     // Shift+Space temporary panel/viewport maximize toggle (non-destructive, ignored in text inputs).
-    const bool shift_down = Input::GetInstance()->GetKeyHeld(KeyCode::LeftShift) ||
-                            Input::GetInstance()->GetKeyHeld(KeyCode::RightShift) ||
-                            ImGui::GetIO().KeyShift;
     const bool space_down = Input::GetInstance()->GetKeyHeld(KeyCode::Space) ||
                             ImGui::IsKeyDown(ImGuiKey_Space);
     const bool maximize_combo_down = shift_down && !ctrl_down && !alt_down && space_down;
