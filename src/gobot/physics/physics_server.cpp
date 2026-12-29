@@ -19,6 +19,7 @@ struct BackendRegistration {
     PhysicsBackendInfo info;
     PhysicsServer::WorldFactory factory;
     PhysicsServer::ArtifactCompiler artifact_compiler;
+    PhysicsServer::BundleVerifier bundle_verifier;
 };
 
 std::vector<BackendRegistration>& BackendRegistry() {
@@ -152,9 +153,44 @@ bool PhysicsServer::CompileSceneArtifact(PhysicsBackendType backend_type,
     return compiler(std::move(scene_snapshot), settings, artifact, error);
 }
 
+bool PhysicsServer::VerifyCompiledBundle(PhysicsBackendType backend_type,
+                                         const PhysicsBundleContract& contract,
+                                         PhysicsBundleVerificationReport* report) {
+    if (report == nullptr) {
+        return false;
+    }
+    *report = {};
+    BundleVerifier verifier;
+    PhysicsBackendInfo info = MissingBackendInfo(backend_type);
+    {
+        std::scoped_lock lock(BackendRegistryMutex());
+        for (const BackendRegistration& registration : BackendRegistry()) {
+            if (registration.info.type == backend_type) {
+                info = registration.info;
+                if (registration.info.available) {
+                    verifier = registration.bundle_verifier;
+                }
+                break;
+            }
+        }
+    }
+    if (!info.available || !verifier) {
+        report->ok = false;
+        report->error_code = "backend_unavailable";
+        report->error = !info.available
+                                ? (!info.status.empty()
+                                           ? info.status
+                                           : "Selected physics backend is not available in this build.")
+                                : "Selected physics backend does not provide a compiled bundle verifier.";
+        return false;
+    }
+    return verifier(contract, report);
+}
+
 bool PhysicsServer::RegisterBackend(PhysicsBackendInfo info,
                                     WorldFactory factory,
-                                    ArtifactCompiler artifact_compiler) {
+                                    ArtifactCompiler artifact_compiler,
+                                    BundleVerifier bundle_verifier) {
     if (!factory) {
         return false;
     }
@@ -165,14 +201,16 @@ bool PhysicsServer::RegisterBackend(PhysicsBackendInfo info,
             registration = {
                     std::move(info),
                     std::move(factory),
-                    std::move(artifact_compiler)};
+                    std::move(artifact_compiler),
+                    std::move(bundle_verifier)};
             return true;
         }
     }
     BackendRegistry().push_back({
             std::move(info),
             std::move(factory),
-            std::move(artifact_compiler)});
+            std::move(artifact_compiler),
+            std::move(bundle_verifier)});
     return true;
 }
 

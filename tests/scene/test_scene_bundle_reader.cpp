@@ -1,0 +1,1162 @@
+/*
+ * The gobot is a robot simulation platform.
+ * Copyright(c) 2021-2026, RobSimulatorGroup, Qiqi Wu<1258552199@qq.com>.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <Eigen/Geometry>
+
+#ifdef GOBOT_HAS_MUJOCO
+#include <mujoco/mujoco.h>
+#endif
+
+#include "gobot/core/config/project_setting.hpp"
+#include "gobot/core/io/resource_loader.hpp"
+#include "gobot/core/io/resource_saver.hpp"
+#include "gobot/core/object.hpp"
+#include "gobot/physics/physics_scene_compiler.hpp"
+#include "gobot/physics/physics_server.hpp"
+#include "gobot/scene/attachment_pad_3d.hpp"
+#include "gobot/scene/camera_3d.hpp"
+#include "gobot/scene/collision_shape_3d.hpp"
+#include "gobot/scene/joint_3d.hpp"
+#include "gobot/scene/link_3d.hpp"
+#include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/physics_settings.hpp"
+#include "gobot/scene/resources/array_mesh.hpp"
+#include "gobot/scene/resources/box_shape_3d.hpp"
+#include "gobot/scene/resources/convex_mesh_shape_3d.hpp"
+#include "gobot/scene/resources/cylinder_shape_3d.hpp"
+#include "gobot/scene/resources/packed_scene.hpp"
+#include "gobot/scene/resources/physics_material_3d.hpp"
+#include "gobot/scene/rigid_body_3d.hpp"
+#include "gobot/scene/robot_3d.hpp"
+#include "gobot/scene/scene_bundle_reader.hpp"
+#include "gobot/scene/scene_descriptor.hpp"
+#include "gobot/scene/scene_initializer.hpp"
+#include "gobot/scene/sensor_3d.hpp"
+#include "gobot/scene/terrain_3d.hpp"
+
+namespace {
+
+using namespace gobot;
+
+struct TempDirGuard {
+    std::filesystem::path dir;
+    explicit TempDirGuard(const std::string& tag) {
+        dir = std::filesystem::temp_directory_path() / ("gobot_s47b1_" + tag);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir);
+    }
+    ~TempDirGuard() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+struct TempProject {
+    std::filesystem::path dir;
+    ProjectSettings settings{false};
+    explicit TempProject(const std::string& tag) {
+        dir = std::filesystem::temp_directory_path() / ("gobot_s47b1_proj_" + tag);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir);
+        EXPECT_TRUE(settings.SetProjectPath(dir.string()));
+        SceneInitializer::Init();
+    }
+    ~TempProject() {
+        SceneInitializer::Destroy();
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+std::string ReadWholeFile(const std::filesystem::path& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return oss.str();
+}
+
+void WriteWholeFile(const std::filesystem::path& path, const std::string& content) {
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    ofs.flush();
+}
+
+Ref<BoxShape3D> MakeBox(double sx, double sy, double sz) {
+    auto b = MakeRef<BoxShape3D>();
+    b->SetSize(Vector3(static_cast<RealType>(sx), static_cast<RealType>(sy), static_cast<RealType>(sz)));
+    return b;
+}
+
+Ref<ConvexMeshShape3D> MakeTetraConvexMesh() {
+    auto arr_mesh = MakeRef<ArrayMesh>();
+    MeshSurfaceData surface;
+    surface.vertices = {
+            Vector3(0.0, 0.0, 0.0),
+            Vector3(0.08, 0.0, 0.0),
+            Vector3(0.0, 0.08, 0.0),
+            Vector3(0.0, 0.0, 0.08),
+    };
+    surface.indices = {0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3};
+    arr_mesh->SetSurfaces({surface});
+    auto mesh = MakeRef<ConvexMeshShape3D>();
+    mesh->SetMesh(arr_mesh);
+    return mesh;
+}
+
+// Re-signs scene_descriptor.v1.json (updating compiled_physics_artifact.xml_sha256 when XML changed),
+// manifest.json, and manifest.sha256 so cryptographic verification succeeds and tests exercise
+// deep physics/structural/keyframe cross-checks.
+void ReSignBundleDirectory(const std::filesystem::path& bundle_dir, bool sync_descriptor_xml_sha = true) {
+    Json manifest = Json::parse(ReadWholeFile(bundle_dir / "manifest.json"));
+    if (sync_descriptor_xml_sha &&
+        manifest.contains("compiled_mujoco_xml_relpath") &&
+        manifest["compiled_mujoco_xml_relpath"].is_string() &&
+        !manifest["compiled_mujoco_xml_relpath"].get<std::string>().empty()) {
+        const std::string xml_rel = manifest["compiled_mujoco_xml_relpath"].get<std::string>();
+        if (std::filesystem::exists(bundle_dir / xml_rel)) {
+            const std::string xml_sha = ReadOnlySceneExtractor::ComputeSha256Hex(ReadWholeFile(bundle_dir / xml_rel));
+            Json desc = Json::parse(ReadWholeFile(bundle_dir / "scene_descriptor.v1.json"));
+            if (desc.contains("compiled_physics_artifact") && desc["compiled_physics_artifact"].is_object()) {
+                desc["compiled_physics_artifact"]["xml_sha256"] = xml_sha;
+                WriteWholeFile(bundle_dir / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+            }
+        }
+    }
+    std::map<std::string, std::string> sha_inventory;
+    for (Json& item : manifest["files"]) {
+        const std::string rel = item["relpath"].get<std::string>();
+        const std::string bytes = ReadWholeFile(bundle_dir / rel);
+        const std::string sha = ReadOnlySceneExtractor::ComputeSha256Hex(bytes);
+        item["bytes"] = static_cast<std::uint64_t>(bytes.size());
+        item["sha256"] = sha;
+        sha_inventory[rel] = sha;
+        if (rel == "scene_descriptor.v1.json") {
+            manifest["descriptor_sha256"] = sha;
+        }
+        if (manifest.contains("compiled_mujoco_xml_relpath") &&
+            manifest["compiled_mujoco_xml_relpath"].is_string() &&
+            manifest["compiled_mujoco_xml_relpath"].get<std::string>() == rel) {
+            manifest["compiled_mujoco_xml_sha256"] = sha;
+        }
+    }
+    const std::string manifest_text = manifest.dump(2) + "\n";
+    WriteWholeFile(bundle_dir / "manifest.json", manifest_text);
+    sha_inventory["manifest.json"] = ReadOnlySceneExtractor::ComputeSha256Hex(manifest_text);
+
+    std::ostringstream sha_file;
+    for (const auto& [rel, sha] : sha_inventory) {
+        sha_file << sha << "  " << rel << "\n";
+    }
+    WriteWholeFile(bundle_dir / "manifest.sha256", sha_file.str());
+}
+
+// Builds a rich multi-entity scene:
+//   - Custom PhysicsSettings (timestep=0.0025, gravity=-9.80665, newton/implicitfast)
+//   - Robot3D with revolute (non-zero reference_position != initial_position, initial_velocity != 0),
+//     prismatic mimic follower, continuous joint, AttachmentPad3D (6-flag limits), Sensor3D (IMU),
+//     mounted Camera3D, convex mesh collision shape
+//   - Standalone RigidBody3D with tilted quaternion + non-zero linear & world angular velocity
+//   - World Camera3D, Terrain3D box, and loose static CollisionShape3D
+Node3D* CreateRichVerificationScene() {
+    auto* root = Object::New<Node3D>();
+    root->SetName("WorkcellRoot");
+    root->SetStableId("workcell_root");
+
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetFixedTimeStep(static_cast<RealType>(0.0025));
+    ps->SetGravity(Vector3(0.0, 0.0, static_cast<RealType>(-9.80665)));
+    root->AddChild(ps);
+
+    // Static ground table
+    auto* table_col = Object::New<CollisionShape3D>();
+    table_col->SetName("table_top");
+    table_col->SetStableId("table_top");
+    table_col->SetPosition(Vector3(0.0, 0.0, -0.05));
+    table_col->SetShape(MakeBox(2.0, 2.0, 0.1));
+    root->AddChild(table_col);
+
+    // Terrain box
+    auto* terrain = Object::New<Terrain3D>();
+    terrain->SetName("floor_terrain");
+    terrain->SetStableId("floor_terrain");
+    TerrainBox tb;
+    tb.center = Vector3(0.0, 0.0, -0.5);
+    tb.size = Vector3(4.0, 4.0, 0.2);
+    terrain->SetBoxes({tb});
+    root->AddChild(terrain);
+
+    // World camera
+    auto* world_cam = Object::New<Camera3D>();
+    world_cam->SetName("overview_cam");
+    world_cam->SetStableId("overview_cam");
+    world_cam->SetFrameId("world_overview");
+    world_cam->SetPosition(Vector3(1.5, -1.2, 1.1));
+    root->AddChild(world_cam);
+
+    // Articulated robot
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("arm_bot");
+    robot->SetStableId("arm_bot");
+    root->AddChild(robot);
+
+    auto* base = Object::New<Link3D>();
+    base->SetName("base_link");
+    base->SetStableId("base_link");
+    base->SetPosition(Vector3(0.0, 0.0, 0.15));
+    base->SetHasInertial(true);
+    base->SetMass(static_cast<RealType>(8.0));
+    base->SetInertiaDiagonal(Vector3(0.08, 0.08, 0.08));
+    auto* base_col = Object::New<CollisionShape3D>();
+    base_col->SetName("base_col");
+    base_col->SetStableId("base_col");
+    base_col->SetShape(MakeBox(0.24, 0.24, 0.20));
+    base->AddChild(base_col);
+    robot->AddChild(base);
+
+    auto* upper = Object::New<Link3D>();
+    upper->SetName("upper_link");
+    upper->SetStableId("upper_link");
+    upper->SetPosition(Vector3(0.0, 0.0, 0.25));
+    upper->SetHasInertial(true);
+    upper->SetMass(static_cast<RealType>(2.2));
+    upper->SetInertiaDiagonal(Vector3(0.02, 0.02, 0.01));
+    auto* upper_col = Object::New<CollisionShape3D>();
+    upper_col->SetName("upper_mesh_col");
+    upper_col->SetStableId("upper_mesh_col");
+    upper_col->SetPosition(Vector3(0.0, 0.0, 0.12));
+    upper_col->SetShape(MakeTetraConvexMesh());
+    upper->AddChild(upper_col);
+    base->AddChild(upper);
+
+    auto* shoulder = Object::New<Joint3D>();
+    shoulder->SetName("shoulder_joint");
+    shoulder->SetStableId("shoulder_joint");
+    shoulder->SetParentLink("base_link");
+    shoulder->SetChildLink("upper_link");
+    shoulder->SetJointType(JointType::Revolute);
+    shoulder->SetAxis(Vector3(0.0, 1.0, 0.0));
+    shoulder->SetLowerLimit(static_cast<RealType>(-1.5));
+    shoulder->SetUpperLimit(static_cast<RealType>(1.5));
+    shoulder->SetControlLowerLimit(static_cast<RealType>(-1.5));
+    shoulder->SetControlUpperLimit(static_cast<RealType>(1.5));
+    shoulder->SetForceLowerLimit(static_cast<RealType>(-35.0));
+    shoulder->SetForceUpperLimit(static_cast<RealType>(35.0));
+    shoulder->SetDamping(static_cast<RealType>(0.25));
+    shoulder->SetArmature(static_cast<RealType>(0.01));
+    shoulder->SetDriveMode(JointDriveMode::Position);
+    shoulder->SetDriveStiffness(static_cast<RealType>(120.0));
+    shoulder->SetDriveDamping(static_cast<RealType>(8.0));
+    // Intentionally separate reference_position (qpos0) from initial_position!
+    shoulder->SetJointReferencePosition(static_cast<RealType>(0.125));
+    shoulder->SetInitialPosition(static_cast<RealType>(0.425));
+    shoulder->SetInitialVelocity(static_cast<RealType>(-0.15));
+    upper->AddChild(shoulder);
+
+    auto* wrist = Object::New<Link3D>();
+    wrist->SetName("wrist_link");
+    wrist->SetStableId("wrist_link");
+    wrist->SetPosition(Vector3(0.0, 0.0, 0.25));
+    wrist->SetHasInertial(true);
+    wrist->SetMass(static_cast<RealType>(0.9));
+    wrist->SetInertiaDiagonal(Vector3(0.005, 0.005, 0.004));
+    auto* wrist_col = Object::New<CollisionShape3D>();
+    wrist_col->SetName("wrist_cyl");
+    wrist_col->SetStableId("wrist_cyl");
+    auto cyl = MakeRef<CylinderShape3D>();
+    cyl->SetRadius(static_cast<RealType>(0.035));
+    cyl->SetHeight(static_cast<RealType>(0.06));
+    wrist_col->SetShape(cyl);
+    wrist->AddChild(wrist_col);
+
+    // Mounted wrist camera
+    auto* wrist_cam = Object::New<Camera3D>();
+    wrist_cam->SetName("wrist_cam");
+    wrist_cam->SetStableId("wrist_cam");
+    wrist_cam->SetFrameId("arm_bot/wrist_cam");
+    wrist_cam->SetPosition(Vector3(0.0, 0.04, 0.02));
+    wrist->AddChild(wrist_cam);
+
+    // IMU sensor on wrist
+    auto* imu = Object::New<IMUSensor3D>();
+    imu->SetName("wrist_imu");
+    imu->SetStableId("wrist_imu");
+    wrist->AddChild(imu);
+
+    // AttachmentPad3D with 6-flag overload limits
+    auto* pad = Object::New<AttachmentPad3D>();
+    pad->SetName("suction_pad");
+    pad->SetStableId("suction_pad");
+    pad->SetPosition(Vector3(0.0, 0.0, 0.04));
+    pad->SetPadRadius(static_cast<RealType>(0.022));
+    pad->SetMaxNormalTensionN(static_cast<RealType>(60.0));
+    pad->SetMaxTangentialShearN(static_cast<RealType>(30.0));
+    pad->SetMaxTotalForceN(static_cast<RealType>(70.0));
+    pad->SetMaxPeelMomentNm(static_cast<RealType>(3.5));
+    pad->SetMaxTwistMomentNm(static_cast<RealType>(3.0));
+    pad->SetMaxTotalTorqueNm(static_cast<RealType>(4.2));
+    pad->SetOverloadBreakTimeS(static_cast<RealType>(0.04));
+    wrist->AddChild(pad);
+    upper->AddChild(wrist);
+
+    auto* wrist_roll = Object::New<Joint3D>();
+    wrist_roll->SetName("wrist_roll");
+    wrist_roll->SetStableId("wrist_roll");
+    wrist_roll->SetParentLink("upper_link");
+    wrist_roll->SetChildLink("wrist_link");
+    wrist_roll->SetJointType(JointType::Continuous);
+    wrist_roll->SetAxis(Vector3(0.0, 0.0, 1.0));
+    wrist_roll->SetDriveMode(JointDriveMode::Velocity);
+    wrist_roll->SetDriveDamping(static_cast<RealType>(4.0));
+    wrist_roll->SetEffortLimit(static_cast<RealType>(12.0));
+    wrist_roll->SetInitialPosition(static_cast<RealType>(-0.3));
+    wrist_roll->SetInitialVelocity(static_cast<RealType>(0.2));
+    wrist->AddChild(wrist_roll);
+
+    // Prismatic finger with mimic on shoulder_joint
+    auto* finger = Object::New<Link3D>();
+    finger->SetName("finger_link");
+    finger->SetStableId("finger_link");
+    finger->SetPosition(Vector3(0.05, 0.0, 0.06));
+    finger->SetHasInertial(true);
+    finger->SetMass(static_cast<RealType>(0.2));
+    finger->SetInertiaDiagonal(Vector3(0.001, 0.001, 0.001));
+    auto* finger_col = Object::New<CollisionShape3D>();
+    finger_col->SetName("finger_box");
+    finger_col->SetStableId("finger_box");
+    finger_col->SetShape(MakeBox(0.02, 0.02, 0.04));
+    finger->AddChild(finger_col);
+    wrist->AddChild(finger);
+
+    auto* finger_slide = Object::New<Joint3D>();
+    finger_slide->SetName("finger_slide");
+    finger_slide->SetStableId("finger_slide");
+    finger_slide->SetParentLink("wrist_link");
+    finger_slide->SetChildLink("finger_link");
+    finger_slide->SetJointType(JointType::Prismatic);
+    finger_slide->SetAxis(Vector3(1.0, 0.0, 0.0));
+    finger_slide->SetLowerLimit(static_cast<RealType>(-0.04));
+    finger_slide->SetUpperLimit(static_cast<RealType>(0.04));
+    finger_slide->SetDriveMode(JointDriveMode::Passive);
+    finger_slide->SetMimicJoint("shoulder_joint");
+    finger_slide->SetMimicMultiplier(static_cast<RealType>(0.05));
+    finger_slide->SetMimicOffset(static_cast<RealType>(0.0));
+    finger_slide->SetInitialPosition(static_cast<RealType>(0.015));
+    finger->AddChild(finger_slide);
+
+    // Standalone RigidBody3D with tilted pose and non-zero linear + world angular velocity
+    auto* box_body = Object::New<RigidBody3D>();
+    box_body->SetName("payload_box");
+    box_body->SetStableId("payload_box");
+    box_body->SetPosition(Vector3(0.65, 0.15, 0.25));
+    const Quaternion tilt(AngleAxis(static_cast<RealType>(0.45), Vector3(0.0, 0.0, 1.0)) *
+                          AngleAxis(static_cast<RealType>(0.25), Vector3(1.0, 0.0, 0.0)));
+    box_body->SetQuaternion(tilt);
+    box_body->SetHasInertial(true);
+    box_body->SetMass(static_cast<RealType>(1.5));
+    box_body->SetInertiaDiagonal(Vector3(0.01, 0.012, 0.014));
+    box_body->SetInitialLinearVelocity(Vector3(0.18, -0.07, 0.05));
+    box_body->SetInitialAngularVelocity(Vector3(0.3, -0.2, 0.6));
+    auto* box_col = Object::New<CollisionShape3D>();
+    box_col->SetName("payload_col");
+    box_col->SetStableId("payload_col");
+    box_col->SetShape(MakeBox(0.16, 0.14, 0.12));
+    box_body->AddChild(box_col);
+    root->AddChild(box_body);
+
+    return root;
+}
+
+TEST(TestSceneBundleReader, from_json_lossless_round_trip_and_strict_rejections) {
+    TempProject project("from_json_roundtrip");
+    ProjectSettings::Scope scope(&project.settings);
+
+    Node3D* root = CreateRichVerificationScene();
+    ReadOnlySceneExportOptions opts;
+    opts.require_double_precision = false;
+    opts.include_compiled_mujoco_artifact = ReadOnlySceneExtractor::IsMuJoCoArtifactSupported();
+    opts.check_initial_self_contacts = false;
+
+    const ReadOnlySceneExportResult extracted =
+            ReadOnlySceneExtractor::Extract(root, "res://rich_workcell.jscn", opts);
+    Object::Delete(root);
+    ASSERT_TRUE(extracted.ok) << extracted.error;
+
+    const Json canonical = ReadOnlySceneExtractor::ToJson(extracted.descriptor);
+    ReadOnlySceneDescriptor parsed;
+    std::string err;
+    ASSERT_TRUE(ReadOnlySceneExtractor::FromJson(canonical, &parsed, &err)) << err;
+    EXPECT_EQ(ReadOnlySceneExtractor::ToJson(parsed), canonical);
+
+    // Backward-compatibility: older v1 bundle without max_total_force_n / max_total_torque_nm parses cleanly.
+    {
+        Json legacy = canonical;
+        ASSERT_FALSE(legacy["robots"][0]["attachment_pads"].empty());
+        legacy["robots"][0]["attachment_pads"][0]["overload_limits"].erase("max_total_force_n");
+        legacy["robots"][0]["attachment_pads"][0]["overload_limits"].erase("max_total_torque_nm");
+        ReadOnlySceneDescriptor legacy_parsed;
+        ASSERT_TRUE(ReadOnlySceneExtractor::FromJson(legacy, &legacy_parsed, &err)) << err;
+        EXPECT_DOUBLE_EQ(legacy_parsed.robots[0].attachment_pads[0].overload_limits.max_total_force_n, 0.0);
+        EXPECT_DOUBLE_EQ(legacy_parsed.robots[0].attachment_pads[0].overload_limits.max_total_torque_nm, 0.0);
+    }
+
+    // Strict rejections
+    {
+        Json bad_ver = canonical;
+        bad_ver["schema_version"] = 2;
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad_ver, &parsed, &err));
+    }
+    {
+        Json dup_id = canonical;
+        dup_id["robots"][0]["links"][1]["stable_id"] = dup_id["robots"][0]["links"][0]["stable_id"];
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(dup_id, &parsed, &err));
+    }
+    {
+        Json bad_quat = canonical;
+        bad_quat["initial_state"]["floating_bases"][0]["quaternion_wxyz"] = {2.0, 0.0, 0.0, 0.0};
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad_quat, &parsed, &err));
+    }
+    {
+        Json bad_jt = canonical;
+        bad_jt["robots"][0]["joints"][0]["joint_type"] = "ball";
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad_jt, &parsed, &err));
+    }
+    {
+        Json bad_dt = canonical;
+        bad_dt["physics_settings"]["fixed_time_step_s"] = 0.0;
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad_dt, &parsed, &err));
+    }
+    {
+        Json bad_so3 = canonical;
+        bad_so3["cameras"][0]["extrinsics"]["world_from_opencv"][0] = 2.5;
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad_so3, &parsed, &err));
+    }
+}
+
+TEST(TestSceneBundleReader, load_verified_authoritative_initial_state_and_t0_parity) {
+    TempDirGuard isolated("hermetic_load");
+    const std::filesystem::path isolated_bundle = isolated.dir / "copied_bundle";
+
+    ReadOnlySceneExportResult extracted;
+    PhysicsSceneSnapshot live_snapshot;
+    PhysicsWorldSettings live_settings;
+
+    // Export inside a temporary project, copy bundle to isolated dir, then destroy the source project!
+    {
+        TempProject project("authoritative_t0");
+        ProjectSettings::Scope scope(&project.settings);
+
+        Node3D* root = CreateRichVerificationScene();
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        ASSERT_TRUE(ResourceSaver::Save(packed, "res://rich_workcell.jscn"));
+
+        CompiledPhysicsScene live_compiled;
+        std::string compile_err;
+        ASSERT_TRUE(PhysicsSceneCompiler::Compile(root, &live_compiled, &compile_err)) << compile_err;
+        live_snapshot = std::move(live_compiled.snapshot);
+        live_settings = live_snapshot.authored_world_settings.value_or(PhysicsWorldSettings{});
+
+        ReadOnlySceneExportOptions exp_opts;
+        exp_opts.require_double_precision = false;
+        exp_opts.include_compiled_mujoco_artifact = ReadOnlySceneExtractor::IsMuJoCoArtifactSupported();
+        exp_opts.check_initial_self_contacts = false;
+        extracted = ReadOnlySceneExtractor::LoadAndExtractFromPath("res://rich_workcell.jscn", exp_opts);
+        Object::Delete(root);
+        ASSERT_TRUE(extracted.ok) << extracted.error;
+
+        const std::filesystem::path src_bundle = project.dir / "exported_bundle";
+        std::string write_err;
+        ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(extracted, src_bundle.string(), &write_err)) << write_err;
+        std::filesystem::copy(src_bundle, isolated_bundle, std::filesystem::copy_options::recursive);
+    }
+    // Source project is now completely deleted from disk.
+
+    SceneBundleLoadOptions load_opts;
+    load_opts.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+
+    if (!ReadOnlySceneExtractor::IsMuJoCoArtifactSupported()) {
+        // Without MuJoCo compiled in, descriptor has no compiled artifact (MissingCompiledPhysicsArtifact);
+        // also verify BackendUnavailable when forcing a synthetic compiled_physics_artifact.
+        const SceneBundleLoadResult no_art = SceneBundleReader::LoadVerified(isolated_bundle.string(), load_opts);
+        EXPECT_FALSE(no_art.ok);
+        EXPECT_EQ(no_art.error_code, SceneBundleLoadErrorCode::MissingCompiledPhysicsArtifact);
+
+        load_opts.require_compiled_physics_artifact = false;
+        load_opts.verify_physics_model_and_initial_state = false;
+        const SceneBundleLoadResult desc_only = SceneBundleReader::LoadVerified(isolated_bundle.string(), load_opts);
+        ASSERT_TRUE(desc_only.ok) << desc_only.error;
+        EXPECT_EQ(desc_only.bundle.descriptor.robots.size(), 2u);
+
+        PhysicsBundleContract dummy_contract;
+        dummy_contract.compiled_xml_bytes = "<mujoco/>";
+        PhysicsBundleVerificationReport dummy_report;
+        EXPECT_FALSE(PhysicsServer::VerifyCompiledBundle(
+                PhysicsBackendType::MuJoCoCpu, dummy_contract, &dummy_report));
+        EXPECT_EQ(dummy_report.error_code, "backend_unavailable");
+        return;
+    }
+
+    const SceneBundleLoadResult loaded = SceneBundleReader::LoadVerified(isolated_bundle.string(), load_opts);
+    ASSERT_TRUE(loaded.ok) << loaded.error;
+    EXPECT_EQ(loaded.error_code, SceneBundleLoadErrorCode::Ok);
+    EXPECT_EQ(loaded.bundle.preview_f32, !ReadOnlySceneExtractor::IsDoublePrecisionBuild());
+    ASSERT_TRUE(loaded.bundle.HasCompiledPhysicsArtifact());
+    ASSERT_TRUE(loaded.bundle.physics_verification.has_value());
+
+    const PhysicsBundleVerificationReport& pv = *loaded.bundle.physics_verification;
+    EXPECT_TRUE(pv.ok);
+    EXPECT_TRUE(pv.has_initial_state_keyframe);
+    const double tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 1e-12 : 1e-5;
+    EXPECT_LE(pv.max_keyframe_qpos_diff, tol);
+    EXPECT_LE(pv.max_keyframe_qvel_diff, tol);
+    EXPECT_LE(pv.max_keyframe_ctrl_diff, tol);
+
+    // Check qpos0 stayed at reference_position (0.125), NOT initial_position (0.425)!
+#ifdef GOBOT_HAS_MUJOCO
+    char mj_err[1024] = {};
+    mjVFS vfs;
+    mj_defaultVFS(&vfs);
+    ASSERT_EQ(mj_addBufferVFS(&vfs, "ref.xml",
+                              loaded.bundle.compiled_mujoco_xml_bytes.data(),
+                              static_cast<int>(loaded.bundle.compiled_mujoco_xml_bytes.size())),
+              0);
+    std::unique_ptr<mjModel, decltype(&mj_deleteModel)> raw_m(
+            mj_loadXML("ref.xml", &vfs, mj_err, sizeof(mj_err)), mj_deleteModel);
+    mj_deleteVFS(&vfs);
+    ASSERT_NE(raw_m, nullptr) << mj_err;
+
+    const int sh_jid = mj_name2id(raw_m.get(), mjOBJ_JOINT, "arm_bot_shoulder_joint");
+    ASSERT_GE(sh_jid, 0);
+    const int sh_qadr = raw_m->jnt_qposadr[sh_jid];
+    const int sh_dadr = raw_m->jnt_dofadr[sh_jid];
+    EXPECT_NEAR(pv.qpos0[static_cast<std::size_t>(sh_qadr)], 0.125, tol);
+    EXPECT_NEAR(pv.initial_qpos[static_cast<std::size_t>(sh_qadr)], 0.425, tol);
+    EXPECT_NEAR(pv.initial_qvel[static_cast<std::size_t>(sh_dadr)], -0.15, tol);
+
+    // Verify floating-base world-to-local angular velocity conversion explicitly!
+    const int fb_jid = mj_name2id(raw_m.get(), mjOBJ_JOINT, "payload_box_free_joint");
+    ASSERT_GE(fb_jid, 0);
+    const int fb_qadr = raw_m->jnt_qposadr[fb_jid];
+    const int fb_dadr = raw_m->jnt_dofadr[fb_jid];
+    const Eigen::Quaterniond fb_q(
+            pv.initial_qpos[static_cast<std::size_t>(fb_qadr + 3)],
+            pv.initial_qpos[static_cast<std::size_t>(fb_qadr + 4)],
+            pv.initial_qpos[static_cast<std::size_t>(fb_qadr + 5)],
+            pv.initial_qpos[static_cast<std::size_t>(fb_qadr + 6)]);
+    const Eigen::Vector3d expected_w_body = fb_q.normalized().conjugate() * Eigen::Vector3d(0.3, -0.2, 0.6);
+    EXPECT_NEAR(pv.initial_qvel[static_cast<std::size_t>(fb_dadr + 3)], expected_w_body.x(), tol);
+    EXPECT_NEAR(pv.initial_qvel[static_cast<std::size_t>(fb_dadr + 4)], expected_w_body.y(), tol);
+    EXPECT_NEAR(pv.initial_qvel[static_cast<std::size_t>(fb_dadr + 5)], expected_w_body.z(), tol);
+
+    // Compare against raw MuJoCo mj_resetDataKeyframe + mj_forward()
+    std::unique_ptr<mjData, decltype(&mj_deleteData)> raw_d(mj_makeData(raw_m.get()), mj_deleteData);
+    ASSERT_NE(raw_d, nullptr);
+    const int key_id = mj_name2id(raw_m.get(), mjOBJ_KEY, "initial_state");
+    ASSERT_GE(key_id, 0);
+    mj_resetDataKeyframe(raw_m.get(), raw_d.get(), key_id);
+    mj_forward(raw_m.get(), raw_d.get());
+
+    EXPECT_EQ(pv.contact_count, static_cast<std::uint64_t>(raw_d->ncon));
+    for (const PhysicsBundleVerifiedLinkPose& lp : pv.link_world_poses) {
+        const int bid = mj_name2id(raw_m.get(), mjOBJ_BODY, lp.runtime_body_name.c_str());
+        ASSERT_GT(bid, 0);
+        for (int k = 0; k < 3; ++k) {
+            EXPECT_NEAR(lp.position_m[static_cast<std::size_t>(k)], raw_d->xpos[3 * bid + k], tol);
+        }
+        for (int k = 0; k < 4; ++k) {
+            EXPECT_NEAR(lp.quaternion_wxyz[static_cast<std::size_t>(k)], raw_d->xquat[4 * bid + k], tol);
+        }
+    }
+
+    // Compare t=0 link world poses against live MuJoCoPhysicsWorld::Build!
+    Ref<PhysicsWorld> live_world = PhysicsServer::CreateWorld(PhysicsBackendType::MuJoCoCpu, live_settings);
+    ASSERT_TRUE(live_world.IsValid());
+    ASSERT_TRUE(live_world->Build(live_snapshot)) << live_world->GetLastError();
+    const PhysicsSceneState& live_state = live_world->GetSceneState();
+    for (const PhysicsBundleVerifiedLinkPose& lp : pv.link_world_poses) {
+        bool matched = false;
+        for (const PhysicsRobotState& r : live_state.robots) {
+            if (r.name != lp.robot_name) continue;
+            for (const PhysicsLinkState& l : r.links) {
+                if (l.link_name != lp.link_name) continue;
+                matched = true;
+                EXPECT_NEAR(lp.position_m[0], static_cast<double>(l.global_transform.translation().x()), tol);
+                EXPECT_NEAR(lp.position_m[1], static_cast<double>(l.global_transform.translation().y()), tol);
+                EXPECT_NEAR(lp.position_m[2], static_cast<double>(l.global_transform.translation().z()), tol);
+            }
+        }
+        EXPECT_TRUE(matched) << lp.robot_name << "::" << lp.link_name;
+    }
+#endif
+}
+
+TEST(TestSceneBundleReader, zero_dof_fixed_base_bundle_loads_cleanly) {
+    if (!ReadOnlySceneExtractor::IsMuJoCoArtifactSupported()) {
+        GTEST_SKIP() << "MuJoCo backend disabled in this build.";
+    }
+    TempProject project("zero_dof");
+    ProjectSettings::Scope scope(&project.settings);
+
+    auto* root = Object::New<Node3D>();
+    root->SetName("StaticRoot");
+    root->SetStableId("static_root");
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("fixed_pedestal");
+    robot->SetStableId("fixed_pedestal");
+    auto* base = Object::New<Link3D>();
+    base->SetName("base_link");
+    base->SetStableId("base_link");
+    base->SetHasInertial(true);
+    base->SetMass(static_cast<RealType>(10.0));
+    base->SetInertiaDiagonal(Vector3(0.1, 0.1, 0.1));
+    auto* col = Object::New<CollisionShape3D>();
+    col->SetName("pedestal_box");
+    col->SetStableId("pedestal_box");
+    col->SetShape(MakeBox(0.3, 0.3, 0.5));
+    base->AddChild(col);
+    robot->AddChild(base);
+    root->AddChild(robot);
+
+    ReadOnlySceneExportOptions exp_opts;
+    exp_opts.require_double_precision = false;
+    exp_opts.include_compiled_mujoco_artifact = true;
+    exp_opts.check_initial_self_contacts = false;
+    const ReadOnlySceneExportResult extracted =
+            ReadOnlySceneExtractor::Extract(root, "res://fixed_pedestal.jscn", exp_opts);
+    Object::Delete(root);
+    ASSERT_TRUE(extracted.ok) << extracted.error;
+
+    const std::filesystem::path bundle_dir = project.dir / "bundle_0dof";
+    std::string err;
+    ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(extracted, bundle_dir.string(), &err)) << err;
+
+    SceneBundleLoadOptions load_opts;
+    load_opts.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    const SceneBundleLoadResult loaded = SceneBundleReader::LoadVerified(bundle_dir.string(), load_opts);
+    ASSERT_TRUE(loaded.ok) << loaded.error;
+    ASSERT_TRUE(loaded.bundle.physics_verification.has_value());
+    EXPECT_EQ(loaded.bundle.physics_verification->nq, 0u);
+    EXPECT_EQ(loaded.bundle.physics_verification->nv, 0u);
+    EXPECT_EQ(loaded.bundle.physics_verification->nu, 0u);
+    EXPECT_EQ(loaded.bundle.physics_verification->link_world_poses.size(), 1u);
+}
+
+TEST(TestSceneBundleReader, precision_gate_and_missing_compiled_artifact_fail_closed) {
+    TempProject project("precision_and_no_xml");
+    ProjectSettings::Scope scope(&project.settings);
+
+    Node3D* root = CreateRichVerificationScene();
+    ReadOnlySceneExportOptions exp_opts;
+    exp_opts.require_double_precision = false;
+    exp_opts.include_compiled_mujoco_artifact = false;
+    exp_opts.check_initial_self_contacts = false;
+    const ReadOnlySceneExportResult extracted =
+            ReadOnlySceneExtractor::Extract(root, "res://no_xml.jscn", exp_opts);
+    Object::Delete(root);
+    ASSERT_TRUE(extracted.ok) << extracted.error;
+
+    const std::filesystem::path bundle_dir = project.dir / "bundle_no_xml";
+    std::string err;
+    ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(extracted, bundle_dir.string(), &err)) << err;
+
+    // 1. Missing compiled XML fails closed under default D1=A policy.
+    {
+        SceneBundleLoadOptions load_opts;
+        load_opts.allow_f32_preview = true;
+        const SceneBundleLoadResult res = SceneBundleReader::LoadVerified(bundle_dir.string(), load_opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::MissingCompiledPhysicsArtifact);
+    }
+
+    // 2. Explicit descriptor-only load succeeds when compiled artifact is not required.
+    {
+        SceneBundleLoadOptions load_opts;
+        load_opts.allow_f32_preview = true;
+        load_opts.require_compiled_physics_artifact = false;
+        load_opts.verify_physics_model_and_initial_state = false;
+        const SceneBundleLoadResult res = SceneBundleReader::LoadVerified(bundle_dir.string(), load_opts);
+        ASSERT_TRUE(res.ok) << res.error;
+        EXPECT_FALSE(res.bundle.HasCompiledPhysicsArtifact());
+    }
+
+    // 3. Explicit f32 preview bundle fails closed by default (allow_f32_preview=false), succeeds with opt-in.
+    {
+        const std::filesystem::path f32_bundle = project.dir / "bundle_f32_preview";
+        std::filesystem::copy(bundle_dir, f32_bundle, std::filesystem::copy_options::recursive);
+        Json manifest = Json::parse(ReadWholeFile(f32_bundle / "manifest.json"));
+        Json desc = Json::parse(ReadWholeFile(f32_bundle / "scene_descriptor.v1.json"));
+        manifest["build_real_precision"] = "f32";
+        manifest["allow_f32_preview"] = true;
+        desc["provenance"]["build_real_precision"] = "f32";
+        desc["provenance"]["allow_f32_preview"] = true;
+        WriteWholeFile(f32_bundle / "manifest.json", manifest.dump(2) + "\n");
+        WriteWholeFile(f32_bundle / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+        ReSignBundleDirectory(f32_bundle);
+
+        SceneBundleLoadOptions strict_opts;
+        strict_opts.allow_f32_preview = false;
+        strict_opts.require_compiled_physics_artifact = false;
+        strict_opts.verify_physics_model_and_initial_state = false;
+        const SceneBundleLoadResult rejected = SceneBundleReader::LoadVerified(f32_bundle.string(), strict_opts);
+        EXPECT_FALSE(rejected.ok);
+        EXPECT_EQ(rejected.error_code, SceneBundleLoadErrorCode::PrecisionMismatch);
+
+        strict_opts.allow_f32_preview = true;
+        const SceneBundleLoadResult accepted = SceneBundleReader::LoadVerified(f32_bundle.string(), strict_opts);
+        ASSERT_TRUE(accepted.ok) << accepted.error;
+        EXPECT_TRUE(accepted.bundle.preview_f32);
+    }
+}
+
+TEST(TestSceneBundleReader, tamper_inventory_symlink_and_schema_attacks_fail_closed) {
+    TempProject project("tamper_attacks");
+    ProjectSettings::Scope scope(&project.settings);
+
+    Node3D* root = CreateRichVerificationScene();
+    ReadOnlySceneExportOptions exp_opts;
+    exp_opts.require_double_precision = false;
+    exp_opts.include_compiled_mujoco_artifact = ReadOnlySceneExtractor::IsMuJoCoArtifactSupported();
+    exp_opts.check_initial_self_contacts = false;
+    const ReadOnlySceneExportResult extracted =
+            ReadOnlySceneExtractor::Extract(root, "res://tamper.jscn", exp_opts);
+    Object::Delete(root);
+    ASSERT_TRUE(extracted.ok) << extracted.error;
+
+    const std::filesystem::path base_bundle = project.dir / "clean_bundle";
+    std::string err;
+    ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(extracted, base_bundle.string(), &err)) << err;
+
+    auto make_copy = [&](const std::string& name) {
+        const std::filesystem::path dst = project.dir / name;
+        std::filesystem::copy(base_bundle, dst, std::filesystem::copy_options::recursive);
+        return dst;
+    };
+
+    SceneBundleLoadOptions opts;
+    opts.allow_f32_preview = true;
+    opts.require_compiled_physics_artifact = ReadOnlySceneExtractor::IsMuJoCoArtifactSupported();
+    opts.verify_physics_model_and_initial_state = ReadOnlySceneExtractor::IsMuJoCoArtifactSupported();
+
+    // 1. Descriptor single-byte tamper
+    {
+        const auto d = make_copy("tamper_desc");
+        std::string txt = ReadWholeFile(d / "scene_descriptor.v1.json");
+        txt.push_back(' ');
+        WriteWholeFile(d / "scene_descriptor.v1.json", txt);
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::IntegrityMismatch);
+    }
+
+    // 2. Compiled XML single-byte tamper (when present)
+    if (ReadOnlySceneExtractor::IsMuJoCoArtifactSupported()) {
+        const auto d = make_copy("tamper_xml");
+        std::string txt = ReadWholeFile(d / "compiled_model.xml");
+        ASSERT_FALSE(txt.empty());
+        txt.back() = (txt.back() == '\n') ? ' ' : '\n';
+        WriteWholeFile(d / "compiled_model.xml", txt);
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::IntegrityMismatch);
+    }
+
+    // 3. Staged mesh asset tamper
+    ASSERT_FALSE(extracted.staged_asset_payloads.empty());
+    {
+        const std::string mesh_rel = extracted.staged_asset_payloads.begin()->first;
+        const auto d = make_copy("tamper_mesh");
+        std::string txt = ReadWholeFile(d / mesh_rel);
+        txt.push_back(' ');
+        WriteWholeFile(d / mesh_rel, txt);
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::IntegrityMismatch);
+    }
+
+    // 4. Untracked file
+    {
+        const auto d = make_copy("untracked_file");
+        WriteWholeFile(d / "rogue.txt", "hello");
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::IntegrityMismatch);
+    }
+
+    // 5. Untracked subdirectory
+    {
+        const auto d = make_copy("untracked_dir");
+        std::filesystem::create_directories(d / "extra_dir");
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::IntegrityMismatch);
+    }
+
+    // 6. Symlink inside bundle dir
+#ifndef _WIN32
+    {
+        const auto d = make_copy("symlink_entry");
+        std::filesystem::create_symlink(d / "manifest.json", d / "rogue_link");
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::IntegrityMismatch);
+    }
+#endif
+
+    // 7. Unsupported schema_version
+    {
+        const auto d = make_copy("bad_schema");
+        Json manifest = Json::parse(ReadWholeFile(d / "manifest.json"));
+        manifest["schema_version"] = 99;
+        WriteWholeFile(d / "manifest.json", manifest.dump(2) + "\n");
+        ReSignBundleDirectory(d);
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::UnsupportedSchemaVersion);
+    }
+}
+
+TEST(TestSceneBundleReader, forged_manifest_structural_and_keyframe_mismatches_fail_closed) {
+    if (!ReadOnlySceneExtractor::IsMuJoCoArtifactSupported()) {
+        GTEST_SKIP() << "MuJoCo backend disabled in this build.";
+    }
+    TempProject project("forged_mismatches");
+    ProjectSettings::Scope scope(&project.settings);
+
+    Node3D* root = CreateRichVerificationScene();
+    ReadOnlySceneExportOptions exp_opts;
+    exp_opts.require_double_precision = false;
+    exp_opts.include_compiled_mujoco_artifact = true;
+    exp_opts.check_initial_self_contacts = false;
+    const ReadOnlySceneExportResult extracted =
+            ReadOnlySceneExtractor::Extract(root, "res://forged.jscn", exp_opts);
+    Object::Delete(root);
+    ASSERT_TRUE(extracted.ok) << extracted.error;
+
+    const std::filesystem::path base_bundle = project.dir / "clean_bundle";
+    std::string err;
+    ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(extracted, base_bundle.string(), &err)) << err;
+
+    auto make_copy = [&](const std::string& name) {
+        const std::filesystem::path dst = project.dir / name;
+        std::filesystem::copy(base_bundle, dst, std::filesystem::copy_options::recursive);
+        return dst;
+    };
+
+    SceneBundleLoadOptions opts;
+    opts.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+
+    // Forgery A: Mutate <key name="initial_state"> qpos value in XML & re-sign manifest -> InitialStateMismatch!
+    {
+        const auto d = make_copy("forge_keyframe");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t key_pos = xml.find("name=\"initial_state\"");
+        ASSERT_NE(key_pos, std::string::npos);
+        const std::size_t qpos_attr = xml.find("qpos=\"", key_pos);
+        ASSERT_NE(qpos_attr, std::string::npos);
+        const std::size_t val_start = qpos_attr + 6;
+        const std::size_t space_pos = xml.find(' ', val_start);
+        ASSERT_NE(space_pos, std::string::npos);
+        xml.replace(val_start, space_pos - val_start, "1.234567");
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::InitialStateMismatch) << res.error;
+    }
+
+    // Forgery B: Mutate joint ref (qpos0) in XML & re-sign -> ModelDescriptorMismatch!
+    {
+        const auto d = make_copy("forge_qpos0");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t j_pos = xml.find("name=\"arm_bot_shoulder_joint\"");
+        ASSERT_NE(j_pos, std::string::npos);
+        const std::size_t ref_pos = xml.find("ref=\"", j_pos);
+        ASSERT_NE(ref_pos, std::string::npos);
+        const std::size_t ref_end = xml.find('"', ref_pos + 5);
+        ASSERT_NE(ref_end, std::string::npos);
+        xml.replace(ref_pos + 5, ref_end - (ref_pos + 5), "0.333");
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+
+    // Forgery C: Mutate timestep in XML & re-sign -> ModelDescriptorMismatch!
+    {
+        const auto d = make_copy("forge_timestep");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t ts_pos = xml.find("timestep=\"");
+        ASSERT_NE(ts_pos, std::string::npos);
+        const std::size_t ts_end = xml.find('"', ts_pos + 10);
+        ASSERT_NE(ts_end, std::string::npos);
+        xml.replace(ts_pos + 10, ts_end - (ts_pos + 10), "0.01");
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+
+    // Forgery D: Rename an actuator in XML & re-sign -> ModelDescriptorMismatch!
+    {
+        const auto d = make_copy("forge_actuator");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t act_pos = xml.find("arm_bot_shoulder_joint_position");
+        ASSERT_NE(act_pos, std::string::npos);
+        xml.replace(act_pos, std::string("arm_bot_shoulder_joint_position").size(),
+                    "arm_bot_shoulder_joint_tampered");
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+
+    // Forgery E: Inject <include file="..."/> into XML & re-sign -> PhysicsModelLoadFailed (hermetic VFS)!
+    {
+        const auto d = make_copy("forge_include");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t wb = xml.find("<worldbody>");
+        ASSERT_NE(wb, std::string::npos);
+        xml.insert(wb, "<include file=\"/etc/hosts\"/>\n");
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::PhysicsModelLoadFailed) << res.error;
+    }
+
+    // Forgery F: Tamper actuator ctrlrange in XML & re-sign -> ModelDescriptorMismatch!
+    {
+        const auto d = make_copy("forge_ctrlrange");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t act_pos = xml.find("arm_bot_shoulder_joint_position");
+        ASSERT_NE(act_pos, std::string::npos);
+        const std::size_t cr_pos = xml.find("ctrlrange=\"", act_pos);
+        ASSERT_NE(cr_pos, std::string::npos);
+        const std::size_t cr_end = xml.find('"', cr_pos + 11);
+        ASSERT_NE(cr_end, std::string::npos);
+        xml.replace(cr_pos + 11, cr_end - (cr_pos + 11), "-0.5 0.5");
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+
+    // Forgery G: XML digest disagrees between manifest.json and scene_descriptor.v1.json -> IntegrityMismatch!
+    {
+        const auto d = make_copy("forge_xml_sha_split");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        xml += "\n<!-- split digest -->\n";
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d, /*sync_descriptor_xml_sha=*/false);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::IntegrityMismatch) << res.error;
+    }
+
+    // Backward compatibility: older v1 XML without <keyframe> still loads cleanly and restores
+    // authoritative initial_state from scene_descriptor.v1.json.
+    {
+        const auto d = make_copy("compat_no_keyframe");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t kf_begin = xml.find("<keyframe>");
+        const std::size_t kf_end = xml.find("</keyframe>");
+        ASSERT_NE(kf_begin, std::string::npos);
+        ASSERT_NE(kf_end, std::string::npos);
+        xml.erase(kf_begin, (kf_end + std::string("</keyframe>").size()) - kf_begin);
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        ASSERT_TRUE(res.ok) << res.error;
+        ASSERT_TRUE(res.bundle.physics_verification.has_value());
+        EXPECT_FALSE(res.bundle.physics_verification->has_initial_state_keyframe);
+        EXPECT_EQ(res.bundle.physics_verification->nq, 10u);
+    }
+}
+
+TEST(TestSceneBundleReader, mujoco_disabled_fails_closed_through_scene_bundle_reader) {
+    if (ReadOnlySceneExtractor::IsMuJoCoArtifactSupported()) {
+        GTEST_SKIP() << "MuJoCo backend is enabled in this build.";
+    }
+    TempProject project("mujoco_off_e2e");
+    ProjectSettings::Scope scope(&project.settings);
+
+    auto* root = Object::New<Node3D>();
+    root->SetName("StaticRoot");
+    root->SetStableId("static_root");
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("fixed_pedestal");
+    robot->SetStableId("fixed_pedestal");
+    auto* base = Object::New<Link3D>();
+    base->SetName("base_link");
+    base->SetStableId("base_link");
+    base->SetHasInertial(true);
+    base->SetMass(static_cast<RealType>(10.0));
+    base->SetInertiaDiagonal(Vector3(0.1, 0.1, 0.1));
+    robot->AddChild(base);
+    root->AddChild(robot);
+
+    ReadOnlySceneExportOptions exp_opts;
+    exp_opts.require_double_precision = false;
+    exp_opts.include_compiled_mujoco_artifact = false;
+    exp_opts.check_initial_self_contacts = false;
+    const ReadOnlySceneExportResult extracted =
+            ReadOnlySceneExtractor::Extract(root, "res://fixed_pedestal.jscn", exp_opts);
+    Object::Delete(root);
+    ASSERT_TRUE(extracted.ok) << extracted.error;
+
+    const std::filesystem::path bundle_dir = project.dir / "bundle_with_synthetic_xml";
+    std::string err;
+    ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(extracted, bundle_dir.string(), &err)) << err;
+
+    // Attach a minimal compiled_model.xml + compiled_physics_artifact metadata & re-sign, simulating
+    // a valid MuJoCo-ON bundle loaded on a MuJoCo-OFF build.
+    const std::string minimal_xml =
+            "<mujoco model=\"fixed_pedestal\"><worldbody><body name=\"fixed_pedestal_base_link\"/>"
+            "</worldbody></mujoco>\n";
+    WriteWholeFile(bundle_dir / "compiled_model.xml", minimal_xml);
+    const std::string xml_sha = ReadOnlySceneExtractor::ComputeSha256Hex(minimal_xml);
+
+    Json desc = Json::parse(ReadWholeFile(bundle_dir / "scene_descriptor.v1.json"));
+    desc["compiled_physics_artifact"] = Json{
+            {"backend", "mujoco_cpu"},
+            {"content_digest", xml_sha},
+            {"controls", Json::array()},
+            {"dimensions", {
+                    {"nbody", 2}, {"ngeom", 0}, {"nhfield", 0}, {"njoint", 0},
+                    {"nq", 0}, {"nsensor", 0}, {"nu", 0}, {"nv", 0},
+            }},
+            {"dynamic_connect_slot_count", 0},
+            {"dynamic_weld_slot_count", 0},
+            {"robots", Json::array({Json{
+                    {"body_names", Json::array({"fixed_pedestal_base_link"})},
+                    {"control_indices", Json::array()},
+                    {"joint_names", Json::array()},
+                    {"name", "fixed_pedestal"},
+                    {"runtime_prefix", "fixed_pedestal_"},
+            }})},
+            {"schema_version", 3},
+            {"xml_relpath", "compiled_model.xml"},
+            {"xml_sha256", xml_sha},
+    };
+    WriteWholeFile(bundle_dir / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+
+    Json manifest = Json::parse(ReadWholeFile(bundle_dir / "manifest.json"));
+    manifest["compiled_mujoco_xml_relpath"] = "compiled_model.xml";
+    manifest["compiled_mujoco_xml_sha256"] = xml_sha;
+    manifest["files"].push_back(Json{
+            {"bytes", static_cast<std::uint64_t>(minimal_xml.size())},
+            {"relpath", "compiled_model.xml"},
+            {"sha256", xml_sha},
+    });
+    WriteWholeFile(bundle_dir / "manifest.json", manifest.dump(2) + "\n");
+    ReSignBundleDirectory(bundle_dir);
+
+    SceneBundleLoadOptions load_opts;
+    load_opts.allow_f32_preview = true;
+    load_opts.require_compiled_physics_artifact = true;
+    load_opts.verify_physics_model_and_initial_state = true;
+    const SceneBundleLoadResult res = SceneBundleReader::LoadVerified(bundle_dir.string(), load_opts);
+    EXPECT_FALSE(res.ok);
+    EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::BackendUnavailable) << res.error;
+}
+
+TEST(TestSceneBundleReader, post_verify_disk_mutation_toctou_uses_only_in_memory_verified_bytes) {
+    if (!ReadOnlySceneExtractor::IsMuJoCoArtifactSupported()) {
+        GTEST_SKIP() << "MuJoCo backend disabled in this build.";
+    }
+    TempProject project("toctou_in_memory");
+    ProjectSettings::Scope scope(&project.settings);
+
+    Node3D* root = CreateRichVerificationScene();
+    ReadOnlySceneExportOptions exp_opts;
+    exp_opts.require_double_precision = false;
+    exp_opts.include_compiled_mujoco_artifact = true;
+    exp_opts.check_initial_self_contacts = false;
+    const ReadOnlySceneExportResult extracted =
+            ReadOnlySceneExtractor::Extract(root, "res://toctou.jscn", exp_opts);
+    Object::Delete(root);
+    ASSERT_TRUE(extracted.ok) << extracted.error;
+
+    const std::filesystem::path bundle_dir = project.dir / "bundle_toctou";
+    std::string err;
+    ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(extracted, bundle_dir.string(), &err)) << err;
+
+    SceneBundleLoadOptions opts;
+    opts.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+
+    const SceneBundleLoadResult baseline = SceneBundleReader::LoadVerified(bundle_dir.string(), opts);
+    ASSERT_TRUE(baseline.ok) << baseline.error;
+    ASSERT_TRUE(baseline.bundle.physics_verification.has_value());
+
+    struct HookResetGuard {
+        ~HookResetGuard() { SceneBundleReader::SetPostVerifyHookForTesting({}); }
+    } hook_guard;
+
+    bool hook_invoked = false;
+    SceneBundleReader::SetPostVerifyHookForTesting([&](const std::string& dir) {
+        hook_invoked = true;
+        // Corrupt descriptor on disk, delete compiled_model.xml completely, and corrupt manifest!
+        WriteWholeFile(std::filesystem::path(dir) / "scene_descriptor.v1.json", "{ CORRUPT_AFTER_VERIFY");
+        std::filesystem::remove(std::filesystem::path(dir) / "compiled_model.xml");
+        WriteWholeFile(std::filesystem::path(dir) / "manifest.json", "NOT_JSON");
+    });
+
+    const SceneBundleLoadResult loaded_under_toctou = SceneBundleReader::LoadVerified(bundle_dir.string(), opts);
+    EXPECT_TRUE(hook_invoked);
+    ASSERT_TRUE(loaded_under_toctou.ok) << loaded_under_toctou.error;
+    ASSERT_TRUE(loaded_under_toctou.bundle.physics_verification.has_value());
+
+    // Exact bit-for-bit parity against untampered baseline load proves zero post-verify disk re-read!
+    EXPECT_EQ(loaded_under_toctou.bundle.descriptor_sha256, baseline.bundle.descriptor_sha256);
+    EXPECT_EQ(loaded_under_toctou.bundle.compiled_mujoco_xml_sha256, baseline.bundle.compiled_mujoco_xml_sha256);
+    EXPECT_EQ(loaded_under_toctou.bundle.physics_verification->qpos0,
+              baseline.bundle.physics_verification->qpos0);
+    EXPECT_EQ(loaded_under_toctou.bundle.physics_verification->initial_qpos,
+              baseline.bundle.physics_verification->initial_qpos);
+    EXPECT_EQ(loaded_under_toctou.bundle.physics_verification->initial_qvel,
+              baseline.bundle.physics_verification->initial_qvel);
+    EXPECT_EQ(loaded_under_toctou.bundle.physics_verification->initial_ctrl,
+              baseline.bundle.physics_verification->initial_ctrl);
+    EXPECT_EQ(loaded_under_toctou.bundle.physics_verification->contact_count,
+              baseline.bundle.physics_verification->contact_count);
+    ASSERT_EQ(loaded_under_toctou.bundle.physics_verification->link_world_poses.size(),
+              baseline.bundle.physics_verification->link_world_poses.size());
+    for (std::size_t i = 0; i < baseline.bundle.physics_verification->link_world_poses.size(); ++i) {
+        EXPECT_EQ(loaded_under_toctou.bundle.physics_verification->link_world_poses[i].position_m,
+                  baseline.bundle.physics_verification->link_world_poses[i].position_m);
+        EXPECT_EQ(loaded_under_toctou.bundle.physics_verification->link_world_poses[i].quaternion_wxyz,
+                  baseline.bundle.physics_verification->link_world_poses[i].quaternion_wxyz);
+    }
+}
+
+} // namespace

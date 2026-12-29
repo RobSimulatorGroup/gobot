@@ -1,0 +1,140 @@
+/*
+ * The gobot is a robot simulation platform.
+ * Copyright(c) 2021-2026, RobSimulatorGroup, Qiqi Wu<1258552199@qq.com>.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#pragma once
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace gobot {
+
+struct PhysicsBundleRobotContract {
+    std::string name;
+    std::string runtime_prefix;
+    bool standalone_rigid_body{false};
+    std::vector<std::string> physical_link_names;
+    std::vector<std::string> attachment_pad_host_links;
+};
+
+struct PhysicsBundleFloatingBaseContract {
+    std::string robot_name;
+    std::string link_name;
+    std::string joint_name;
+    std::string runtime_joint_name;
+    bool standalone_rigid_body{false};
+    std::array<double, 3> position_m{0.0, 0.0, 0.0};
+    std::array<double, 4> quaternion_wxyz{1.0, 0.0, 0.0, 0.0};
+    std::array<double, 3> linear_velocity_world_mps{0.0, 0.0, 0.0};
+    std::array<double, 3> angular_velocity_world_radps{0.0, 0.0, 0.0};
+};
+
+struct PhysicsBundleJointContract {
+    std::string robot_name;
+    std::string joint_name;
+    std::string runtime_joint_name;
+    std::string joint_type; // "revolute" | "continuous" | "prismatic"
+    double reference_position{0.0};
+    double initial_position{0.0};
+    double initial_velocity{0.0};
+    bool has_range_limits{false};
+    double lower_limit{0.0};
+    double upper_limit{0.0};
+};
+
+struct PhysicsBundleActuatorContract {
+    std::int32_t control_index{-1};
+    std::string actuator_name;
+    std::string robot_name;
+    std::string joint_name;
+    std::string runtime_joint_name;
+    std::string mode; // "position" | "velocity" | "direct" | "affine" | "effort"
+    double initial_ctrl{0.0};
+    bool has_control_range{false};
+    double control_lower_limit{0.0};
+    double control_upper_limit{0.0};
+    bool has_force_range{false};
+    double force_lower_limit{0.0};
+    double force_upper_limit{0.0};
+    double effort_limit{0.0};
+    double affine_inherit_range{0.0};
+};
+
+struct PhysicsBundleContract {
+    // Already SHA-256-verified in-memory compiled physics XML payload (loaded exclusively via VFS).
+    std::string compiled_xml_bytes;
+    std::string virtual_xml_name{"compiled_model.xml"};
+
+    // Expected compiled model topology dimensions from scene_descriptor.v1.json.
+    std::size_t nq{0};
+    std::size_t nv{0};
+    std::size_t nu{0};
+    std::size_t nbody{0};
+    std::size_t njoint{0};
+    std::size_t ngeom{0};
+    std::size_t nsensor{0};
+    std::size_t nhfield{0};
+    std::size_t dynamic_weld_slot_count{0};
+    std::size_t dynamic_connect_slot_count{0};
+
+    // Expected core physics options.
+    double fixed_time_step_s{0.002};
+    std::array<double, 3> gravity_mps2{0.0, 0.0, -9.81};
+    bool disable_gravity{false};
+
+    // Structural & authoritative initial-state contract.
+    std::vector<PhysicsBundleRobotContract> robots;
+    std::vector<PhysicsBundleFloatingBaseContract> floating_bases;
+    std::vector<PhysicsBundleJointContract> joints;
+    std::vector<PhysicsBundleActuatorContract> actuators;
+
+    // Cross-check tolerances (default strict f64: 1e-12).
+    double numeric_tolerance{1e-12};
+    double keyframe_tolerance{1e-12};
+};
+
+struct PhysicsBundleVerifiedLinkPose {
+    std::string robot_name;
+    std::string link_name;
+    std::string runtime_body_name;
+    std::array<double, 3> position_m{0.0, 0.0, 0.0};
+    std::array<double, 4> quaternion_wxyz{1.0, 0.0, 0.0, 0.0};
+};
+
+struct PhysicsBundleVerificationReport {
+    bool ok{false};
+    // "ok" | "backend_unavailable" | "model_load_failed" | "model_descriptor_mismatch" | "initial_state_mismatch"
+    std::string error_code{"ok"};
+    std::string error;
+
+    std::size_t nq{0};
+    std::size_t nv{0};
+    std::size_t nu{0};
+    std::size_t nbody{0};
+    std::size_t njoint{0};
+    std::size_t ngeom{0};
+    std::size_t nsensor{0};
+    std::size_t nhfield{0};
+
+    bool has_initial_state_keyframe{false};
+    double max_keyframe_qpos_diff{0.0};
+    double max_keyframe_qvel_diff{0.0};
+    double max_keyframe_ctrl_diff{0.0};
+
+    // Model rest pose qpos0 (never mutated to initial_position) and authoritative t=0 state.
+    std::vector<double> qpos0;
+    std::vector<double> initial_qpos;
+    std::vector<double> initial_qvel;
+    std::vector<double> initial_ctrl;
+
+    // Forward-kinematics link poses and contact count at t=0 after mj_forward() (without stepping time).
+    std::vector<PhysicsBundleVerifiedLinkPose> link_world_poses;
+    std::uint64_t contact_count{0};
+};
+
+} // namespace gobot

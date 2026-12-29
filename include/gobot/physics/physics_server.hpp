@@ -10,6 +10,7 @@
 #include <memory>
 
 #include "gobot/core/object.hpp"
+#include "gobot/physics/physics_bundle_contract.hpp"
 #include "gobot/physics/physics_types.hpp"
 #include "gobot/physics/physics_world.hpp"
 
@@ -24,6 +25,8 @@ public:
                                                 const PhysicsWorldSettings&,
                                                 PhysicsSceneArtifact*,
                                                 std::string*)>;
+    using BundleVerifier = std::function<bool(const PhysicsBundleContract&,
+                                              PhysicsBundleVerificationReport*)>;
 
     explicit PhysicsServer(bool register_singleton = true);
 
@@ -48,9 +51,14 @@ public:
                                      PhysicsSceneArtifact* artifact,
                                      std::string* error = nullptr);
 
+    static bool VerifyCompiledBundle(PhysicsBackendType backend_type,
+                                     const PhysicsBundleContract& contract,
+                                     PhysicsBundleVerificationReport* report);
+
     static bool RegisterBackend(PhysicsBackendInfo info,
                                 WorldFactory factory,
-                                ArtifactCompiler artifact_compiler = {});
+                                ArtifactCompiler artifact_compiler = {},
+                                BundleVerifier bundle_verifier = {});
 
 private:
     static PhysicsServer* s_singleton;
