@@ -127,3 +127,61 @@ uv pip install --force-reinstall dist/gobot-*.whl
 The build backend prepares the native SDKs and bundles their required runtime
 files. Wheel users need system EGL/OpenGL dispatch libraries and a compatible
 NVIDIA driver for GPU features, but no SDK checkouts or CUDA compiler.
+
+### Precision and wheel artifacts
+
+Default CMake and wheel builds compile with single precision
+(`GOB_REAL_T_IS_DOUBLE=OFF`, `RealType=f32`). Production read-only
+`SceneBundle` exports require a double-precision (`f64`) build
+(`-DGOB_REAL_T_IS_DOUBLE=ON`):
+
+```bash
+CMAKE_ARGS="-DGOB_REAL_T_IS_DOUBLE=ON" \
+  uv run --with build python -m build --wheel --outdir dist-f64
+```
+
+Both `f32` and `f64` builds emit the same distribution version and wheel tag
+unless separated by output directory or release metadata. Keep default `f32`
+wheels and standalone `f64` wheel artifacts in distinct directories, and use
+`gobot-scene-export info --json` as the runtime capability check in deployed
+environments.
+
+## Scene Bundle Export CLI
+
+Both `cmake --install --component python` and Python wheels install the native
+`gobot/gobot_scene_export` binary alongside `libgobot.so`
+(`INSTALL_RPATH=$ORIGIN`), and Python environments expose the
+`gobot-scene-export` console script.
+
+Prefer `gobot-scene-export` in Python environments (including `uv`, `pyenv`,
+and `auditwheel`-repaired manylinux wheels):
+
+```bash
+gobot-scene-export info --json
+gobot-scene-export verify-bundle --bundle /path/to/bundle
+```
+
+The console launcher resolves the active interpreter's `libpython` through
+`sysconfig` and configures `LD_LIBRARY_PATH` / `LD_PRELOAD` only for the child
+process without importing `gobot._core` or writing banner output to stdout or
+stderr.
+
+If you invoke `<prefix>/gobot/gobot_scene_export` directly instead of the
+console script, ensure a compatible `libpython` is discoverable by the dynamic
+linker (or set `LD_LIBRARY_PATH`). Two optional environment variables override
+launcher discovery when needed:
+
+- `GOBOT_PYTHON_LIBRARY`: explicit path to a `libpython` shared library file or
+  directory.
+- `GOBOT_SCENE_EXPORT_EXECUTABLE`: explicit path to a `gobot_scene_export`
+  executable.
+
+Precision contract on `f32` builds:
+
+- `info`, `verify-bundle` (including `--against-project`), and `diff-bundles`
+  operate directly on strict `f64` bundles from an `f32` build.
+- `export` and `validate` fail closed by default (`precision_mismatch`, exit
+  code `1`) on `f32` builds so single-precision exports are never mistaken for
+  production `f64` bundles. Pass `--allow-f32` only for explicitly tagged
+  non-production preview bundles (`allow_f32_preview=true`), which strict `f64`
+  consumers reject by default.
