@@ -1780,4 +1780,657 @@ TEST(TestSceneBundleReader, affine_motor_and_rotated_frame_joint_axis_semantics)
     }
 }
 
+TEST(TestSceneBundleReader, topology_body_joint_binding_virtual_root_fixed_links_and_options) {
+    if (!ReadOnlySceneExtractor::IsMuJoCoArtifactSupported()) {
+        GTEST_SKIP() << "MuJoCo backend disabled in this build.";
+    }
+    TempProject project("topology_and_options");
+    ProjectSettings::Scope scope(&project.settings);
+
+    SceneBundleLoadOptions opts;
+    opts.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+
+    // Part A: Rich positive scene exercising VirtualRoot, floating base, fixed child links,
+    // fixed sibling links, fixed-from-VirtualRoot base, multi-joint body, and non-default RK4/CG/Elliptic options.
+    auto build_topology_scene = []() {
+        auto* root = Object::New<Node3D>();
+        root->SetName("TopologyWorkcell");
+        root->SetStableId("topology_workcell");
+
+        auto* ps = Object::New<PhysicsSettings>();
+        ps->SetName("PhysicsSettings");
+        ps->SetStableId("topology_physics_settings");
+        ps->SetFixedTimeStep(static_cast<RealType>(0.002));
+        ps->SetGravity(Vector3(0.0, 0.0, -9.81));
+        ps->SetIntegrator(PhysicsIntegratorType::RungeKutta4);
+        ps->SetSolver(PhysicsSolverType::ConjugateGradient);
+        ps->SetCone(PhysicsFrictionConeType::Elliptic);
+        ps->SetIterations(60);
+        root->AddChild(ps);
+
+        // 1. Floating-base robot with VirtualRoot (at non-identity pose!), fixed torso, revolute head,
+        //    and two fixed sibling bumpers at symmetric Y offsets.
+        auto* mobile = Object::New<Robot3D>();
+        mobile->SetName("mobile_bot");
+        mobile->SetStableId("mobile_bot");
+        root->AddChild(mobile);
+
+        auto* world_dummy = Object::New<Link3D>();
+        world_dummy->SetName("world_dummy");
+        world_dummy->SetStableId("mobile_world_dummy");
+        world_dummy->SetRole(LinkRole::VirtualRoot);
+        world_dummy->SetPosition(Vector3(1.0, 2.0, 3.0)); // non-identity virtual root must not shift MuJoCo world parent
+        mobile->AddChild(world_dummy);
+
+        auto* pelvis = Object::New<Link3D>();
+        pelvis->SetName("pelvis");
+        pelvis->SetStableId("mobile_pelvis");
+        pelvis->SetPosition(Vector3(0.25, -0.15, 0.80));
+        pelvis->SetHasInertial(true);
+        pelvis->SetMass(static_cast<RealType>(8.0));
+        pelvis->SetInertiaDiagonal(Vector3(0.08, 0.08, 0.06));
+        mobile->AddChild(pelvis);
+
+        auto* pelvis_col = Object::New<CollisionShape3D>();
+        pelvis_col->SetName("pelvis_col");
+        pelvis_col->SetStableId("mobile_pelvis_col");
+        pelvis_col->SetShape(MakeBox(0.2, 0.2, 0.12));
+        pelvis->AddChild(pelvis_col);
+
+        auto* fb_joint = Object::New<Joint3D>();
+        fb_joint->SetName("floating_base");
+        fb_joint->SetStableId("mobile_floating_base");
+        fb_joint->SetParentLink("world_dummy");
+        fb_joint->SetChildLink("pelvis");
+        fb_joint->SetJointType(JointType::Floating);
+        pelvis->AddChild(fb_joint);
+
+        auto* torso = Object::New<Link3D>();
+        torso->SetName("torso_fixed");
+        torso->SetStableId("mobile_torso_fixed");
+        torso->SetPosition(Vector3(0.0, 0.0, 0.28));
+        torso->SetQuaternion(Quaternion(AngleAxis(static_cast<RealType>(0.25), Vector3(0.0, 0.0, 1.0))));
+        torso->SetHasInertial(true);
+        torso->SetMass(static_cast<RealType>(3.0));
+        torso->SetInertiaDiagonal(Vector3(0.03, 0.03, 0.02));
+        pelvis->AddChild(torso);
+
+        auto* torso_joint = Object::New<Joint3D>();
+        torso_joint->SetName("pelvis_to_torso");
+        torso_joint->SetStableId("mobile_pelvis_to_torso");
+        torso_joint->SetParentLink("pelvis");
+        torso_joint->SetChildLink("torso_fixed");
+        torso_joint->SetJointType(JointType::Fixed);
+        torso->AddChild(torso_joint);
+
+        auto* head = Object::New<Link3D>();
+        head->SetName("head_link");
+        head->SetStableId("mobile_head_link");
+        head->SetPosition(Vector3(0.0, 0.0, 0.18));
+        head->SetHasInertial(true);
+        head->SetMass(static_cast<RealType>(0.9));
+        head->SetInertiaDiagonal(Vector3(0.005, 0.005, 0.005));
+        torso->AddChild(head);
+
+        auto* neck_joint = Object::New<Joint3D>();
+        neck_joint->SetName("neck_yaw");
+        neck_joint->SetStableId("mobile_neck_yaw");
+        neck_joint->SetParentLink("torso_fixed");
+        neck_joint->SetChildLink("head_link");
+        neck_joint->SetJointType(JointType::Revolute);
+        neck_joint->SetAxis(Vector3(0.0, 0.0, 1.0));
+        neck_joint->SetLowerLimit(static_cast<RealType>(-1.0));
+        neck_joint->SetUpperLimit(static_cast<RealType>(1.0));
+        neck_joint->SetDriveMode(JointDriveMode::Position);
+        neck_joint->SetDriveStiffness(static_cast<RealType>(40.0));
+        neck_joint->SetDriveDamping(static_cast<RealType>(2.0));
+        neck_joint->SetEffortLimit(static_cast<RealType>(15.0));
+        head->AddChild(neck_joint);
+
+        auto* left_bumper = Object::New<Link3D>();
+        left_bumper->SetName("left_bumper");
+        left_bumper->SetStableId("mobile_left_bumper");
+        left_bumper->SetPosition(Vector3(0.0, 0.20, 0.0));
+        left_bumper->SetHasInertial(true);
+        left_bumper->SetMass(static_cast<RealType>(0.4));
+        left_bumper->SetInertiaDiagonal(Vector3(0.002, 0.002, 0.002));
+        pelvis->AddChild(left_bumper);
+
+        auto* left_bumper_j = Object::New<Joint3D>();
+        left_bumper_j->SetName("left_bumper_fixed");
+        left_bumper_j->SetStableId("mobile_left_bumper_fixed");
+        left_bumper_j->SetParentLink("pelvis");
+        left_bumper_j->SetChildLink("left_bumper");
+        left_bumper_j->SetJointType(JointType::Fixed);
+        left_bumper->AddChild(left_bumper_j);
+
+        auto* right_bumper = Object::New<Link3D>();
+        right_bumper->SetName("right_bumper");
+        right_bumper->SetStableId("mobile_right_bumper");
+        right_bumper->SetPosition(Vector3(0.0, -0.20, 0.0));
+        right_bumper->SetHasInertial(true);
+        right_bumper->SetMass(static_cast<RealType>(0.4));
+        right_bumper->SetInertiaDiagonal(Vector3(0.002, 0.002, 0.002));
+        pelvis->AddChild(right_bumper);
+
+        auto* right_bumper_j = Object::New<Joint3D>();
+        right_bumper_j->SetName("right_bumper_fixed");
+        right_bumper_j->SetStableId("mobile_right_bumper_fixed");
+        right_bumper_j->SetParentLink("pelvis");
+        right_bumper_j->SetChildLink("right_bumper");
+        right_bumper_j->SetJointType(JointType::Fixed);
+        right_bumper->AddChild(right_bumper_j);
+
+        // 2. Fixed-base robot with VirtualRoot -> Fixed -> base_link and a 2-joint child carriage.
+        auto* pedestal = Object::New<Robot3D>();
+        pedestal->SetName("pedestal_bot");
+        pedestal->SetStableId("pedestal_bot");
+        pedestal->SetPosition(Vector3(-1.0, 0.0, 0.0));
+        root->AddChild(pedestal);
+
+        auto* vr_mount = Object::New<Link3D>();
+        vr_mount->SetName("vr_mount");
+        vr_mount->SetStableId("pedestal_vr_mount");
+        vr_mount->SetRole(LinkRole::VirtualRoot);
+        pedestal->AddChild(vr_mount);
+
+        auto* pbase = Object::New<Link3D>();
+        pbase->SetName("base_link");
+        pbase->SetStableId("pedestal_base_link");
+        pbase->SetPosition(Vector3(0.0, 0.0, 0.10));
+        pbase->SetHasInertial(true);
+        pbase->SetMass(static_cast<RealType>(5.0));
+        pbase->SetInertiaDiagonal(Vector3(0.04, 0.04, 0.04));
+        pedestal->AddChild(pbase);
+
+        auto* vr_fixed = Object::New<Joint3D>();
+        vr_fixed->SetName("vr_to_base");
+        vr_fixed->SetStableId("pedestal_vr_to_base");
+        vr_fixed->SetParentLink("vr_mount");
+        vr_fixed->SetChildLink("base_link");
+        vr_fixed->SetJointType(JointType::Fixed);
+        pbase->AddChild(vr_fixed);
+
+        auto* carriage = Object::New<Link3D>();
+        carriage->SetName("carriage_link");
+        carriage->SetStableId("pedestal_carriage_link");
+        carriage->SetPosition(Vector3(0.0, 0.0, 0.25));
+        carriage->SetHasInertial(true);
+        carriage->SetMass(static_cast<RealType>(1.5));
+        carriage->SetInertiaDiagonal(Vector3(0.01, 0.01, 0.01));
+        pbase->AddChild(carriage);
+
+        auto* slide_x = Object::New<Joint3D>();
+        slide_x->SetName("slide_x");
+        slide_x->SetStableId("pedestal_slide_x");
+        slide_x->SetParentLink("base_link");
+        slide_x->SetChildLink("carriage_link");
+        slide_x->SetJointType(JointType::Prismatic);
+        slide_x->SetAxis(Vector3(1.0, 0.0, 0.0));
+        slide_x->SetLowerLimit(static_cast<RealType>(-0.3));
+        slide_x->SetUpperLimit(static_cast<RealType>(0.3));
+        slide_x->SetDriveMode(JointDriveMode::Position);
+        slide_x->SetDriveStiffness(static_cast<RealType>(50.0));
+        slide_x->SetDriveDamping(static_cast<RealType>(3.0));
+        slide_x->SetEffortLimit(static_cast<RealType>(20.0));
+        carriage->AddChild(slide_x);
+
+        auto* yaw_z = Object::New<Joint3D>();
+        yaw_z->SetName("yaw_z");
+        yaw_z->SetStableId("pedestal_yaw_z");
+        yaw_z->SetParentLink("base_link");
+        yaw_z->SetChildLink("carriage_link");
+        yaw_z->SetJointType(JointType::Continuous);
+        yaw_z->SetAxis(Vector3(0.0, 0.0, 1.0));
+        yaw_z->SetDriveMode(JointDriveMode::Velocity);
+        yaw_z->SetDriveDamping(static_cast<RealType>(2.5));
+        yaw_z->SetEffortLimit(static_cast<RealType>(12.0));
+        carriage->AddChild(yaw_z);
+
+        // 3. Standalone floating RigidBody3D
+        auto* crate = Object::New<RigidBody3D>();
+        crate->SetName("crate_box");
+        crate->SetStableId("crate_box");
+        crate->SetPosition(Vector3(1.2, 0.4, 0.5));
+        crate->SetMass(static_cast<RealType>(1.2));
+        crate->SetInertiaDiagonal(Vector3(0.01, 0.01, 0.01));
+        auto* crate_col = Object::New<CollisionShape3D>();
+        crate_col->SetName("crate_col");
+        crate_col->SetStableId("crate_col");
+        crate_col->SetShape(MakeBox(0.16, 0.16, 0.16));
+        crate->AddChild(crate_col);
+        root->AddChild(crate);
+
+        return root;
+    };
+
+    Node3D* topo_root = build_topology_scene();
+    ReadOnlySceneExportOptions exp_opts;
+    exp_opts.require_double_precision = false;
+    exp_opts.include_compiled_mujoco_artifact = true;
+    exp_opts.check_initial_self_contacts = false;
+    const ReadOnlySceneExportResult topo_extracted =
+            ReadOnlySceneExtractor::Extract(topo_root, "res://topology_scene.jscn", exp_opts);
+    Object::Delete(topo_root);
+    ASSERT_TRUE(topo_extracted.ok) << topo_extracted.error;
+
+    const std::filesystem::path topo_bundle = project.dir / "topo_clean";
+    std::string err;
+    ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(topo_extracted, topo_bundle.string(), &err)) << err;
+
+    // Positive: VirtualRoot + floating base + fixed child + fixed siblings + multi-joint body + RK4/CG/Elliptic passes!
+    {
+        const auto res = SceneBundleReader::LoadVerified(topo_bundle.string(), opts);
+        ASSERT_TRUE(res.ok) << res.error;
+        ASSERT_TRUE(res.bundle.physics_verification.has_value());
+        EXPECT_EQ(res.bundle.physics_verification->nbody, 9u); // world + 5 mobile + 2 pedestal + 1 crate
+        EXPECT_EQ(res.bundle.physics_verification->njoint, 5u); // 2 free + 3 scalar
+        EXPECT_EQ(res.bundle.physics_verification->nu, 3u);
+    }
+
+    auto copy_bundle = [&](const std::filesystem::path& src, const std::string& name) {
+        const std::filesystem::path dst = project.dir / name;
+        std::filesystem::copy(src, dst, std::filesystem::copy_options::recursive);
+        return dst;
+    };
+
+    // Part B: Rich verification scene (Euler + Newton + base_link -> upper_link -> wrist_link)
+    Node3D* rich_root = CreateRichVerificationScene();
+    const ReadOnlySceneExportResult rich_extracted =
+            ReadOnlySceneExtractor::Extract(rich_root, "res://rich_topo.jscn", exp_opts);
+    Object::Delete(rich_root);
+    ASSERT_TRUE(rich_extracted.ok) << rich_extracted.error;
+
+    const std::filesystem::path rich_bundle = project.dir / "rich_clean";
+    ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(rich_extracted, rich_bundle.string(), &err)) << err;
+
+    // P1-1: Exact reviewer repro — swap arm_bot_base_link and arm_bot_upper_link names in XML + re-sign -> REJECTED!
+    {
+        const auto d = copy_bundle(rich_bundle, "swap_base_and_upper_body_names");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::string base_tok = "name=\"arm_bot_base_link\"";
+        const std::string upper_tok = "name=\"arm_bot_upper_link\"";
+        const std::size_t p_base = xml.find(base_tok);
+        const std::size_t p_upper = xml.find(upper_tok);
+        ASSERT_NE(p_base, std::string::npos);
+        ASSERT_NE(p_upper, std::string::npos);
+        xml.replace(p_base, base_tok.size(), "name=\"__TMP_SWAP_BODY__\"");
+        const std::size_t p_upper2 = xml.find(upper_tok);
+        ASSERT_NE(p_upper2, std::string::npos);
+        xml.replace(p_upper2, upper_tok.size(), base_tok);
+        const std::size_t p_tmp = xml.find("name=\"__TMP_SWAP_BODY__\"");
+        ASSERT_NE(p_tmp, std::string::npos);
+        xml.replace(p_tmp, std::string("name=\"__TMP_SWAP_BODY__\"").size(), upper_tok);
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+
+    // P1-2: Scalar joint moved onto wrong body (arm_bot_wrist_roll moved from wrist_link to upper_link)
+    //       while keeping all body names, nesting, and positions identical -> REJECTED on jnt_bodyid!
+    {
+        const auto d = copy_bundle(rich_bundle, "scalar_joint_wrong_body");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t wj_name = xml.find("name=\"arm_bot_wrist_roll\"");
+        ASSERT_NE(wj_name, std::string::npos);
+        const std::size_t wj_start = xml.rfind('<', wj_name);
+        const std::size_t wj_end = xml.find("/>", wj_name);
+        ASSERT_NE(wj_start, std::string::npos);
+        ASSERT_NE(wj_end, std::string::npos);
+        const std::string wrist_joint_tag = xml.substr(wj_start, (wj_end + 2) - wj_start);
+        xml.erase(wj_start, (wj_end + 2) - wj_start);
+
+        const std::size_t sj_name = xml.find("name=\"arm_bot_shoulder_joint\"");
+        ASSERT_NE(sj_name, std::string::npos);
+        const std::size_t sj_end = xml.find("/>", sj_name);
+        ASSERT_NE(sj_end, std::string::npos);
+        xml.insert(sj_end + 2, "\n        " + wrist_joint_tag);
+        // Drop keyframe so jnt_bodyid check itself rejects cleanly.
+        const std::size_t kf_begin = xml.find("<keyframe>");
+        const std::size_t kf_end = xml.find("</keyframe>");
+        if (kf_begin != std::string::npos && kf_end != std::string::npos) {
+            xml.erase(kf_begin, (kf_end + std::string("</keyframe>").size()) - kf_begin);
+        }
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+
+    // P1-3: Floating-base joints swapped between mobile_bot_pelvis and crate_box_crate_box
+    //       while keeping all body names, nesting, and positions identical -> REJECTED on floating jnt_bodyid!
+    {
+        const auto d = copy_bundle(topo_bundle, "swap_floating_joint_ownership");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::string j_mob = "name=\"mobile_bot_floating_base\"";
+        const std::string j_crate = "name=\"crate_box_free_joint\"";
+        const std::size_t p1 = xml.find(j_mob);
+        ASSERT_NE(p1, std::string::npos);
+        xml.replace(p1, j_mob.size(), "name=\"__TMP_FREE_J__\"");
+        const std::size_t p2 = xml.find(j_crate);
+        ASSERT_NE(p2, std::string::npos);
+        xml.replace(p2, j_crate.size(), j_mob);
+        const std::size_t p3 = xml.find("name=\"__TMP_FREE_J__\"");
+        ASSERT_NE(p3, std::string::npos);
+        xml.replace(p3, std::string("name=\"__TMP_FREE_J__\"").size(), j_crate);
+        // Drop keyframe so floating-base jnt_bodyid check is directly exercised.
+        const std::size_t kf_begin = xml.find("<keyframe>");
+        const std::size_t kf_end = xml.find("</keyframe>");
+        if (kf_begin != std::string::npos && kf_end != std::string::npos) {
+            xml.erase(kf_begin, (kf_end + std::string("</keyframe>").size()) - kf_begin);
+        }
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+
+    // P1-4: Fixed child body reparented from pelvis to worldbody -> REJECTED on body_parentid!
+    {
+        const auto d = copy_bundle(topo_bundle, "reparent_fixed_child_to_world");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t lb_name = xml.find("name=\"mobile_bot_left_bumper\"");
+        ASSERT_NE(lb_name, std::string::npos);
+        const std::size_t lb_start = xml.rfind("<body", lb_name);
+        const std::size_t lb_end = xml.find("</body>", lb_name);
+        ASSERT_NE(lb_start, std::string::npos);
+        ASSERT_NE(lb_end, std::string::npos);
+        const std::string bumper_block = xml.substr(lb_start, (lb_end + 7) - lb_start);
+        xml.erase(lb_start, (lb_end + 7) - lb_start);
+        const std::size_t wb_close = xml.find("</worldbody>");
+        ASSERT_NE(wb_close, std::string::npos);
+        xml.insert(wb_close, "    " + bumper_block + "\n  ");
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+
+    // P1-5: Two fixed sibling links (same parent pelvis, zero joints) swapped in XML -> REJECTED on relative pose!
+    {
+        const auto d = copy_bundle(topo_bundle, "swap_fixed_sibling_links");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::string left_tok = "name=\"mobile_bot_left_bumper\"";
+        const std::string right_tok = "name=\"mobile_bot_right_bumper\"";
+        const std::size_t p1 = xml.find(left_tok);
+        ASSERT_NE(p1, std::string::npos);
+        xml.replace(p1, left_tok.size(), "name=\"__TMP_BUMPER__\"");
+        const std::size_t p2 = xml.find(right_tok);
+        ASSERT_NE(p2, std::string::npos);
+        xml.replace(p2, right_tok.size(), left_tok);
+        const std::size_t p3 = xml.find("name=\"__TMP_BUMPER__\"");
+        ASSERT_NE(p3, std::string::npos);
+        xml.replace(p3, std::string("name=\"__TMP_BUMPER__\"").size(), right_tok);
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+
+    // P2-1: compiled_physics_artifact.robots inventory completeness & unique ownership
+    // 1a. Delete a control_index -> ValidationError
+    {
+        const auto d = copy_bundle(rich_bundle, "artifact_missing_control_index");
+        Json desc = Json::parse(ReadWholeFile(d / "scene_descriptor.v1.json"));
+        ASSERT_FALSE(desc["compiled_physics_artifact"]["robots"][0]["control_indices"].empty());
+        desc["compiled_physics_artifact"]["robots"][0]["control_indices"].erase(0);
+        WriteWholeFile(d / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ValidationError) << res.error;
+    }
+    // 1b. Clear body_names -> ValidationError
+    {
+        const auto d = copy_bundle(rich_bundle, "artifact_empty_body_names");
+        Json desc = Json::parse(ReadWholeFile(d / "scene_descriptor.v1.json"));
+        desc["compiled_physics_artifact"]["robots"][0]["body_names"] = Json::array();
+        WriteWholeFile(d / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ValidationError) << res.error;
+    }
+    // 1c. Clear joint_names -> ValidationError
+    {
+        const auto d = copy_bundle(rich_bundle, "artifact_empty_joint_names");
+        Json desc = Json::parse(ReadWholeFile(d / "scene_descriptor.v1.json"));
+        desc["compiled_physics_artifact"]["robots"][0]["joint_names"] = Json::array();
+        WriteWholeFile(d / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ValidationError) << res.error;
+    }
+    // 1d. Swap / share joint_names between two robots -> ValidationError
+    {
+        const auto d = copy_bundle(topo_bundle, "artifact_swapped_joint_ownership");
+        Json desc = Json::parse(ReadWholeFile(d / "scene_descriptor.v1.json"));
+        auto& r0 = desc["compiled_physics_artifact"]["robots"][0];
+        auto& r2 = desc["compiled_physics_artifact"]["robots"][2];
+        ASSERT_FALSE(r0["joint_names"].empty());
+        ASSERT_FALSE(r2["joint_names"].empty());
+        const auto tmp = r0["joint_names"][0];
+        r0["joint_names"][0] = r2["joint_names"][0];
+        r2["joint_names"][0] = tmp;
+        WriteWholeFile(d / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ValidationError) << res.error;
+    }
+
+    // P2-2: Integrator, solver, cone, and iteration mismatches fail closed!
+    // 2a. Exact reviewer repro: XML changed to integrator="RK4" while descriptor remains "euler" -> ModelDescriptorMismatch
+    {
+        const auto d = copy_bundle(rich_bundle, "mismatch_integrator_rk4_vs_euler");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t opt_pos = xml.find("<option ");
+        ASSERT_NE(opt_pos, std::string::npos);
+        xml.insert(opt_pos + 8, "integrator=\"RK4\" ");
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+    // 2b. XML changed to solver="PGS" while descriptor remains "newton" -> ModelDescriptorMismatch
+    {
+        const auto d = copy_bundle(rich_bundle, "mismatch_solver_pgs_vs_newton");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t opt_pos = xml.find("<option ");
+        ASSERT_NE(opt_pos, std::string::npos);
+        xml.insert(opt_pos + 8, "solver=\"PGS\" ");
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+    // 2c. XML changed to cone="elliptic" while descriptor remains "pyramidal" -> ModelDescriptorMismatch
+    {
+        const auto d = copy_bundle(rich_bundle, "mismatch_cone_elliptic_vs_pyramidal");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t opt_pos = xml.find("<option ");
+        ASSERT_NE(opt_pos, std::string::npos);
+        xml.insert(opt_pos + 8, "cone=\"elliptic\" ");
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+    // 2d. XML changed to iterations="25" while descriptor remains 100 -> ModelDescriptorMismatch
+    {
+        const auto d = copy_bundle(rich_bundle, "mismatch_iterations_25_vs_100");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t opt_pos = xml.find("<option ");
+        ASSERT_NE(opt_pos, std::string::npos);
+        xml.insert(opt_pos + 8, "iterations=\"25\" ");
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+}
+
+TEST(TestSceneBundleReader, descriptor_inventory_and_topology_strict_validation_without_mujoco) {
+    // Runs on ALL configurations (including MuJoCo OFF) to guarantee FromJson semantic invariants.
+    TempProject project("descriptor_topo_no_mj");
+    ProjectSettings::Scope scope(&project.settings);
+
+    Node3D* root = CreateRichVerificationScene();
+    ReadOnlySceneExportOptions exp_opts;
+    exp_opts.require_double_precision = false;
+    exp_opts.include_compiled_mujoco_artifact = false;
+    exp_opts.check_initial_self_contacts = false;
+    const ReadOnlySceneExportResult extracted =
+            ReadOnlySceneExtractor::Extract(root, "res://no_mj_topo.jscn", exp_opts);
+    Object::Delete(root);
+    ASSERT_TRUE(extracted.ok) << extracted.error;
+
+    const Json base = ReadOnlySceneExtractor::ToJson(extracted.descriptor);
+
+    // Construct a coherent synthetic compiled_physics_artifact matching CreateRichVerificationScene
+    // (arm_bot: base_link, upper_link, wrist_link, finger_link; shoulder_joint [pos], wrist_roll [vel],
+    //  finger_slide [passive]; payload_box: free_joint).
+    Json with_art = base;
+    const std::string fake_sha = ReadOnlySceneExtractor::ComputeSha256Hex("<mujoco/>");
+    with_art["initial_state"]["floating_bases"][0]["runtime_joint_name"] = "payload_box_free_joint";
+    with_art["initial_state"]["joints"][0]["runtime_joint_name"] = "arm_bot_shoulder_joint";
+    with_art["initial_state"]["joints"][1]["runtime_joint_name"] = "arm_bot_wrist_roll";
+    with_art["initial_state"]["joints"][2]["runtime_joint_name"] = "arm_bot_finger_slide";
+    with_art["initial_state"]["actuators"][0]["control_index"] = 0;
+    with_art["initial_state"]["actuators"][0]["actuator_name"] = "arm_bot_shoulder_joint_position";
+    with_art["initial_state"]["actuators"][1]["control_index"] = 1;
+    with_art["initial_state"]["actuators"][1]["actuator_name"] = "arm_bot_wrist_roll_velocity";
+    with_art["compiled_physics_artifact"] = Json{
+            {"backend", "mujoco_cpu"},
+            {"content_digest", fake_sha},
+            {"controls", Json::array({
+                    Json{{"index", 0}, {"joint", "arm_bot_shoulder_joint"}, {"mode", "position"},
+                         {"name", "arm_bot_shoulder_joint_position"}, {"robot", "arm_bot"}},
+                    Json{{"index", 1}, {"joint", "arm_bot_wrist_roll"}, {"mode", "velocity"},
+                         {"name", "arm_bot_wrist_roll_velocity"}, {"robot", "arm_bot"}},
+            })},
+            {"dimensions", {
+                    {"nbody", 6u}, {"ngeom", 6u}, {"nhfield", 0u}, {"njoint", 4u},
+                    {"nq", 10u}, {"nsensor", 0u}, {"nu", 2u}, {"nv", 9u},
+            }},
+            {"dynamic_connect_slot_count", 0u},
+            {"dynamic_weld_slot_count", 0u},
+            {"robots", Json::array({
+                    Json{
+                            {"body_names", Json::array({
+                                    "arm_bot_base_link", "arm_bot_upper_link",
+                                    "arm_bot_wrist_link", "arm_bot_finger_link"})},
+                            {"control_indices", Json::array({0, 1})},
+                            {"joint_names", Json::array({
+                                    "arm_bot_shoulder_joint", "arm_bot_wrist_roll",
+                                    "arm_bot_finger_slide"})},
+                            {"name", "arm_bot"},
+                            {"runtime_prefix", "arm_bot_"},
+                    },
+                    Json{
+                            {"body_names", Json::array({"payload_box_payload_box"})},
+                            {"control_indices", Json::array()},
+                            {"joint_names", Json::array({"payload_box_free_joint"})},
+                            {"name", "payload_box"},
+                            {"runtime_prefix", "payload_box_"},
+                    },
+            })},
+            {"schema_version", 3u},
+            {"xml_relpath", "compiled_model.xml"},
+            {"xml_sha256", fake_sha},
+    };
+
+    ReadOnlySceneDescriptor parsed;
+    std::string err;
+    ASSERT_TRUE(ReadOnlySceneExtractor::FromJson(with_art, &parsed, &err)) << err;
+
+    // 1. Missing control_index in compiled_physics_artifact.robots[0]
+    {
+        Json bad = with_art;
+        bad["compiled_physics_artifact"]["robots"][0]["control_indices"] = Json::array({0});
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad, &parsed, &err));
+    }
+    // 2. Empty body_names
+    {
+        Json bad = with_art;
+        bad["compiled_physics_artifact"]["robots"][0]["body_names"] = Json::array();
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad, &parsed, &err));
+    }
+    // 3. Empty joint_names
+    {
+        Json bad = with_art;
+        bad["compiled_physics_artifact"]["robots"][1]["joint_names"] = Json::array();
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad, &parsed, &err));
+    }
+    // 4. Duplicate body_name within robot (same size, wrong set)
+    {
+        Json bad = with_art;
+        bad["compiled_physics_artifact"]["robots"][0]["body_names"] = Json::array({
+                "arm_bot_base_link", "arm_bot_base_link", "arm_bot_wrist_link", "arm_bot_finger_link"});
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad, &parsed, &err));
+    }
+    // 5. Foreign body_name owned by another robot
+    {
+        Json bad = with_art;
+        bad["compiled_physics_artifact"]["robots"][0]["body_names"][2] = "payload_box_payload_box";
+        bad["compiled_physics_artifact"]["robots"][1]["body_names"][0] = "arm_bot_wrist_link";
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad, &parsed, &err));
+    }
+    // 6. Unsupported integrator / solver strings
+    {
+        Json bad = base;
+        bad["physics_settings"]["mujoco_solver"]["integrator"] = "verlet";
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad, &parsed, &err));
+    }
+    {
+        Json bad = base;
+        bad["physics_settings"]["mujoco_solver"]["solver"] = "lcp";
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad, &parsed, &err));
+    }
+    // 7. Self-loop joint (parent_link == child_link)
+    {
+        Json bad = base;
+        bad["robots"][0]["joints"][0]["parent_link"] = "upper_link";
+        bad["robots"][0]["joints"][0]["child_link"] = "upper_link";
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad, &parsed, &err));
+    }
+    // 8. Cyclic physical parent-child graph (base_link <- wrist_link <- upper_link <- base_link)
+    {
+        Json bad = base;
+        Json cycle_joint = bad["robots"][0]["joints"][0];
+        cycle_joint["identity"]["name"] = "cycle_fixed";
+        cycle_joint["identity"]["stable_id"] = 999999999999ull;
+        cycle_joint["identity"]["stable_key"] = "cycle_fixed_key";
+        cycle_joint["joint_type"] = "fixed";
+        cycle_joint["parent_link"] = "wrist_link";
+        cycle_joint["child_link"] = "base_link";
+        bad["robots"][0]["joints"].push_back(cycle_joint);
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad, &parsed, &err));
+    }
+}
+
 } // namespace

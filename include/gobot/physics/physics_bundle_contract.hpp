@@ -14,12 +14,24 @@
 
 namespace gobot {
 
+struct PhysicsBundlePhysicalLinkContract {
+    std::string link_name;
+    std::string runtime_body_name;
+    // Empty means expected MuJoCo parent body is world (body_id == 0), including root
+    // physical links, standalone RigidBody3D bodies, and links whose parent is a virtual_root.
+    std::string expected_parent_link_name;
+    std::string expected_parent_runtime_body_name;
+    std::array<double, 3> expected_local_pos_m{0.0, 0.0, 0.0};
+    std::array<double, 4> expected_local_quat_wxyz{1.0, 0.0, 0.0, 0.0};
+};
+
 struct PhysicsBundleRobotContract {
     std::string name;
     std::string runtime_prefix;
     bool standalone_rigid_body{false};
     std::vector<std::string> physical_link_names;
     std::vector<std::string> attachment_pad_host_links;
+    std::vector<PhysicsBundlePhysicalLinkContract> physical_links;
 };
 
 struct PhysicsBundleFloatingBaseContract {
@@ -32,6 +44,7 @@ struct PhysicsBundleFloatingBaseContract {
     std::array<double, 4> quaternion_wxyz{1.0, 0.0, 0.0, 0.0};
     std::array<double, 3> linear_velocity_world_mps{0.0, 0.0, 0.0};
     std::array<double, 3> angular_velocity_world_radps{0.0, 0.0, 0.0};
+    std::string expected_body_name;
 };
 
 struct PhysicsBundleJointContract {
@@ -55,6 +68,8 @@ struct PhysicsBundleJointContract {
     double damping{0.0};
     double armature{0.0};
     double friction_loss{0.0};
+    std::string child_link_name;
+    std::string expected_child_body_name;
 };
 
 enum class PhysicsBundleActuatorKind : std::uint8_t {
@@ -117,6 +132,25 @@ struct PhysicsBundleContract {
     // Cross-check tolerances (default strict f64: 1e-12).
     double numeric_tolerance{1e-12};
     double keyframe_tolerance{1e-12};
+
+    // Expected solver / integrator options (appended to preserve aggregate order).
+    std::string solver{"newton"};       // "pgs" | "cg" | "newton"
+    std::string integrator{"euler"};    // "euler" | "rk4" | "implicit" | "implicitfast"
+    std::string cone{"pyramidal"};      // "pyramidal" | "elliptic"
+    std::string jacobian{"auto"};       // "dense" | "sparse" | "auto"
+    int solver_iterations{100};
+    int line_search_iterations{50};
+    int no_slip_iterations{0};
+    int convex_collision_iterations{35};
+    double solver_tolerance{1.0e-8};
+    double line_search_tolerance{0.01};
+    double no_slip_tolerance{1.0e-6};
+    double convex_collision_tolerance{1.0e-6};
+    double impedance_ratio{1.0};
+    bool enable_multiccd{true};
+    bool disable_nativeccd{false};
+    bool enable_sleep{false};
+    bool enable_contact_override{false};
 };
 
 struct PhysicsBundleVerifiedLinkPose {

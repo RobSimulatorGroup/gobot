@@ -3997,6 +3997,23 @@ bool IsSupportedDriveModeString(std::string_view dm) {
     return dm == "passive" || dm == "position" || dm == "velocity" || dm == "effort";
 }
 
+bool IsSupportedSolverString(std::string_view solver) {
+    return solver == "pgs" || solver == "cg" || solver == "newton";
+}
+
+bool IsSupportedIntegratorString(std::string_view integrator) {
+    return integrator == "euler" || integrator == "rk4" ||
+           integrator == "implicit" || integrator == "implicitfast";
+}
+
+bool IsSupportedConeString(std::string_view cone) {
+    return cone == "pyramidal" || cone == "elliptic";
+}
+
+bool IsSupportedJacobianString(std::string_view jacobian) {
+    return jacobian == "dense" || jacobian == "sparse" || jacobian == "auto";
+}
+
 bool ValidateDescriptorSemanticConsistency(const ReadOnlySceneDescriptor& d, std::string* out_error) {
     auto fail = [&](std::string msg) -> bool {
         if (out_error != nullptr) {
@@ -4005,7 +4022,33 @@ bool ValidateDescriptorSemanticConsistency(const ReadOnlySceneDescriptor& d, std
         return false;
     };
 
-    // 1. Validate per-robot names, link/joint references, drive modes, and joint axes.
+    // 0. Validate physics_settings solver/integrator enums and bounds.
+    {
+        const PhysicsSettingsDescriptor& ps = d.physics_settings;
+        if (!IsSupportedSolverString(ps.solver)) {
+            return fail("physics_settings.mujoco_solver.solver has unsupported value '" + ps.solver + "'.");
+        }
+        if (!IsSupportedIntegratorString(ps.integrator)) {
+            return fail("physics_settings.mujoco_solver.integrator has unsupported value '" + ps.integrator + "'.");
+        }
+        if (!IsSupportedConeString(ps.cone)) {
+            return fail("physics_settings.mujoco_solver.cone has unsupported value '" + ps.cone + "'.");
+        }
+        if (!IsSupportedJacobianString(ps.jacobian)) {
+            return fail("physics_settings.mujoco_solver.jacobian has unsupported value '" + ps.jacobian + "'.");
+        }
+        if (ps.iterations < 0 || ps.line_search_iterations < 0 ||
+            ps.no_slip_iterations < 0 || ps.convex_collision_iterations < 0 ||
+            !std::isfinite(ps.tolerance) || ps.tolerance < 0.0 ||
+            !std::isfinite(ps.line_search_tolerance) || ps.line_search_tolerance < 0.0 ||
+            !std::isfinite(ps.no_slip_tolerance) || ps.no_slip_tolerance < 0.0 ||
+            !std::isfinite(ps.convex_collision_tolerance) || ps.convex_collision_tolerance < 0.0 ||
+            !std::isfinite(ps.impedance_ratio) || ps.impedance_ratio < 0.0) {
+            return fail("physics_settings.mujoco_solver contains negative or non-finite solver parameters.");
+        }
+    }
+
+    // 1. Validate per-robot names, link/joint references, parent-child topology, drive modes, and joint axes.
     std::unordered_map<std::string, const RobotDescriptor*> robots_by_name;
     std::unordered_map<std::string, std::unordered_map<std::string, const LinkDescriptor*>> links_by_robot;
     std::unordered_map<std::string, std::unordered_map<std::string, const JointDescriptor*>> joints_by_robot;
@@ -4024,6 +4067,10 @@ bool ValidateDescriptorSemanticConsistency(const ReadOnlySceneDescriptor& d, std
             if (l.identity.name.empty()) {
                 return fail("Robot '" + r.identity.name + "' links[" + std::to_string(li) +
                             "]: link name must not be empty.");
+            }
+            if (l.role != "physical" && l.role != "virtual_root") {
+                return fail("Robot '" + r.identity.name + "' link '" + l.identity.name +
+                            "' has unsupported role '" + l.role + "'.");
             }
             if (!link_map.emplace(l.identity.name, &l).second) {
                 return fail("Robot '" + r.identity.name + "' contains duplicate link name '" +
@@ -4044,6 +4091,7 @@ bool ValidateDescriptorSemanticConsistency(const ReadOnlySceneDescriptor& d, std
             continue;
         }
         auto& joint_map = joints_by_robot[r.identity.name];
+        std::unordered_map<std::string, std::vector<const JointDescriptor*>> parent_joints_by_child;
         for (std::size_t ji = 0; ji < r.joints.size(); ++ji) {
             const JointDescriptor& j = r.joints[ji];
             if (j.identity.name.empty()) {
@@ -4067,9 +4115,20 @@ bool ValidateDescriptorSemanticConsistency(const ReadOnlySceneDescriptor& d, std
                 return fail("Movable joint '" + r.identity.name + "::" + j.identity.name +
                             "' child_link '" + j.child_link + "' must have role 'physical'.");
             }
-            if (!j.parent_link.empty() && link_map.find(j.parent_link) == link_map.end()) {
-                return fail("Joint '" + r.identity.name + "::" + j.identity.name +
-                            "' references unknown parent_link '" + j.parent_link + "'.");
+            if (!j.parent_link.empty()) {
+                if (j.parent_link == j.child_link) {
+                    return fail("Joint '" + r.identity.name + "::" + j.identity.name +
+                                "' cannot connect link '" + j.child_link + "' to itself.");
+                }
+                const auto parent_it = link_map.find(j.parent_link);
+                if (parent_it == link_map.end() || parent_it->second == nullptr) {
+                    return fail("Joint '" + r.identity.name + "::" + j.identity.name +
+                                "' references unknown parent_link '" + j.parent_link + "'.");
+                }
+                if (j.joint_type == "floating" && parent_it->second->role != "virtual_root") {
+                    return fail("Floating joint '" + r.identity.name + "::" + j.identity.name +
+                                "' cannot attach to physical parent_link '" + j.parent_link + "'.");
+                }
             }
             if (j.joint_type == "revolute" || j.joint_type == "continuous" || j.joint_type == "prismatic") {
                 const double axis_norm = std::sqrt(
@@ -4079,10 +4138,74 @@ bool ValidateDescriptorSemanticConsistency(const ReadOnlySceneDescriptor& d, std
                                 "' must have a finite non-zero axis.");
                 }
             }
+            parent_joints_by_child[j.child_link].push_back(&j);
+        }
+
+        // Validate physical parent-child tree invariants for every physical link in this robot.
+        std::unordered_map<std::string, std::string> physical_parent_by_link;
+        for (const LinkDescriptor& l : r.links) {
+            if (l.role != "physical") {
+                continue;
+            }
+            const auto pjit = parent_joints_by_child.find(l.identity.name);
+            if (pjit == parent_joints_by_child.end() || pjit->second.empty()) {
+                physical_parent_by_link.emplace(l.identity.name, std::string{});
+                continue;
+            }
+            const auto& pjoints = pjit->second;
+            const std::string& resolved_parent = pjoints.front()->parent_link;
+            std::size_t movable_count = 0;
+            bool has_floating = false;
+            for (const JointDescriptor* pj : pjoints) {
+                if (pj->parent_link != resolved_parent) {
+                    return fail("Physical link '" + r.identity.name + "::" + l.identity.name +
+                                "' has parent joints with conflicting parent_link ('" +
+                                resolved_parent + "' vs '" + pj->parent_link + "').");
+                }
+                if (pj->joint_type != "fixed") {
+                    ++movable_count;
+                    if (pj->joint_type == "floating") {
+                        has_floating = true;
+                    }
+                }
+            }
+            if (movable_count > 0 && movable_count != pjoints.size()) {
+                return fail("Physical link '" + r.identity.name + "::" + l.identity.name +
+                            "' mixes fixed and movable parent joints.");
+            }
+            if (has_floating && movable_count > 1) {
+                return fail("Physical link '" + r.identity.name + "::" + l.identity.name +
+                            "' combines a floating joint with additional parent joints.");
+            }
+            std::string physical_parent;
+            if (!resolved_parent.empty()) {
+                const auto pit = link_map.find(resolved_parent);
+                if (pit != link_map.end() && pit->second != nullptr && pit->second->role == "physical") {
+                    physical_parent = resolved_parent;
+                }
+            }
+            physical_parent_by_link.emplace(l.identity.name, std::move(physical_parent));
+        }
+
+        // Verify the physical link parent-child graph is acyclic.
+        for (const auto& [link_name, _parent] : physical_parent_by_link) {
+            std::unordered_set<std::string> visited{link_name};
+            std::string cursor = _parent;
+            while (!cursor.empty()) {
+                if (!visited.insert(cursor).second) {
+                    return fail("Cyclic physical parent-child topology detected in robot '" +
+                                r.identity.name + "' involving link '" + link_name + "'.");
+                }
+                const auto next_it = physical_parent_by_link.find(cursor);
+                if (next_it == physical_parent_by_link.end()) {
+                    break;
+                }
+                cursor = next_it->second;
+            }
         }
     }
 
-    // 2. Validate compiled_physics_artifact robot/control topology when present.
+    // 2. Validate compiled_physics_artifact robot/control topology completeness & unique ownership.
     std::unordered_map<std::string, std::string> prefix_by_robot;
     std::unordered_map<std::int32_t, const PhysicsArtifactControlTopology*> artifact_controls_by_index;
     const bool has_artifact = d.compiled_physics_artifact.has_value();
@@ -4092,18 +4215,28 @@ bool ValidateDescriptorSemanticConsistency(const ReadOnlySceneDescriptor& d, std
             return fail("compiled_physics_artifact.robots count (" + std::to_string(art.robots.size()) +
                         ") disagrees with descriptor robots count (" + std::to_string(d.robots.size()) + ").");
         }
+        std::unordered_set<std::string> seen_prefixes;
         for (const PhysicsArtifactRobotTopology& rt : art.robots) {
             if (robots_by_name.find(rt.name) == robots_by_name.end()) {
                 return fail("compiled_physics_artifact.robots references unknown robot '" + rt.name + "'.");
             }
+            if (rt.runtime_prefix.empty()) {
+                return fail("compiled_physics_artifact.robots['" + rt.name +
+                            "'] has empty runtime_prefix.");
+            }
             if (!prefix_by_robot.emplace(rt.name, rt.runtime_prefix).second) {
                 return fail("compiled_physics_artifact.robots contains duplicate robot '" + rt.name + "'.");
+            }
+            if (!seen_prefixes.insert(rt.runtime_prefix).second) {
+                return fail("compiled_physics_artifact.robots contains duplicate runtime_prefix '" +
+                            rt.runtime_prefix + "'.");
             }
         }
         if (art.controls.size() != static_cast<std::size_t>(art.nu)) {
             return fail("compiled_physics_artifact.controls count (" + std::to_string(art.controls.size()) +
                         ") disagrees with dimensions.nu (" + std::to_string(art.nu) + ").");
         }
+        std::unordered_map<std::string, std::size_t> expected_ctrl_count_by_robot;
         for (const PhysicsArtifactControlTopology& ct : art.controls) {
             if (ct.index < 0 || static_cast<std::uint64_t>(ct.index) >= art.nu) {
                 return fail("compiled_physics_artifact.controls index " + std::to_string(ct.index) +
@@ -4113,9 +4246,86 @@ bool ValidateDescriptorSemanticConsistency(const ReadOnlySceneDescriptor& d, std
                 return fail("compiled_physics_artifact.controls contains duplicate index " +
                             std::to_string(ct.index) + ".");
             }
+            if (robots_by_name.find(ct.robot) == robots_by_name.end()) {
+                return fail("compiled_physics_artifact.controls[" + std::to_string(ct.index) +
+                            "] references unknown robot '" + ct.robot + "'.");
+            }
+            ++expected_ctrl_count_by_robot[ct.robot];
         }
+
+        std::unordered_set<std::string> seen_robot_body_names;
+        std::unordered_set<std::string> seen_robot_joint_names;
         std::unordered_set<std::int32_t> seen_robot_ctrl_indices;
         for (const PhysicsArtifactRobotTopology& rt : art.robots) {
+            const RobotDescriptor& rd = *robots_by_name.at(rt.name);
+
+            std::unordered_set<std::string> expected_body_names;
+            for (const LinkDescriptor& l : rd.links) {
+                if (l.role != "virtual_root") {
+                    expected_body_names.insert(rt.runtime_prefix + l.identity.name);
+                }
+            }
+            std::unordered_set<std::string> expected_joint_names;
+            if (rd.standalone_rigid_body) {
+                expected_joint_names.insert(rt.runtime_prefix + "free_joint");
+            } else {
+                for (const JointDescriptor& j : rd.joints) {
+                    if (j.joint_type != "fixed") {
+                        expected_joint_names.insert(rt.runtime_prefix + j.identity.name);
+                    }
+                }
+            }
+
+            if (rt.body_names.size() != expected_body_names.size()) {
+                return fail("compiled_physics_artifact.robots['" + rt.name +
+                            "'].body_names count (" + std::to_string(rt.body_names.size()) +
+                            ") disagrees with expected physical link count (" +
+                            std::to_string(expected_body_names.size()) + ").");
+            }
+            for (const std::string& bname : rt.body_names) {
+                if (bname.empty()) {
+                    return fail("compiled_physics_artifact.robots['" + rt.name +
+                                "'].body_names contains an empty body name.");
+                }
+                if (!seen_robot_body_names.insert(bname).second) {
+                    return fail("compiled_physics_artifact.robots contains duplicate or shared body_name '" +
+                                bname + "'.");
+                }
+                if (expected_body_names.find(bname) == expected_body_names.end()) {
+                    return fail("compiled_physics_artifact.robots['" + rt.name +
+                                "'].body_names contains unexpected body '" + bname + "'.");
+                }
+            }
+
+            if (rt.joint_names.size() != expected_joint_names.size()) {
+                return fail("compiled_physics_artifact.robots['" + rt.name +
+                            "'].joint_names count (" + std::to_string(rt.joint_names.size()) +
+                            ") disagrees with expected movable joint count (" +
+                            std::to_string(expected_joint_names.size()) + ").");
+            }
+            for (const std::string& jname : rt.joint_names) {
+                if (jname.empty()) {
+                    return fail("compiled_physics_artifact.robots['" + rt.name +
+                                "'].joint_names contains an empty joint name.");
+                }
+                if (!seen_robot_joint_names.insert(jname).second) {
+                    return fail("compiled_physics_artifact.robots contains duplicate or shared joint_name '" +
+                                jname + "'.");
+                }
+                if (expected_joint_names.find(jname) == expected_joint_names.end()) {
+                    return fail("compiled_physics_artifact.robots['" + rt.name +
+                                "'].joint_names contains unexpected joint '" + jname + "'.");
+                }
+            }
+
+            const std::size_t expected_ctrl_count =
+                    expected_ctrl_count_by_robot.count(rt.name) ? expected_ctrl_count_by_robot.at(rt.name) : 0u;
+            if (rt.control_indices.size() != expected_ctrl_count) {
+                return fail("compiled_physics_artifact.robots['" + rt.name +
+                            "'].control_indices count (" + std::to_string(rt.control_indices.size()) +
+                            ") disagrees with controls owned by robot (" +
+                            std::to_string(expected_ctrl_count) + ").");
+            }
             for (const std::int32_t cidx : rt.control_indices) {
                 const auto cit = artifact_controls_by_index.find(cidx);
                 if (cit == artifact_controls_by_index.end() || cit->second == nullptr) {
@@ -4132,6 +4342,25 @@ bool ValidateDescriptorSemanticConsistency(const ReadOnlySceneDescriptor& d, std
                                 " owned by '" + cit->second->robot + "'.");
                 }
             }
+        }
+
+        if (seen_robot_body_names.size() + 1u != static_cast<std::size_t>(art.nbody)) {
+            return fail("compiled_physics_artifact.robots body_names total (" +
+                        std::to_string(seen_robot_body_names.size()) +
+                        " + world) disagrees with dimensions.nbody (" +
+                        std::to_string(art.nbody) + ").");
+        }
+        if (seen_robot_joint_names.size() != static_cast<std::size_t>(art.njoint)) {
+            return fail("compiled_physics_artifact.robots joint_names total (" +
+                        std::to_string(seen_robot_joint_names.size()) +
+                        ") disagrees with dimensions.njoint (" +
+                        std::to_string(art.njoint) + ").");
+        }
+        if (seen_robot_ctrl_indices.size() != art.controls.size()) {
+            return fail("compiled_physics_artifact.robots control_indices total (" +
+                        std::to_string(seen_robot_ctrl_indices.size()) +
+                        ") disagrees with compiled_physics_artifact.controls count (" +
+                        std::to_string(art.controls.size()) + ").");
         }
     }
 

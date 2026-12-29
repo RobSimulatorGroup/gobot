@@ -309,6 +309,23 @@ bool SceneBundleReader::BuildPhysicsBundleContract(
     c.fixed_time_step_s = d.physics_settings.fixed_time_step_s;
     c.gravity_mps2 = d.physics_settings.gravity_mps2;
     c.disable_gravity = d.physics_settings.disable_gravity;
+    c.solver = d.physics_settings.solver;
+    c.integrator = d.physics_settings.integrator;
+    c.cone = d.physics_settings.cone;
+    c.jacobian = d.physics_settings.jacobian;
+    c.solver_iterations = d.physics_settings.iterations;
+    c.line_search_iterations = d.physics_settings.line_search_iterations;
+    c.no_slip_iterations = d.physics_settings.no_slip_iterations;
+    c.convex_collision_iterations = d.physics_settings.convex_collision_iterations;
+    c.solver_tolerance = d.physics_settings.tolerance;
+    c.line_search_tolerance = d.physics_settings.line_search_tolerance;
+    c.no_slip_tolerance = d.physics_settings.no_slip_tolerance;
+    c.convex_collision_tolerance = d.physics_settings.convex_collision_tolerance;
+    c.impedance_ratio = d.physics_settings.impedance_ratio;
+    c.enable_multiccd = d.physics_settings.enable_multiccd;
+    c.disable_nativeccd = d.physics_settings.disable_nativeccd;
+    c.enable_sleep = d.physics_settings.enable_sleep;
+    c.enable_contact_override = d.physics_settings.enable_contact_override;
 
     const double auto_tol = bundle.preview_f32 ? 1.0e-5 : 1.0e-12;
     c.numeric_tolerance = auto_tol;
@@ -358,19 +375,113 @@ bool SceneBundleReader::BuildPhysicsBundleContract(
         rc.name = r.identity.name;
         rc.runtime_prefix = pit->second;
         rc.standalone_rigid_body = r.standalone_rigid_body;
+
+        std::unordered_map<std::string, const LinkDescriptor*> robot_links_by_name;
         for (const LinkDescriptor& l : r.links) {
             link_by_scoped_name.emplace(r.identity.name + "::" + l.identity.name, &l);
-            if (l.role != "virtual_root") {
-                rc.physical_link_names.push_back(l.identity.name);
+            robot_links_by_name.emplace(l.identity.name, &l);
+        }
+        std::unordered_map<std::string, std::vector<const JointDescriptor*>> parent_joints_by_child;
+        for (const JointDescriptor& j : r.joints) {
+            joint_by_scoped_name.emplace(r.identity.name + "::" + j.identity.name, &j);
+            parent_joints_by_child[j.child_link].push_back(&j);
+        }
+
+        for (const LinkDescriptor& l : r.links) {
+            if (l.role == "virtual_root") {
+                continue;
             }
+            rc.physical_link_names.push_back(l.identity.name);
+
+            std::string expected_parent_link;
+            const LinkDescriptor* parent_link_ptr = nullptr;
+            if (!r.standalone_rigid_body) {
+                const auto pjit = parent_joints_by_child.find(l.identity.name);
+                if (pjit != parent_joints_by_child.end() && !pjit->second.empty()) {
+                    const std::string& resolved_parent = pjit->second.front()->parent_link;
+                    for (std::size_t idx = 1; idx < pjit->second.size(); ++idx) {
+                        if (pjit->second[idx]->parent_link != resolved_parent) {
+                            if (out_error) {
+                                *out_error = "Physical link '" + r.identity.name + "::" + l.identity.name +
+                                             "' has conflicting parent_link entries across parent joints.";
+                            }
+                            return false;
+                        }
+                    }
+                    if (!resolved_parent.empty()) {
+                        const auto pl_it = robot_links_by_name.find(resolved_parent);
+                        if (pl_it == robot_links_by_name.end() || pl_it->second == nullptr) {
+                            if (out_error) {
+                                *out_error = "Physical link '" + r.identity.name + "::" + l.identity.name +
+                                             "' references unknown parent_link '" + resolved_parent + "'.";
+                            }
+                            return false;
+                        }
+                        if (pl_it->second->role == "physical") {
+                            expected_parent_link = resolved_parent;
+                            parent_link_ptr = pl_it->second;
+                        }
+                    }
+                }
+            }
+
+            // Compute expected local pose in parent body frame mirroring MuJoCoSceneCompiler::AddAuthoredRobotToSpec:
+            //   T_local = T_parent_world^{-1} * T_link_world
+            const Eigen::Quaterniond q_link(
+                    l.world_pose.quaternion_wxyz[0], l.world_pose.quaternion_wxyz[1],
+                    l.world_pose.quaternion_wxyz[2], l.world_pose.quaternion_wxyz[3]);
+            const Eigen::Vector3d p_link(
+                    l.world_pose.position_m[0], l.world_pose.position_m[1], l.world_pose.position_m[2]);
+            if (!q_link.coeffs().allFinite() || q_link.norm() <= 1.0e-8 || !p_link.allFinite()) {
+                if (out_error) {
+                    *out_error = "Physical link '" + r.identity.name + "::" + l.identity.name +
+                                 "' has invalid world_pose.";
+                }
+                return false;
+            }
+            Eigen::Quaterniond q_local = q_link.normalized();
+            Eigen::Vector3d p_local = p_link;
+            if (parent_link_ptr != nullptr) {
+                const Eigen::Quaterniond q_parent(
+                        parent_link_ptr->world_pose.quaternion_wxyz[0],
+                        parent_link_ptr->world_pose.quaternion_wxyz[1],
+                        parent_link_ptr->world_pose.quaternion_wxyz[2],
+                        parent_link_ptr->world_pose.quaternion_wxyz[3]);
+                const Eigen::Vector3d p_parent(
+                        parent_link_ptr->world_pose.position_m[0],
+                        parent_link_ptr->world_pose.position_m[1],
+                        parent_link_ptr->world_pose.position_m[2]);
+                if (!q_parent.coeffs().allFinite() || q_parent.norm() <= 1.0e-8 || !p_parent.allFinite()) {
+                    if (out_error) {
+                        *out_error = "Parent link '" + r.identity.name + "::" + expected_parent_link +
+                                     "' has invalid world_pose.";
+                    }
+                    return false;
+                }
+                const Eigen::Quaterniond q_parent_unit = q_parent.normalized();
+                p_local = q_parent_unit.conjugate() * (p_link - p_parent);
+                q_local = (q_parent_unit.conjugate() * q_local).normalized();
+            }
+            if (q_local.w() < 0.0 ||
+                (q_local.w() == 0.0 && (q_local.x() < 0.0 ||
+                    (q_local.x() == 0.0 && (q_local.y() < 0.0 || (q_local.y() == 0.0 && q_local.z() < 0.0)))))) {
+                q_local.coeffs() = -q_local.coeffs();
+            }
+
+            PhysicsBundlePhysicalLinkContract plc;
+            plc.link_name = l.identity.name;
+            plc.runtime_body_name = pit->second + l.identity.name;
+            plc.expected_parent_link_name = expected_parent_link;
+            plc.expected_parent_runtime_body_name =
+                    expected_parent_link.empty() ? std::string{} : (pit->second + expected_parent_link);
+            plc.expected_local_pos_m = {p_local.x(), p_local.y(), p_local.z()};
+            plc.expected_local_quat_wxyz = {q_local.w(), q_local.x(), q_local.y(), q_local.z()};
+            rc.physical_links.push_back(std::move(plc));
         }
         for (const AttachmentPadDescriptor& pad : r.attachment_pads) {
             if (!pad.host_link_name.empty()) {
                 rc.attachment_pad_host_links.push_back(pad.host_link_name);
             }
-        }
-        for (const JointDescriptor& j : r.joints) {
-            joint_by_scoped_name.emplace(r.identity.name + "::" + j.identity.name, &j);
         }
         c.robots.push_back(std::move(rc));
     }
@@ -433,6 +544,7 @@ bool SceneBundleReader::BuildPhysicsBundleContract(
         fbc.quaternion_wxyz = fb.quaternion_wxyz;
         fbc.linear_velocity_world_mps = fb.linear_velocity_world_mps;
         fbc.angular_velocity_world_radps = fb.angular_velocity_world_radps;
+        fbc.expected_body_name = pit->second + fb.link_name;
         c.floating_bases.push_back(std::move(fbc));
     }
 
@@ -557,6 +669,8 @@ bool SceneBundleReader::BuildPhysicsBundleContract(
         jc.damping = jd.dynamics.damping;
         jc.armature = jd.dynamics.armature;
         jc.friction_loss = jd.dynamics.friction_loss;
+        jc.child_link_name = jd.child_link;
+        jc.expected_child_body_name = pit->second + jd.child_link;
         c.joints.push_back(std::move(jc));
     }
 

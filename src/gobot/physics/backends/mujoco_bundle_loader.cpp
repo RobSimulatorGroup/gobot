@@ -13,6 +13,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -195,6 +196,78 @@ double ScaledTolerance(double base_tol, double expected) {
         return base_tol;
     }
     return base_tol * std::max(1.0, std::abs(expected));
+}
+
+bool MapSolverStringToMuJoCo(std::string_view solver, int* out_val) {
+    if (solver == "pgs") {
+        *out_val = mjSOL_PGS;
+        return true;
+    }
+    if (solver == "cg") {
+        *out_val = mjSOL_CG;
+        return true;
+    }
+    if (solver == "newton") {
+        *out_val = mjSOL_NEWTON;
+        return true;
+    }
+    return false;
+}
+
+bool MapIntegratorStringToMuJoCo(std::string_view integrator, int* out_val) {
+    if (integrator == "euler") {
+        *out_val = mjINT_EULER;
+        return true;
+    }
+    if (integrator == "rk4") {
+        *out_val = mjINT_RK4;
+        return true;
+    }
+    if (integrator == "implicit") {
+        *out_val = mjINT_IMPLICIT;
+        return true;
+    }
+    if (integrator == "implicitfast") {
+        *out_val = mjINT_IMPLICITFAST;
+        return true;
+    }
+    return false;
+}
+
+bool MapConeStringToMuJoCo(std::string_view cone, int* out_val) {
+    if (cone == "pyramidal") {
+        *out_val = mjCONE_PYRAMIDAL;
+        return true;
+    }
+    if (cone == "elliptic") {
+        *out_val = mjCONE_ELLIPTIC;
+        return true;
+    }
+    return false;
+}
+
+bool MapJacobianStringToMuJoCo(std::string_view jacobian, int* out_val) {
+    if (jacobian == "dense") {
+        *out_val = mjJAC_DENSE;
+        return true;
+    }
+    if (jacobian == "sparse") {
+        *out_val = mjJAC_SPARSE;
+        return true;
+    }
+    if (jacobian == "auto") {
+        *out_val = mjJAC_AUTO;
+        return true;
+    }
+    return false;
+}
+
+const char* MuJoCoBodyNameOrFallback(const mjModel* model, int body_id) {
+    if (model == nullptr || body_id < 0 || body_id >= model->nbody) {
+        return "<invalid>";
+    }
+    const char* name = mj_id2name(model, mjOBJ_BODY, body_id);
+    return name != nullptr ? name : (body_id == 0 ? "world" : "<unnamed>");
 }
 
 bool ValidateModelNumericFiniteness(const mjModel* model, std::string* out_error) {
@@ -411,6 +484,76 @@ bool LoadAndVerifyBundleModel(const PhysicsBundleContract& contract,
                                 contract.disable_gravity ? "true" : "false"));
     }
 
+    int expected_solver = mjSOL_NEWTON;
+    int expected_integrator = mjINT_EULER;
+    int expected_cone = mjCONE_PYRAMIDAL;
+    int expected_jacobian = mjJAC_AUTO;
+    if (!MapSolverStringToMuJoCo(contract.solver, &expected_solver) ||
+        !MapIntegratorStringToMuJoCo(contract.integrator, &expected_integrator) ||
+        !MapConeStringToMuJoCo(contract.cone, &expected_cone) ||
+        !MapJacobianStringToMuJoCo(contract.jacobian, &expected_jacobian)) {
+        return fail("model_descriptor_mismatch",
+                    fmt::format("Descriptor specifies unsupported MuJoCo solver/integrator/cone/jacobian "
+                                "('{}', '{}', '{}', '{}').",
+                                contract.solver, contract.integrator, contract.cone, contract.jacobian));
+    }
+    if (model->opt.solver != expected_solver) {
+        return fail("model_descriptor_mismatch",
+                    fmt::format("Compiled MuJoCo solver ({}) disagrees with descriptor solver '{}' (expected {}).",
+                                model->opt.solver, contract.solver, expected_solver));
+    }
+    if (model->opt.integrator != expected_integrator) {
+        return fail("model_descriptor_mismatch",
+                    fmt::format("Compiled MuJoCo integrator ({}) disagrees with descriptor integrator '{}' (expected {}).",
+                                model->opt.integrator, contract.integrator, expected_integrator));
+    }
+    if (model->opt.cone != expected_cone) {
+        return fail("model_descriptor_mismatch",
+                    fmt::format("Compiled MuJoCo cone ({}) disagrees with descriptor cone '{}' (expected {}).",
+                                model->opt.cone, contract.cone, expected_cone));
+    }
+    if (model->opt.jacobian != expected_jacobian) {
+        return fail("model_descriptor_mismatch",
+                    fmt::format("Compiled MuJoCo jacobian ({}) disagrees with descriptor jacobian '{}' (expected {}).",
+                                model->opt.jacobian, contract.jacobian, expected_jacobian));
+    }
+    if (model->opt.iterations != contract.solver_iterations ||
+        model->opt.ls_iterations != contract.line_search_iterations ||
+        model->opt.noslip_iterations != contract.no_slip_iterations ||
+        model->opt.ccd_iterations != contract.convex_collision_iterations) {
+        return fail("model_descriptor_mismatch",
+                    fmt::format("Compiled MuJoCo solver iteration counts ({}, {}, {}, {}) disagree with "
+                                "descriptor ({}, {}, {}, {}).",
+                                model->opt.iterations, model->opt.ls_iterations,
+                                model->opt.noslip_iterations, model->opt.ccd_iterations,
+                                contract.solver_iterations, contract.line_search_iterations,
+                                contract.no_slip_iterations, contract.convex_collision_iterations));
+    }
+    if (!FiniteNear(model->opt.tolerance, contract.solver_tolerance,
+                    ScaledTolerance(num_tol, contract.solver_tolerance)) ||
+        !FiniteNear(model->opt.ls_tolerance, contract.line_search_tolerance,
+                    ScaledTolerance(num_tol, contract.line_search_tolerance)) ||
+        !FiniteNear(model->opt.noslip_tolerance, contract.no_slip_tolerance,
+                    ScaledTolerance(num_tol, contract.no_slip_tolerance)) ||
+        !FiniteNear(model->opt.ccd_tolerance, contract.convex_collision_tolerance,
+                    ScaledTolerance(num_tol, contract.convex_collision_tolerance)) ||
+        !FiniteNear(model->opt.impratio, contract.impedance_ratio,
+                    ScaledTolerance(num_tol, contract.impedance_ratio))) {
+        return fail("model_descriptor_mismatch",
+                    "Compiled MuJoCo solver tolerances or impratio disagree with descriptor physics_settings.");
+    }
+    const bool model_enable_multiccd = (model->opt.disableflags & mjDSBL_MULTICCD) == 0;
+    const bool model_disable_nativeccd = (model->opt.disableflags & mjDSBL_NATIVECCD) != 0;
+    const bool model_enable_sleep = (model->opt.enableflags & mjENBL_SLEEP) != 0;
+    const bool model_enable_override = (model->opt.enableflags & mjENBL_OVERRIDE) != 0;
+    if (model_enable_multiccd != contract.enable_multiccd ||
+        model_disable_nativeccd != contract.disable_nativeccd ||
+        model_enable_sleep != contract.enable_sleep ||
+        model_enable_override != contract.enable_contact_override) {
+        return fail("model_descriptor_mismatch",
+                    "Compiled MuJoCo solver enable/disable flags disagree with descriptor physics_settings.");
+    }
+
     {
         std::string finite_err;
         if (!ValidateModelNumericFiniteness(model.get(), &finite_err)) {
@@ -439,18 +582,57 @@ bool LoadAndVerifyBundleModel(const PhysicsBundleContract& contract,
         dynamic_eq_ids.push_back(eq_id);
     }
 
-    // Verify all physical robot bodies and attachment pad host bodies exist.
+    // Verify exact 1:1 physical body coverage, parent-child topology, relative rest poses, and pad hosts.
+    std::vector<std::uint8_t> covered_body(static_cast<std::size_t>(std::max<mjtSize>(0, model->nbody)), 0);
+    if (!covered_body.empty()) {
+        covered_body[0] = 1; // world body
+    }
+    std::unordered_map<std::string, int> body_id_by_runtime_name;
+    struct VerifiedBodyTopologyCheck {
+        std::string robot_name;
+        const PhysicsBundlePhysicalLinkContract* link{nullptr};
+        int body_id{-1};
+    };
+    std::vector<VerifiedBodyTopologyCheck> topology_checks;
     std::vector<std::tuple<std::string, std::string, std::string, int>> verified_bodies;
+
     for (const PhysicsBundleRobotContract& robot : contract.robots) {
-        for (const std::string& link_name : robot.physical_link_names) {
-            const std::string runtime_body = robot.runtime_prefix + link_name;
-            const int body_id = mj_name2id(model.get(), mjOBJ_BODY, runtime_body.c_str());
-            if (body_id <= 0 || body_id >= model->nbody) {
-                return fail("model_descriptor_mismatch",
-                            fmt::format("Compiled MuJoCo model is missing physical body '{}' for '{}::{}'.",
-                                        runtime_body, robot.name, link_name));
+        if (!robot.physical_links.empty()) {
+            for (const PhysicsBundlePhysicalLinkContract& link : robot.physical_links) {
+                const int body_id = mj_name2id(model.get(), mjOBJ_BODY, link.runtime_body_name.c_str());
+                if (body_id <= 0 || body_id >= model->nbody) {
+                    return fail("model_descriptor_mismatch",
+                                fmt::format("Compiled MuJoCo model is missing physical body '{}' for '{}::{}'.",
+                                            link.runtime_body_name, robot.name, link.link_name));
+                }
+                if (covered_body[static_cast<std::size_t>(body_id)] != 0) {
+                    return fail("model_descriptor_mismatch",
+                                fmt::format("Duplicate physical body mapping '{}' (id={}) for '{}::{}'.",
+                                            link.runtime_body_name, body_id, robot.name, link.link_name));
+                }
+                covered_body[static_cast<std::size_t>(body_id)] = 1;
+                body_id_by_runtime_name.emplace(link.runtime_body_name, body_id);
+                topology_checks.push_back({robot.name, &link, body_id});
+                verified_bodies.emplace_back(robot.name, link.link_name, link.runtime_body_name, body_id);
             }
-            verified_bodies.emplace_back(robot.name, link_name, runtime_body, body_id);
+        } else {
+            for (const std::string& link_name : robot.physical_link_names) {
+                const std::string runtime_body = robot.runtime_prefix + link_name;
+                const int body_id = mj_name2id(model.get(), mjOBJ_BODY, runtime_body.c_str());
+                if (body_id <= 0 || body_id >= model->nbody) {
+                    return fail("model_descriptor_mismatch",
+                                fmt::format("Compiled MuJoCo model is missing physical body '{}' for '{}::{}'.",
+                                            runtime_body, robot.name, link_name));
+                }
+                if (covered_body[static_cast<std::size_t>(body_id)] != 0) {
+                    return fail("model_descriptor_mismatch",
+                                fmt::format("Duplicate physical body mapping '{}' (id={}) for '{}::{}'.",
+                                            runtime_body, body_id, robot.name, link_name));
+                }
+                covered_body[static_cast<std::size_t>(body_id)] = 1;
+                body_id_by_runtime_name.emplace(runtime_body, body_id);
+                verified_bodies.emplace_back(robot.name, link_name, runtime_body, body_id);
+            }
         }
         for (const std::string& host_link : robot.attachment_pad_host_links) {
             const std::string runtime_body = robot.runtime_prefix + host_link;
@@ -460,6 +642,72 @@ bool LoadAndVerifyBundleModel(const PhysicsBundleContract& contract,
                             fmt::format("Compiled MuJoCo model is missing attachment pad host body '{}' for '{}::{}'.",
                                         runtime_body, robot.name, host_link));
             }
+        }
+    }
+
+    for (int bid = 1; bid < model->nbody; ++bid) {
+        if (covered_body[static_cast<std::size_t>(bid)] == 0) {
+            return fail("model_descriptor_mismatch",
+                        fmt::format("Compiled MuJoCo model contains extra body '{}' (id={}) absent from descriptor.",
+                                    MuJoCoBodyNameOrFallback(model.get(), bid), bid));
+        }
+    }
+
+    for (const VerifiedBodyTopologyCheck& tc : topology_checks) {
+        const PhysicsBundlePhysicalLinkContract& link = *tc.link;
+        int expected_parent_body_id = 0; // world
+        if (!link.expected_parent_runtime_body_name.empty()) {
+            const auto pit = body_id_by_runtime_name.find(link.expected_parent_runtime_body_name);
+            if (pit == body_id_by_runtime_name.end() || pit->second <= 0) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("Physical body '{}' for '{}::{}' expects unknown parent body '{}'.",
+                                        link.runtime_body_name, tc.robot_name, link.link_name,
+                                        link.expected_parent_runtime_body_name));
+            }
+            expected_parent_body_id = pit->second;
+        }
+        const int actual_parent_body_id = model->body_parentid[tc.body_id];
+        if (actual_parent_body_id != expected_parent_body_id) {
+            return fail("model_descriptor_mismatch",
+                        fmt::format("Body '{}' ('{}::{}') parent mismatch: model parent is '{}' (id={}), "
+                                    "descriptor expects '{}' (id={}).",
+                                    link.runtime_body_name, tc.robot_name, link.link_name,
+                                    MuJoCoBodyNameOrFallback(model.get(), actual_parent_body_id),
+                                    actual_parent_body_id,
+                                    MuJoCoBodyNameOrFallback(model.get(), expected_parent_body_id),
+                                    expected_parent_body_id));
+        }
+        for (int k = 0; k < 3; ++k) {
+            const double expected_p = link.expected_local_pos_m[static_cast<std::size_t>(k)];
+            if (!FiniteNear(model->body_pos[3 * tc.body_id + k], expected_p,
+                            ScaledTolerance(num_tol, expected_p))) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("Body '{}' ('{}::{}') local pos[{}] ({:.17g}) disagrees with "
+                                        "descriptor relative pose ({:.17g}).",
+                                        link.runtime_body_name, tc.robot_name, link.link_name, k,
+                                        model->body_pos[3 * tc.body_id + k], expected_p));
+            }
+        }
+        const double* actual_q = model->body_quat + 4 * tc.body_id;
+        bool pos_sign_match = true;
+        bool neg_sign_match = true;
+        for (int k = 0; k < 4; ++k) {
+            const double eq = link.expected_local_quat_wxyz[static_cast<std::size_t>(k)];
+            if (!FiniteNear(actual_q[k], eq, num_tol)) {
+                pos_sign_match = false;
+            }
+            if (!FiniteNear(actual_q[k], -eq, num_tol)) {
+                neg_sign_match = false;
+            }
+        }
+        if (!pos_sign_match && !neg_sign_match) {
+            return fail("model_descriptor_mismatch",
+                        fmt::format("Body '{}' ('{}::{}') local quat ({:.17g}, {:.17g}, {:.17g}, {:.17g}) "
+                                    "disagrees with descriptor relative pose ({:.17g}, {:.17g}, {:.17g}, {:.17g}).",
+                                    link.runtime_body_name, tc.robot_name, link.link_name,
+                                    actual_q[0], actual_q[1], actual_q[2], actual_q[3],
+                                    link.expected_local_quat_wxyz[0], link.expected_local_quat_wxyz[1],
+                                    link.expected_local_quat_wxyz[2], link.expected_local_quat_wxyz[3]));
         }
     }
 
@@ -495,6 +743,31 @@ bool LoadAndVerifyBundleModel(const PhysicsBundleContract& contract,
             return fail("model_descriptor_mismatch",
                         fmt::format("MuJoCo joint '{}' has type {}, expected mjJNT_FREE.",
                                     fb.runtime_joint_name, model->jnt_type[jid]));
+        }
+        if (!fb.expected_body_name.empty()) {
+            const auto bit = body_id_by_runtime_name.find(fb.expected_body_name);
+            if (bit == body_id_by_runtime_name.end() || bit->second <= 0) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("Floating-base joint '{}' expects unknown host body '{}'.",
+                                        fb.runtime_joint_name, fb.expected_body_name));
+            }
+            const int actual_body_id = model->jnt_bodyid[jid];
+            if (actual_body_id != bit->second) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("Floating-base joint '{}' belongs to body '{}' (id={}), "
+                                        "descriptor expects '{}' (id={}).",
+                                        fb.runtime_joint_name,
+                                        MuJoCoBodyNameOrFallback(model.get(), actual_body_id), actual_body_id,
+                                        fb.expected_body_name, bit->second));
+            }
+            if (model->body_parentid[actual_body_id] != 0) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("Floating-base host body '{}' must be a direct child of world, "
+                                        "actual parent is '{}' (id={}).",
+                                        fb.expected_body_name,
+                                        MuJoCoBodyNameOrFallback(model.get(), model->body_parentid[actual_body_id]),
+                                        model->body_parentid[actual_body_id]));
+            }
         }
         if (covered_jnt[static_cast<std::size_t>(jid)] != 0) {
             return fail("model_descriptor_mismatch",
@@ -568,6 +841,23 @@ bool LoadAndVerifyBundleModel(const PhysicsBundleContract& contract,
             return fail("model_descriptor_mismatch",
                         fmt::format("MuJoCo joint '{}' type mismatch: model={}, descriptor='{}'.",
                                     jc.runtime_joint_name, model->jnt_type[jid], jc.joint_type));
+        }
+        if (!jc.expected_child_body_name.empty()) {
+            const auto bit = body_id_by_runtime_name.find(jc.expected_child_body_name);
+            if (bit == body_id_by_runtime_name.end() || bit->second <= 0) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("Scalar joint '{}' expects unknown child body '{}'.",
+                                        jc.runtime_joint_name, jc.expected_child_body_name));
+            }
+            const int actual_body_id = model->jnt_bodyid[jid];
+            if (actual_body_id != bit->second) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("Scalar joint '{}' belongs to body '{}' (id={}), "
+                                        "descriptor expects child link body '{}' (id={}).",
+                                        jc.runtime_joint_name,
+                                        MuJoCoBodyNameOrFallback(model.get(), actual_body_id), actual_body_id,
+                                        jc.expected_child_body_name, bit->second));
+            }
         }
         if (covered_jnt[static_cast<std::size_t>(jid)] != 0) {
             return fail("model_descriptor_mismatch",
