@@ -88,6 +88,14 @@ public:
 
     bool Build(PhysicsSceneSnapshot scene_snapshot) override;
 
+    bool BuildFromCompiledBundle(
+            PhysicsSceneSnapshot scene_snapshot,
+            const PhysicsBundleContract& contract,
+            PhysicsBundleVerificationReport* out_report = nullptr) override;
+
+    bool QueryGeneralizedState(PhysicsGeneralizedState* out_state,
+                               std::size_t environment_index = 0) const override;
+
     bool RestoreCompatibleState(const PhysicsSceneState& previous_state) override;
 
     void Reset() override;
@@ -332,6 +340,8 @@ private:
 
     void SyncStateToMuJoCo(std::size_t environment_index);
 
+    void RestoreAuthoritativeInitialStateToMuJoCo(std::size_t environment_index);
+
     void SyncContactsFromMuJoCo(std::size_t environment_index);
 
     void SyncSensorsFromMuJoCo(std::size_t environment_index);
@@ -546,6 +556,10 @@ private:
     std::vector<std::vector<MuJoCoDynamicAttachmentSlot>> env_dynamic_attachments_;
     std::vector<std::vector<std::uint64_t>> env_dynamic_attachment_generation_watermarks_;
     std::unique_ptr<RobotBatchLayout> robot_batch_layout_;
+    bool has_bundle_initial_state_{false};
+    std::vector<double> bundle_initial_qpos_;
+    std::vector<double> bundle_initial_qvel_;
+    std::vector<double> bundle_initial_ctrl_;
 
 #endif
 };

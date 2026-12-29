@@ -7,6 +7,7 @@
 #pragma once
 
 #include <memory>
+#include <vector>
 
 #include "gobot/physics/physics_bundle_contract.hpp"
 #include "mujoco_compiled_model.hpp"
@@ -25,7 +26,8 @@ struct DataDeleter {
 bool LoadAndVerifyBundleModel(const PhysicsBundleContract& contract,
                               std::unique_ptr<mjModel, ModelDeleter>* out_model,
                               std::unique_ptr<mjData, DataDeleter>* out_data,
-                              PhysicsBundleVerificationReport* out_report);
+                              PhysicsBundleVerificationReport* out_report,
+                              std::vector<int>* out_dynamic_eq_ids = nullptr);
 #endif
 
 bool VerifyCompiledBundle(const PhysicsBundleContract& contract,

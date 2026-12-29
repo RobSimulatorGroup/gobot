@@ -2037,6 +2037,32 @@ struct PhysicsSceneState {
     std::size_t total_deformable_count{0};
 };
 
+struct PhysicsGeneralizedLinkPose {
+    std::size_t robot_index{0};
+    std::size_t link_index{0};
+    std::array<double, 3> position_m{0.0, 0.0, 0.0};
+    std::array<double, 4> quaternion_wxyz{1.0, 0.0, 0.0, 0.0};
+};
+
+// Backend-neutral double-precision snapshot of generalized coordinates,
+// internal solver/actuation buffers, and body world poses.
+struct PhysicsGeneralizedState {
+    double sim_time_s{0.0};
+    std::vector<double> qpos0;
+    std::vector<double> qpos;
+    std::vector<double> qvel;
+    std::vector<double> ctrl;
+    std::vector<double> act;
+    std::vector<double> qacc;
+    std::vector<double> qacc_warmstart;
+    std::vector<double> qfrc_applied;
+    std::vector<double> xfrc_applied;
+    std::vector<double> mocap_pos;
+    std::vector<double> mocap_quat;
+    std::vector<std::uint8_t> dynamic_eq_active;
+    std::vector<PhysicsGeneralizedLinkPose> link_world_poses;
+};
+
 struct PhysicsDynamicAttachmentCheckpointSlot {
     bool active{false};
     bool pending_first_step{false};

@@ -1,0 +1,1521 @@
+/*
+ * The gobot is a robot simulation platform.
+ * Copyright(c) 2021-2026, RobSimulatorGroup, Qiqi Wu<1258552199@qq.com>.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
+#include <Eigen/Geometry>
+
+#include "gobot/core/config/project_setting.hpp"
+#include "gobot/core/io/resource_saver.hpp"
+#include "gobot/core/object.hpp"
+#include "gobot/physics/physics_server.hpp"
+#include "gobot/scene/attachment_pad_3d.hpp"
+#include "gobot/scene/collision_shape_3d.hpp"
+#include "gobot/scene/joint_3d.hpp"
+#include "gobot/scene/link_3d.hpp"
+#include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/physics_settings.hpp"
+#include "gobot/scene/resources/box_shape_3d.hpp"
+#include "gobot/scene/resources/cylinder_shape_3d.hpp"
+#include "gobot/scene/resources/joint_actuator_config.hpp"
+#include "gobot/scene/resources/packed_scene.hpp"
+#include "gobot/scene/rigid_body_3d.hpp"
+#include "gobot/scene/robot_3d.hpp"
+#include "gobot/scene/scene_bundle_reader.hpp"
+#include "gobot/scene/scene_descriptor.hpp"
+#include "gobot/scene/scene_initializer.hpp"
+#include "gobot/scene/sensor_3d.hpp"
+#include "gobot/scene/terrain_3d.hpp"
+#include "gobot/simulation/scene_bundle_runtime.hpp"
+#include "gobot/simulation/simulation_server.hpp"
+
+namespace {
+
+using namespace gobot;
+
+std::string UniqueTag(const std::string& base) {
+#ifndef _WIN32
+    return base + "_" + std::to_string(static_cast<long>(::getpid()));
+#else
+    return base;
+#endif
+}
+
+struct TempDirGuard {
+    std::filesystem::path dir;
+    explicit TempDirGuard(const std::string& tag) {
+        dir = std::filesystem::temp_directory_path() / ("gobot_s47b2_" + UniqueTag(tag));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir);
+    }
+    ~TempDirGuard() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+struct TempProject {
+    std::filesystem::path dir;
+    ProjectSettings settings{false};
+    explicit TempProject(const std::string& tag) {
+        dir = std::filesystem::temp_directory_path() / ("gobot_s47b2_proj_" + UniqueTag(tag));
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir);
+        EXPECT_TRUE(settings.SetProjectPath(dir.string()));
+        SceneInitializer::Init();
+    }
+    ~TempProject() {
+        SceneInitializer::Destroy();
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+std::string ReadWholeFile(const std::filesystem::path& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return oss.str();
+}
+
+void WriteWholeFile(const std::filesystem::path& path, const std::string& content) {
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+    ofs.flush();
+}
+
+Ref<BoxShape3D> MakeBox(double sx, double sy, double sz) {
+    auto b = MakeRef<BoxShape3D>();
+    b->SetSize(Vector3(static_cast<RealType>(sx), static_cast<RealType>(sy), static_cast<RealType>(sz)));
+    return b;
+}
+
+// Re-signs scene_descriptor.v1.json, manifest.json, and manifest.sha256 for synthetic negative-control
+// or MuJoCo-OFF bundle tests.
+void ReSignBundleDirectory(const std::filesystem::path& bundle_dir) {
+    Json manifest = Json::parse(ReadWholeFile(bundle_dir / "manifest.json"));
+    std::map<std::string, std::string> sha_inventory;
+    for (Json& item : manifest["files"]) {
+        const std::string rel = item["relpath"].get<std::string>();
+        const std::string bytes = ReadWholeFile(bundle_dir / rel);
+        const std::string sha = ReadOnlySceneExtractor::ComputeSha256Hex(bytes);
+        item["bytes"] = static_cast<std::uint64_t>(bytes.size());
+        item["sha256"] = sha;
+        sha_inventory[rel] = sha;
+        if (rel == "scene_descriptor.v1.json") {
+            manifest["descriptor_sha256"] = sha;
+        }
+        if (manifest.contains("compiled_mujoco_xml_relpath") &&
+            manifest["compiled_mujoco_xml_relpath"].is_string() &&
+            manifest["compiled_mujoco_xml_relpath"].get<std::string>() == rel) {
+            manifest["compiled_mujoco_xml_sha256"] = sha;
+        }
+    }
+    const std::string manifest_text = manifest.dump(2) + "\n";
+    WriteWholeFile(bundle_dir / "manifest.json", manifest_text);
+    sha_inventory["manifest.json"] = ReadOnlySceneExtractor::ComputeSha256Hex(manifest_text);
+
+    std::ostringstream sha_file;
+    for (const auto& [rel, sha] : sha_inventory) {
+        sha_file << sha << "  " << rel << "\n";
+    }
+    WriteWholeFile(bundle_dir / "manifest.sha256", sha_file.str());
+}
+
+// Builds a rich headless runtime test workcell:
+//   - Custom PhysicsSettings: fixed_time_step = 0.004 s (250 Hz != 200 Hz default), gravity = -9.80665
+//   - Static table_top loose collision shape + floor_terrain box
+//   - Articulated robot "arm_bot":
+//       * VirtualRoot "mount_frame" at non-identity pose
+//       * Physical "base_link" (fixed)
+//       * "shoulder_joint" (Revolute, Position drive, reference_position != initial_position,
+//         initial_velocity != 0, JointActuatorConfig with command_delay_steps=2,
+//         command_slew_rate=3.0, command_deadband=0.002)
+//       * "upper_link" -> "wrist_joint" (Revolute, Effort drive, initial_position != 0)
+//       * "wrist_link" with IMU sensor and AttachmentPad3D "suction_pad" (downward normal -Z,
+//         positioned 6 mm above payload_box top face so engagement succeeds immediately!)
+//   - Dynamic standalone RigidBody3D "payload_box" (1.2 kg) resting on table_top under suction_pad
+//   - Floating robot "free_drone" with non-identity quaternion and initial linear/angular velocities
+Node3D* CreateRuntimeTestWorkcell() {
+    auto* root = Object::New<Node3D>();
+    root->SetName("RuntimeWorkcell");
+    root->SetStableId("runtime_workcell");
+
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetFixedTimeStep(static_cast<RealType>(0.004));
+    ps->SetGravity(Vector3(0.0, 0.0, static_cast<RealType>(-9.80665)));
+    root->AddChild(ps);
+
+    // Static support table top surface at z = 0.0
+    auto* table_col = Object::New<CollisionShape3D>();
+    table_col->SetName("table_top");
+    table_col->SetStableId("table_top");
+    table_col->SetPosition(Vector3(0.0, 0.0, static_cast<RealType>(-0.05)));
+    table_col->SetShape(MakeBox(3.0, 3.0, 0.10));
+    root->AddChild(table_col);
+
+    auto* terrain = Object::New<Terrain3D>();
+    terrain->SetName("floor_terrain");
+    terrain->SetStableId("floor_terrain");
+    TerrainBox tb;
+    tb.center = Vector3(0.0, 0.0, static_cast<RealType>(-0.6));
+    tb.size = Vector3(4.0, 4.0, static_cast<RealType>(0.2));
+    terrain->SetBoxes({tb});
+    root->AddChild(terrain);
+
+    // Articulated arm robot
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("arm_bot");
+    robot->SetStableId("arm_bot");
+    root->AddChild(robot);
+
+    auto* vroot = Object::New<Link3D>();
+    vroot->SetName("mount_frame");
+    vroot->SetStableId("mount_frame");
+    vroot->SetRole(LinkRole::VirtualRoot);
+    vroot->SetPosition(Vector3(static_cast<RealType>(0.1), static_cast<RealType>(-0.1), static_cast<RealType>(0.05)));
+    robot->AddChild(vroot);
+
+    auto* base = Object::New<Link3D>();
+    base->SetName("base_link");
+    base->SetStableId("base_link");
+    base->SetPosition(Vector3(0.0, 0.0, static_cast<RealType>(0.35)));
+    base->SetHasInertial(true);
+    base->SetMass(static_cast<RealType>(6.0));
+    base->SetInertiaDiagonal(Vector3(0.05, 0.05, 0.05));
+    auto* base_col = Object::New<CollisionShape3D>();
+    base_col->SetName("base_col");
+    base_col->SetStableId("base_col");
+    base_col->SetShape(MakeBox(0.14, 0.14, 0.14));
+    base->AddChild(base_col);
+    vroot->AddChild(base);
+
+    // Upper link extending to x = 0.35, z = 0.35
+    auto* upper = Object::New<Link3D>();
+    upper->SetName("upper_link");
+    upper->SetStableId("upper_link");
+    upper->SetPosition(Vector3(static_cast<RealType>(0.35), 0.0, 0.0));
+    upper->SetHasInertial(true);
+    upper->SetMass(static_cast<RealType>(1.8));
+    upper->SetInertiaDiagonal(Vector3(0.015, 0.015, 0.01));
+    auto* upper_col = Object::New<CollisionShape3D>();
+    upper_col->SetName("upper_col");
+    upper_col->SetStableId("upper_col");
+    upper_col->SetShape(MakeBox(0.12, 0.08, 0.08));
+    upper->AddChild(upper_col);
+    base->AddChild(upper);
+
+    auto* shoulder = Object::New<Joint3D>();
+    shoulder->SetName("shoulder_joint");
+    shoulder->SetStableId("shoulder_joint");
+    shoulder->SetParentLink("base_link");
+    shoulder->SetChildLink("upper_link");
+    shoulder->SetJointType(JointType::Revolute);
+    shoulder->SetAxis(Vector3(0.0, 1.0, 0.0));
+    shoulder->SetLowerLimit(static_cast<RealType>(-1.4));
+    shoulder->SetUpperLimit(static_cast<RealType>(1.4));
+    shoulder->SetControlLowerLimit(static_cast<RealType>(-1.4));
+    shoulder->SetControlUpperLimit(static_cast<RealType>(1.4));
+    shoulder->SetForceLowerLimit(static_cast<RealType>(-60.0));
+    shoulder->SetForceUpperLimit(static_cast<RealType>(60.0));
+    shoulder->SetDamping(static_cast<RealType>(0.4));
+    shoulder->SetArmature(static_cast<RealType>(0.02));
+    shoulder->SetDriveMode(JointDriveMode::Position);
+    shoulder->SetDriveStiffness(static_cast<RealType>(140.0));
+    shoulder->SetDriveDamping(static_cast<RealType>(12.0));
+    shoulder->SetJointReferencePosition(static_cast<RealType>(0.05));
+    shoulder->SetInitialPosition(static_cast<RealType>(0.22));
+    shoulder->SetInitialVelocity(static_cast<RealType>(-0.08));
+    {
+        auto act_cfg = MakeRef<JointActuatorConfig>();
+        act_cfg->SetCommandDelaySteps(2);
+        act_cfg->SetCommandDeadband(static_cast<RealType>(0.002));
+        act_cfg->SetCommandSlewRate(static_cast<RealType>(3.0));
+        shoulder->SetActuatorConfig(act_cfg);
+    }
+    upper->AddChild(shoulder);
+
+    // Wrist link offset at (0.0, 0.0, -0.14) from upper_link -> world (0.45, -0.1, 0.26) when q=0.
+    // Separate tool robot "gantry_bot" below provides an exact vertical pad aligned over payload_box
+    // so attachment pad engagement is geometrically guaranteed regardless of arm_bot initial angle.
+    auto* wrist = Object::New<Link3D>();
+    wrist->SetName("wrist_link");
+    wrist->SetStableId("wrist_link");
+    wrist->SetPosition(Vector3(0.0, 0.0, static_cast<RealType>(0.16)));
+    wrist->SetHasInertial(true);
+    wrist->SetMass(static_cast<RealType>(0.8));
+    wrist->SetInertiaDiagonal(Vector3(0.004, 0.004, 0.003));
+    auto* wrist_col = Object::New<CollisionShape3D>();
+    wrist_col->SetName("wrist_cyl");
+    wrist_col->SetStableId("wrist_cyl");
+    auto cyl = MakeRef<CylinderShape3D>();
+    cyl->SetRadius(static_cast<RealType>(0.03));
+    cyl->SetHeight(static_cast<RealType>(0.05));
+    wrist_col->SetShape(cyl);
+    wrist->AddChild(wrist_col);
+
+    auto* imu = Object::New<IMUSensor3D>();
+    imu->SetName("wrist_imu");
+    imu->SetStableId("wrist_imu");
+    wrist->AddChild(imu);
+    upper->AddChild(wrist);
+
+    auto* wrist_joint = Object::New<Joint3D>();
+    wrist_joint->SetName("wrist_joint");
+    wrist_joint->SetStableId("wrist_joint");
+    wrist_joint->SetParentLink("upper_link");
+    wrist_joint->SetChildLink("wrist_link");
+    wrist_joint->SetJointType(JointType::Revolute);
+    wrist_joint->SetAxis(Vector3(0.0, 0.0, 1.0));
+    wrist_joint->SetLowerLimit(static_cast<RealType>(-1.5));
+    wrist_joint->SetUpperLimit(static_cast<RealType>(1.5));
+    wrist_joint->SetEffortLimit(static_cast<RealType>(25.0));
+    wrist_joint->SetDamping(static_cast<RealType>(0.2));
+    wrist_joint->SetDriveMode(JointDriveMode::Motor);
+    wrist_joint->SetInitialPosition(static_cast<RealType>(-0.18));
+    wrist_joint->SetInitialVelocity(static_cast<RealType>(0.12));
+    wrist->AddChild(wrist_joint);
+
+    // Vertical prismatic gantry robot with downward suction pad positioned 5 mm above payload_box.
+    auto* gantry = Object::New<Robot3D>();
+    gantry->SetName("gantry_bot");
+    gantry->SetStableId("gantry_bot");
+    root->AddChild(gantry);
+
+    auto* gantry_base = Object::New<Link3D>();
+    gantry_base->SetName("gantry_base");
+    gantry_base->SetStableId("gantry_base");
+    gantry_base->SetPosition(Vector3(static_cast<RealType>(0.90), 0.0, static_cast<RealType>(0.65)));
+    gantry_base->SetHasInertial(true);
+    gantry_base->SetMass(static_cast<RealType>(5.0));
+    gantry_base->SetInertiaDiagonal(Vector3(0.05, 0.05, 0.05));
+    auto* gantry_base_col = Object::New<CollisionShape3D>();
+    gantry_base_col->SetName("gantry_base_col");
+    gantry_base_col->SetStableId("gantry_base_col");
+    gantry_base_col->SetShape(MakeBox(0.10, 0.10, 0.10));
+    gantry_base->AddChild(gantry_base_col);
+    gantry->AddChild(gantry_base);
+
+    // Carriage at world z = 0.245; pad bottom at local z = -0.04 => world z = 0.205
+    // (5 mm above payload_box top face at z = 0.200).
+    auto* carriage = Object::New<Link3D>();
+    carriage->SetName("carriage_link");
+    carriage->SetStableId("carriage_link");
+    carriage->SetPosition(Vector3(0.0, 0.0, static_cast<RealType>(-0.405)));
+    carriage->SetHasInertial(true);
+    carriage->SetMass(static_cast<RealType>(1.0));
+    carriage->SetInertiaDiagonal(Vector3(0.01, 0.01, 0.01));
+    auto* carriage_col = Object::New<CollisionShape3D>();
+    carriage_col->SetName("carriage_col");
+    carriage_col->SetStableId("carriage_col");
+    carriage_col->SetShape(MakeBox(0.08, 0.08, 0.06));
+    carriage->AddChild(carriage_col);
+
+    auto* pad = Object::New<AttachmentPad3D>();
+    pad->SetName("suction_pad");
+    pad->SetStableId("suction_pad");
+    pad->SetPosition(Vector3(0.0, 0.0, static_cast<RealType>(-0.04)));
+    pad->SetPadNormal(Vector3(0.0, 0.0, static_cast<RealType>(-1.0)));
+    pad->SetPadRadius(static_cast<RealType>(0.025));
+    pad->SetEngagementDistance(static_cast<RealType>(0.025));
+    pad->SetMaxAlignmentAngleDeg(static_cast<RealType>(25.0));
+    pad->SetMinEngagedPoints(1);
+    pad->SetMaxNormalTensionN(static_cast<RealType>(80.0));
+    pad->SetMaxTangentialShearN(static_cast<RealType>(40.0));
+    pad->SetMaxTotalForceN(static_cast<RealType>(95.0));
+    pad->SetMaxPeelMomentNm(static_cast<RealType>(6.0));
+    pad->SetMaxTwistMomentNm(static_cast<RealType>(5.0));
+    pad->SetMaxTotalTorqueNm(static_cast<RealType>(8.0));
+    pad->SetOverloadBreakTimeS(static_cast<RealType>(0.03));
+    carriage->AddChild(pad);
+    gantry_base->AddChild(carriage);
+
+    auto* lift_joint = Object::New<Joint3D>();
+    lift_joint->SetName("lift_joint");
+    lift_joint->SetStableId("lift_joint");
+    lift_joint->SetParentLink("gantry_base");
+    lift_joint->SetChildLink("carriage_link");
+    lift_joint->SetJointType(JointType::Prismatic);
+    lift_joint->SetAxis(Vector3(0.0, 0.0, 1.0));
+    lift_joint->SetLowerLimit(static_cast<RealType>(-0.10));
+    lift_joint->SetUpperLimit(static_cast<RealType>(0.35));
+    lift_joint->SetControlLowerLimit(static_cast<RealType>(-0.10));
+    lift_joint->SetControlUpperLimit(static_cast<RealType>(0.35));
+    lift_joint->SetForceLowerLimit(static_cast<RealType>(-200.0));
+    lift_joint->SetForceUpperLimit(static_cast<RealType>(200.0));
+    lift_joint->SetDriveMode(JointDriveMode::Position);
+    lift_joint->SetDriveStiffness(static_cast<RealType>(800.0));
+    lift_joint->SetDriveDamping(static_cast<RealType>(45.0));
+    lift_joint->SetInitialPosition(static_cast<RealType>(0.0));
+    carriage->AddChild(lift_joint);
+
+    // Dynamic payload box resting on table_top (height 0.20 => center z = 0.10, top z = 0.20)
+    auto* payload = Object::New<RigidBody3D>();
+    payload->SetName("payload_box");
+    payload->SetStableId("payload_box");
+    payload->SetPosition(Vector3(static_cast<RealType>(0.90), 0.0, static_cast<RealType>(0.10)));
+    payload->SetMass(static_cast<RealType>(1.2));
+    payload->SetInertiaDiagonal(Vector3(0.008, 0.008, 0.008));
+    auto* payload_col = Object::New<CollisionShape3D>();
+    payload_col->SetName("payload_col");
+    payload_col->SetStableId("payload_col");
+    payload_col->SetShape(MakeBox(0.18, 0.18, 0.20));
+    payload->AddChild(payload_col);
+    root->AddChild(payload);
+
+    // Floating-base robot with tilted orientation and non-zero initial velocities
+    auto* drone = Object::New<Robot3D>();
+    drone->SetName("free_drone");
+    drone->SetStableId("free_drone");
+    root->AddChild(drone);
+
+    auto* drone_body = Object::New<Link3D>();
+    drone_body->SetName("chassis");
+    drone_body->SetStableId("free_drone_chassis");
+    drone_body->SetPosition(Vector3(static_cast<RealType>(-0.85), static_cast<RealType>(0.45), static_cast<RealType>(0.60)));
+    Quaternion tilt(Eigen::AngleAxis<RealType>(static_cast<RealType>(0.35), Vector3(1.0, 0.0, 0.0)));
+    tilt.normalize();
+    drone_body->SetQuaternion(tilt);
+    drone_body->SetHasInertial(true);
+    drone_body->SetMass(static_cast<RealType>(0.9));
+    drone_body->SetInertiaDiagonal(Vector3(0.006, 0.006, 0.006));
+    drone_body->SetInitialLinearVelocity(Vector3(static_cast<RealType>(0.12), static_cast<RealType>(-0.05), static_cast<RealType>(0.02)));
+    drone_body->SetInitialAngularVelocity(Vector3(static_cast<RealType>(0.2), static_cast<RealType>(-0.3), static_cast<RealType>(0.15)));
+    auto* drone_col = Object::New<CollisionShape3D>();
+    drone_col->SetName("drone_col");
+    drone_col->SetStableId("drone_col");
+    drone_col->SetShape(MakeBox(0.16, 0.16, 0.08));
+    drone_body->AddChild(drone_col);
+    drone->AddChild(drone_body);
+
+    auto* drone_joint = Object::New<Joint3D>();
+    drone_joint->SetName("root_free");
+    drone_joint->SetStableId("free_drone_root_free");
+    drone_joint->SetChildLink("chassis");
+    drone_joint->SetJointType(JointType::Floating);
+    drone_body->AddChild(drone_joint);
+
+    return root;
+}
+
+bool ExportWorkcellBundle(Node3D* root,
+                          const std::filesystem::path& bundle_dir,
+                          bool include_mujoco_artifact,
+                          std::string* out_error = nullptr) {
+    ReadOnlySceneExportOptions opts;
+    opts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    opts.include_compiled_mujoco_artifact = include_mujoco_artifact;
+    opts.require_authored_stable_ids = true;
+    opts.check_initial_self_contacts = false;
+    ReadOnlySceneExportResult exported =
+            ReadOnlySceneExtractor::Extract(root, "res://runtime_workcell.jscn", opts);
+    if (!exported.ok) {
+        if (out_error) *out_error = exported.error;
+        return false;
+    }
+    ReadOnlySceneBundleWriteOptions wopts;
+    wopts.overwrite_existing = true;
+    return ReadOnlySceneExtractor::WriteBundle(exported, bundle_dir.string(), out_error, wopts);
+}
+
+SceneBundleRuntimeLoadOptions MakeRuntimeLoadOptions(bool start_paused = true) {
+    SceneBundleRuntimeLoadOptions opts;
+    opts.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    opts.start_paused = start_paused;
+    return opts;
+}
+
+void ExpectObservationsBitExact(const BundleRuntimeObservation& a,
+                               const BundleRuntimeObservation& b,
+                               bool compare_episode = true,
+                               const std::string& context = {}) {
+    SCOPED_TRACE(context);
+    EXPECT_EQ(a.loaded, b.loaded);
+    if (compare_episode) {
+        EXPECT_EQ(a.episode, b.episode);
+    }
+    EXPECT_EQ(a.tick, b.tick);
+    EXPECT_EQ(a.sim_time_s, b.sim_time_s);
+    EXPECT_EQ(a.fixed_time_step_s, b.fixed_time_step_s);
+    EXPECT_EQ(a.faulted, b.faulted);
+    EXPECT_EQ(a.state_valid, b.state_valid);
+    EXPECT_EQ(a.preview_f32, b.preview_f32);
+    EXPECT_EQ(a.bundle_digest, b.bundle_digest);
+    ASSERT_EQ(a.robots.size(), b.robots.size());
+    for (std::size_t ri = 0; ri < a.robots.size(); ++ri) {
+        const auto& ra = a.robots[ri];
+        const auto& rb = b.robots[ri];
+        EXPECT_EQ(ra.name, rb.name);
+        EXPECT_EQ(ra.stable_id, rb.stable_id);
+        ASSERT_EQ(ra.links.size(), rb.links.size());
+        for (std::size_t li = 0; li < ra.links.size(); ++li) {
+            EXPECT_EQ(ra.links[li].name, rb.links[li].name);
+            EXPECT_EQ(ra.links[li].position_m, rb.links[li].position_m);
+            EXPECT_EQ(ra.links[li].quaternion_wxyz, rb.links[li].quaternion_wxyz);
+            EXPECT_EQ(ra.links[li].linear_velocity_world_mps, rb.links[li].linear_velocity_world_mps);
+            EXPECT_EQ(ra.links[li].angular_velocity_world_radps, rb.links[li].angular_velocity_world_radps);
+        }
+        ASSERT_EQ(ra.joints.size(), rb.joints.size());
+        for (std::size_t ji = 0; ji < ra.joints.size(); ++ji) {
+            EXPECT_EQ(ra.joints[ji].name, rb.joints[ji].name);
+            EXPECT_EQ(ra.joints[ji].position, rb.joints[ji].position);
+            EXPECT_EQ(ra.joints[ji].velocity, rb.joints[ji].velocity);
+            EXPECT_EQ(ra.joints[ji].effort, rb.joints[ji].effort);
+            EXPECT_EQ(ra.joints[ji].applied_effort, rb.joints[ji].applied_effort);
+            EXPECT_EQ(ra.joints[ji].control_mode, rb.joints[ji].control_mode);
+            EXPECT_EQ(ra.joints[ji].target_position, rb.joints[ji].target_position);
+            EXPECT_EQ(ra.joints[ji].target_velocity, rb.joints[ji].target_velocity);
+            EXPECT_EQ(ra.joints[ji].target_effort, rb.joints[ji].target_effort);
+            EXPECT_EQ(ra.joints[ji].commanded_target, rb.joints[ji].commanded_target);
+            EXPECT_EQ(ra.joints[ji].applied_target, rb.joints[ji].applied_target);
+            EXPECT_EQ(ra.joints[ji].tracking_error, rb.joints[ji].tracking_error);
+            EXPECT_EQ(ra.joints[ji].command_delayed, rb.joints[ji].command_delayed);
+            EXPECT_EQ(ra.joints[ji].command_rate_limited, rb.joints[ji].command_rate_limited);
+            EXPECT_EQ(ra.joints[ji].effort_saturated, rb.joints[ji].effort_saturated);
+        }
+        ASSERT_EQ(ra.sensors.size(), rb.sensors.size());
+        for (std::size_t si = 0; si < ra.sensors.size(); ++si) {
+            EXPECT_EQ(ra.sensors[si].name, rb.sensors[si].name);
+            EXPECT_EQ(ra.sensors[si].timestamp_s, rb.sensors[si].timestamp_s);
+            EXPECT_EQ(ra.sensors[si].sample_count, rb.sensors[si].sample_count);
+            EXPECT_EQ(ra.sensors[si].values, rb.sensors[si].values);
+        }
+    }
+    ASSERT_EQ(a.contacts.size(), b.contacts.size());
+    for (std::size_t ci = 0; ci < a.contacts.size(); ++ci) {
+        EXPECT_EQ(a.contacts[ci].robot_name, b.contacts[ci].robot_name);
+        EXPECT_EQ(a.contacts[ci].link_name, b.contacts[ci].link_name);
+        EXPECT_EQ(a.contacts[ci].other_robot_name, b.contacts[ci].other_robot_name);
+        EXPECT_EQ(a.contacts[ci].other_link_name, b.contacts[ci].other_link_name);
+        EXPECT_EQ(a.contacts[ci].position_m, b.contacts[ci].position_m);
+        EXPECT_EQ(a.contacts[ci].normal, b.contacts[ci].normal);
+        EXPECT_EQ(a.contacts[ci].force_n, b.contacts[ci].force_n);
+        EXPECT_EQ(a.contacts[ci].normal_force_n, b.contacts[ci].normal_force_n);
+        EXPECT_EQ(a.contacts[ci].distance_m, b.contacts[ci].distance_m);
+    }
+    ASSERT_EQ(a.attachment_pads.size(), b.attachment_pads.size());
+    for (std::size_t pi = 0; pi < a.attachment_pads.size(); ++pi) {
+        const auto& pa = a.attachment_pads[pi];
+        const auto& pb = b.attachment_pads[pi];
+        EXPECT_EQ(pa.robot_name, pb.robot_name);
+        EXPECT_EQ(pa.pad_name, pb.pad_name);
+        EXPECT_EQ(pa.attached, pb.attached);
+        EXPECT_EQ(pa.attached_body, pb.attached_body);
+        EXPECT_EQ(pa.attached_at_time_s, pb.attached_at_time_s);
+        EXPECT_EQ(pa.wrench.wrench_validity, pb.wrench.wrench_validity);
+        EXPECT_EQ(pa.wrench.force_world, pb.wrench.force_world);
+        EXPECT_EQ(pa.wrench.torque_pad, pb.wrench.torque_pad);
+        EXPECT_EQ(pa.wrench.normal_tension_n, pb.wrench.normal_tension_n);
+        EXPECT_EQ(pa.wrench.tangential_shear_n, pb.wrench.tangential_shear_n);
+        EXPECT_EQ(pa.wrench.total_force_n, pb.wrench.total_force_n);
+        EXPECT_EQ(pa.wrench.total_torque_nm, pb.wrench.total_torque_nm);
+        EXPECT_EQ(pa.overload.status, pb.overload.status);
+        EXPECT_EQ(pa.overload.overload_elapsed_s, pb.overload.overload_elapsed_s);
+        EXPECT_EQ(pa.overload.overload_break_count, pb.overload.overload_break_count);
+        EXPECT_EQ(pa.overload.observation_fault_active, pb.overload.observation_fault_active);
+    }
+}
+
+void ExpectGeneralizedStatesBitExact(const PhysicsGeneralizedState& a,
+                                     const PhysicsGeneralizedState& b,
+                                     const std::string& context = {}) {
+    SCOPED_TRACE(context);
+    EXPECT_EQ(a.sim_time_s, b.sim_time_s);
+    EXPECT_EQ(a.qpos0, b.qpos0);
+    EXPECT_EQ(a.qpos, b.qpos);
+    EXPECT_EQ(a.qvel, b.qvel);
+    EXPECT_EQ(a.ctrl, b.ctrl);
+    EXPECT_EQ(a.act, b.act);
+    EXPECT_EQ(a.qacc, b.qacc);
+    EXPECT_EQ(a.qacc_warmstart, b.qacc_warmstart);
+    EXPECT_EQ(a.qfrc_applied, b.qfrc_applied);
+    EXPECT_EQ(a.xfrc_applied, b.xfrc_applied);
+    EXPECT_EQ(a.mocap_pos, b.mocap_pos);
+    EXPECT_EQ(a.mocap_quat, b.mocap_quat);
+    EXPECT_EQ(a.dynamic_eq_active, b.dynamic_eq_active);
+    ASSERT_EQ(a.link_world_poses.size(), b.link_world_poses.size());
+    for (std::size_t i = 0; i < a.link_world_poses.size(); ++i) {
+        EXPECT_EQ(a.link_world_poses[i].robot_index, b.link_world_poses[i].robot_index);
+        EXPECT_EQ(a.link_world_poses[i].link_index, b.link_world_poses[i].link_index);
+        EXPECT_EQ(a.link_world_poses[i].position_m, b.link_world_poses[i].position_m);
+        EXPECT_EQ(a.link_world_poses[i].quaternion_wxyz, b.link_world_poses[i].quaternion_wxyz);
+    }
+}
+
+struct TickTraceEntry {
+    BundleRuntimeObservation obs;
+    PhysicsGeneralizedState gen;
+};
+
+// Runs a deterministic 50-tick active scenario exercising:
+//   - delayed/slew-limited position commands on arm_bot::shoulder_joint
+//   - active torque commands on arm_bot::wrist_joint
+//   - attachment pad engagement & lift on gantry_bot::suction_pad -> payload_box
+//   - external force pulse on payload_box
+//   - pad release and settle
+std::vector<TickTraceEntry> RunDeterministicActiveEpisode(SceneBundleRuntime& runtime,
+                                                          DynamicAttachmentHandle* out_pad_handle = nullptr) {
+    std::vector<TickTraceEntry> trace;
+    trace.reserve(50);
+    for (int tick = 0; tick < 50; ++tick) {
+        if (tick == 0) {
+            EXPECT_TRUE(runtime.SetJointControl("arm_bot", "shoulder_joint", PhysicsJointControlMode::Position, 0.55));
+            EXPECT_TRUE(runtime.SetJointControl("arm_bot", "wrist_joint", PhysicsJointControlMode::Effort, 1.8));
+        } else if (tick == 5) {
+            std::string pad_err;
+            AttachmentPadEngagementResult eng;
+            const DynamicAttachmentHandle h = runtime.AttachAttachmentPad(
+                    {"gantry_bot", "suction_pad"}, {}, &eng, &pad_err);
+            EXPECT_TRUE(h.IsValid()) << "AttachAttachmentPad failed at tick 5: " << pad_err << " / " << eng.message;
+            if (out_pad_handle != nullptr) {
+                *out_pad_handle = h;
+            }
+            EXPECT_TRUE(runtime.SetJointControl("gantry_bot", "lift_joint", PhysicsJointControlMode::Position, 0.12));
+        } else if (tick == 12) {
+            EXPECT_TRUE(runtime.SetLinkExternalForce("payload_box", "payload_box", {0.90, 0.0, 0.14}, {2.5, -1.5, 0.0}));
+            JointControllerCommand cmd;
+            cmd.mode = PhysicsJointControlMode::Position;
+            cmd.target_position = static_cast<RealType>(-0.25);
+            cmd.target_velocity = static_cast<RealType>(0.15);
+            cmd.compensate_bias = true;
+            EXPECT_TRUE(runtime.SetJointCommand("arm_bot", "shoulder_joint", cmd));
+        } else if (tick == 22) {
+            runtime.ClearExternalForces();
+            EXPECT_TRUE(runtime.SetJointControl("arm_bot", "wrist_joint", PhysicsJointControlMode::Effort, -1.2));
+        } else if (tick == 35) {
+            std::string rel_err;
+            EXPECT_TRUE(runtime.ReleaseAttachmentPad({"gantry_bot", "suction_pad"}, &rel_err)) << rel_err;
+        }
+
+        const BundleRuntimeStepResult step = runtime.Step(1);
+        EXPECT_TRUE(step.ok) << "Step failed at tick " << tick << ": " << step.error;
+        EXPECT_EQ(step.ticks_executed, 1U);
+
+        TickTraceEntry entry;
+        entry.obs = runtime.GetObservation();
+        EXPECT_TRUE(runtime.QueryGeneralizedState(&entry.gen));
+        trace.push_back(std::move(entry));
+    }
+    return trace;
+}
+
+} // namespace
+
+TEST(SceneBundleRuntimeTest, unloaded_and_fail_closed_gates) {
+    SceneBundleRuntime runtime;
+    EXPECT_FALSE(runtime.IsLoaded());
+    EXPECT_EQ(runtime.GetBundle(), nullptr);
+    EXPECT_EQ(runtime.GetDescriptor(), nullptr);
+    EXPECT_FALSE(runtime.Step(1).ok);
+    EXPECT_FALSE(runtime.Advance(0.01).ok);
+    EXPECT_FALSE(runtime.Reset());
+    EXPECT_FALSE(runtime.SetPaused(false));
+    EXPECT_FALSE(runtime.SetJointControl("a", "b", PhysicsJointControlMode::Passive, 0.0));
+    EXPECT_FALSE(runtime.SetLinkExternalForce("a", "b", {0, 0, 0}, {1, 0, 0}));
+    BundleRuntimeCheckpoint cp;
+    EXPECT_FALSE(runtime.CaptureCheckpoint(&cp));
+    EXPECT_FALSE(runtime.GetObservation().loaded);
+    PhysicsGeneralizedState gen;
+    EXPECT_FALSE(runtime.QueryGeneralizedState(&gen));
+
+    // Missing bundle directory -> MissingDirectoryOrFile
+    TempDirGuard tmp("gates");
+    {
+        const auto res = runtime.Load((tmp.dir / "does_not_exist").string(), MakeRuntimeLoadOptions());
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::MissingDirectoryOrFile);
+    }
+
+    TempProject proj("gates");
+    Node3D* root = CreateRuntimeTestWorkcell();
+
+    // Missing compiled_model.xml -> MissingCompiledPhysicsArtifact
+    const auto no_xml_dir = tmp.dir / "bundle_no_xml";
+    std::string export_err;
+    ASSERT_TRUE(ExportWorkcellBundle(root, no_xml_dir, /*include_mujoco_artifact=*/false, &export_err)) << export_err;
+    {
+        const auto res = runtime.Load(no_xml_dir.string(), MakeRuntimeLoadOptions());
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::MissingCompiledPhysicsArtifact);
+        EXPECT_FALSE(runtime.IsLoaded());
+    }
+
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        // MuJoCo-OFF fail-closed BackendUnavailable test: inject a syntactically valid
+        // compiled_physics_artifact + compiled_model.xml, re-sign manifest, and verify Load()
+        // fails closed with BackendUnavailable instead of silently skipping or succeeding.
+        const auto nomj_dir = tmp.dir / "bundle_nomj";
+        std::filesystem::copy(no_xml_dir, nomj_dir, std::filesystem::copy_options::recursive);
+        const std::string xml_stub = "<mujoco model=\"stub\"><worldbody/></mujoco>\n";
+        WriteWholeFile(nomj_dir / "compiled_model.xml", xml_stub);
+        const std::string xml_sha = ReadOnlySceneExtractor::ComputeSha256Hex(xml_stub);
+
+        Json desc = Json::parse(ReadWholeFile(nomj_dir / "scene_descriptor.v1.json"));
+        Json art_robots = Json::array();
+        std::uint64_t total_bodies = 1;
+        std::uint64_t total_joints = 0;
+        for (const Json& r : desc["robots"]) {
+            const std::string rname = r["name"].get<std::string>();
+            const std::string prefix = rname + "_";
+            Json body_names = Json::array();
+            for (const Json& l : r["links"]) {
+                if (l["role"].get<std::string>() != "virtual_root") {
+                    body_names.push_back(prefix + l["name"].get<std::string>());
+                    ++total_bodies;
+                }
+            }
+            Json joint_names = Json::array();
+            if (r["standalone_rigid_body"].get<bool>()) {
+                joint_names.push_back(prefix + "free_joint");
+                ++total_joints;
+            } else {
+                for (const Json& j : r["joints"]) {
+                    if (j["joint_type"].get<std::string>() != "fixed") {
+                        joint_names.push_back(prefix + j["name"].get<std::string>());
+                        ++total_joints;
+                    }
+                }
+            }
+            art_robots.push_back({
+                    {"name", rname},
+                    {"runtime_prefix", prefix},
+                    {"body_names", body_names},
+                    {"joint_names", joint_names},
+                    {"control_indices", Json::array()},
+            });
+        }
+        for (Json& fb : desc["initial_state"]["floating_bases"]) {
+            fb["runtime_joint_name"] =
+                    fb["robot_name"].get<std::string>() + "_" + fb["joint_name"].get<std::string>();
+        }
+        for (Json& ij : desc["initial_state"]["joints"]) {
+            ij["runtime_joint_name"] =
+                    ij["robot_name"].get<std::string>() + "_" + ij["joint_name"].get<std::string>();
+        }
+        Json art_controls = Json::array();
+        std::int32_t next_ctrl_idx = 0;
+        for (Json& act : desc["initial_state"]["actuators"]) {
+            const std::string rname = act["robot_name"].get<std::string>();
+            const std::string jname = act["joint_name"].get<std::string>();
+            const std::string raw_mode = act["mode"].get<std::string>();
+            const std::string ctrl_mode = (raw_mode == "effort") ? "direct" : raw_mode;
+            const std::string act_name = rname + "_" + jname + (ctrl_mode == "position" ? "_position" : "_motor");
+            act["control_index"] = next_ctrl_idx;
+            act["actuator_name"] = act_name;
+            act["mode"] = ctrl_mode;
+            art_controls.push_back({
+                    {"index", next_ctrl_idx},
+                    {"name", act_name},
+                    {"robot", rname},
+                    {"joint", rname + "_" + jname},
+                    {"mode", ctrl_mode},
+            });
+            for (Json& rt : art_robots) {
+                if (rt["name"].get<std::string>() == rname) {
+                    rt["control_indices"].push_back(next_ctrl_idx);
+                    break;
+                }
+            }
+            ++next_ctrl_idx;
+        }
+        desc["compiled_physics_artifact"] = {
+                {"backend", "mujoco_cpu"},
+                {"schema_version", 3u},
+                {"xml_relpath", "compiled_model.xml"},
+                {"xml_sha256", xml_sha},
+                {"content_digest", "fnv1a64:0000000000000001"},
+                {"dimensions", {
+                        {"nq", 17u},
+                        {"nv", 15u},
+                        {"nu", static_cast<std::uint64_t>(art_controls.size())},
+                        {"nbody", total_bodies},
+                        {"njoint", total_joints},
+                        {"ngeom", 0u},
+                        {"nsensor", 0u},
+                        {"nhfield", 0u},
+                }},
+                {"dynamic_weld_slot_count", 1u},
+                {"dynamic_connect_slot_count", 0u},
+                {"robots", art_robots},
+                {"controls", art_controls},
+        };
+        WriteWholeFile(nomj_dir / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+
+        Json manifest = Json::parse(ReadWholeFile(nomj_dir / "manifest.json"));
+        manifest["compiled_mujoco_xml_relpath"] = "compiled_model.xml";
+        manifest["compiled_mujoco_xml_sha256"] = xml_sha;
+        manifest["files"].push_back({
+                {"relpath", "compiled_model.xml"},
+                {"bytes", static_cast<std::uint64_t>(xml_stub.size())},
+                {"sha256", xml_sha},
+        });
+        WriteWholeFile(nomj_dir / "manifest.json", manifest.dump(2) + "\n");
+        ReSignBundleDirectory(nomj_dir);
+
+        const auto res = runtime.Load(nomj_dir.string(), MakeRuntimeLoadOptions());
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::BackendUnavailable) << res.error;
+        EXPECT_FALSE(runtime.IsLoaded());
+        Object::Delete(root);
+        return;
+    }
+
+    const auto ok_dir = tmp.dir / "bundle_ok";
+    ASSERT_TRUE(ExportWorkcellBundle(root, ok_dir, /*include_mujoco_artifact=*/true, &export_err)) << export_err;
+    Object::Delete(root);
+
+    // On f32 builds, strict default allow_f32_preview=false must reject f32 preview bundle.
+    if (!ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
+        SceneBundleRuntimeLoadOptions strict_opts;
+        strict_opts.allow_f32_preview = false;
+        const auto res = runtime.Load(ok_dir.string(), strict_opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::PrecisionMismatch);
+    }
+
+    // Tampered XML byte -> IntegrityMismatch
+    const auto tampered_dir = tmp.dir / "bundle_tampered";
+    std::filesystem::copy(ok_dir, tampered_dir, std::filesystem::copy_options::recursive);
+    {
+        std::string xml = ReadWholeFile(tampered_dir / "compiled_model.xml");
+        ASSERT_FALSE(xml.empty());
+        xml.push_back(' ');
+        WriteWholeFile(tampered_dir / "compiled_model.xml", xml);
+        const auto res = runtime.Load(tampered_dir.string(), MakeRuntimeLoadOptions());
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::IntegrityMismatch);
+    }
+
+    // P1-1 TOCTOU test: delete entire bundle directory on disk AFTER cryptographic verification
+    // and BEFORE JSON parse & MuJoCo VFS load. Runtime must succeed solely from verified memory!
+    const auto toctou_dir = tmp.dir / "bundle_toctou";
+    std::filesystem::copy(ok_dir, toctou_dir, std::filesystem::copy_options::recursive);
+    bool hook_invoked = false;
+    SceneBundleReader::SetPostVerifyHookForTesting([&](const std::string& dir) {
+        hook_invoked = true;
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    });
+    const auto toctou_res = runtime.Load(toctou_dir.string(), MakeRuntimeLoadOptions());
+    SceneBundleReader::SetPostVerifyHookForTesting({});
+    EXPECT_TRUE(hook_invoked);
+    EXPECT_FALSE(std::filesystem::exists(toctou_dir));
+    ASSERT_TRUE(toctou_res.ok) << toctou_res.error;
+    EXPECT_TRUE(runtime.IsLoaded());
+    EXPECT_TRUE(runtime.Step(5).ok);
+}
+
+TEST(SceneBundleRuntimeTest, t0_authoritative_initial_state_and_qpos0_invariance) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend not compiled in.";
+    }
+
+    TempDirGuard tmp("t0_init");
+    TempProject proj("t0_init");
+    Node3D* root = CreateRuntimeTestWorkcell();
+    const auto bundle_dir = tmp.dir / "bundle";
+    std::string export_err;
+    ASSERT_TRUE(ExportWorkcellBundle(root, bundle_dir, true, &export_err)) << export_err;
+    Object::Delete(root);
+
+    SceneBundleRuntime runtime;
+    const auto load_res = runtime.Load(bundle_dir.string(), MakeRuntimeLoadOptions(/*start_paused=*/true));
+    ASSERT_TRUE(load_res.ok) << load_res.error;
+    ASSERT_TRUE(runtime.IsLoaded());
+    ASSERT_NE(runtime.GetBundle(), nullptr);
+    ASSERT_TRUE(runtime.GetBundle()->physics_verification.has_value());
+
+    EXPECT_TRUE(runtime.IsPaused());
+    EXPECT_FALSE(runtime.IsFaulted());
+    EXPECT_TRUE(runtime.IsStateValid());
+    EXPECT_EQ(runtime.GetEpisode(), 0U);
+    EXPECT_EQ(runtime.GetTick(), 0U);
+    EXPECT_EQ(runtime.GetSimTime(), 0.0);
+    EXPECT_DOUBLE_EQ(runtime.GetFixedTimeStep(), static_cast<double>(static_cast<RealType>(0.004)));
+    EXPECT_EQ(runtime.GetAccumulator(), 0.0);
+
+    const PhysicsBundleVerificationReport& ver = *runtime.GetBundle()->physics_verification;
+    PhysicsGeneralizedState gen;
+    ASSERT_TRUE(runtime.QueryGeneralizedState(&gen));
+    EXPECT_EQ(gen.sim_time_s, 0.0);
+    EXPECT_EQ(gen.qpos0, ver.qpos0);
+    EXPECT_EQ(gen.qpos, ver.initial_qpos);
+    EXPECT_EQ(gen.qvel, ver.initial_qvel);
+    EXPECT_EQ(gen.ctrl, ver.initial_ctrl);
+    for (double v : gen.act) EXPECT_EQ(v, 0.0);
+    for (double v : gen.qacc_warmstart) EXPECT_EQ(v, 0.0);
+    for (double v : gen.qfrc_applied) EXPECT_EQ(v, 0.0);
+    for (double v : gen.xfrc_applied) EXPECT_EQ(v, 0.0);
+    for (std::uint8_t active : gen.dynamic_eq_active) EXPECT_EQ(active, 0U);
+
+    // Verify qpos0 != initial_qpos on shoulder_joint (reference_position=0.05 vs initial_position=0.22).
+    bool found_separated_qpos0 = false;
+    for (std::size_t i = 0; i < gen.qpos.size(); ++i) {
+        if (std::abs(gen.qpos[i] - gen.qpos0[i]) > 0.1) {
+            found_separated_qpos0 = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(found_separated_qpos0);
+
+    // Verify t=0 link world poses in GetObservation match verified report bit-identically.
+    const BundleRuntimeObservation obs = runtime.GetObservation();
+    EXPECT_TRUE(obs.loaded);
+    EXPECT_EQ(obs.episode, 0U);
+    EXPECT_EQ(obs.tick, 0U);
+    EXPECT_EQ(obs.sim_time_s, 0.0);
+    EXPECT_DOUBLE_EQ(obs.fixed_time_step_s, static_cast<double>(static_cast<RealType>(0.004)));
+    EXPECT_EQ(obs.preview_f32, !ReadOnlySceneExtractor::IsDoublePrecisionBuild());
+    ASSERT_EQ(obs.attachment_pads.size(), 1U);
+    EXPECT_EQ(obs.attachment_pads[0].robot_name, "gantry_bot");
+    EXPECT_EQ(obs.attachment_pads[0].pad_name, "suction_pad");
+    EXPECT_FALSE(obs.attachment_pads[0].attached);
+    EXPECT_NE(obs.attachment_pads[0].stable_id, 0U);
+
+    std::size_t matched_verified_links = 0;
+    for (const auto& lp : ver.link_world_poses) {
+        for (const auto& r : obs.robots) {
+            if (r.name != lp.robot_name) continue;
+            for (const auto& l : r.links) {
+                if (l.name != lp.link_name) continue;
+                EXPECT_EQ(l.position_m, lp.position_m);
+                EXPECT_EQ(l.quaternion_wxyz, lp.quaternion_wxyz);
+                ++matched_verified_links;
+            }
+        }
+    }
+    EXPECT_EQ(matched_verified_links, ver.link_world_poses.size());
+
+    // Step forward and confirm qpos0 remains completely invariant.
+    ASSERT_TRUE(runtime.Step(10).ok);
+    PhysicsGeneralizedState gen_after;
+    ASSERT_TRUE(runtime.QueryGeneralizedState(&gen_after));
+    EXPECT_EQ(gen_after.qpos0, ver.qpos0);
+}
+
+TEST(SceneBundleRuntimeTest, pause_step_advance_and_split_run_bit_exact_determinism) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend not compiled in.";
+    }
+
+    TempDirGuard tmp("pause_step");
+    TempProject proj("pause_step");
+    Node3D* root = CreateRuntimeTestWorkcell();
+    const auto bundle_dir = tmp.dir / "bundle";
+    std::string export_err;
+    ASSERT_TRUE(ExportWorkcellBundle(root, bundle_dir, true, &export_err)) << export_err;
+    Object::Delete(root);
+
+    SceneBundleRuntime rt_cont;
+    SceneBundleRuntime rt_split;
+    ASSERT_TRUE(rt_cont.Load(bundle_dir.string(), MakeRuntimeLoadOptions(/*start_paused=*/false)).ok);
+    ASSERT_TRUE(rt_split.Load(bundle_dir.string(), MakeRuntimeLoadOptions(/*start_paused=*/true)).ok);
+
+    // Invalid Advance arguments fail closed without mutating healthy state.
+    const BundleRuntimeObservation obs_before_invalid = rt_split.GetObservation();
+    EXPECT_FALSE(rt_split.Advance(-0.01).ok);
+    EXPECT_FALSE(rt_split.Advance(std::numeric_limits<double>::quiet_NaN()).ok);
+    EXPECT_FALSE(rt_split.Advance(std::numeric_limits<double>::infinity()).ok);
+    EXPECT_FALSE(rt_split.Advance(0.01, -1).ok);
+    EXPECT_FALSE(rt_split.Step(0).ok);
+    EXPECT_FALSE(rt_split.IsFaulted());
+    ExpectObservationsBitExact(obs_before_invalid, rt_split.GetObservation(), true, "after_invalid_args");
+
+    // While paused, Advance executes 0 ticks and does not mutate state.
+    const auto paused_adv = rt_split.Advance(0.25);
+    EXPECT_TRUE(paused_adv.ok);
+    EXPECT_EQ(paused_adv.ticks_executed, 0U);
+    EXPECT_EQ(paused_adv.advanced_time_s, 0.0);
+    EXPECT_TRUE(paused_adv.paused);
+    ExpectObservationsBitExact(obs_before_invalid, rt_split.GetObservation(), true, "while_paused");
+
+    // Apply identical active controls to both runtimes.
+    ASSERT_TRUE(rt_cont.SetJointControl("arm_bot", "shoulder_joint", PhysicsJointControlMode::Position, 0.65));
+    ASSERT_TRUE(rt_split.SetJointControl("arm_bot", "shoulder_joint", PhysicsJointControlMode::Position, 0.65));
+    ASSERT_TRUE(rt_cont.SetJointControl("arm_bot", "wrist_joint", PhysicsJointControlMode::Effort, 1.5));
+    ASSERT_TRUE(rt_split.SetJointControl("arm_bot", "wrist_joint", PhysicsJointControlMode::Effort, 1.5));
+
+    // Continuous run: 60 ticks.
+    const auto cont_res = rt_cont.Step(60);
+    ASSERT_TRUE(cont_res.ok) << cont_res.error;
+    EXPECT_EQ(cont_res.ticks_executed, 60U);
+
+    // Split run: Play -> Advance(20 ticks across capped chunks + fractional accumulator cleared on Pause)
+    //            -> Pause -> Advance(0.5s = 0 ticks) -> Step(15 while paused) -> Play -> Advance(25 ticks).
+    ASSERT_TRUE(rt_split.Play());
+    const double dt = rt_split.GetFixedTimeStep();
+    // Advance 20 ticks via 4 calls of 5 ticks + verify max_sub_steps cap drops excess cleanly.
+    for (int i = 0; i < 4; ++i) {
+        const auto adv = rt_split.Advance(5.0 * dt, 5);
+        ASSERT_TRUE(adv.ok);
+        EXPECT_EQ(adv.ticks_executed, 5U);
+    }
+    EXPECT_EQ(rt_split.GetTick(), 20U);
+
+    // Feed a fractional dt < fixed_dt, then Pause -> accumulator must clear to 0.0.
+    const auto frac = rt_split.Advance(0.5 * dt);
+    ASSERT_TRUE(frac.ok);
+    EXPECT_EQ(frac.ticks_executed, 0U);
+    EXPECT_GT(rt_split.GetAccumulator(), 0.0);
+    ASSERT_TRUE(rt_split.Pause());
+    EXPECT_EQ(rt_split.GetAccumulator(), 0.0);
+
+    // Advance while paused -> 0 ticks.
+    const auto paused_mid = rt_split.Advance(0.5);
+    ASSERT_TRUE(paused_mid.ok);
+    EXPECT_EQ(paused_mid.ticks_executed, 0U);
+    EXPECT_EQ(rt_split.GetTick(), 20U);
+
+    // Step(15) while paused -> advances strictly 15 ticks and keeps paused=true.
+    const auto step_paused = rt_split.Step(15);
+    ASSERT_TRUE(step_paused.ok);
+    EXPECT_EQ(step_paused.ticks_executed, 15U);
+    EXPECT_TRUE(rt_split.IsPaused());
+    EXPECT_EQ(rt_split.GetTick(), 35U);
+
+    // Resume and Advance remaining 25 ticks (using cap=5 over 5 calls; last call also tests cap truncation).
+    ASSERT_TRUE(rt_split.Play());
+    for (int i = 0; i < 4; ++i) {
+        const auto adv = rt_split.Advance(5.0 * dt, 5);
+        ASSERT_TRUE(adv.ok);
+        EXPECT_EQ(adv.ticks_executed, 5U);
+    }
+    // Pass 10 * dt with max_sub_steps=5 -> executes exactly 5 ticks and drops remaining accumulator!
+    const auto capped = rt_split.Advance(10.0 * dt, 5);
+    ASSERT_TRUE(capped.ok);
+    EXPECT_EQ(capped.ticks_executed, 5U);
+    EXPECT_EQ(rt_split.GetAccumulator(), 0.0);
+    EXPECT_EQ(rt_split.GetTick(), 60U);
+
+    // Compare continuous vs split run: MUST be bit-exact!
+    PhysicsGeneralizedState gen_cont;
+    PhysicsGeneralizedState gen_split;
+    ASSERT_TRUE(rt_cont.QueryGeneralizedState(&gen_cont));
+    ASSERT_TRUE(rt_split.QueryGeneralizedState(&gen_split));
+    ExpectGeneralizedStatesBitExact(gen_cont, gen_split, "continuous_vs_split_gen");
+    ExpectObservationsBitExact(rt_cont.GetObservation(), rt_split.GetObservation(), true, "continuous_vs_split_obs");
+}
+
+TEST(SceneBundleRuntimeTest, full_reset_determinism_with_controls_gains_forces_and_pads) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend not compiled in.";
+    }
+
+    TempDirGuard tmp("full_reset");
+    TempProject proj("full_reset");
+    Node3D* root = CreateRuntimeTestWorkcell();
+    const auto bundle_dir = tmp.dir / "bundle";
+    std::string export_err;
+    ASSERT_TRUE(ExportWorkcellBundle(root, bundle_dir, true, &export_err)) << export_err;
+    Object::Delete(root);
+
+    SceneBundleRuntime runtime;
+    ASSERT_TRUE(runtime.Load(bundle_dir.string(), MakeRuntimeLoadOptions(/*start_paused=*/true)).ok);
+
+    const BundleRuntimeObservation obs_t0_init = runtime.GetObservation();
+    PhysicsGeneralizedState gen_t0_init;
+    ASSERT_TRUE(runtime.QueryGeneralizedState(&gen_t0_init));
+
+    // Episode 0 ("dirty episode"): mutate gains override (unified torque path), command delay queue,
+    // external forces, attach pad, inject observation fault, and step.
+    {
+        JointControllerGains custom_gains;
+        custom_gains.position_stiffness = static_cast<RealType>(220.0);
+        custom_gains.velocity_damping = static_cast<RealType>(18.0);
+        custom_gains.integral_gain = static_cast<RealType>(15.0);
+        custom_gains.integral_limit = static_cast<RealType>(5.0);
+        ASSERT_TRUE(runtime.SetJointGains("arm_bot", "shoulder_joint", custom_gains));
+
+        JointControllerCommand cmd;
+        cmd.mode = PhysicsJointControlMode::Position;
+        cmd.target_position = static_cast<RealType>(0.85);
+        cmd.target_velocity = static_cast<RealType>(0.2);
+        cmd.target_effort = static_cast<RealType>(1.5);
+        cmd.compensate_bias = true;
+        ASSERT_TRUE(runtime.SetJointCommand("arm_bot", "shoulder_joint", cmd));
+        ASSERT_TRUE(runtime.SetLinkExternalForce("payload_box", "payload_box", {0.90, 0.0, 0.12}, {5.0, -3.0, 2.0}));
+
+        std::string err;
+        const DynamicAttachmentHandle dirty_handle =
+                runtime.AttachAttachmentPad({"gantry_bot", "suction_pad"}, {}, nullptr, &err);
+        ASSERT_TRUE(dirty_handle.IsValid()) << err;
+        ASSERT_TRUE(runtime.SetJointControl("gantry_bot", "lift_joint", PhysicsJointControlMode::Position, 0.18));
+        ASSERT_TRUE(runtime.Step(15).ok);
+
+        PhysicsGeneralizedState gen_dirty;
+        ASSERT_TRUE(runtime.QueryGeneralizedState(&gen_dirty));
+        ASSERT_EQ(gen_dirty.dynamic_eq_active.size(), 1U);
+        EXPECT_EQ(gen_dirty.dynamic_eq_active[0], 1U);
+
+        ASSERT_TRUE(runtime.SetAttachmentPadObservationFault(
+                {"gantry_bot", "suction_pad"}, true, AttachmentWrenchInvalidReason::MissingEqualityRows, &err))
+                << err;
+        ASSERT_TRUE(runtime.Step(5).ok);
+        EXPECT_TRUE(runtime.GetObservation().attachment_pads[0].overload.observation_fault_active);
+
+        // Full Reset!
+        ASSERT_TRUE(runtime.Reset());
+        EXPECT_EQ(runtime.GetEpisode(), 1U);
+        EXPECT_EQ(runtime.GetTick(), 0U);
+        EXPECT_EQ(runtime.GetSimTime(), 0.0);
+        EXPECT_EQ(runtime.GetAccumulator(), 0.0);
+        EXPECT_FALSE(runtime.IsFaulted());
+        EXPECT_TRUE(runtime.IsStateValid());
+
+        // Stale episode-0 dynamic attachment handle must be rejected after Reset generation barrier.
+        EXPECT_FALSE(runtime.ReleaseDynamicAttachment(dirty_handle));
+
+        // Verify ALL internal MuJoCo buffers & authoritative t=0 state restored cleanly.
+        PhysicsGeneralizedState gen_after_reset;
+        ASSERT_TRUE(runtime.QueryGeneralizedState(&gen_after_reset));
+        ExpectGeneralizedStatesBitExact(gen_t0_init, gen_after_reset, "t0_gen_after_dirty_reset");
+        for (double v : gen_after_reset.act) EXPECT_EQ(v, 0.0);
+        for (double v : gen_after_reset.qacc_warmstart) EXPECT_EQ(v, 0.0);
+        for (double v : gen_after_reset.qfrc_applied) EXPECT_EQ(v, 0.0);
+        for (double v : gen_after_reset.xfrc_applied) EXPECT_EQ(v, 0.0);
+        for (std::uint8_t active : gen_after_reset.dynamic_eq_active) EXPECT_EQ(active, 0U);
+
+        const BundleRuntimeObservation obs_after_reset = runtime.GetObservation();
+        ExpectObservationsBitExact(obs_t0_init, obs_after_reset, /*compare_episode=*/false, "t0_obs_after_dirty_reset");
+        EXPECT_FALSE(obs_after_reset.attachment_pads[0].attached);
+        EXPECT_FALSE(obs_after_reset.attachment_pads[0].overload.observation_fault_active);
+        EXPECT_EQ(obs_after_reset.attachment_pads[0].overload.overload_elapsed_s, 0.0);
+        EXPECT_EQ(obs_after_reset.attachment_pads[0].overload.overload_break_count, 0U);
+
+        // Verify zero carryover from dirty episode's custom gains, delayed command queue,
+        // external forces, or pad state by running passive ticks vs a pristine fresh runtime.
+        SceneBundleRuntime rt_pristine;
+        ASSERT_TRUE(rt_pristine.Load(bundle_dir.string(), MakeRuntimeLoadOptions(/*start_paused=*/true)).ok);
+        ASSERT_TRUE(runtime.Step(15).ok);
+        ASSERT_TRUE(rt_pristine.Step(15).ok);
+        PhysicsGeneralizedState gen_after_dirty_passive;
+        PhysicsGeneralizedState gen_pristine_passive;
+        ASSERT_TRUE(runtime.QueryGeneralizedState(&gen_after_dirty_passive));
+        ASSERT_TRUE(rt_pristine.QueryGeneralizedState(&gen_pristine_passive));
+        ExpectGeneralizedStatesBitExact(
+                gen_after_dirty_passive, gen_pristine_passive, "dirty_reset_zero_carryover_gen");
+        ExpectObservationsBitExact(
+                runtime.GetObservation(), rt_pristine.GetObservation(), /*compare_episode=*/false,
+                "dirty_reset_zero_carryover_obs");
+        ASSERT_TRUE(runtime.Reset());
+        EXPECT_EQ(runtime.GetEpisode(), 2U);
+    }
+
+    // Multi-round tick-by-tick repeatability: Episode 2 vs Episode 3 vs Episode 4 under identical
+    // active controls, external force pulse, and attachment pad attach/lift/release.
+    DynamicAttachmentHandle handle_ep1;
+    const std::vector<TickTraceEntry> trace_ep1 = RunDeterministicActiveEpisode(runtime, &handle_ep1);
+    ASSERT_TRUE(handle_ep1.IsValid());
+
+    ASSERT_TRUE(runtime.Reset());
+    EXPECT_EQ(runtime.GetEpisode(), 3U);
+    DynamicAttachmentHandle handle_ep2;
+    const std::vector<TickTraceEntry> trace_ep2 = RunDeterministicActiveEpisode(runtime, &handle_ep2);
+    ASSERT_TRUE(handle_ep2.IsValid());
+    EXPECT_GT(handle_ep2.generation, handle_ep1.generation);
+
+    ASSERT_TRUE(runtime.Reset());
+    EXPECT_EQ(runtime.GetEpisode(), 4U);
+    DynamicAttachmentHandle handle_ep3;
+    const std::vector<TickTraceEntry> trace_ep3 = RunDeterministicActiveEpisode(runtime, &handle_ep3);
+    ASSERT_TRUE(handle_ep3.IsValid());
+    EXPECT_GT(handle_ep3.generation, handle_ep2.generation);
+
+    // Sanity check that the active scenario actually lifted payload_box and moved shoulder_joint.
+    EXPECT_GT(trace_ep1[25].obs.robots[2].links[0].position_m[2], 0.14);
+    EXPECT_GT(std::abs(trace_ep1[49].gen.qpos[0] - gen_t0_init.qpos[0]), 0.05);
+
+    ASSERT_EQ(trace_ep1.size(), 50U);
+    ASSERT_EQ(trace_ep2.size(), 50U);
+    ASSERT_EQ(trace_ep3.size(), 50U);
+    for (std::size_t t = 0; t < trace_ep1.size(); ++t) {
+        ExpectGeneralizedStatesBitExact(
+                trace_ep1[t].gen, trace_ep2[t].gen, "ep1_vs_ep2_gen_tick_" + std::to_string(t));
+        ExpectObservationsBitExact(
+                trace_ep1[t].obs, trace_ep2[t].obs, /*compare_episode=*/false,
+                "ep1_vs_ep2_obs_tick_" + std::to_string(t));
+        ExpectGeneralizedStatesBitExact(
+                trace_ep1[t].gen, trace_ep3[t].gen, "ep1_vs_ep3_gen_tick_" + std::to_string(t));
+        ExpectObservationsBitExact(
+                trace_ep1[t].obs, trace_ep3[t].obs, /*compare_episode=*/false,
+                "ep1_vs_ep3_obs_tick_" + std::to_string(t));
+    }
+}
+
+TEST(SceneBundleRuntimeTest, fault_latching_and_reset_recovery) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend not compiled in.";
+    }
+
+    TempDirGuard tmp("fault_latch");
+    TempProject proj("fault_latch");
+    Node3D* root = CreateRuntimeTestWorkcell();
+    const auto bundle_dir = tmp.dir / "bundle";
+    std::string export_err;
+    ASSERT_TRUE(ExportWorkcellBundle(root, bundle_dir, true, &export_err)) << export_err;
+    Object::Delete(root);
+
+    SceneBundleRuntime rt_faulted;
+    SceneBundleRuntime rt_clean;
+    ASSERT_TRUE(rt_faulted.Load(bundle_dir.string(), MakeRuntimeLoadOptions(/*start_paused=*/false)).ok);
+    ASSERT_TRUE(rt_clean.Load(bundle_dir.string(), MakeRuntimeLoadOptions(/*start_paused=*/false)).ok);
+
+    // Reject non-finite external forces before corrupting state.
+    EXPECT_FALSE(rt_faulted.SetLinkExternalForce(
+            "payload_box", "payload_box", {0.9, 0.0, 0.1},
+            {std::numeric_limits<double>::quiet_NaN(), 0.0, 0.0}));
+    EXPECT_FALSE(rt_faulted.IsFaulted());
+
+    // Inject extreme finite force to trigger genuine MuJoCo divergence / BADQACC / NaN latch.
+    ASSERT_TRUE(rt_faulted.SetLinkExternalForce(
+            "payload_box", "payload_box", {0.9, 0.0, 0.1}, {1.0e30, 0.0, 1.0e30}));
+    bool fault_triggered = false;
+    for (int i = 0; i < 10; ++i) {
+        const auto res = rt_faulted.Step(1);
+        if (!res.ok && res.faulted) {
+            fault_triggered = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(fault_triggered) << "Expected extreme destabilizing force to latch simulation fault.";
+    EXPECT_TRUE(rt_faulted.IsFaulted());
+    EXPECT_FALSE(rt_faulted.IsStateValid());
+
+    // All step/advance/control/checkpoint operations must fail closed while faulted.
+    EXPECT_FALSE(rt_faulted.Step(1).ok);
+    EXPECT_FALSE(rt_faulted.Advance(0.02).ok);
+    EXPECT_FALSE(rt_faulted.SetJointControl("arm_bot", "shoulder_joint", PhysicsJointControlMode::Position, 0.1));
+    EXPECT_FALSE(rt_faulted.SetLinkExternalForce("payload_box", "payload_box", {0.9, 0.0, 0.1}, {1.0, 0.0, 0.0}));
+    BundleRuntimeCheckpoint cp;
+    EXPECT_FALSE(rt_faulted.CaptureCheckpoint(&cp));
+
+    // Reset must clear fault, restore pristine t=0, and produce bit-exact parity with fresh runtime.
+    ASSERT_TRUE(rt_faulted.Reset());
+    EXPECT_FALSE(rt_faulted.IsFaulted());
+    EXPECT_TRUE(rt_faulted.IsStateValid());
+    EXPECT_EQ(rt_faulted.GetEpisode(), 1U);
+    EXPECT_EQ(rt_faulted.GetTick(), 0U);
+    EXPECT_EQ(rt_faulted.GetSimTime(), 0.0);
+
+    ASSERT_TRUE(rt_faulted.Step(30).ok);
+    ASSERT_TRUE(rt_clean.Step(30).ok);
+    PhysicsGeneralizedState gen_a;
+    PhysicsGeneralizedState gen_b;
+    ASSERT_TRUE(rt_faulted.QueryGeneralizedState(&gen_a));
+    ASSERT_TRUE(rt_clean.QueryGeneralizedState(&gen_b));
+    ExpectGeneralizedStatesBitExact(gen_a, gen_b, "fault_recovery_vs_clean_gen");
+    ExpectObservationsBitExact(
+            rt_faulted.GetObservation(), rt_clean.GetObservation(), /*compare_episode=*/false,
+            "fault_recovery_vs_clean_obs");
+}
+
+TEST(SceneBundleRuntimeTest, checkpoint_capture_and_restore_determinism) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend not compiled in.";
+    }
+
+    TempDirGuard tmp("checkpoint");
+    TempProject proj("checkpoint");
+    Node3D* root = CreateRuntimeTestWorkcell();
+    const auto bundle_dir = tmp.dir / "bundle";
+    std::string export_err;
+    ASSERT_TRUE(ExportWorkcellBundle(root, bundle_dir, true, &export_err)) << export_err;
+    Object::Delete(root);
+
+    SceneBundleRuntime runtime;
+    ASSERT_TRUE(runtime.Load(bundle_dir.string(), MakeRuntimeLoadOptions(/*start_paused=*/false)).ok);
+
+    ASSERT_TRUE(runtime.SetJointControl("arm_bot", "shoulder_joint", PhysicsJointControlMode::Position, 0.5));
+    ASSERT_TRUE(runtime.AttachAttachmentPad({"gantry_bot", "suction_pad"}).IsValid());
+    ASSERT_TRUE(runtime.SetJointControl("gantry_bot", "lift_joint", PhysicsJointControlMode::Position, 0.10));
+    ASSERT_TRUE(runtime.Step(15).ok);
+
+    BundleRuntimeCheckpoint cp;
+    ASSERT_TRUE(runtime.CaptureCheckpoint(&cp));
+    ASSERT_TRUE(cp.IsValid());
+
+    // Branch A: step 25 ticks.
+    ASSERT_TRUE(runtime.SetJointControl("arm_bot", "wrist_joint", PhysicsJointControlMode::Effort, 1.2));
+    ASSERT_TRUE(runtime.Step(25).ok);
+    const BundleRuntimeObservation obs_a = runtime.GetObservation();
+    PhysicsGeneralizedState gen_a;
+    ASSERT_TRUE(runtime.QueryGeneralizedState(&gen_a));
+
+    // Mutate heavily, release pad, step further, then restore checkpoint.
+    ASSERT_TRUE(runtime.ReleaseAttachmentPad({"gantry_bot", "suction_pad"}));
+    ASSERT_TRUE(runtime.SetLinkExternalForce("payload_box", "payload_box", {0.9, 0.0, 0.1}, {10.0, 0.0, 0.0}));
+    ASSERT_TRUE(runtime.Step(10).ok);
+
+    // Reject checkpoint with mismatched bundle digest.
+    BundleRuntimeCheckpoint wrong_cp = cp;
+    wrong_cp.bundle_digest = "0000000000000000000000000000000000000000000000000000000000000000";
+    EXPECT_FALSE(runtime.RestoreCheckpoint(wrong_cp));
+
+    // Valid restore -> replay identical Branch B controls & ticks -> bit-exact match with Branch A.
+    ASSERT_TRUE(runtime.RestoreCheckpoint(cp));
+    EXPECT_EQ(runtime.GetTick(), 15U);
+    ASSERT_TRUE(runtime.SetJointControl("arm_bot", "wrist_joint", PhysicsJointControlMode::Effort, 1.2));
+    ASSERT_TRUE(runtime.Step(25).ok);
+
+    const BundleRuntimeObservation obs_b = runtime.GetObservation();
+    PhysicsGeneralizedState gen_b;
+    ASSERT_TRUE(runtime.QueryGeneralizedState(&gen_b));
+    ExpectGeneralizedStatesBitExact(gen_a, gen_b, "checkpoint_branch_a_vs_b_gen");
+    ExpectObservationsBitExact(obs_a, obs_b, true, "checkpoint_branch_a_vs_b_obs");
+}
+
+TEST(SceneBundleRuntimeTest, live_simulation_server_trajectory_parity) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend not compiled in.";
+    }
+
+    TempDirGuard tmp("sim_parity");
+    TempProject proj("sim_parity");
+    Node3D* root = CreateRuntimeTestWorkcell();
+
+    const auto bundle_dir = tmp.dir / "bundle";
+    std::string export_err;
+    ASSERT_TRUE(ExportWorkcellBundle(root, bundle_dir, true, &export_err)) << export_err;
+
+    // Build live SimulationServer from the exact same Node3D scene.
+    SimulationServer sim(PhysicsBackendType::MuJoCoCpu, /*register_singleton=*/false);
+    ASSERT_TRUE(sim.BuildWorldFromScene(root)) << sim.GetLastError();
+
+    // Load standalone SceneBundleRuntime from exported bundle (completely decoupled from root).
+    SceneBundleRuntime runtime;
+    ASSERT_TRUE(runtime.Load(bundle_dir.string(), MakeRuntimeLoadOptions(/*start_paused=*/true)).ok);
+
+    const double tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 1.0e-12 : 1.0e-5;
+
+    auto compare_world_vs_runtime = [&](const std::string& stage) {
+        SCOPED_TRACE(stage);
+        const PhysicsSceneState& sim_state = sim.GetWorld()->GetSceneState();
+        const BundleRuntimeObservation obs = runtime.GetObservation();
+        ASSERT_EQ(sim_state.robots.size(), obs.robots.size());
+        for (std::size_t ri = 0; ri < sim_state.robots.size(); ++ri) {
+            const auto& sr = sim_state.robots[ri];
+            const auto& br = obs.robots[ri];
+            EXPECT_EQ(sr.name, br.name);
+            ASSERT_EQ(sr.joints.size(), br.joints.size());
+            for (std::size_t ji = 0; ji < sr.joints.size(); ++ji) {
+                EXPECT_NEAR(static_cast<double>(sr.joints[ji].position), br.joints[ji].position, tol);
+                EXPECT_NEAR(static_cast<double>(sr.joints[ji].velocity), br.joints[ji].velocity, tol);
+                EXPECT_NEAR(static_cast<double>(sr.joints[ji].effort), br.joints[ji].effort, tol);
+            }
+            ASSERT_EQ(sr.links.size(), br.links.size());
+            for (std::size_t li = 0; li < sr.links.size(); ++li) {
+                const Vector3 sp = sr.links[li].global_transform.translation();
+                EXPECT_NEAR(static_cast<double>(sp.x()), br.links[li].position_m[0], tol);
+                EXPECT_NEAR(static_cast<double>(sp.y()), br.links[li].position_m[1], tol);
+                EXPECT_NEAR(static_cast<double>(sp.z()), br.links[li].position_m[2], tol);
+                EXPECT_NEAR(static_cast<double>(sr.links[li].linear_velocity.x()),
+                            br.links[li].linear_velocity_world_mps[0], tol);
+                EXPECT_NEAR(static_cast<double>(sr.links[li].linear_velocity.y()),
+                            br.links[li].linear_velocity_world_mps[1], tol);
+                EXPECT_NEAR(static_cast<double>(sr.links[li].linear_velocity.z()),
+                            br.links[li].linear_velocity_world_mps[2], tol);
+            }
+        }
+        EXPECT_EQ(sim_state.contacts.size(), obs.contacts.size());
+    };
+
+    // Phase 1: Passive / default authored-drive 30-tick parity.
+    for (int t = 0; t < 30; ++t) {
+        ASSERT_TRUE(sim.StepOnce()) << sim.GetLastError();
+        ASSERT_TRUE(runtime.Step(1).ok) << runtime.GetLastError();
+        compare_world_vs_runtime("passive_tick_" + std::to_string(t + 1));
+    }
+
+    // Reset both and run Phase 2: Active control + external force + attachment pad 40-tick parity.
+    ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+    ASSERT_TRUE(runtime.Reset()) << runtime.GetLastError();
+
+    for (int t = 0; t < 40; ++t) {
+        if (t == 0) {
+            ASSERT_TRUE(sim.GetWorld()->SetJointControl("arm_bot", "shoulder_joint", PhysicsJointControlMode::Position, static_cast<RealType>(0.55)));
+            ASSERT_TRUE(runtime.SetJointControl("arm_bot", "shoulder_joint", PhysicsJointControlMode::Position, 0.55));
+            ASSERT_TRUE(sim.GetWorld()->SetJointControl("arm_bot", "wrist_joint", PhysicsJointControlMode::Effort, static_cast<RealType>(1.5)));
+            ASSERT_TRUE(runtime.SetJointControl("arm_bot", "wrist_joint", PhysicsJointControlMode::Effort, 1.5));
+        } else if (t == 5) {
+            ASSERT_TRUE(sim.GetWorld()->AttachAttachmentPad({"gantry_bot", "suction_pad"}).IsValid());
+            ASSERT_TRUE(runtime.AttachAttachmentPad({"gantry_bot", "suction_pad"}).IsValid());
+            ASSERT_TRUE(sim.GetWorld()->SetJointControl("gantry_bot", "lift_joint", PhysicsJointControlMode::Position, static_cast<RealType>(0.10)));
+            ASSERT_TRUE(runtime.SetJointControl("gantry_bot", "lift_joint", PhysicsJointControlMode::Position, 0.10));
+        } else if (t == 15) {
+            ASSERT_TRUE(sim.GetWorld()->SetLinkExternalForce("payload_box", "payload_box", Vector3(static_cast<RealType>(0.90), 0.0, static_cast<RealType>(0.12)), Vector3(static_cast<RealType>(2.0), static_cast<RealType>(-1.0), 0.0)));
+            ASSERT_TRUE(runtime.SetLinkExternalForce("payload_box", "payload_box", {0.90, 0.0, 0.12}, {2.0, -1.0, 0.0}));
+        } else if (t == 25) {
+            sim.GetWorld()->ClearExternalForces();
+            runtime.ClearExternalForces();
+        }
+        ASSERT_TRUE(sim.StepOnce()) << sim.GetLastError();
+        ASSERT_TRUE(runtime.Step(1).ok) << runtime.GetLastError();
+        compare_world_vs_runtime("active_tick_" + std::to_string(t + 1));
+    }
+
+    sim.ClearWorld();
+    Object::Delete(root);
+}
+
+#ifndef _WIN32
+// Child entry invoked exclusively by hermetic_standalone_no_source_project_and_no_display_subprocess
+// with DISPLAY / WAYLAND_DISPLAY / XDG_SESSION_TYPE unset and the original source project deleted.
+TEST(SceneBundleRuntimeTest, DISABLED_HermeticChildEntry) {
+    const char* bundle_dir_env = std::getenv("GOBOT_HERMETIC_BUNDLE_DIR");
+    ASSERT_NE(bundle_dir_env, nullptr);
+    const char* allow_f32_env = std::getenv("GOBOT_HERMETIC_ALLOW_F32");
+    const bool allow_f32 = (allow_f32_env != nullptr && std::string(allow_f32_env) == "1");
+
+    // Verify strictly display-free environment.
+    EXPECT_EQ(std::getenv("DISPLAY"), nullptr);
+    EXPECT_EQ(std::getenv("WAYLAND_DISPLAY"), nullptr);
+    EXPECT_EQ(std::getenv("XDG_SESSION_TYPE"), nullptr);
+
+    SceneBundleRuntime runtime;
+    SceneBundleRuntimeLoadOptions opts;
+    opts.allow_f32_preview = allow_f32;
+    opts.start_paused = true;
+    const auto load_res = runtime.Load(bundle_dir_env, opts);
+
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        EXPECT_FALSE(load_res.ok);
+        EXPECT_EQ(load_res.error_code, SceneBundleLoadErrorCode::BackendUnavailable);
+        return;
+    }
+
+    ASSERT_TRUE(load_res.ok) << load_res.error;
+    EXPECT_TRUE(runtime.IsPaused());
+    EXPECT_EQ(runtime.GetTick(), 0U);
+    EXPECT_DOUBLE_EQ(runtime.GetFixedTimeStep(), static_cast<double>(static_cast<RealType>(0.004)));
+
+    // Pause -> Advance(0 ticks) -> Step(5) -> Play -> Advance(15) -> Reset -> Repeat
+    EXPECT_EQ(runtime.Advance(0.1).ticks_executed, 0U);
+    ASSERT_TRUE(runtime.Step(5).ok);
+    ASSERT_TRUE(runtime.Play());
+    ASSERT_EQ(runtime.Advance(15.0 * runtime.GetFixedTimeStep(), 20).ticks_executed, 15U);
+    EXPECT_EQ(runtime.GetTick(), 20U);
+
+    const BundleRuntimeObservation obs_ep0 = runtime.GetObservation();
+    PhysicsGeneralizedState gen_ep0;
+    ASSERT_TRUE(runtime.QueryGeneralizedState(&gen_ep0));
+
+    ASSERT_TRUE(runtime.Reset());
+    ASSERT_TRUE(runtime.Pause());
+    ASSERT_TRUE(runtime.Step(20).ok);
+
+    const BundleRuntimeObservation obs_ep1 = runtime.GetObservation();
+    PhysicsGeneralizedState gen_ep1;
+    ASSERT_TRUE(runtime.QueryGeneralizedState(&gen_ep1));
+    ExpectGeneralizedStatesBitExact(gen_ep0, gen_ep1, "hermetic_child_reset_gen");
+    ExpectObservationsBitExact(obs_ep0, obs_ep1, /*compare_episode=*/false, "hermetic_child_reset_obs");
+}
+
+TEST(SceneBundleRuntimeTest, hermetic_standalone_no_source_project_and_no_display_subprocess) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend not compiled in (MuJoCo-OFF fail-closed checked in unloaded_and_fail_closed_gates).";
+    }
+
+    TempDirGuard tmp("hermetic");
+    const auto src_proj_dir = tmp.dir / "source_project";
+    const auto src_bundle_dir = tmp.dir / "source_bundle";
+    const auto isolated_bundle_dir = tmp.dir / "isolated_bundle";
+    const auto child_home = tmp.dir / "child_home";
+    const auto child_cwd = tmp.dir / "child_cwd";
+    std::filesystem::create_directories(src_proj_dir);
+    std::filesystem::create_directories(child_home);
+    std::filesystem::create_directories(child_cwd);
+
+    // 1. Author and save a real .jscn project on disk, then export a verified bundle from it.
+    {
+        ProjectSettings settings{true};
+        ASSERT_TRUE(settings.SetProjectPath(src_proj_dir.string()));
+        SceneInitializer::Init();
+
+        Node3D* root = CreateRuntimeTestWorkcell();
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(root));
+        const std::string scene_path = (src_proj_dir / "workcell.jscn").string();
+        ASSERT_TRUE(ResourceSaver::Save(packed, scene_path));
+        Object::Delete(root);
+
+        ReadOnlySceneExportOptions eopts;
+        eopts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+        eopts.include_compiled_mujoco_artifact = true;
+        eopts.require_authored_stable_ids = true;
+        eopts.check_initial_self_contacts = false;
+        const ReadOnlySceneExportResult exported =
+                ReadOnlySceneExtractor::LoadAndExtractFromPath(scene_path, eopts);
+        ASSERT_TRUE(exported.ok) << exported.error;
+        std::string werr;
+        ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(exported, src_bundle_dir.string(), &werr)) << werr;
+
+        SceneInitializer::Destroy();
+    }
+
+    // 2. Copy bundle to a standalone isolated directory and COMPLETELY DELETE the source project!
+    std::filesystem::copy(src_bundle_dir, isolated_bundle_dir, std::filesystem::copy_options::recursive);
+    std::filesystem::remove_all(src_proj_dir);
+    std::filesystem::remove_all(src_bundle_dir);
+    ASSERT_FALSE(std::filesystem::exists(src_proj_dir));
+    ASSERT_FALSE(std::filesystem::exists(src_bundle_dir));
+    ASSERT_TRUE(std::filesystem::exists(isolated_bundle_dir / "manifest.sha256"));
+
+    // 3. Spawn a child process of this test binary with DISPLAY/WAYLAND_DISPLAY/XDG_SESSION_TYPE unset
+    //    and isolated empty HOME & CWD.
+    const std::filesystem::path self_exe = std::filesystem::read_symlink("/proc/self/exe");
+    ASSERT_TRUE(std::filesystem::exists(self_exe));
+
+    const pid_t pid = ::fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        ::unsetenv("DISPLAY");
+        ::unsetenv("WAYLAND_DISPLAY");
+        ::unsetenv("XDG_SESSION_TYPE");
+        ::setenv("HOME", child_home.c_str(), 1);
+        ::setenv("GOBOT_HERMETIC_BUNDLE_DIR", isolated_bundle_dir.c_str(), 1);
+        ::setenv("GOBOT_HERMETIC_ALLOW_F32",
+                 ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? "0" : "1", 1);
+        if (::chdir(child_cwd.c_str()) != 0) {
+            ::_exit(97);
+        }
+        std::string exe_str = self_exe.string();
+        std::string filter_arg = "--gtest_filter=SceneBundleRuntimeTest.DISABLED_HermeticChildEntry";
+        std::string run_disabled = "--gtest_also_run_disabled_tests";
+        char* argv[] = {exe_str.data(), filter_arg.data(), run_disabled.data(), nullptr};
+        ::execv(exe_str.c_str(), argv);
+        ::_exit(98);
+    }
+
+    int status = 0;
+    ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+
+    // Verify zero imgui.ini leakage in child HOME or CWD.
+    EXPECT_FALSE(std::filesystem::exists(child_home / "imgui.ini"));
+    EXPECT_FALSE(std::filesystem::exists(child_cwd / "imgui.ini"));
+}
+#endif
