@@ -39,12 +39,29 @@ struct PhysicsBundleJointContract {
     std::string joint_name;
     std::string runtime_joint_name;
     std::string joint_type; // "revolute" | "continuous" | "prismatic"
+    std::string drive_mode; // "passive" | "position" | "velocity" | "effort"
+    std::array<double, 3> expected_axis_in_child_frame{1.0, 0.0, 0.0};
+    std::array<double, 3> expected_pos_in_child_frame{0.0, 0.0, 0.0};
     double reference_position{0.0};
     double initial_position{0.0};
     double initial_velocity{0.0};
     bool has_range_limits{false};
     double lower_limit{0.0};
     double upper_limit{0.0};
+    bool has_force_range{false};
+    double force_lower_limit{0.0};
+    double force_upper_limit{0.0};
+    double effort_limit{0.0};
+    double damping{0.0};
+    double armature{0.0};
+    double friction_loss{0.0};
+};
+
+enum class PhysicsBundleActuatorKind : std::uint8_t {
+    Motor = 0,
+    Position = 1,
+    Velocity = 2,
+    Affine = 3,
 };
 
 struct PhysicsBundleActuatorContract {
@@ -54,7 +71,11 @@ struct PhysicsBundleActuatorContract {
     std::string joint_name;
     std::string runtime_joint_name;
     std::string mode; // "position" | "velocity" | "direct" | "affine" | "effort"
+    PhysicsBundleActuatorKind kind{PhysicsBundleActuatorKind::Motor};
     double initial_ctrl{0.0};
+    double expected_gain0{1.0};
+    std::array<double, 3> expected_biasprm{0.0, 0.0, 0.0};
+    std::array<double, 6> gear{1.0, 0.0, 0.0, 0.0, 0.0, 0.0};
     bool has_control_range{false};
     double control_lower_limit{0.0};
     double control_upper_limit{0.0};

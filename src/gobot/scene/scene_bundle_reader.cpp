@@ -17,7 +17,10 @@
 #include <set>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
+
+#include <Eigen/Geometry>
 
 #ifndef _WIN32
 #include <cerrno>
@@ -332,6 +335,8 @@ bool SceneBundleReader::BuildPhysicsBundleContract(
         }
     }
 
+    std::unordered_map<std::string, const RobotDescriptor*> robot_by_name;
+    std::unordered_map<std::string, const LinkDescriptor*> link_by_scoped_name;
     std::unordered_map<std::string, const JointDescriptor*> joint_by_scoped_name;
     c.robots.reserve(d.robots.size());
     for (const RobotDescriptor& r : d.robots) {
@@ -343,11 +348,18 @@ bool SceneBundleReader::BuildPhysicsBundleContract(
             }
             return false;
         }
+        if (!robot_by_name.emplace(r.identity.name, &r).second) {
+            if (out_error) {
+                *out_error = "Descriptor contains duplicate robot '" + r.identity.name + "'.";
+            }
+            return false;
+        }
         PhysicsBundleRobotContract rc;
         rc.name = r.identity.name;
         rc.runtime_prefix = pit->second;
         rc.standalone_rigid_body = r.standalone_rigid_body;
         for (const LinkDescriptor& l : r.links) {
+            link_by_scoped_name.emplace(r.identity.name + "::" + l.identity.name, &l);
             if (l.role != "virtual_root") {
                 rc.physical_link_names.push_back(l.identity.name);
             }
@@ -363,8 +375,54 @@ bool SceneBundleReader::BuildPhysicsBundleContract(
         c.robots.push_back(std::move(rc));
     }
 
+    std::unordered_set<std::string> seen_fb_keys;
     c.floating_bases.reserve(d.initial_state.floating_bases.size());
     for (const InitialFloatingBaseStateDescriptor& fb : d.initial_state.floating_bases) {
+        const auto pit = robot_prefix_by_name.find(fb.robot_name);
+        const auto rit = robot_by_name.find(fb.robot_name);
+        if (pit == robot_prefix_by_name.end() || rit == robot_by_name.end() || rit->second == nullptr) {
+            if (out_error) {
+                *out_error = "initial_state.floating_bases references unknown robot '" + fb.robot_name + "'.";
+            }
+            return false;
+        }
+        const std::string fb_key = fb.robot_name + "::" + fb.joint_name;
+        if (!seen_fb_keys.insert(fb_key).second) {
+            if (out_error) {
+                *out_error = "Duplicate initial_state.floating_bases entry '" + fb_key + "'.";
+            }
+            return false;
+        }
+        const RobotDescriptor& rd = *rit->second;
+        const std::string expected_runtime_joint = pit->second + fb.joint_name;
+        if (fb.runtime_joint_name != expected_runtime_joint) {
+            if (out_error) {
+                *out_error = "Floating base '" + fb_key + "' runtime_joint_name '" + fb.runtime_joint_name +
+                             "' disagrees with expected '" + expected_runtime_joint + "'.";
+            }
+            return false;
+        }
+        if (rd.standalone_rigid_body) {
+            if (!fb.standalone_rigid_body || fb.joint_name != "free_joint" || rd.links.size() != 1 ||
+                fb.link_name != rd.links.front().identity.name ||
+                fb.stable_id == 0 || fb.stable_id != rd.links.front().identity.stable_id) {
+                if (out_error) {
+                    *out_error = "Standalone floating base '" + fb_key + "' disagrees with RigidBody3D identity.";
+                }
+                return false;
+            }
+        } else {
+            const auto jit = joint_by_scoped_name.find(fb_key);
+            if (jit == joint_by_scoped_name.end() || jit->second == nullptr ||
+                jit->second->joint_type != "floating" || fb.standalone_rigid_body ||
+                fb.link_name != jit->second->child_link ||
+                fb.stable_id == 0 || fb.stable_id != jit->second->identity.stable_id) {
+                if (out_error) {
+                    *out_error = "Floating base '" + fb_key + "' disagrees with floating joint descriptor identity.";
+                }
+                return false;
+            }
+        }
         PhysicsBundleFloatingBaseContract fbc;
         fbc.robot_name = fb.robot_name;
         fbc.link_name = fb.link_name;
@@ -378,21 +436,113 @@ bool SceneBundleReader::BuildPhysicsBundleContract(
         c.floating_bases.push_back(std::move(fbc));
     }
 
+    std::unordered_set<std::string> seen_joint_keys;
+    std::size_t expected_actuator_count = 0;
     c.joints.reserve(d.initial_state.joints.size());
     for (const InitialJointStateDescriptor& ij : d.initial_state.joints) {
-        const auto jit = joint_by_scoped_name.find(ij.robot_name + "::" + ij.joint_name);
-        if (jit == joint_by_scoped_name.end() || jit->second == nullptr) {
+        const std::string joint_key = ij.robot_name + "::" + ij.joint_name;
+        if (!seen_joint_keys.insert(joint_key).second) {
             if (out_error) {
-                *out_error = "initial_state.joints references unknown joint '" + ij.robot_name + "::" + ij.joint_name + "'.";
+                *out_error = "Duplicate initial_state.joints entry '" + joint_key + "'.";
+            }
+            return false;
+        }
+        const auto pit = robot_prefix_by_name.find(ij.robot_name);
+        const auto jit = joint_by_scoped_name.find(joint_key);
+        if (pit == robot_prefix_by_name.end() || jit == joint_by_scoped_name.end() || jit->second == nullptr) {
+            if (out_error) {
+                *out_error = "initial_state.joints references unknown joint '" + joint_key + "'.";
             }
             return false;
         }
         const JointDescriptor& jd = *jit->second;
+        const std::string expected_runtime_joint = pit->second + ij.joint_name;
+        if (ij.stable_id == 0 || ij.stable_id != jd.identity.stable_id ||
+            ij.runtime_joint_name != expected_runtime_joint ||
+            ij.joint_type != jd.joint_type ||
+            ij.drive_mode != jd.actuator.drive_mode) {
+            if (out_error) {
+                *out_error = "initial_state.joints entry '" + joint_key +
+                             "' disagrees with joint descriptor identity, type, or drive_mode.";
+            }
+            return false;
+        }
+        const auto child_it = link_by_scoped_name.find(ij.robot_name + "::" + jd.child_link);
+        if (child_it == link_by_scoped_name.end() || child_it->second == nullptr ||
+            child_it->second->role != "physical") {
+            if (out_error) {
+                *out_error = "Scalar joint '" + joint_key + "' has missing or non-physical child_link '" +
+                             jd.child_link + "'.";
+            }
+            return false;
+        }
+        const LinkDescriptor& child_link = *child_it->second;
+
+        // Mirror MuJoCoSceneCompiler::AddJointToBody exact coordinate-frame transforms:
+        //   world_axis = R_joint_world * joint.axis
+        //   child_axis = normalize(R_child_world^T * world_axis)
+        //   child_pos  = R_child_world^T * (p_joint_world - p_child_world)
+        const Eigen::Quaterniond q_joint(
+                jd.world_pose.quaternion_wxyz[0], jd.world_pose.quaternion_wxyz[1],
+                jd.world_pose.quaternion_wxyz[2], jd.world_pose.quaternion_wxyz[3]);
+        const Eigen::Quaterniond q_child(
+                child_link.world_pose.quaternion_wxyz[0], child_link.world_pose.quaternion_wxyz[1],
+                child_link.world_pose.quaternion_wxyz[2], child_link.world_pose.quaternion_wxyz[3]);
+        const Eigen::Vector3d raw_axis(jd.axis[0], jd.axis[1], jd.axis[2]);
+        if (!q_joint.coeffs().allFinite() || q_joint.norm() <= 1.0e-8 ||
+            !q_child.coeffs().allFinite() || q_child.norm() <= 1.0e-8 ||
+            !raw_axis.allFinite() || raw_axis.norm() <= 1.0e-8) {
+            if (out_error) {
+                *out_error = "Scalar joint '" + joint_key + "' has non-finite pose or zero axis.";
+            }
+            return false;
+        }
+        const Eigen::Matrix3d r_joint = q_joint.normalized().toRotationMatrix();
+        const Eigen::Matrix3d r_child = q_child.normalized().toRotationMatrix();
+        const Eigen::Vector3d child_axis = r_child.transpose() * (r_joint * raw_axis);
+        if (!child_axis.allFinite() || child_axis.norm() <= 1.0e-8) {
+            if (out_error) {
+                *out_error = "Scalar joint '" + joint_key + "' transformed child-frame axis is invalid.";
+            }
+            return false;
+        }
+        const Eigen::Vector3d unit_child_axis = child_axis.normalized();
+        const Eigen::Vector3d p_joint(
+                jd.world_pose.position_m[0], jd.world_pose.position_m[1], jd.world_pose.position_m[2]);
+        const Eigen::Vector3d p_child(
+                child_link.world_pose.position_m[0], child_link.world_pose.position_m[1],
+                child_link.world_pose.position_m[2]);
+        const Eigen::Vector3d child_pos = r_child.transpose() * (p_joint - p_child);
+        if (!child_pos.allFinite()) {
+            if (out_error) {
+                *out_error = "Scalar joint '" + joint_key + "' transformed child-frame position is non-finite.";
+            }
+            return false;
+        }
+
+        if (jd.actuator.drive_mode == "position" ||
+            jd.actuator.drive_mode == "velocity" ||
+            jd.actuator.drive_mode == "effort") {
+            ++expected_actuator_count;
+        } else if (jd.actuator.drive_mode != "passive") {
+            if (out_error) {
+                *out_error = "Scalar joint '" + joint_key + "' has unsupported drive_mode '" +
+                             jd.actuator.drive_mode + "'.";
+            }
+            return false;
+        }
+        if (jd.actuator.affine_enabled) {
+            ++expected_actuator_count;
+        }
+
         PhysicsBundleJointContract jc;
         jc.robot_name = ij.robot_name;
         jc.joint_name = ij.joint_name;
         jc.runtime_joint_name = ij.runtime_joint_name;
         jc.joint_type = ij.joint_type;
+        jc.drive_mode = jd.actuator.drive_mode;
+        jc.expected_axis_in_child_frame = {unit_child_axis.x(), unit_child_axis.y(), unit_child_axis.z()};
+        jc.expected_pos_in_child_frame = {child_pos.x(), child_pos.y(), child_pos.z()};
         jc.reference_position = ij.reference_position;
         jc.initial_position = ij.initial_position;
         jc.initial_velocity = ij.initial_velocity;
@@ -400,14 +550,25 @@ bool SceneBundleReader::BuildPhysicsBundleContract(
                               (jd.limits.upper > jd.limits.lower);
         jc.lower_limit = jd.limits.lower;
         jc.upper_limit = jd.limits.upper;
+        jc.has_force_range = jd.actuator.force_upper_limit > jd.actuator.force_lower_limit;
+        jc.force_lower_limit = jd.actuator.force_lower_limit;
+        jc.force_upper_limit = jd.actuator.force_upper_limit;
+        jc.effort_limit = jd.limits.effort;
+        jc.damping = jd.dynamics.damping;
+        jc.armature = jd.dynamics.armature;
+        jc.friction_loss = jd.dynamics.friction_loss;
         c.joints.push_back(std::move(jc));
     }
 
-    // Cross-check initial_state.actuators against compiled_physics_artifact.controls and JointDescriptor limits.
-    if (d.initial_state.actuators.size() != art.controls.size()) {
+    // Cross-check initial_state.actuators against compiled_physics_artifact.controls and JointDescriptor semantics.
+    if (d.initial_state.actuators.size() != art.controls.size() ||
+        d.initial_state.actuators.size() != expected_actuator_count) {
         if (out_error) {
-            *out_error = "initial_state.actuators count (" + std::to_string(d.initial_state.actuators.size()) +
-                         ") disagrees with compiled_physics_artifact.controls (" + std::to_string(art.controls.size()) + ").";
+            *out_error = "Actuator count mismatch: initial_state.actuators=" +
+                         std::to_string(d.initial_state.actuators.size()) +
+                         ", compiled_physics_artifact.controls=" + std::to_string(art.controls.size()) +
+                         ", expected from joint drive_mode/affine_enabled=" +
+                         std::to_string(expected_actuator_count) + ".";
         }
         return false;
     }
@@ -421,8 +582,15 @@ bool SceneBundleReader::BuildPhysicsBundleContract(
         }
     }
 
+    std::unordered_set<std::string> seen_actuator_names;
     c.actuators.reserve(d.initial_state.actuators.size());
     for (const InitialActuatorStateDescriptor& act : d.initial_state.actuators) {
+        if (!seen_actuator_names.insert(act.actuator_name).second) {
+            if (out_error) {
+                *out_error = "Duplicate actuator name '" + act.actuator_name + "' in initial_state.actuators.";
+            }
+            return false;
+        }
         const auto cit = ctrl_by_index.find(act.control_index);
         if (cit == ctrl_by_index.end() || cit->second == nullptr) {
             if (out_error) {
@@ -432,7 +600,7 @@ bool SceneBundleReader::BuildPhysicsBundleContract(
             return false;
         }
         const PhysicsArtifactControlTopology& ct = *cit->second;
-        if (ct.name != act.actuator_name || ct.robot != act.robot_name) {
+        if (ct.name != act.actuator_name || ct.robot != act.robot_name || ct.mode != act.mode) {
             if (out_error) {
                 *out_error = "initial_state.actuators[" + std::to_string(act.control_index) +
                              "] disagrees with compiled_physics_artifact.controls metadata.";
@@ -454,7 +622,7 @@ bool SceneBundleReader::BuildPhysicsBundleContract(
             return false;
         }
         const std::string expected_runtime_joint = pit->second + act.joint_name;
-        if (!ct.joint.empty() && ct.joint != expected_runtime_joint) {
+        if (ct.joint != expected_runtime_joint) {
             if (out_error) {
                 *out_error = "Actuator '" + act.actuator_name + "' runtime joint mismatch: artifact='" +
                              ct.joint + "', descriptor='" + expected_runtime_joint + "'.";
@@ -463,6 +631,14 @@ bool SceneBundleReader::BuildPhysicsBundleContract(
         }
 
         const JointDescriptor& jd = *jit->second;
+        if (jd.joint_type != "revolute" && jd.joint_type != "continuous" && jd.joint_type != "prismatic") {
+            if (out_error) {
+                *out_error = "Actuator '" + act.actuator_name + "' targets non-scalar joint '" +
+                             act.robot_name + "::" + act.joint_name + "' (type='" + jd.joint_type + "').";
+            }
+            return false;
+        }
+
         PhysicsBundleActuatorContract ac;
         ac.control_index = act.control_index;
         ac.actuator_name = act.actuator_name;
@@ -471,6 +647,7 @@ bool SceneBundleReader::BuildPhysicsBundleContract(
         ac.runtime_joint_name = expected_runtime_joint;
         ac.mode = act.mode;
         ac.initial_ctrl = act.initial_ctrl;
+        ac.gear = jd.actuator.gear;
         ac.has_control_range = jd.actuator.control_upper_limit > jd.actuator.control_lower_limit;
         ac.control_lower_limit = jd.actuator.control_lower_limit;
         ac.control_upper_limit = jd.actuator.control_upper_limit;
@@ -479,6 +656,62 @@ bool SceneBundleReader::BuildPhysicsBundleContract(
         ac.force_upper_limit = jd.actuator.force_upper_limit;
         ac.effort_limit = jd.limits.effort;
         ac.affine_inherit_range = jd.actuator.affine_inherit_range;
+
+        if (act.actuator_name == expected_runtime_joint + "_position") {
+            if (jd.actuator.drive_mode != "position" || act.mode != "position") {
+                if (out_error) {
+                    *out_error = "Position actuator '" + act.actuator_name + "' disagrees with joint drive_mode='" +
+                                 jd.actuator.drive_mode + "' or actuator mode='" + act.mode + "'.";
+                }
+                return false;
+            }
+            ac.kind = PhysicsBundleActuatorKind::Position;
+            ac.expected_gain0 = jd.actuator.stiffness;
+            const double kv = jd.actuator.damping > 0.0 ? jd.actuator.damping : 0.0;
+            ac.expected_biasprm = {0.0, -jd.actuator.stiffness, -kv};
+        } else if (act.actuator_name == expected_runtime_joint + "_velocity") {
+            if (jd.actuator.drive_mode != "velocity" || act.mode != "velocity") {
+                if (out_error) {
+                    *out_error = "Velocity actuator '" + act.actuator_name + "' disagrees with joint drive_mode='" +
+                                 jd.actuator.drive_mode + "' or actuator mode='" + act.mode + "'.";
+                }
+                return false;
+            }
+            ac.kind = PhysicsBundleActuatorKind::Velocity;
+            ac.expected_gain0 = jd.actuator.damping;
+            ac.expected_biasprm = {0.0, 0.0, -jd.actuator.damping};
+        } else if (act.actuator_name == expected_runtime_joint + "_motor") {
+            if (jd.actuator.drive_mode != "effort" || act.mode != "direct") {
+                if (out_error) {
+                    *out_error = "Motor actuator '" + act.actuator_name + "' disagrees with joint drive_mode='" +
+                                 jd.actuator.drive_mode + "' or actuator mode='" + act.mode + "'.";
+                }
+                return false;
+            }
+            ac.kind = PhysicsBundleActuatorKind::Motor;
+            ac.expected_gain0 = 1.0;
+            ac.expected_biasprm = {0.0, 0.0, 0.0};
+        } else if (act.actuator_name == expected_runtime_joint + "_affine") {
+            if (!jd.actuator.affine_enabled || (act.mode != "direct" && act.mode != "affine")) {
+                if (out_error) {
+                    *out_error = "Affine actuator '" + act.actuator_name +
+                                 "' requires affine_enabled=true and mode 'direct'/'affine'.";
+                }
+                return false;
+            }
+            ac.kind = PhysicsBundleActuatorKind::Affine;
+            ac.expected_gain0 = jd.actuator.affine_control_gain;
+            ac.expected_biasprm = {
+                    jd.actuator.affine_force_offset,
+                    jd.actuator.affine_position_gain,
+                    jd.actuator.affine_velocity_gain};
+        } else {
+            if (out_error) {
+                *out_error = "Actuator '" + act.actuator_name + "' does not match compiler naming contract for joint '" +
+                             expected_runtime_joint + "'.";
+            }
+            return false;
+        }
         c.actuators.push_back(std::move(ac));
     }
 

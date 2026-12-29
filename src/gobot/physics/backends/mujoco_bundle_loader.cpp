@@ -166,17 +166,120 @@ bool ValidateVirtualFilename(std::string_view name) {
     return name != "." && name != "..";
 }
 
-bool AllFiniteArray(const double* data, int count) {
+bool AllFiniteArray(const mjtNum* data, mjtSize count) {
     if (count <= 0) {
         return true;
     }
     if (data == nullptr) {
         return false;
     }
-    for (int i = 0; i < count; ++i) {
-        if (!std::isfinite(data[i])) {
+    for (mjtSize i = 0; i < count; ++i) {
+        if (!std::isfinite(static_cast<double>(data[i]))) {
             return false;
         }
+    }
+    return true;
+}
+
+bool FiniteNear(double actual, double expected, double tol) {
+    return std::isfinite(actual) && std::isfinite(expected) &&
+           std::isfinite(tol) && tol >= 0.0 &&
+           std::abs(actual - expected) <= tol;
+}
+
+double ScaledTolerance(double base_tol, double expected) {
+    if (!std::isfinite(base_tol) || base_tol < 0.0) {
+        return 0.0;
+    }
+    if (!std::isfinite(expected)) {
+        return base_tol;
+    }
+    return base_tol * std::max(1.0, std::abs(expected));
+}
+
+bool ValidateModelNumericFiniteness(const mjModel* model, std::string* out_error) {
+    auto check_scalar = [&](const char* name, double value) -> bool {
+        if (!std::isfinite(value)) {
+            if (out_error) {
+                *out_error = fmt::format("Compiled MuJoCo model contains non-finite scalar parameter '{}'.", name);
+            }
+            return false;
+        }
+        return true;
+    };
+    auto check_arr = [&](const char* name, const mjtNum* ptr, mjtSize count) -> bool {
+        if (!AllFiniteArray(ptr, count)) {
+            if (out_error) {
+                *out_error = fmt::format("Compiled MuJoCo model contains non-finite value in array '{}'.", name);
+            }
+            return false;
+        }
+        return true;
+    };
+
+    const mjOption& opt = model->opt;
+    if (!check_scalar("opt.timestep", opt.timestep) ||
+        !check_arr("opt.gravity", opt.gravity, 3) ||
+        !check_arr("opt.wind", opt.wind, 3) ||
+        !check_arr("opt.magnetic", opt.magnetic, 3) ||
+        !check_scalar("opt.density", opt.density) ||
+        !check_scalar("opt.viscosity", opt.viscosity) ||
+        !check_scalar("opt.impratio", opt.impratio) ||
+        !check_scalar("opt.tolerance", opt.tolerance) ||
+        !check_scalar("opt.ls_tolerance", opt.ls_tolerance) ||
+        !check_scalar("opt.noslip_tolerance", opt.noslip_tolerance) ||
+        !check_scalar("opt.ccd_tolerance", opt.ccd_tolerance) ||
+        !check_scalar("opt.o_margin", opt.o_margin) ||
+        !check_arr("opt.o_solref", opt.o_solref, mjNREF) ||
+        !check_arr("opt.o_solimp", opt.o_solimp, mjNIMP) ||
+        !check_arr("opt.o_friction", opt.o_friction, 5)) {
+        return false;
+    }
+
+    if (!check_arr("body_pos", model->body_pos, 3 * model->nbody) ||
+        !check_arr("body_quat", model->body_quat, 4 * model->nbody) ||
+        !check_arr("body_ipos", model->body_ipos, 3 * model->nbody) ||
+        !check_arr("body_iquat", model->body_iquat, 4 * model->nbody) ||
+        !check_arr("body_mass", model->body_mass, model->nbody) ||
+        !check_arr("body_inertia", model->body_inertia, 3 * model->nbody) ||
+        !check_arr("body_invweight0", model->body_invweight0, 2 * model->nbody) ||
+        !check_arr("body_gravcomp", model->body_gravcomp, model->nbody) ||
+        !check_arr("qpos0", model->qpos0, model->nq) ||
+        !check_arr("jnt_pos", model->jnt_pos, 3 * model->njnt) ||
+        !check_arr("jnt_axis", model->jnt_axis, 3 * model->njnt) ||
+        !check_arr("jnt_range", model->jnt_range, 2 * model->njnt) ||
+        !check_arr("jnt_actfrcrange", model->jnt_actfrcrange, 2 * model->njnt) ||
+        !check_arr("jnt_solref", model->jnt_solref, static_cast<mjtSize>(mjNREF) * model->njnt) ||
+        !check_arr("jnt_solimp", model->jnt_solimp, static_cast<mjtSize>(mjNIMP) * model->njnt) ||
+        !check_arr("dof_armature", model->dof_armature, model->nv) ||
+        !check_arr("dof_damping", model->dof_damping, model->nv) ||
+        !check_arr("dof_frictionloss", model->dof_frictionloss, model->nv) ||
+        !check_arr("dof_invweight0", model->dof_invweight0, model->nv) ||
+        !check_arr("dof_M0", model->dof_M0, model->nv) ||
+        !check_arr("geom_pos", model->geom_pos, 3 * model->ngeom) ||
+        !check_arr("geom_quat", model->geom_quat, 4 * model->ngeom) ||
+        !check_arr("geom_size", model->geom_size, 3 * model->ngeom) ||
+        !check_arr("geom_friction", model->geom_friction, 3 * model->ngeom) ||
+        !check_arr("geom_solref", model->geom_solref, static_cast<mjtSize>(mjNREF) * model->ngeom) ||
+        !check_arr("geom_solimp", model->geom_solimp, static_cast<mjtSize>(mjNIMP) * model->ngeom) ||
+        !check_arr("geom_margin", model->geom_margin, model->ngeom) ||
+        !check_arr("geom_gap", model->geom_gap, model->ngeom) ||
+        !check_arr("hfield_size", model->hfield_size, 4 * model->nhfield) ||
+        !check_arr("site_pos", model->site_pos, 3 * model->nsite) ||
+        !check_arr("site_quat", model->site_quat, 4 * model->nsite) ||
+        !check_arr("eq_data", model->eq_data, static_cast<mjtSize>(mjNEQDATA) * model->neq) ||
+        !check_arr("eq_solref", model->eq_solref, static_cast<mjtSize>(mjNREF) * model->neq) ||
+        !check_arr("eq_solimp", model->eq_solimp, static_cast<mjtSize>(mjNIMP) * model->neq) ||
+        !check_arr("actuator_gear", model->actuator_gear, 6 * model->nu) ||
+        !check_arr("actuator_gainprm", model->actuator_gainprm, static_cast<mjtSize>(mjNGAIN) * model->nu) ||
+        !check_arr("actuator_biasprm", model->actuator_biasprm, static_cast<mjtSize>(mjNBIAS) * model->nu) ||
+        !check_arr("actuator_dynprm", model->actuator_dynprm, static_cast<mjtSize>(mjNDYN) * model->nu) ||
+        !check_arr("actuator_ctrlrange", model->actuator_ctrlrange, 2 * model->nu) ||
+        !check_arr("actuator_forcerange", model->actuator_forcerange, 2 * model->nu) ||
+        !check_arr("actuator_actrange", model->actuator_actrange, 2 * model->nu) ||
+        !check_arr("sensor_cutoff", model->sensor_cutoff, model->nsensor) ||
+        !check_arr("sensor_noise", model->sensor_noise, model->nsensor)) {
+        return false;
     }
     return true;
 }
@@ -285,18 +388,19 @@ bool LoadAndVerifyBundleModel(const PhysicsBundleContract& contract,
         return false;
     }
 
-    if (!std::isfinite(contract.fixed_time_step_s) || contract.fixed_time_step_s <= 0.0 ||
-        std::abs(model->opt.timestep - contract.fixed_time_step_s) > num_tol) {
+    if (!std::isfinite(model->opt.timestep) || model->opt.timestep <= 0.0 ||
+        !std::isfinite(contract.fixed_time_step_s) || contract.fixed_time_step_s <= 0.0 ||
+        !FiniteNear(model->opt.timestep, contract.fixed_time_step_s, num_tol)) {
         return fail("model_descriptor_mismatch",
                     fmt::format("Compiled MuJoCo timestep ({:.17g}) disagrees with descriptor fixed_time_step_s ({:.17g}).",
                                 model->opt.timestep, contract.fixed_time_step_s));
     }
     for (int k = 0; k < 3; ++k) {
-        if (!std::isfinite(contract.gravity_mps2[static_cast<std::size_t>(k)]) ||
-            std::abs(model->opt.gravity[k] - contract.gravity_mps2[static_cast<std::size_t>(k)]) > num_tol) {
+        const double expected_g = contract.gravity_mps2[static_cast<std::size_t>(k)];
+        if (!FiniteNear(model->opt.gravity[k], expected_g, ScaledTolerance(num_tol, expected_g))) {
             return fail("model_descriptor_mismatch",
                         fmt::format("Compiled MuJoCo gravity[{}] ({:.17g}) disagrees with descriptor ({:.17g}).",
-                                    k, model->opt.gravity[k], contract.gravity_mps2[static_cast<std::size_t>(k)]));
+                                    k, model->opt.gravity[k], expected_g));
         }
     }
     const bool model_disable_gravity = (model->opt.disableflags & mjDSBL_GRAVITY) != 0;
@@ -305,6 +409,13 @@ bool LoadAndVerifyBundleModel(const PhysicsBundleContract& contract,
                     fmt::format("Compiled MuJoCo disable_gravity ({}) disagrees with descriptor ({}).",
                                 model_disable_gravity ? "true" : "false",
                                 contract.disable_gravity ? "true" : "false"));
+    }
+
+    {
+        std::string finite_err;
+        if (!ValidateModelNumericFiniteness(model.get(), &finite_err)) {
+            return fail("model_descriptor_mismatch", std::move(finite_err));
+        }
     }
 
     std::vector<int> dynamic_eq_ids;
@@ -485,10 +596,44 @@ bool LoadAndVerifyBundleModel(const PhysicsBundleContract& contract,
                                     jc.runtime_joint_name));
         }
         // Invariant: model->qpos0 must preserve reference_position and never be mutated to initial_position.
-        if (std::abs(model->qpos0[qadr] - jc.reference_position) > num_tol) {
+        if (!FiniteNear(model->qpos0[qadr], jc.reference_position, ScaledTolerance(num_tol, jc.reference_position))) {
             return fail("model_descriptor_mismatch",
                         fmt::format("MuJoCo joint '{}' qpos0 ({:.17g}) disagrees with descriptor reference_position ({:.17g}).",
                                     jc.runtime_joint_name, model->qpos0[qadr], jc.reference_position));
+        }
+
+        // Verify transformed joint axis and anchor position in child body local frame.
+        {
+            const Eigen::Vector3d expected_axis(
+                    jc.expected_axis_in_child_frame[0],
+                    jc.expected_axis_in_child_frame[1],
+                    jc.expected_axis_in_child_frame[2]);
+            const double expected_norm = expected_axis.norm();
+            if (!expected_axis.allFinite() || !std::isfinite(expected_norm) ||
+                std::abs(expected_norm - 1.0) > 1.0e-3) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("Descriptor joint '{}' expected child-frame axis is non-unit or non-finite.",
+                                        jc.runtime_joint_name));
+            }
+            for (int k = 0; k < 3; ++k) {
+                if (!FiniteNear(model->jnt_axis[3 * jid + k], jc.expected_axis_in_child_frame[static_cast<std::size_t>(k)], num_tol)) {
+                    return fail("model_descriptor_mismatch",
+                                fmt::format("MuJoCo joint '{}' axis ({:.17g}, {:.17g}, {:.17g}) disagrees with "
+                                            "descriptor child-frame axis ({:.17g}, {:.17g}, {:.17g}).",
+                                            jc.runtime_joint_name,
+                                            model->jnt_axis[3 * jid + 0], model->jnt_axis[3 * jid + 1], model->jnt_axis[3 * jid + 2],
+                                            jc.expected_axis_in_child_frame[0], jc.expected_axis_in_child_frame[1],
+                                            jc.expected_axis_in_child_frame[2]));
+                }
+            }
+            for (int k = 0; k < 3; ++k) {
+                const double expected_p = jc.expected_pos_in_child_frame[static_cast<std::size_t>(k)];
+                if (!FiniteNear(model->jnt_pos[3 * jid + k], expected_p, ScaledTolerance(num_tol, expected_p))) {
+                    return fail("model_descriptor_mismatch",
+                                fmt::format("MuJoCo joint '{}' anchor pos[{}] ({:.17g}) disagrees with descriptor ({:.17g}).",
+                                            jc.runtime_joint_name, k, model->jnt_pos[3 * jid + k], expected_p));
+                }
+            }
         }
 
         if (jc.joint_type == "continuous") {
@@ -499,8 +644,8 @@ bool LoadAndVerifyBundleModel(const PhysicsBundleContract& contract,
             }
         } else if (jc.has_range_limits) {
             if (model->jnt_limited[jid] == 0 ||
-                std::abs(model->jnt_range[2 * jid + 0] - jc.lower_limit) > num_tol ||
-                std::abs(model->jnt_range[2 * jid + 1] - jc.upper_limit) > num_tol) {
+                !FiniteNear(model->jnt_range[2 * jid + 0], jc.lower_limit, ScaledTolerance(num_tol, jc.lower_limit)) ||
+                !FiniteNear(model->jnt_range[2 * jid + 1], jc.upper_limit, ScaledTolerance(num_tol, jc.upper_limit))) {
                 return fail("model_descriptor_mismatch",
                             fmt::format("MuJoCo joint '{}' range limits mismatch descriptor [{:.17g}, {:.17g}].",
                                         jc.runtime_joint_name, jc.lower_limit, jc.upper_limit));
@@ -509,6 +654,43 @@ bool LoadAndVerifyBundleModel(const PhysicsBundleContract& contract,
             return fail("model_descriptor_mismatch",
                         fmt::format("Unbounded joint '{}' is unexpectedly limited in compiled MuJoCo model.",
                                     jc.runtime_joint_name));
+        }
+
+        if (jc.has_force_range) {
+            if (model->jnt_actfrclimited[jid] == 0 ||
+                !FiniteNear(model->jnt_actfrcrange[2 * jid + 0], jc.force_lower_limit,
+                            ScaledTolerance(num_tol, jc.force_lower_limit)) ||
+                !FiniteNear(model->jnt_actfrcrange[2 * jid + 1], jc.force_upper_limit,
+                            ScaledTolerance(num_tol, jc.force_upper_limit))) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("MuJoCo joint '{}' actuatorfrcrange mismatches descriptor [{:.17g}, {:.17g}].",
+                                        jc.runtime_joint_name, jc.force_lower_limit, jc.force_upper_limit));
+            }
+        } else if (jc.effort_limit > 0.0) {
+            if (model->jnt_actfrclimited[jid] == 0 ||
+                !FiniteNear(model->jnt_actfrcrange[2 * jid + 0], -jc.effort_limit,
+                            ScaledTolerance(num_tol, jc.effort_limit)) ||
+                !FiniteNear(model->jnt_actfrcrange[2 * jid + 1], jc.effort_limit,
+                            ScaledTolerance(num_tol, jc.effort_limit))) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("MuJoCo joint '{}' effort-derived actuatorfrcrange mismatches descriptor.",
+                                        jc.runtime_joint_name));
+            }
+        } else if (model->jnt_actfrclimited[jid] != 0) {
+            return fail("model_descriptor_mismatch",
+                        fmt::format("Unbounded joint '{}' unexpectedly has actuatorfrclimited enabled.",
+                                    jc.runtime_joint_name));
+        }
+
+        if (!FiniteNear(model->dof_damping[dadr], jc.damping, ScaledTolerance(num_tol, jc.damping)) ||
+            !FiniteNear(model->dof_armature[dadr], jc.armature, ScaledTolerance(num_tol, jc.armature)) ||
+            !FiniteNear(model->dof_frictionloss[dadr], jc.friction_loss, ScaledTolerance(num_tol, jc.friction_loss))) {
+            return fail("model_descriptor_mismatch",
+                        fmt::format("MuJoCo joint '{}' dynamics (damping={:.17g}, armature={:.17g}, "
+                                    "frictionloss={:.17g}) disagree with descriptor ({:.17g}, {:.17g}, {:.17g}).",
+                                    jc.runtime_joint_name,
+                                    model->dof_damping[dadr], model->dof_armature[dadr], model->dof_frictionloss[dadr],
+                                    jc.damping, jc.armature, jc.friction_loss));
         }
 
         resolved_joints.push_back({qadr, dadr, &jc});
@@ -579,8 +761,54 @@ bool LoadAndVerifyBundleModel(const PhysicsBundleContract& contract,
                                     act.actuator_name, actual_jname, act.runtime_joint_name));
         }
 
-        const bool is_affine = EndsWith(act.actuator_name, "_affine");
-        const bool is_position = EndsWith(act.actuator_name, "_position");
+        // Verify actuator dynamics/gain/bias types, gainprm, biasprm, and gear semantics.
+        if (model->actuator_dyntype[idx] != mjDYN_NONE) {
+            return fail("model_descriptor_mismatch",
+                        fmt::format("Actuator '{}' has unexpected dyntype {} (expected mjDYN_NONE).",
+                                    act.actuator_name, model->actuator_dyntype[idx]));
+        }
+        if (model->actuator_gaintype[idx] != mjGAIN_FIXED) {
+            return fail("model_descriptor_mismatch",
+                        fmt::format("Actuator '{}' has unexpected gaintype {} (expected mjGAIN_FIXED).",
+                                    act.actuator_name, model->actuator_gaintype[idx]));
+        }
+        const int expected_biastype =
+                (act.kind == PhysicsBundleActuatorKind::Motor) ? mjBIAS_NONE : mjBIAS_AFFINE;
+        if (model->actuator_biastype[idx] != expected_biastype) {
+            return fail("model_descriptor_mismatch",
+                        fmt::format("Actuator '{}' biastype ({}) disagrees with descriptor actuator kind (expected {}).",
+                                    act.actuator_name, model->actuator_biastype[idx], expected_biastype));
+        }
+
+        const mjtNum* gainprm = model->actuator_gainprm + static_cast<std::size_t>(idx) * static_cast<std::size_t>(mjNGAIN);
+        const mjtNum* biasprm = model->actuator_biasprm + static_cast<std::size_t>(idx) * static_cast<std::size_t>(mjNBIAS);
+        if (!FiniteNear(gainprm[0], act.expected_gain0, ScaledTolerance(num_tol, act.expected_gain0)) ||
+            !FiniteNear(gainprm[1], 0.0, num_tol) ||
+            !FiniteNear(gainprm[2], 0.0, num_tol)) {
+            return fail("model_descriptor_mismatch",
+                        fmt::format("Actuator '{}' gainprm[0..2] ({:.17g}, {:.17g}, {:.17g}) disagrees with "
+                                    "descriptor expected gain0 ({:.17g}).",
+                                    act.actuator_name, gainprm[0], gainprm[1], gainprm[2], act.expected_gain0));
+        }
+        for (int k = 0; k < 3; ++k) {
+            const double expected_b = act.expected_biasprm[static_cast<std::size_t>(k)];
+            if (!FiniteNear(biasprm[k], expected_b, ScaledTolerance(num_tol, expected_b))) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("Actuator '{}' biasprm[{}] ({:.17g}) disagrees with descriptor ({:.17g}).",
+                                        act.actuator_name, k, biasprm[k], expected_b));
+            }
+        }
+        for (int k = 0; k < 6; ++k) {
+            const double expected_gear = act.gear[static_cast<std::size_t>(k)];
+            if (!FiniteNear(model->actuator_gear[6 * idx + k], expected_gear, ScaledTolerance(num_tol, expected_gear))) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("Actuator '{}' gear[{}] ({:.17g}) disagrees with descriptor ({:.17g}).",
+                                        act.actuator_name, k, model->actuator_gear[6 * idx + k], expected_gear));
+            }
+        }
+
+        const bool is_affine = (act.kind == PhysicsBundleActuatorKind::Affine);
+        const bool is_position = (act.kind == PhysicsBundleActuatorKind::Position);
         if (is_affine) {
             if (model->actuator_forcelimited[idx] != 0) {
                 return fail("model_descriptor_mismatch",
@@ -589,8 +817,10 @@ bool LoadAndVerifyBundleModel(const PhysicsBundleContract& contract,
             }
             if (act.has_control_range) {
                 if (model->actuator_ctrllimited[idx] == 0 ||
-                    std::abs(model->actuator_ctrlrange[2 * idx + 0] - act.control_lower_limit) > num_tol ||
-                    std::abs(model->actuator_ctrlrange[2 * idx + 1] - act.control_upper_limit) > num_tol) {
+                    !FiniteNear(model->actuator_ctrlrange[2 * idx + 0], act.control_lower_limit,
+                                ScaledTolerance(num_tol, act.control_lower_limit)) ||
+                    !FiniteNear(model->actuator_ctrlrange[2 * idx + 1], act.control_upper_limit,
+                                ScaledTolerance(num_tol, act.control_upper_limit))) {
                     return fail("model_descriptor_mismatch",
                                 fmt::format("Affine actuator '{}' ctrlrange disagrees with descriptor.",
                                             act.actuator_name));
@@ -603,16 +833,20 @@ bool LoadAndVerifyBundleModel(const PhysicsBundleContract& contract,
         } else {
             if (act.has_control_range) {
                 if (model->actuator_ctrllimited[idx] == 0 ||
-                    std::abs(model->actuator_ctrlrange[2 * idx + 0] - act.control_lower_limit) > num_tol ||
-                    std::abs(model->actuator_ctrlrange[2 * idx + 1] - act.control_upper_limit) > num_tol) {
+                    !FiniteNear(model->actuator_ctrlrange[2 * idx + 0], act.control_lower_limit,
+                                ScaledTolerance(num_tol, act.control_lower_limit)) ||
+                    !FiniteNear(model->actuator_ctrlrange[2 * idx + 1], act.control_upper_limit,
+                                ScaledTolerance(num_tol, act.control_upper_limit))) {
                     return fail("model_descriptor_mismatch",
                                 fmt::format("Actuator '{}' ctrlrange disagrees with descriptor [{:.17g}, {:.17g}].",
                                             act.actuator_name, act.control_lower_limit, act.control_upper_limit));
                 }
             } else if (!is_position && act.effort_limit > 0.0) {
                 if (model->actuator_ctrllimited[idx] == 0 ||
-                    std::abs(model->actuator_ctrlrange[2 * idx + 0] + act.effort_limit) > num_tol ||
-                    std::abs(model->actuator_ctrlrange[2 * idx + 1] - act.effort_limit) > num_tol) {
+                    !FiniteNear(model->actuator_ctrlrange[2 * idx + 0], -act.effort_limit,
+                                ScaledTolerance(num_tol, act.effort_limit)) ||
+                    !FiniteNear(model->actuator_ctrlrange[2 * idx + 1], act.effort_limit,
+                                ScaledTolerance(num_tol, act.effort_limit))) {
                     return fail("model_descriptor_mismatch",
                                 fmt::format("Actuator '{}' effort-derived ctrlrange disagrees with descriptor.",
                                             act.actuator_name));
@@ -625,16 +859,20 @@ bool LoadAndVerifyBundleModel(const PhysicsBundleContract& contract,
 
             if (act.has_force_range) {
                 if (model->actuator_forcelimited[idx] == 0 ||
-                    std::abs(model->actuator_forcerange[2 * idx + 0] - act.force_lower_limit) > num_tol ||
-                    std::abs(model->actuator_forcerange[2 * idx + 1] - act.force_upper_limit) > num_tol) {
+                    !FiniteNear(model->actuator_forcerange[2 * idx + 0], act.force_lower_limit,
+                                ScaledTolerance(num_tol, act.force_lower_limit)) ||
+                    !FiniteNear(model->actuator_forcerange[2 * idx + 1], act.force_upper_limit,
+                                ScaledTolerance(num_tol, act.force_upper_limit))) {
                     return fail("model_descriptor_mismatch",
                                 fmt::format("Actuator '{}' forcerange disagrees with descriptor [{:.17g}, {:.17g}].",
                                             act.actuator_name, act.force_lower_limit, act.force_upper_limit));
                 }
             } else if (act.effort_limit > 0.0) {
                 if (model->actuator_forcelimited[idx] == 0 ||
-                    std::abs(model->actuator_forcerange[2 * idx + 0] + act.effort_limit) > num_tol ||
-                    std::abs(model->actuator_forcerange[2 * idx + 1] - act.effort_limit) > num_tol) {
+                    !FiniteNear(model->actuator_forcerange[2 * idx + 0], -act.effort_limit,
+                                ScaledTolerance(num_tol, act.effort_limit)) ||
+                    !FiniteNear(model->actuator_forcerange[2 * idx + 1], act.effort_limit,
+                                ScaledTolerance(num_tol, act.effort_limit))) {
                     return fail("model_descriptor_mismatch",
                                 fmt::format("Actuator '{}' effort-derived forcerange disagrees with descriptor.",
                                             act.actuator_name));
@@ -747,7 +985,9 @@ bool LoadAndVerifyBundleModel(const PhysicsBundleContract& contract,
         report.max_keyframe_qpos_diff = max_qpos_diff;
         report.max_keyframe_qvel_diff = max_qvel_diff;
         report.max_keyframe_ctrl_diff = max_ctrl_diff;
-        if (max_qpos_diff > key_tol || max_qvel_diff > key_tol || max_ctrl_diff > key_tol) {
+        if (!FiniteNear(max_qpos_diff, 0.0, key_tol) ||
+            !FiniteNear(max_qvel_diff, 0.0, key_tol) ||
+            !FiniteNear(max_ctrl_diff, 0.0, key_tol)) {
             return fail("initial_state_mismatch",
                         fmt::format("MJCF keyframe 'initial_state' disagrees with authoritative descriptor "
                                     "initial_state beyond tolerance {:.3e} (qpos_diff={:.3e}, qvel_diff={:.3e}, "
@@ -756,16 +996,59 @@ bool LoadAndVerifyBundleModel(const PhysicsBundleContract& contract,
         }
     }
 
-    // 5. Run mj_forward() at t=0 without advancing simulation time.
+    // 5. Run mj_forward() at t=0 without advancing simulation time and validate all runtime outputs.
     mj_forward(model.get(), data.get());
-    if (data->time != 0.0 ||
-        !AllFiniteArray(data->qpos, model->nq) ||
-        !AllFiniteArray(data->qvel, model->nv) ||
-        !AllFiniteArray(data->ctrl, model->nu) ||
-        !AllFiniteArray(data->xpos, 3 * model->nbody) ||
-        !AllFiniteArray(data->xquat, 4 * model->nbody)) {
+    if (!std::isfinite(data->time) || data->time != 0.0) {
         return fail("initial_state_mismatch",
-                    "mj_forward() produced non-finite t=0 state or advanced simulation time.");
+                    fmt::format("mj_forward() advanced or corrupted simulation time (time={:.17g}).", data->time));
+    }
+    if (data->warning[mjWARN_BADQPOS].number != 0 ||
+        data->warning[mjWARN_BADQVEL].number != 0 ||
+        data->warning[mjWARN_BADQACC].number != 0 ||
+        data->warning[mjWARN_BADCTRL].number != 0) {
+        return fail("initial_state_mismatch",
+                    fmt::format("mj_forward() reported MuJoCo bad-number warnings (qpos={}, qvel={}, qacc={}, ctrl={}).",
+                                data->warning[mjWARN_BADQPOS].number,
+                                data->warning[mjWARN_BADQVEL].number,
+                                data->warning[mjWARN_BADQACC].number,
+                                data->warning[mjWARN_BADCTRL].number));
+    }
+    auto check_runtime_finite = [&](const char* name, const mjtNum* ptr, mjtSize count) -> bool {
+        if (!AllFiniteArray(ptr, count)) {
+            return fail("initial_state_mismatch",
+                        fmt::format("mj_forward() produced non-finite values in runtime output '{}'.", name));
+        }
+        return true;
+    };
+    if (!check_runtime_finite("qpos", data->qpos, model->nq) ||
+        !check_runtime_finite("qvel", data->qvel, model->nv) ||
+        !check_runtime_finite("qacc", data->qacc, model->nv) ||
+        !check_runtime_finite("qacc_smooth", data->qacc_smooth, model->nv) ||
+        !check_runtime_finite("act", data->act, model->na) ||
+        !check_runtime_finite("act_dot", data->act_dot, model->na) ||
+        !check_runtime_finite("ctrl", data->ctrl, model->nu) ||
+        !check_runtime_finite("xpos", data->xpos, 3 * model->nbody) ||
+        !check_runtime_finite("xquat", data->xquat, 4 * model->nbody) ||
+        !check_runtime_finite("xmat", data->xmat, 9 * model->nbody) ||
+        !check_runtime_finite("xipos", data->xipos, 3 * model->nbody) ||
+        !check_runtime_finite("cvel", data->cvel, 6 * model->nbody) ||
+        !check_runtime_finite("qfrc_bias", data->qfrc_bias, model->nv) ||
+        !check_runtime_finite("qfrc_passive", data->qfrc_passive, model->nv) ||
+        !check_runtime_finite("qfrc_actuator", data->qfrc_actuator, model->nv) ||
+        !check_runtime_finite("qfrc_constraint", data->qfrc_constraint, model->nv) ||
+        !check_runtime_finite("qfrc_smooth", data->qfrc_smooth, model->nv) ||
+        !check_runtime_finite("actuator_force", data->actuator_force, model->nu) ||
+        !check_runtime_finite("sensordata", data->sensordata, model->nsensordata)) {
+        return false;
+    }
+    for (int ci = 0; ci < data->ncon; ++ci) {
+        const mjContact& con = data->contact[ci];
+        if (!std::isfinite(static_cast<double>(con.dist)) ||
+            !AllFiniteArray(con.pos, 3) ||
+            !AllFiniteArray(con.frame, 9)) {
+            return fail("initial_state_mismatch",
+                        fmt::format("mj_forward() produced non-finite contact geometry at contact[{}].", ci));
+        }
     }
 
     if (model->nq > 0 && data->qpos != nullptr) {

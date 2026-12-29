@@ -448,6 +448,98 @@ TEST(TestSceneBundleReader, from_json_lossless_round_trip_and_strict_rejections)
         bad_so3["cameras"][0]["extrinsics"]["world_from_opencv"][0] = 2.5;
         EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad_so3, &parsed, &err));
     }
+    // P2-1: Stable identity linkage mismatches in initial_state must fail closed.
+    {
+        Json bad_j_id = canonical;
+        ASSERT_FALSE(bad_j_id["initial_state"]["joints"].empty());
+        bad_j_id["initial_state"]["joints"][0]["stable_id"] =
+                bad_j_id["initial_state"]["joints"][0]["stable_id"].get<std::uint64_t>() + 1u;
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad_j_id, &parsed, &err));
+    }
+    {
+        Json bad_fb_id = canonical;
+        ASSERT_FALSE(bad_fb_id["initial_state"]["floating_bases"].empty());
+        bad_fb_id["initial_state"]["floating_bases"][0]["stable_id"] =
+                bad_fb_id["initial_state"]["floating_bases"][0]["stable_id"].get<std::uint64_t>() + 1u;
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad_fb_id, &parsed, &err));
+    }
+    {
+        Json bad_rt_name = canonical;
+        bad_rt_name["initial_state"]["joints"][0]["runtime_joint_name"] = "wrong_prefix_shoulder_joint";
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad_rt_name, &parsed, &err));
+    }
+    {
+        Json bad_init_jtype = canonical;
+        bad_init_jtype["initial_state"]["joints"][0]["joint_type"] = "prismatic";
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad_init_jtype, &parsed, &err));
+    }
+    {
+        Json dup_init_joint = canonical;
+        dup_init_joint["initial_state"]["joints"].push_back(dup_init_joint["initial_state"]["joints"][0]);
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(dup_init_joint, &parsed, &err));
+    }
+    {
+        Json missing_init_joint = canonical;
+        missing_init_joint["initial_state"]["joints"].erase(0);
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(missing_init_joint, &parsed, &err));
+    }
+    // P1-2: Descriptor-level actuator mode & drive_mode inconsistencies must fail closed.
+    {
+        Json bad_act_mode = canonical;
+        ASSERT_FALSE(bad_act_mode["initial_state"]["actuators"].empty());
+        bad_act_mode["initial_state"]["actuators"][0]["mode"] = "velocity";
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad_act_mode, &parsed, &err));
+    }
+    {
+        Json bad_drive_mode = canonical;
+        bad_drive_mode["robots"][0]["joints"][0]["actuator"]["drive_mode"] = "velocity";
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad_drive_mode, &parsed, &err));
+    }
+    {
+        Json bad_init_drive_mode = canonical;
+        bad_init_drive_mode["initial_state"]["joints"][0]["drive_mode"] = "velocity";
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad_init_drive_mode, &parsed, &err));
+    }
+    {
+        Json zero_axis = canonical;
+        zero_axis["robots"][0]["joints"][0]["axis"] = {0.0, 0.0, 0.0};
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(zero_axis, &parsed, &err));
+    }
+
+    // Positive multi-RigidBody3D descriptor-only round-trip (two standalone bodies both have
+    // joint_name/runtime_joint_name == "free_joint" when no compiled_physics_artifact is present).
+    {
+        auto* two_root = Object::New<Node3D>();
+        two_root->SetName("TwoBodiesRoot");
+        two_root->SetStableId("two_bodies_root");
+        for (int idx = 0; idx < 2; ++idx) {
+            auto* rb = Object::New<RigidBody3D>();
+            rb->SetName(idx == 0 ? "box_a" : "box_b");
+            rb->SetStableId(idx == 0 ? "box_a" : "box_b");
+            rb->SetPosition(Vector3(static_cast<RealType>(idx * 0.5), 0.0, 0.2));
+            rb->SetHasInertial(true);
+            rb->SetMass(static_cast<RealType>(1.0));
+            rb->SetInertiaDiagonal(Vector3(0.01, 0.01, 0.01));
+            auto* col = Object::New<CollisionShape3D>();
+            col->SetName(idx == 0 ? "col_a" : "col_b");
+            col->SetStableId(idx == 0 ? "col_a" : "col_b");
+            col->SetShape(MakeBox(0.1, 0.1, 0.1));
+            rb->AddChild(col);
+            two_root->AddChild(rb);
+        }
+        ReadOnlySceneExportOptions no_art_opts;
+        no_art_opts.require_double_precision = false;
+        no_art_opts.include_compiled_mujoco_artifact = false;
+        no_art_opts.check_initial_self_contacts = false;
+        const ReadOnlySceneExportResult two_res =
+                ReadOnlySceneExtractor::Extract(two_root, "res://two_bodies.jscn", no_art_opts);
+        Object::Delete(two_root);
+        ASSERT_TRUE(two_res.ok) << two_res.error;
+        const Json two_json = ReadOnlySceneExtractor::ToJson(two_res.descriptor);
+        ReadOnlySceneDescriptor two_parsed;
+        ASSERT_TRUE(ReadOnlySceneExtractor::FromJson(two_json, &two_parsed, &err)) << err;
+        EXPECT_EQ(two_parsed.initial_state.floating_bases.size(), 2u);
+    }
 }
 
 TEST(TestSceneBundleReader, load_verified_authoritative_initial_state_and_t0_parity) {
@@ -1156,6 +1248,535 @@ TEST(TestSceneBundleReader, post_verify_disk_mutation_toctou_uses_only_in_memory
                   baseline.bundle.physics_verification->link_world_poses[i].position_m);
         EXPECT_EQ(loaded_under_toctou.bundle.physics_verification->link_world_poses[i].quaternion_wxyz,
                   baseline.bundle.physics_verification->link_world_poses[i].quaternion_wxyz);
+    }
+}
+
+TEST(TestSceneBundleReader, non_finite_physical_parameters_and_semantics_mismatches_fail_closed) {
+    if (!ReadOnlySceneExtractor::IsMuJoCoArtifactSupported()) {
+        GTEST_SKIP() << "MuJoCo backend disabled in this build.";
+    }
+    TempProject project("p1_p2_hardening");
+    ProjectSettings::Scope scope(&project.settings);
+
+    Node3D* root = CreateRichVerificationScene();
+    ReadOnlySceneExportOptions exp_opts;
+    exp_opts.require_double_precision = false;
+    exp_opts.include_compiled_mujoco_artifact = true;
+    exp_opts.check_initial_self_contacts = false;
+    const ReadOnlySceneExportResult extracted =
+            ReadOnlySceneExtractor::Extract(root, "res://hardening.jscn", exp_opts);
+    Object::Delete(root);
+    ASSERT_TRUE(extracted.ok) << extracted.error;
+
+    const std::filesystem::path base_bundle = project.dir / "clean_bundle";
+    std::string err;
+    ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(extracted, base_bundle.string(), &err)) << err;
+
+    auto make_copy = [&](const std::string& name) {
+        const std::filesystem::path dst = project.dir / name;
+        std::filesystem::copy(base_bundle, dst, std::filesystem::copy_options::recursive);
+        return dst;
+    };
+
+    SceneBundleLoadOptions opts;
+    opts.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+
+    // --- P1-1: Non-finite physical parameters in compiled_model.xml must fail closed ---
+
+    // 1a. NaN gravity Z (re-signed) -> ModelDescriptorMismatch
+    {
+        const auto d = make_copy("nan_gravity_z");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t g_pos = xml.find("gravity=\"");
+        ASSERT_NE(g_pos, std::string::npos);
+        const std::size_t g_end = xml.find('"', g_pos + 9);
+        ASSERT_NE(g_end, std::string::npos);
+        xml.replace(g_pos + 9, g_end - (g_pos + 9), "0 0 NaN");
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+
+    // 1b. NaN timestep (re-signed) -> rejected
+    {
+        const auto d = make_copy("nan_timestep");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t ts_pos = xml.find("timestep=\"");
+        ASSERT_NE(ts_pos, std::string::npos);
+        const std::size_t ts_end = xml.find('"', ts_pos + 10);
+        ASSERT_NE(ts_end, std::string::npos);
+        xml.replace(ts_pos + 10, ts_end - (ts_pos + 10), "NaN");
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+    }
+
+    // 1c. NaN joint damping (re-signed) -> rejected
+    {
+        const auto d = make_copy("nan_joint_damping");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t j_pos = xml.find("name=\"arm_bot_shoulder_joint\"");
+        ASSERT_NE(j_pos, std::string::npos);
+        const std::size_t damp_pos = xml.find("damping=\"", j_pos);
+        ASSERT_NE(damp_pos, std::string::npos);
+        const std::size_t damp_end = xml.find('"', damp_pos + 9);
+        ASSERT_NE(damp_end, std::string::npos);
+        xml.replace(damp_pos + 9, damp_end - (damp_pos + 9), "NaN");
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+    }
+
+    // 1d. NaN body mass (unmapped model numeric array finiteness audit) -> rejected
+    {
+        const auto d = make_copy("nan_body_mass");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t b_pos = xml.find("name=\"arm_bot_upper_link\"");
+        ASSERT_NE(b_pos, std::string::npos);
+        const std::size_t m_pos = xml.find("mass=\"", b_pos);
+        ASSERT_NE(m_pos, std::string::npos);
+        const std::size_t m_end = xml.find('"', m_pos + 6);
+        ASSERT_NE(m_end, std::string::npos);
+        xml.replace(m_pos + 6, m_end - (m_pos + 6), "NaN");
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+    }
+
+    // 1e. Finite model parameters, but extreme finite initial_velocity causes mj_forward() to overflow
+    //     qacc / qfrc_bias / sensordata to non-finite -> InitialStateMismatch!
+    {
+        const auto d = make_copy("forward_overflow_nonfinite_qacc");
+        Json desc = Json::parse(ReadWholeFile(d / "scene_descriptor.v1.json"));
+        desc["initial_state"]["joints"][0]["initial_velocity"] = 1.0e200;
+        desc["robots"][0]["joints"][0]["state_separation"]["initial_velocity"] = 1.0e200;
+        WriteWholeFile(d / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+        // Drop keyframe so the test passes descriptor/keyframe checks and exercises post-mj_forward() guard directly.
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t kf_begin = xml.find("<keyframe>");
+        const std::size_t kf_end = xml.find("</keyframe>");
+        ASSERT_NE(kf_begin, std::string::npos);
+        ASSERT_NE(kf_end, std::string::npos);
+        xml.erase(kf_begin, (kf_end + std::string("</keyframe>").size()) - kf_begin);
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::InitialStateMismatch) << res.error;
+    }
+
+    // --- P1-2: Actuator & joint physical semantics mismatches must fail closed ---
+
+    // 2a. Actuator mode position -> velocity in descriptor (re-signed) -> ValidationError
+    {
+        const auto d = make_copy("mismatch_actuator_mode_desc");
+        Json desc = Json::parse(ReadWholeFile(d / "scene_descriptor.v1.json"));
+        ASSERT_EQ(desc["initial_state"]["actuators"][0]["mode"], "position");
+        desc["initial_state"]["actuators"][0]["mode"] = "velocity";
+        desc["compiled_physics_artifact"]["controls"][0]["mode"] = "velocity";
+        WriteWholeFile(d / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ValidationError) << res.error;
+    }
+
+    // 2b. Actuator mode position -> velocity in XML (<position> replaced by <velocity> with same name)
+    //     -> ModelDescriptorMismatch
+    {
+        const auto d = make_copy("mismatch_actuator_mode_xml");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t act_pos = xml.find("name=\"arm_bot_shoulder_joint_position\"");
+        ASSERT_NE(act_pos, std::string::npos);
+        const std::size_t tag_start = xml.rfind('<', act_pos);
+        const std::size_t tag_end = xml.find("/>", act_pos);
+        ASSERT_NE(tag_start, std::string::npos);
+        ASSERT_NE(tag_end, std::string::npos);
+        xml.replace(tag_start, (tag_end + 2) - tag_start,
+                    "<velocity name=\"arm_bot_shoulder_joint_position\" joint=\"arm_bot_shoulder_joint\" "
+                    "ctrlrange=\"-1.5 1.5\" forcerange=\"-35 35\" kv=\"8\"/>");
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+
+    // 2c. Joint drive_mode position -> velocity in descriptor (both single-field and full coherent rewrite)
+    {
+        const auto d = make_copy("mismatch_drive_mode_single");
+        Json desc = Json::parse(ReadWholeFile(d / "scene_descriptor.v1.json"));
+        desc["robots"][0]["joints"][0]["actuator"]["drive_mode"] = "velocity";
+        desc["initial_state"]["joints"][0]["drive_mode"] = "velocity";
+        WriteWholeFile(d / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ValidationError) << res.error;
+    }
+    {
+        const auto d = make_copy("mismatch_drive_mode_coherent_vs_xml");
+        Json desc = Json::parse(ReadWholeFile(d / "scene_descriptor.v1.json"));
+        desc["robots"][0]["joints"][0]["actuator"]["drive_mode"] = "velocity";
+        desc["initial_state"]["joints"][0]["drive_mode"] = "velocity";
+        desc["initial_state"]["actuators"][0]["actuator_name"] = "arm_bot_shoulder_joint_velocity";
+        desc["initial_state"]["actuators"][0]["mode"] = "velocity";
+        desc["compiled_physics_artifact"]["controls"][0]["name"] = "arm_bot_shoulder_joint_velocity";
+        desc["compiled_physics_artifact"]["controls"][0]["mode"] = "velocity";
+        WriteWholeFile(d / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+
+    // 2d. Joint rotation axis Y -> X (both XML-side and descriptor-side) -> ModelDescriptorMismatch
+    {
+        const auto d = make_copy("mismatch_axis_xml");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t j_pos = xml.find("name=\"arm_bot_shoulder_joint\"");
+        ASSERT_NE(j_pos, std::string::npos);
+        const std::size_t ax_pos = xml.find("axis=\"", j_pos);
+        ASSERT_NE(ax_pos, std::string::npos);
+        const std::size_t ax_end = xml.find('"', ax_pos + 6);
+        ASSERT_NE(ax_end, std::string::npos);
+        xml.replace(ax_pos + 6, ax_end - (ax_pos + 6), "1 0 0");
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+    {
+        const auto d = make_copy("mismatch_axis_desc");
+        Json desc = Json::parse(ReadWholeFile(d / "scene_descriptor.v1.json"));
+        desc["robots"][0]["joints"][0]["axis"] = {1.0, 0.0, 0.0};
+        WriteWholeFile(d / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+
+    // 2e. Position actuator gain 120 -> 240 (both XML-side and descriptor-side) -> ModelDescriptorMismatch
+    {
+        const auto d = make_copy("mismatch_gain_xml");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t act_pos = xml.find("name=\"arm_bot_shoulder_joint_position\"");
+        ASSERT_NE(act_pos, std::string::npos);
+        const std::size_t tag_end = xml.find("/>", act_pos);
+        ASSERT_NE(tag_end, std::string::npos);
+        std::string act_tag = xml.substr(act_pos, tag_end - act_pos);
+        const std::size_t kp_pos = act_tag.find("kp=\"");
+        const std::size_t gp_pos = act_tag.find("gainprm=\"");
+        if (kp_pos != std::string::npos) {
+            const std::size_t kp_end = act_tag.find('"', kp_pos + 4);
+            ASSERT_NE(kp_end, std::string::npos);
+            act_tag.replace(kp_pos + 4, kp_end - (kp_pos + 4), "240");
+        } else {
+            ASSERT_NE(gp_pos, std::string::npos) << act_tag;
+            const std::size_t gp_end = act_tag.find('"', gp_pos + 9);
+            ASSERT_NE(gp_end, std::string::npos);
+            act_tag.replace(gp_pos + 9, gp_end - (gp_pos + 9), "240");
+            const std::size_t bp_pos = act_tag.find("biasprm=\"");
+            ASSERT_NE(bp_pos, std::string::npos) << act_tag;
+            const std::size_t bp_end = act_tag.find('"', bp_pos + 9);
+            ASSERT_NE(bp_end, std::string::npos);
+            act_tag.replace(bp_pos + 9, bp_end - (bp_pos + 9), "0 -240 -8");
+        }
+        xml.replace(act_pos, tag_end - act_pos, act_tag);
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+    {
+        const auto d = make_copy("mismatch_gain_desc");
+        Json desc = Json::parse(ReadWholeFile(d / "scene_descriptor.v1.json"));
+        desc["robots"][0]["joints"][0]["actuator"]["stiffness"] = 240.0;
+        WriteWholeFile(d / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+
+    // 2f. Velocity actuator damping gain 4 -> 9 (descriptor-side) -> ModelDescriptorMismatch
+    {
+        const auto d = make_copy("mismatch_vel_gain_desc");
+        Json desc = Json::parse(ReadWholeFile(d / "scene_descriptor.v1.json"));
+        desc["robots"][0]["joints"][1]["actuator"]["damping"] = 9.0;
+        WriteWholeFile(d / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+
+    // 2g. Actuator target joint swapped in XML -> ModelDescriptorMismatch
+    {
+        const auto d = make_copy("mismatch_actuator_target_joint");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t act_pos = xml.find("name=\"arm_bot_shoulder_joint_position\"");
+        ASSERT_NE(act_pos, std::string::npos);
+        const std::size_t j_attr = xml.find("joint=\"arm_bot_shoulder_joint\"", act_pos);
+        ASSERT_NE(j_attr, std::string::npos);
+        xml.replace(j_attr, std::string("joint=\"arm_bot_shoulder_joint\"").size(),
+                    "joint=\"arm_bot_wrist_roll\"");
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+
+    // --- P2-1: Stable identity linkage mismatch in re-signed bundle fails closed ---
+    {
+        const auto d = make_copy("mismatch_joint_stable_id");
+        Json desc = Json::parse(ReadWholeFile(d / "scene_descriptor.v1.json"));
+        desc["initial_state"]["joints"][0]["stable_id"] =
+                desc["initial_state"]["joints"][0]["stable_id"].get<std::uint64_t>() + 42u;
+        WriteWholeFile(d / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ValidationError) << res.error;
+    }
+    // Swapping two valid joint stable_ids between joints[0] and joints[1] must also fail closed!
+    {
+        const auto d = make_copy("swap_joint_stable_ids");
+        Json desc = Json::parse(ReadWholeFile(d / "scene_descriptor.v1.json"));
+        ASSERT_GE(desc["initial_state"]["joints"].size(), 2u);
+        const auto id0 = desc["initial_state"]["joints"][0]["stable_id"];
+        const auto id1 = desc["initial_state"]["joints"][1]["stable_id"];
+        desc["initial_state"]["joints"][0]["stable_id"] = id1;
+        desc["initial_state"]["joints"][1]["stable_id"] = id0;
+        WriteWholeFile(d / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ValidationError) << res.error;
+    }
+}
+
+TEST(TestSceneBundleReader, affine_motor_and_rotated_frame_joint_axis_semantics) {
+    if (!ReadOnlySceneExtractor::IsMuJoCoArtifactSupported()) {
+        GTEST_SKIP() << "MuJoCo backend disabled in this build.";
+    }
+    TempProject project("affine_motor_rotated");
+    ProjectSettings::Scope scope(&project.settings);
+
+    auto* root = Object::New<Node3D>();
+    root->SetName("AffineWorkcell");
+    root->SetStableId("affine_workcell");
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("hybrid_bot");
+    robot->SetStableId("hybrid_bot");
+    root->AddChild(robot);
+
+    auto* base = Object::New<Link3D>();
+    base->SetName("base_link");
+    base->SetStableId("base_link");
+    base->SetHasInertial(true);
+    base->SetMass(static_cast<RealType>(6.0));
+    base->SetInertiaDiagonal(Vector3(0.05, 0.05, 0.05));
+    robot->AddChild(base);
+
+    // Rotated child link + rotated joint with non-trivial local axis -> verifies exact R_child^T * R_joint * axis
+    // transform parity with MuJoCoSceneCompiler, plus Position + Affine dual actuator compatibility.
+    auto* link1 = Object::New<Link3D>();
+    link1->SetName("tilted_link");
+    link1->SetStableId("tilted_link");
+    link1->SetPosition(Vector3(0.1, -0.05, 0.3));
+    link1->SetQuaternion(Quaternion(AngleAxis(static_cast<RealType>(0.65), Vector3(0.0, 0.0, 1.0)) *
+                                    AngleAxis(static_cast<RealType>(0.35), Vector3(1.0, 0.0, 0.0))));
+    link1->SetHasInertial(true);
+    link1->SetMass(static_cast<RealType>(1.8));
+    link1->SetInertiaDiagonal(Vector3(0.015, 0.015, 0.01));
+    base->AddChild(link1);
+
+    auto* j1 = Object::New<Joint3D>();
+    j1->SetName("tilted_hinge");
+    j1->SetStableId("tilted_hinge");
+    j1->SetParentLink("base_link");
+    j1->SetChildLink("tilted_link");
+    j1->SetJointType(JointType::Revolute);
+    j1->SetPosition(Vector3(0.02, -0.03, 0.04));
+    j1->SetQuaternion(Quaternion(AngleAxis(static_cast<RealType>(-0.4), Vector3(0.0, 1.0, 0.0))));
+    j1->SetAxis(Vector3(0.0, 0.6, 0.8)); // intentionally tilted local axis
+    j1->SetLowerLimit(static_cast<RealType>(-1.2));
+    j1->SetUpperLimit(static_cast<RealType>(1.2));
+    j1->SetDriveMode(JointDriveMode::Position);
+    j1->SetDriveStiffness(static_cast<RealType>(80.0));
+    j1->SetDriveDamping(static_cast<RealType>(5.0));
+    j1->SetEffortLimit(static_cast<RealType>(40.0));
+    j1->SetAffineActuatorEnabled(true);
+    j1->SetAffineActuatorControlGain(static_cast<RealType>(18.0));
+    j1->SetAffineActuatorForceOffset(static_cast<RealType>(0.25));
+    j1->SetAffineActuatorPositionGain(static_cast<RealType>(-18.0));
+    j1->SetAffineActuatorVelocityGain(static_cast<RealType>(-0.75));
+    j1->SetAffineActuatorInheritRange(static_cast<RealType>(0.8));
+    link1->AddChild(j1);
+
+    // Motor (effort) actuator with non-default gear
+    auto* link2 = Object::New<Link3D>();
+    link2->SetName("motor_link");
+    link2->SetStableId("motor_link");
+    link2->SetPosition(Vector3(0.0, 0.0, 0.25));
+    link2->SetHasInertial(true);
+    link2->SetMass(static_cast<RealType>(1.0));
+    link2->SetInertiaDiagonal(Vector3(0.008, 0.008, 0.006));
+    link1->AddChild(link2);
+
+    auto* j2 = Object::New<Joint3D>();
+    j2->SetName("motor_joint");
+    j2->SetStableId("motor_joint");
+    j2->SetParentLink("tilted_link");
+    j2->SetChildLink("motor_link");
+    j2->SetJointType(JointType::Continuous);
+    j2->SetAxis(Vector3(0.0, 0.0, 1.0));
+    j2->SetDriveMode(JointDriveMode::Motor);
+    j2->SetEffortLimit(static_cast<RealType>(25.0));
+    j2->SetGear({static_cast<RealType>(2.5), 0.0, 0.0, 0.0, 0.0, 0.0});
+    link2->AddChild(j2);
+
+    // Passive joint with auxiliary affine-only actuator
+    auto* link3 = Object::New<Link3D>();
+    link3->SetName("affine_only_link");
+    link3->SetStableId("affine_only_link");
+    link3->SetPosition(Vector3(0.0, 0.0, 0.15));
+    link3->SetHasInertial(true);
+    link3->SetMass(static_cast<RealType>(0.5));
+    link3->SetInertiaDiagonal(Vector3(0.003, 0.003, 0.003));
+    link2->AddChild(link3);
+
+    auto* j3 = Object::New<Joint3D>();
+    j3->SetName("affine_only_joint");
+    j3->SetStableId("affine_only_joint");
+    j3->SetParentLink("motor_link");
+    j3->SetChildLink("affine_only_link");
+    j3->SetJointType(JointType::Prismatic);
+    j3->SetAxis(Vector3(1.0, 0.0, 0.0));
+    j3->SetLowerLimit(static_cast<RealType>(-0.1));
+    j3->SetUpperLimit(static_cast<RealType>(0.1));
+    j3->SetDriveMode(JointDriveMode::Passive);
+    j3->SetAffineActuatorEnabled(true);
+    j3->SetAffineActuatorControlGain(static_cast<RealType>(12.0));
+    j3->SetAffineActuatorForceOffset(static_cast<RealType>(0.5));
+    j3->SetAffineActuatorPositionGain(static_cast<RealType>(-12.0));
+    j3->SetAffineActuatorVelocityGain(static_cast<RealType>(-1.5));
+    link3->AddChild(j3);
+
+    ReadOnlySceneExportOptions exp_opts;
+    exp_opts.require_double_precision = false;
+    exp_opts.include_compiled_mujoco_artifact = true;
+    exp_opts.check_initial_self_contacts = false;
+    const ReadOnlySceneExportResult extracted =
+            ReadOnlySceneExtractor::Extract(root, "res://affine_motor.jscn", exp_opts);
+    Object::Delete(root);
+    ASSERT_TRUE(extracted.ok) << extracted.error;
+
+    const std::filesystem::path base_bundle = project.dir / "affine_bundle";
+    std::string err;
+    ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(extracted, base_bundle.string(), &err)) << err;
+
+    SceneBundleLoadOptions opts;
+    opts.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+
+    // Positive: rotated frames, Position+Affine, Motor(gear=2.5), and Passive+Affine all pass cleanly!
+    const auto loaded = SceneBundleReader::LoadVerified(base_bundle.string(), opts);
+    ASSERT_TRUE(loaded.ok) << loaded.error;
+    ASSERT_TRUE(loaded.bundle.physics_verification.has_value());
+    EXPECT_EQ(loaded.bundle.physics_verification->nu, 4u);
+
+    auto make_copy = [&](const std::string& name) {
+        const std::filesystem::path dst = project.dir / name;
+        std::filesystem::copy(base_bundle, dst, std::filesystem::copy_options::recursive);
+        return dst;
+    };
+
+    // Negative 1: Tamper affine control gain in descriptor -> ModelDescriptorMismatch
+    {
+        const auto d = make_copy("tamper_affine_gain");
+        Json desc = Json::parse(ReadWholeFile(d / "scene_descriptor.v1.json"));
+        desc["robots"][0]["joints"][0]["actuator"]["affine_control_gain"] = 36.0;
+        WriteWholeFile(d / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+
+    // Negative 2: Tamper motor gear in descriptor -> ModelDescriptorMismatch
+    {
+        const auto d = make_copy("tamper_motor_gear");
+        Json desc = Json::parse(ReadWholeFile(d / "scene_descriptor.v1.json"));
+        desc["robots"][0]["joints"][1]["actuator"]["gear"][0] = 5.0;
+        WriteWholeFile(d / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
+    }
+
+    // Negative 3: Disable affine_enabled in descriptor while _affine channel remains -> ValidationError
+    {
+        const auto d = make_copy("tamper_disable_affine");
+        Json desc = Json::parse(ReadWholeFile(d / "scene_descriptor.v1.json"));
+        desc["robots"][0]["joints"][2]["actuator"]["affine_enabled"] = false;
+        WriteWholeFile(d / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ValidationError) << res.error;
+    }
+
+    // Negative 4: Replace <motor> with <velocity> in XML keeping actuator name -> ModelDescriptorMismatch
+    {
+        const auto d = make_copy("tamper_motor_to_velocity_xml");
+        std::string xml = ReadWholeFile(d / "compiled_model.xml");
+        const std::size_t act_pos = xml.find("name=\"hybrid_bot_motor_joint_motor\"");
+        ASSERT_NE(act_pos, std::string::npos);
+        const std::size_t tag_start = xml.rfind('<', act_pos);
+        const std::size_t tag_end = xml.find("/>", act_pos);
+        ASSERT_NE(tag_start, std::string::npos);
+        ASSERT_NE(tag_end, std::string::npos);
+        xml.replace(tag_start, (tag_end + 2) - tag_start,
+                    "<velocity name=\"hybrid_bot_motor_joint_motor\" joint=\"hybrid_bot_motor_joint\" "
+                    "gear=\"2.5 0 0 0 0 0\" ctrlrange=\"-25 25\" forcerange=\"-25 25\" kv=\"1\"/>");
+        WriteWholeFile(d / "compiled_model.xml", xml);
+        ReSignBundleDirectory(d);
+
+        const auto res = SceneBundleReader::LoadVerified(d.string(), opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << res.error;
     }
 }
 

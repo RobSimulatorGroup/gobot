@@ -3993,6 +3993,435 @@ bool IsSupportedV1JointTypeString(std::string_view jt) {
     return jt == "fixed" || jt == "revolute" || jt == "continuous" || jt == "prismatic" || jt == "floating";
 }
 
+bool IsSupportedDriveModeString(std::string_view dm) {
+    return dm == "passive" || dm == "position" || dm == "velocity" || dm == "effort";
+}
+
+bool ValidateDescriptorSemanticConsistency(const ReadOnlySceneDescriptor& d, std::string* out_error) {
+    auto fail = [&](std::string msg) -> bool {
+        if (out_error != nullptr) {
+            *out_error = std::move(msg);
+        }
+        return false;
+    };
+
+    // 1. Validate per-robot names, link/joint references, drive modes, and joint axes.
+    std::unordered_map<std::string, const RobotDescriptor*> robots_by_name;
+    std::unordered_map<std::string, std::unordered_map<std::string, const LinkDescriptor*>> links_by_robot;
+    std::unordered_map<std::string, std::unordered_map<std::string, const JointDescriptor*>> joints_by_robot;
+
+    for (std::size_t ri = 0; ri < d.robots.size(); ++ri) {
+        const RobotDescriptor& r = d.robots[ri];
+        if (r.identity.name.empty()) {
+            return fail("robots[" + std::to_string(ri) + "]: robot name must not be empty.");
+        }
+        if (!robots_by_name.emplace(r.identity.name, &r).second) {
+            return fail("Duplicate robot name '" + r.identity.name + "' in descriptor.");
+        }
+        auto& link_map = links_by_robot[r.identity.name];
+        for (std::size_t li = 0; li < r.links.size(); ++li) {
+            const LinkDescriptor& l = r.links[li];
+            if (l.identity.name.empty()) {
+                return fail("Robot '" + r.identity.name + "' links[" + std::to_string(li) +
+                            "]: link name must not be empty.");
+            }
+            if (!link_map.emplace(l.identity.name, &l).second) {
+                return fail("Robot '" + r.identity.name + "' contains duplicate link name '" +
+                            l.identity.name + "'.");
+            }
+        }
+        if (r.standalone_rigid_body) {
+            if (r.links.size() != 1 || !r.joints.empty() || r.links.front().role != "physical") {
+                return fail("Standalone RigidBody3D '" + r.identity.name +
+                            "' must have exactly one physical link and zero joints.");
+            }
+            if (r.identity.stable_id != r.links.front().identity.stable_id) {
+                return fail("Standalone RigidBody3D '" + r.identity.name +
+                            "' stable_id (" + std::to_string(r.identity.stable_id) +
+                            ") disagrees with its sole link stable_id (" +
+                            std::to_string(r.links.front().identity.stable_id) + ").");
+            }
+            continue;
+        }
+        auto& joint_map = joints_by_robot[r.identity.name];
+        for (std::size_t ji = 0; ji < r.joints.size(); ++ji) {
+            const JointDescriptor& j = r.joints[ji];
+            if (j.identity.name.empty()) {
+                return fail("Robot '" + r.identity.name + "' joints[" + std::to_string(ji) +
+                            "]: joint name must not be empty.");
+            }
+            if (!joint_map.emplace(j.identity.name, &j).second) {
+                return fail("Robot '" + r.identity.name + "' contains duplicate joint name '" +
+                            j.identity.name + "'.");
+            }
+            if (!IsSupportedDriveModeString(j.actuator.drive_mode)) {
+                return fail("Joint '" + r.identity.name + "::" + j.identity.name +
+                            "' has invalid actuator.drive_mode '" + j.actuator.drive_mode + "'.");
+            }
+            const auto child_it = link_map.find(j.child_link);
+            if (child_it == link_map.end() || child_it->second == nullptr) {
+                return fail("Joint '" + r.identity.name + "::" + j.identity.name +
+                            "' references unknown child_link '" + j.child_link + "'.");
+            }
+            if (j.joint_type != "fixed" && child_it->second->role != "physical") {
+                return fail("Movable joint '" + r.identity.name + "::" + j.identity.name +
+                            "' child_link '" + j.child_link + "' must have role 'physical'.");
+            }
+            if (!j.parent_link.empty() && link_map.find(j.parent_link) == link_map.end()) {
+                return fail("Joint '" + r.identity.name + "::" + j.identity.name +
+                            "' references unknown parent_link '" + j.parent_link + "'.");
+            }
+            if (j.joint_type == "revolute" || j.joint_type == "continuous" || j.joint_type == "prismatic") {
+                const double axis_norm = std::sqrt(
+                        j.axis[0] * j.axis[0] + j.axis[1] * j.axis[1] + j.axis[2] * j.axis[2]);
+                if (!std::isfinite(axis_norm) || axis_norm <= 1.0e-8) {
+                    return fail("Scalar joint '" + r.identity.name + "::" + j.identity.name +
+                                "' must have a finite non-zero axis.");
+                }
+            }
+        }
+    }
+
+    // 2. Validate compiled_physics_artifact robot/control topology when present.
+    std::unordered_map<std::string, std::string> prefix_by_robot;
+    std::unordered_map<std::int32_t, const PhysicsArtifactControlTopology*> artifact_controls_by_index;
+    const bool has_artifact = d.compiled_physics_artifact.has_value();
+    if (has_artifact) {
+        const CompiledPhysicsArtifactDescriptor& art = *d.compiled_physics_artifact;
+        if (art.robots.size() != d.robots.size()) {
+            return fail("compiled_physics_artifact.robots count (" + std::to_string(art.robots.size()) +
+                        ") disagrees with descriptor robots count (" + std::to_string(d.robots.size()) + ").");
+        }
+        for (const PhysicsArtifactRobotTopology& rt : art.robots) {
+            if (robots_by_name.find(rt.name) == robots_by_name.end()) {
+                return fail("compiled_physics_artifact.robots references unknown robot '" + rt.name + "'.");
+            }
+            if (!prefix_by_robot.emplace(rt.name, rt.runtime_prefix).second) {
+                return fail("compiled_physics_artifact.robots contains duplicate robot '" + rt.name + "'.");
+            }
+        }
+        if (art.controls.size() != static_cast<std::size_t>(art.nu)) {
+            return fail("compiled_physics_artifact.controls count (" + std::to_string(art.controls.size()) +
+                        ") disagrees with dimensions.nu (" + std::to_string(art.nu) + ").");
+        }
+        for (const PhysicsArtifactControlTopology& ct : art.controls) {
+            if (ct.index < 0 || static_cast<std::uint64_t>(ct.index) >= art.nu) {
+                return fail("compiled_physics_artifact.controls index " + std::to_string(ct.index) +
+                            " is out of range [0, " + std::to_string(art.nu) + ").");
+            }
+            if (!artifact_controls_by_index.emplace(ct.index, &ct).second) {
+                return fail("compiled_physics_artifact.controls contains duplicate index " +
+                            std::to_string(ct.index) + ".");
+            }
+        }
+        std::unordered_set<std::int32_t> seen_robot_ctrl_indices;
+        for (const PhysicsArtifactRobotTopology& rt : art.robots) {
+            for (const std::int32_t cidx : rt.control_indices) {
+                const auto cit = artifact_controls_by_index.find(cidx);
+                if (cit == artifact_controls_by_index.end() || cit->second == nullptr) {
+                    return fail("compiled_physics_artifact.robots['" + rt.name +
+                                "'].control_indices references missing control index " + std::to_string(cidx) + ".");
+                }
+                if (!seen_robot_ctrl_indices.insert(cidx).second) {
+                    return fail("compiled_physics_artifact.robots contains duplicate control index " +
+                                std::to_string(cidx) + ".");
+                }
+                if (cit->second->robot != rt.name) {
+                    return fail("compiled_physics_artifact.robots['" + rt.name +
+                                "'].control_indices includes control " + std::to_string(cidx) +
+                                " owned by '" + cit->second->robot + "'.");
+                }
+            }
+        }
+    }
+
+    auto runtime_prefix_for = [&](const std::string& robot_name) -> std::string {
+        const auto it = prefix_by_robot.find(robot_name);
+        return it != prefix_by_robot.end() ? it->second : std::string{};
+    };
+
+    // 3. Cross-check 1:1 bijection & stable identity linkage for floating bases and scalar joints.
+    struct ExpectedFloatingBase {
+        std::string link_name;
+        std::string runtime_joint_name;
+        bool standalone_rigid_body{false};
+        std::uint64_t stable_id{0};
+        bool matched{false};
+    };
+    struct ExpectedScalarJoint {
+        std::string runtime_joint_name;
+        std::uint64_t stable_id{0};
+        std::string joint_type;
+        std::string drive_mode;
+        double reference_position{0.0};
+        const JointDescriptor* descriptor{nullptr};
+        bool matched{false};
+    };
+
+    std::unordered_map<std::string, ExpectedFloatingBase> expected_fbs;
+    std::unordered_map<std::string, ExpectedScalarJoint> expected_joints;
+    for (const RobotDescriptor& r : d.robots) {
+        const std::string prefix = runtime_prefix_for(r.identity.name);
+        if (r.standalone_rigid_body) {
+            const LinkDescriptor& link = r.links.front();
+            const std::string key = r.identity.name + "::free_joint";
+            expected_fbs.emplace(key, ExpectedFloatingBase{
+                    link.identity.name,
+                    prefix + "free_joint",
+                    true,
+                    link.identity.stable_id,
+                    false});
+            continue;
+        }
+        for (const JointDescriptor& j : r.joints) {
+            const std::string key = r.identity.name + "::" + j.identity.name;
+            if (j.joint_type == "floating") {
+                expected_fbs.emplace(key, ExpectedFloatingBase{
+                        j.child_link,
+                        prefix + j.identity.name,
+                        false,
+                        j.identity.stable_id,
+                        false});
+            } else if (j.joint_type == "revolute" || j.joint_type == "continuous" || j.joint_type == "prismatic") {
+                expected_joints.emplace(key, ExpectedScalarJoint{
+                        prefix + j.identity.name,
+                        j.identity.stable_id,
+                        j.joint_type,
+                        j.actuator.drive_mode,
+                        j.state_separation.reference_position,
+                        &j,
+                        false});
+            }
+        }
+    }
+
+    std::unordered_set<std::uint64_t> seen_initial_state_stable_ids;
+    std::unordered_set<std::string> seen_initial_state_runtime_joints;
+
+    if (d.initial_state.floating_bases.size() != expected_fbs.size()) {
+        return fail("initial_state.floating_bases count (" +
+                    std::to_string(d.initial_state.floating_bases.size()) +
+                    ") disagrees with descriptor floating-base count (" +
+                    std::to_string(expected_fbs.size()) + ").");
+    }
+    for (std::size_t i = 0; i < d.initial_state.floating_bases.size(); ++i) {
+        const InitialFloatingBaseStateDescriptor& fb = d.initial_state.floating_bases[i];
+        const std::string ctx = "initial_state.floating_bases[" + std::to_string(i) + "]";
+        const std::string key = fb.robot_name + "::" + fb.joint_name;
+        const auto it = expected_fbs.find(key);
+        if (it == expected_fbs.end()) {
+            return fail(ctx + ": unknown floating-base '" + key + "'.");
+        }
+        ExpectedFloatingBase& exp = it->second;
+        if (exp.matched) {
+            return fail(ctx + ": duplicate floating-base mapping '" + key + "'.");
+        }
+        if (fb.stable_id == 0 || fb.stable_id != exp.stable_id) {
+            return fail(ctx + ": stable_id (" + std::to_string(fb.stable_id) +
+                        ") disagrees with authoritative entity stable_id (" +
+                        std::to_string(exp.stable_id) + ") for '" + key + "'.");
+        }
+        if (fb.link_name != exp.link_name) {
+            return fail(ctx + ": link_name '" + fb.link_name + "' disagrees with '" + exp.link_name + "'.");
+        }
+        if (fb.standalone_rigid_body != exp.standalone_rigid_body) {
+            return fail(ctx + ": standalone_rigid_body disagrees with robot descriptor for '" + key + "'.");
+        }
+        if (fb.runtime_joint_name != exp.runtime_joint_name) {
+            return fail(ctx + ": runtime_joint_name '" + fb.runtime_joint_name +
+                        "' disagrees with expected '" + exp.runtime_joint_name + "'.");
+        }
+        if (!seen_initial_state_stable_ids.insert(fb.stable_id).second) {
+            return fail(ctx + ": duplicate initial_state stable_id " + std::to_string(fb.stable_id) + ".");
+        }
+        if (has_artifact && !seen_initial_state_runtime_joints.insert(fb.runtime_joint_name).second) {
+            return fail(ctx + ": duplicate initial_state runtime_joint_name '" + fb.runtime_joint_name + "'.");
+        }
+        exp.matched = true;
+    }
+
+    if (d.initial_state.joints.size() != expected_joints.size()) {
+        return fail("initial_state.joints count (" + std::to_string(d.initial_state.joints.size()) +
+                    ") disagrees with descriptor scalar joint count (" +
+                    std::to_string(expected_joints.size()) + ").");
+    }
+    for (std::size_t i = 0; i < d.initial_state.joints.size(); ++i) {
+        const InitialJointStateDescriptor& ij = d.initial_state.joints[i];
+        const std::string ctx = "initial_state.joints[" + std::to_string(i) + "]";
+        const std::string key = ij.robot_name + "::" + ij.joint_name;
+        const auto it = expected_joints.find(key);
+        if (it == expected_joints.end()) {
+            return fail(ctx + ": unknown or non-scalar joint '" + key + "'.");
+        }
+        ExpectedScalarJoint& exp = it->second;
+        if (exp.matched) {
+            return fail(ctx + ": duplicate scalar joint mapping '" + key + "'.");
+        }
+        if (ij.stable_id == 0 || ij.stable_id != exp.stable_id) {
+            return fail(ctx + ": stable_id (" + std::to_string(ij.stable_id) +
+                        ") disagrees with joint descriptor stable_id (" +
+                        std::to_string(exp.stable_id) + ") for '" + key + "'.");
+        }
+        if (ij.runtime_joint_name != exp.runtime_joint_name) {
+            return fail(ctx + ": runtime_joint_name '" + ij.runtime_joint_name +
+                        "' disagrees with expected '" + exp.runtime_joint_name + "'.");
+        }
+        if (ij.joint_type != exp.joint_type) {
+            return fail(ctx + ": joint_type '" + ij.joint_type +
+                        "' disagrees with joint descriptor '" + exp.joint_type + "'.");
+        }
+        if (!IsSupportedDriveModeString(ij.drive_mode) || ij.drive_mode != exp.drive_mode) {
+            return fail(ctx + ": drive_mode '" + ij.drive_mode +
+                        "' disagrees with joint descriptor actuator.drive_mode '" + exp.drive_mode + "'.");
+        }
+        if (!std::isfinite(ij.reference_position) || !std::isfinite(exp.reference_position) ||
+            std::abs(ij.reference_position - exp.reference_position) > 1.0e-12) {
+            return fail(ctx + ": reference_position disagrees with joint descriptor state_separation.reference_position.");
+        }
+        if (!seen_initial_state_stable_ids.insert(ij.stable_id).second) {
+            return fail(ctx + ": duplicate initial_state stable_id " + std::to_string(ij.stable_id) + ".");
+        }
+        if (has_artifact && !seen_initial_state_runtime_joints.insert(ij.runtime_joint_name).second) {
+            return fail(ctx + ": duplicate initial_state runtime_joint_name '" + ij.runtime_joint_name + "'.");
+        }
+        exp.matched = true;
+    }
+
+    // 4. Cross-check initial_state.actuators against joint drive_mode, affine_enabled, and artifact controls.
+    if (has_artifact) {
+        struct ExpectedCompiledActuator {
+            std::string robot_name;
+            std::string joint_name;
+            std::string runtime_joint_name;
+            bool is_affine{false};
+            std::string expected_mode;
+            bool matched{false};
+        };
+        std::unordered_map<std::string, ExpectedCompiledActuator> expected_actuators;
+        for (const auto& [scoped_key, ej] : expected_joints) {
+            const JointDescriptor& jd = *ej.descriptor;
+            const std::size_t sep = scoped_key.find("::");
+            const std::string robot_name = scoped_key.substr(0, sep);
+            const std::string joint_name = scoped_key.substr(sep + 2);
+            if (jd.actuator.drive_mode == "position") {
+                expected_actuators.emplace(
+                        ej.runtime_joint_name + "_position",
+                        ExpectedCompiledActuator{robot_name, joint_name, ej.runtime_joint_name, false, "position", false});
+            } else if (jd.actuator.drive_mode == "velocity") {
+                expected_actuators.emplace(
+                        ej.runtime_joint_name + "_velocity",
+                        ExpectedCompiledActuator{robot_name, joint_name, ej.runtime_joint_name, false, "velocity", false});
+            } else if (jd.actuator.drive_mode == "effort") {
+                expected_actuators.emplace(
+                        ej.runtime_joint_name + "_motor",
+                        ExpectedCompiledActuator{robot_name, joint_name, ej.runtime_joint_name, false, "direct", false});
+            }
+            if (jd.actuator.affine_enabled) {
+                expected_actuators.emplace(
+                        ej.runtime_joint_name + "_affine",
+                        ExpectedCompiledActuator{robot_name, joint_name, ej.runtime_joint_name, true, "direct", false});
+            }
+        }
+
+        if (d.initial_state.actuators.size() != expected_actuators.size() ||
+            artifact_controls_by_index.size() != expected_actuators.size()) {
+            return fail("Actuator count mismatch: initial_state.actuators=" +
+                        std::to_string(d.initial_state.actuators.size()) +
+                        ", compiled_physics_artifact.controls=" +
+                        std::to_string(artifact_controls_by_index.size()) +
+                        ", descriptor expected=" + std::to_string(expected_actuators.size()) + ".");
+        }
+
+        std::unordered_set<std::int32_t> seen_ctrl_indices;
+        for (std::size_t i = 0; i < d.initial_state.actuators.size(); ++i) {
+            const InitialActuatorStateDescriptor& act = d.initial_state.actuators[i];
+            const std::string ctx = "initial_state.actuators[" + std::to_string(i) + "]";
+            if (!seen_ctrl_indices.insert(act.control_index).second) {
+                return fail(ctx + ": duplicate control_index " + std::to_string(act.control_index) + ".");
+            }
+            const auto cit = artifact_controls_by_index.find(act.control_index);
+            if (cit == artifact_controls_by_index.end() || cit->second == nullptr) {
+                return fail(ctx + ": control_index " + std::to_string(act.control_index) +
+                            " is absent from compiled_physics_artifact.controls.");
+            }
+            const PhysicsArtifactControlTopology& ct = *cit->second;
+            if (ct.name != act.actuator_name || ct.robot != act.robot_name || ct.mode != act.mode) {
+                return fail(ctx + ": actuator metadata (name='" + act.actuator_name + "', robot='" +
+                            act.robot_name + "', mode='" + act.mode +
+                            "') disagrees with compiled_physics_artifact.controls[" +
+                            std::to_string(act.control_index) + "] (name='" + ct.name + "', robot='" +
+                            ct.robot + "', mode='" + ct.mode + "').");
+            }
+            const auto eit = expected_actuators.find(act.actuator_name);
+            if (eit == expected_actuators.end()) {
+                return fail(ctx + ": unexpected actuator '" + act.actuator_name +
+                            "' does not match any joint drive_mode or affine_enabled channel.");
+            }
+            ExpectedCompiledActuator& exp = eit->second;
+            if (exp.matched) {
+                return fail(ctx + ": duplicate actuator channel '" + act.actuator_name + "'.");
+            }
+            if (act.robot_name != exp.robot_name || act.joint_name != exp.joint_name) {
+                return fail(ctx + ": actuator '" + act.actuator_name + "' targets '" +
+                            act.robot_name + "::" + act.joint_name + "', expected '" +
+                            exp.robot_name + "::" + exp.joint_name + "'.");
+            }
+            if (ct.joint != exp.runtime_joint_name) {
+                return fail(ctx + ": artifact control joint '" + ct.joint +
+                            "' disagrees with expected runtime joint '" + exp.runtime_joint_name + "'.");
+            }
+            const bool mode_ok = exp.is_affine
+                                         ? (act.mode == "direct" || act.mode == "affine")
+                                         : (act.mode == exp.expected_mode);
+            if (!mode_ok) {
+                return fail(ctx + ": actuator '" + act.actuator_name + "' mode '" + act.mode +
+                            "' disagrees with expected '" + exp.expected_mode + "'.");
+            }
+            exp.matched = true;
+        }
+    } else {
+        std::unordered_set<std::string> matched_primary_joints;
+        std::unordered_set<std::string> seen_actuator_keys;
+        for (std::size_t i = 0; i < d.initial_state.actuators.size(); ++i) {
+            const InitialActuatorStateDescriptor& act = d.initial_state.actuators[i];
+            const std::string ctx = "initial_state.actuators[" + std::to_string(i) + "]";
+            const std::string key = act.robot_name + "::" + act.joint_name;
+            const auto jit = expected_joints.find(key);
+            if (jit == expected_joints.end()) {
+                return fail(ctx + ": references unknown or non-scalar joint '" + key + "'.");
+            }
+            if (!seen_actuator_keys.insert(key + "::" + act.actuator_name).second) {
+                return fail(ctx + ": duplicate actuator entry for '" + key + "' ('" + act.actuator_name + "').");
+            }
+            const JointDescriptor& jd = *jit->second.descriptor;
+            const bool is_affine_entry =
+                    jd.actuator.affine_enabled &&
+                    (act.mode == "affine" || act.mode == "direct") &&
+                    (act.actuator_name == act.joint_name + "_affine");
+            if (is_affine_entry) {
+                continue;
+            }
+            if (jd.actuator.drive_mode == "passive") {
+                return fail(ctx + ": passive joint '" + key + "' must not have a primary actuator.");
+            }
+            if (act.mode != jd.actuator.drive_mode) {
+                return fail(ctx + ": actuator mode '" + act.mode +
+                            "' disagrees with joint drive_mode '" + jd.actuator.drive_mode + "'.");
+            }
+            if (!matched_primary_joints.insert(key).second) {
+                return fail(ctx + ": duplicate primary actuator for joint '" + key + "'.");
+            }
+        }
+        for (const auto& [key, ej] : expected_joints) {
+            if (ej.drive_mode != "passive" && matched_primary_joints.find(key) == matched_primary_joints.end()) {
+                return fail("initial_state.actuators is missing actuator entry for non-passive joint '" + key + "'.");
+            }
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
 bool ReadOnlySceneExtractor::FromJson(const Json& json,
@@ -4832,6 +5261,10 @@ bool ReadOnlySceneExtractor::FromJson(const Json& json,
             art.controls.push_back(std::move(ct));
         }
         d.compiled_physics_artifact = std::move(art);
+    }
+
+    if (!ValidateDescriptorSemanticConsistency(d, out_error)) {
+        return false;
     }
 
     *out_descriptor = std::move(d);
