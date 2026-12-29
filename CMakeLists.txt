@@ -947,6 +947,7 @@ set(GOBOT_PYTHON_BINDING_SOURCES
         src/gobot/python/manual_bindings/manual_binding_api.cpp
         src/gobot/python/manual_bindings/manual_binding_simulation_session.cpp
         src/gobot/python/manual_bindings/manual_binding_simulation_worker.cpp
+        src/gobot/python/manual_bindings/manual_binding_scene_bundle_runtime.cpp
         src/gobot/python/manual_bindings/manual_binding_app_context.cpp
         src/gobot/python/manual_bindings/manual_binding_app_context_batch.cpp
         src/gobot/python/manual_bindings/manual_binding_external_simulation.cpp
@@ -1299,6 +1300,25 @@ set_target_properties(gobot_scene_export
         INSTALL_RPATH "${GOBOT_SCENE_EXPORT_INSTALL_RPATH}"
 )
 install(TARGETS gobot_scene_export
+        RUNTIME DESTINATION "gobot" COMPONENT python)
+
+add_executable(gobot_bundle_run
+        src/gobot/tools/gobot_bundle_run_main.cpp
+)
+target_link_libraries(gobot_bundle_run PRIVATE
+        gobot
+        cxxopts::cxxopts)
+set(GOBOT_BUNDLE_RUN_INSTALL_RPATH "$ORIGIN")
+if(GOB_BUILD_OPENUSD AND GOB_BUNDLE_OPENUSD_RUNTIME)
+    list(APPEND GOBOT_BUNDLE_RUN_INSTALL_RPATH "$ORIGIN/openusd/lib")
+endif()
+set_target_properties(gobot_bundle_run
+    PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+        BUILD_RPATH "${CMAKE_BINARY_DIR};${CMAKE_BINARY_DIR}/lib;${CMAKE_BINARY_DIR}/python/gobot"
+        INSTALL_RPATH "${GOBOT_BUNDLE_RUN_INSTALL_RPATH}"
+)
+install(TARGETS gobot_bundle_run
         RUNTIME DESTINATION "gobot" COMPONENT python)
 
 if(GOB_BUILD_LUISA_RENDERER)

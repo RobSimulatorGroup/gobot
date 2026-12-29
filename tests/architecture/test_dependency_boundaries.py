@@ -349,6 +349,11 @@ def main() -> int:
             "gobot/core/os/window.hpp", "gobot/rendering/", "gobot/drivers/",
             "gobot/editor/", "gobot/python/", "mujoco/", "gobot/physics/backends/",
         ),
+        "src/gobot/tools/gobot_bundle_run_main.cpp": (
+            "gobot/scene/node.hpp", "gobot/scene/scene_tree.hpp", "gobot/scene/window.hpp",
+            "gobot/core/os/window.hpp", "gobot/rendering/", "gobot/drivers/",
+            "gobot/editor/", "gobot/python/", "mujoco/", "gobot/physics/backends/",
+        ),
     }
     for relative, forbidden in separated_services.items():
         for line_number, line in enumerate((ROOT / relative).read_text().splitlines(), 1):

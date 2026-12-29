@@ -649,7 +649,11 @@ void MuJoCoPhysicsWorld::Reset() {
     auto* model = static_cast<mjModel*>(ModelForEnvironment(0));
     auto* data = static_cast<mjData*>(DataForEnvironment(0));
     if (model && data) {
-        ApplyMuJoCoOptions(&model->opt, settings_);
+        if (has_bundle_initial_state_ && model_ != nullptr) {
+            model->opt = static_cast<const mjModel*>(model_)->opt;
+        } else {
+            ApplyMuJoCoOptions(&model->opt, settings_);
+        }
         RestoreBaselineActuatorGains(static_cast<const mjModel*>(model_), model);
         RestoreBaselineDynamicEqualities(0);
         for (MuJoCoJointBinding& binding : joint_bindings_) {
@@ -1267,7 +1271,11 @@ bool MuJoCoPhysicsWorld::ResetEnvironment(std::size_t environment_index) {
         return false;
     }
 
-    ApplyMuJoCoOptions(&model->opt, settings_);
+    if (has_bundle_initial_state_ && model_ != nullptr) {
+        model->opt = static_cast<const mjModel*>(model_)->opt;
+    } else {
+        ApplyMuJoCoOptions(&model->opt, settings_);
+    }
     RestoreBaselineActuatorGains(static_cast<const mjModel*>(model_), model);
     RestoreBaselineDynamicEqualities(environment_index);
     EnvironmentState(environment_index) = MakeSceneStateFromSnapshot();
@@ -1413,7 +1421,11 @@ bool MuJoCoPhysicsWorld::StepEnvironmentBatchInternal(RealType delta_time,
                 static_cast<int>(ResolveBatchWorkerCount(worker_count, environment_count)), ticks,
                 [this, delta_time](int environment_index) {
                     auto* model = static_cast<mjModel*>(ModelForEnvironment(environment_index));
-                    ApplyMuJoCoOptions(&model->opt, settings_);
+                    if (has_bundle_initial_state_ && model_ != nullptr) {
+                        model->opt = static_cast<const mjModel*>(model_)->opt;
+                    } else {
+                        ApplyMuJoCoOptions(&model->opt, settings_);
+                    }
                     model->opt.timestep = delta_time;
                     ApplyControlsToMuJoCo(environment_index, delta_time);
                     ApplyExternalForcesToMuJoCo(environment_index);
@@ -2149,7 +2161,11 @@ PhysicsStepResult MuJoCoPhysicsWorld::StepEnvironmentTick(std::size_t environmen
         return {.state_valid = false, .error = "MuJoCo environment data is unavailable."};
     }
 
-    ApplyMuJoCoOptions(&model->opt, settings_);
+    if (has_bundle_initial_state_ && model_ != nullptr) {
+        model->opt = static_cast<const mjModel*>(model_)->opt;
+    } else {
+        ApplyMuJoCoOptions(&model->opt, settings_);
+    }
     model->opt.timestep = delta_time;
     {
         GOBOT_PROFILE_ZONE("MuJoCoPhysicsWorld::ApplyControls");
