@@ -116,6 +116,15 @@ public:
     [[nodiscard]] bool IsEffectiveLeftPaneVisible() const noexcept {
         return last_effective_left_pane_visible_;
     }
+    [[nodiscard]] int GetLastListColumnCount() const noexcept {
+        return last_list_column_count_;
+    }
+    [[nodiscard]] float GetLastListTypeColumnWidth() const noexcept {
+        return last_list_type_col_width_;
+    }
+    [[nodiscard]] float GetLastToolbarOverflowX() const noexcept {
+        return last_toolbar_overflow_x_;
+    }
 
     void SetSelectedAssetPath(const std::string& res_path);
     [[nodiscard]] const std::string& GetSelectedAssetPath() const noexcept { return selected_res_path_; }
@@ -217,6 +226,9 @@ private:
 
     std::unordered_map<std::string, ItemRect> last_rendered_item_rects_;
     std::vector<double> tick_duration_samples_ms_;
+    int last_list_column_count_{0};
+    float last_list_type_col_width_{0.0f};
+    float last_toolbar_overflow_x_{0.0f};
 };
 
 } // namespace gobot

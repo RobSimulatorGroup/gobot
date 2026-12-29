@@ -3369,7 +3369,15 @@ void SceneEditorPanel::OnImGuiContent()
         ImGui::EndDisabled();
     }
 
-    ImGui::SameLine();
+    const float ui_scale = editor->GetEffectiveUIScale();
+    const float search_min_w =
+            ImGui::CalcTextSize(ICON_MDI_MAGNIFY).x + ImGui::GetStyle().ItemSpacing.x + 84.0f * ui_scale;
+    const float row_after_delete_w =
+            (ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x) -
+            (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x);
+    if (row_after_delete_w >= search_min_w) {
+        ImGui::SameLine();
+    }
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(ICON_MDI_MAGNIFY);
     ImGui::SameLine();
@@ -3393,8 +3401,23 @@ void SceneEditorPanel::OnImGuiContent()
     }
 
     if (read_only) {
-        ImGui::TextDisabled(ICON_MDI_PLAY_CIRCLE_OUTLINE " Runtime Scene (Read-Only)");
+        const float banner_avail_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+        const float banner_right_screen_x = ImGui::GetCursorScreenPos().x + banner_avail_w;
+        const char* full_label = ICON_MDI_PLAY_CIRCLE_OUTLINE " Runtime Scene (Read-Only)";
+        const char* compact_label = ICON_MDI_PLAY_CIRCLE_OUTLINE " Runtime (Read-Only)";
+        const char* chosen_label = (ImGui::CalcTextSize(full_label).x <= banner_avail_w)
+                                           ? full_label
+                                           : compact_label;
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextDisabled("%s", chosen_label);
+        ImGui::PopTextWrapPos();
+        last_read_only_banner_text_ = chosen_label;
+        last_read_only_banner_overflow_x_ =
+                std::max(0.0f, ImGui::GetItemRectMax().x - banner_right_screen_x);
         DrawHoverTooltip("Showing the active Play Mode clone. Scene hierarchy edits are disabled while Play Mode is active.");
+    } else {
+        last_read_only_banner_text_.clear();
+        last_read_only_banner_overflow_x_ = 0.0f;
     }
 
     ImGui::PopStyleColor();

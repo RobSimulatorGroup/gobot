@@ -16,6 +16,14 @@
 
 namespace gobot {
 
+struct GOBOT_EXPORT SceneBundlePanelLayoutMetrics {
+    float avail_width{0.0f};
+    float max_control_overflow_x{0.0f};
+    bool validate_controls_wrapped{false};
+    bool export_controls_wrapped{false};
+    bool stacked_split{false};
+};
+
 class GOBOT_EXPORT SceneBundlePanel : public ImGuiWindow {
     GOBCLASS(SceneBundlePanel, ImGuiWindow)
 
@@ -119,6 +127,9 @@ public:
     [[nodiscard]] const EditorPreOverwriteDiffResult& GetLastPreOverwritePreview() const noexcept {
         return last_pre_overwrite_preview_;
     }
+    [[nodiscard]] const SceneBundlePanelLayoutMetrics& GetLastLayoutMetrics() const noexcept {
+        return last_layout_metrics_;
+    }
 
 private:
     void DrawPrecisionBanner(bool compact);
@@ -180,6 +191,7 @@ private:
     std::string last_status_banner_;
     bool last_status_is_error_{false};
     bool last_status_is_warning_{false};
+    SceneBundlePanelLayoutMetrics last_layout_metrics_{};
 
     std::unique_ptr<SceneBundleAsyncWorker> async_worker_;
 };

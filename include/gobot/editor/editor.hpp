@@ -538,6 +538,8 @@ public:
 
     bool StepScene();
 
+    bool ResetScene();
+
     int AdvancePlayPhysics(double delta_time);
 
     [[nodiscard]] SceneTree* GetRuntimeSceneTree() const;
@@ -553,6 +555,7 @@ public:
         bool can_pause{false};
         bool can_stop{false};
         bool can_step{false};
+        bool can_reset{false};
     };
 
     [[nodiscard]] bool HasPendingDeferredPlayReset() const { return pending_deferred_play_reset_; }
@@ -841,6 +844,9 @@ private:
     bool save_shortcut_down_{false};
     bool undo_shortcut_down_{false};
     bool redo_shortcut_down_{false};
+    bool redo_shift_z_shortcut_down_{false};
+    bool z_shortcut_consumed_by_undo_{false};
+    bool z_shortcut_consumed_by_redo_{false};
     bool request_unsaved_scene_dialog_{false};
     bool request_play_error_dialog_{false};
     bool request_export_notice_dialog_{false};

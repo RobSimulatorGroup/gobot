@@ -118,6 +118,14 @@ public:
     bool TryGetLastRenderedNodeRowLayout(ObjectID node_id,
                                          SceneTreeRowLayout* out_layout) const;
 
+    [[nodiscard]] const std::string& GetLastReadOnlyBannerText() const noexcept {
+        return last_read_only_banner_text_;
+    }
+
+    [[nodiscard]] float GetLastReadOnlyBannerOverflowX() const noexcept {
+        return last_read_only_banner_overflow_x_;
+    }
+
     [[nodiscard]] bool IsNodeContextPopupOpen() const { return node_context_popup_open_; }
 
     [[nodiscard]] ObjectID GetInlineRenameNodeId() const { return double_clicked_id_; }
@@ -299,6 +307,8 @@ private:
     float tree_viewport_right_content_x_{0.0f};
     float frame_max_content_right_x_{0.0f};
     float last_tree_content_right_x_{0.0f};
+    std::string last_read_only_banner_text_;
+    float last_read_only_banner_overflow_x_{0.0f};
 
 };
 

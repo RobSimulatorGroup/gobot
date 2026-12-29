@@ -6069,3 +6069,193 @@ TEST(TestEditorInteractions, s47a2_editor_export_flattened_snapshot_rejects_iden
     tree->Finalize();
     Object::Delete(tree);
 }
+
+TEST(editor_interactions, s47a3_ctrl_shift_z_redo_preserves_ctrl_y_and_guards_key_release_order) {
+    using namespace gobot;
+    ProjectSettings project_settings;
+    Input input;
+    RenderServer render_server;
+    SimulationServer simulation;
+
+    auto* tree = Object::New<SceneTree>();
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    tree->GetRoot()->AddChild(editor);
+    ImGui::GetIO().DisplaySize = ImVec2(1600.0f, 1000.0f);
+
+    auto step_frames = [&](int count = 2) {
+        for (int i = 0; i < count; ++i) {
+            tree->Process(1.0 / 60.0);
+        }
+    };
+    step_frames(3);
+
+    auto* root = editor->GetEditedSceneRoot();
+    ASSERT_NE(root, nullptr);
+    auto* target_a = Object::New<Node3D>();
+    target_a->SetName("InitA");
+    root->AddChild(target_a);
+    auto* target_b = Object::New<Node3D>();
+    target_b->SetName("InitB");
+    root->AddChild(target_b);
+
+    EngineContext* context = editor->GetEngineContext();
+    ASSERT_NE(context, nullptr);
+    ASSERT_TRUE(context->ExecuteSceneCommand(
+            std::make_unique<RenameNodeCommand>(target_a->GetInstanceId(), "RenamedA")));
+    ASSERT_TRUE(context->ExecuteSceneCommand(
+            std::make_unique<RenameNodeCommand>(target_b->GetInstanceId(), "RenamedB")));
+    ASSERT_EQ(target_a->GetName(), "RenamedA");
+    ASSERT_EQ(target_b->GetName(), "RenamedB");
+
+    ImGuiIO& io = ImGui::GetIO();
+
+    // 1. Ctrl+Z undoes target_b (RenamedB -> InitB); holding Ctrl+Z must not double-undo, and
+    //    pressing Shift before releasing Z must NOT trigger a phantom Redo!
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddKeyEvent(ImGuiKey_Z, true);
+    step_frames(3);
+    EXPECT_EQ(target_b->GetName(), "InitB");
+    EXPECT_EQ(target_a->GetName(), "RenamedA");
+
+    io.AddKeyEvent(ImGuiMod_Shift, true);
+    step_frames(2);
+    EXPECT_EQ(target_b->GetName(), "InitB");
+    EXPECT_EQ(target_a->GetName(), "RenamedA");
+
+    io.AddKeyEvent(ImGuiKey_Z, false);
+    io.AddKeyEvent(ImGuiMod_Shift, false);
+    step_frames(2);
+
+    // Second Ctrl+Z undoes target_a (RenamedA -> InitA).
+    io.AddKeyEvent(ImGuiKey_Z, true);
+    step_frames(2);
+    EXPECT_EQ(target_a->GetName(), "InitA");
+    EXPECT_EQ(target_b->GetName(), "InitB");
+    io.AddKeyEvent(ImGuiKey_Z, false);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    step_frames(2);
+
+    // 2. Ctrl+Shift+Z redoes target_a (InitA -> RenamedA); holding must not double-redo; releasing
+    //    Shift BEFORE releasing Z (common human release order) MUST NOT trigger a phantom Undo!
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddKeyEvent(ImGuiMod_Shift, true);
+    io.AddKeyEvent(ImGuiKey_Z, true);
+    step_frames(3);
+    EXPECT_EQ(target_a->GetName(), "RenamedA");
+    EXPECT_EQ(target_b->GetName(), "InitB");
+
+    io.AddKeyEvent(ImGuiMod_Shift, false);
+    step_frames(2);
+    EXPECT_EQ(target_a->GetName(), "RenamedA");
+    EXPECT_EQ(target_b->GetName(), "InitB");
+
+    io.AddKeyEvent(ImGuiKey_Z, false);
+    step_frames(2);
+
+    // Re-pressing Shift+Z while keeping Ctrl held redoes target_b (InitB -> RenamedB).
+    io.AddKeyEvent(ImGuiMod_Shift, true);
+    io.AddKeyEvent(ImGuiKey_Z, true);
+    step_frames(2);
+    EXPECT_EQ(target_a->GetName(), "RenamedA");
+    EXPECT_EQ(target_b->GetName(), "RenamedB");
+    io.AddKeyEvent(ImGuiKey_Z, false);
+    io.AddKeyEvent(ImGuiMod_Shift, false);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    step_frames(2);
+
+    // 3. Ctrl+Y legacy Redo binding remains fully preserved.
+    ASSERT_TRUE(context->UndoSceneCommand());
+    ASSERT_EQ(target_b->GetName(), "InitB");
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddKeyEvent(ImGuiKey_Y, true);
+    step_frames(2);
+    EXPECT_EQ(target_b->GetName(), "RenamedB");
+    io.AddKeyEvent(ImGuiKey_Y, false);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    step_frames(2);
+
+    // 4. Ctrl+Alt+Z and Ctrl+Alt+Shift+Z are ignored.
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddKeyEvent(ImGuiMod_Alt, true);
+    io.AddKeyEvent(ImGuiKey_Z, true);
+    step_frames(2);
+    EXPECT_EQ(target_b->GetName(), "RenamedB");
+    io.AddKeyEvent(ImGuiMod_Shift, true);
+    step_frames(2);
+    EXPECT_EQ(target_b->GetName(), "RenamedB");
+    io.AddKeyEvent(ImGuiKey_Z, false);
+    io.AddKeyEvent(ImGuiMod_Shift, false);
+    io.AddKeyEvent(ImGuiMod_Alt, false);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    step_frames(2);
+
+    // 5. While Play Mode is active, Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y are all blocked.
+    ASSERT_TRUE(context->UndoSceneCommand());
+    ASSERT_EQ(target_b->GetName(), "InitB");
+    ScenePlayStartOptions play_opts;
+    play_opts.run_node_scripts = false;
+    play_opts.override_backend = PhysicsBackendType::Null;
+    ASSERT_TRUE(editor->PlayScene(play_opts)) << editor->GetScenePlaySessionLastError();
+    step_frames(2);
+
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddKeyEvent(ImGuiMod_Shift, true);
+    io.AddKeyEvent(ImGuiKey_Z, true);
+    step_frames(2);
+    EXPECT_EQ(target_b->GetName(), "InitB");
+    io.AddKeyEvent(ImGuiKey_Z, false);
+    io.AddKeyEvent(ImGuiMod_Shift, false);
+    io.AddKeyEvent(ImGuiKey_Y, true);
+    step_frames(2);
+    EXPECT_EQ(target_b->GetName(), "InitB");
+    io.AddKeyEvent(ImGuiKey_Y, false);
+    io.AddKeyEvent(ImGuiKey_Z, true);
+    step_frames(2);
+    EXPECT_EQ(target_a->GetName(), "RenamedA");
+    io.AddKeyEvent(ImGuiKey_Z, false);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    step_frames(2);
+
+    ASSERT_TRUE(editor->StopScene());
+    step_frames(2);
+
+    // 6. WantTextInput blocks Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y so typing inside text fields is unaffected.
+    auto step_frames_with_text_input = [&](int count) {
+        for (int i = 0; i < count; ++i) {
+            ImGui::GetCurrentContext()->WantTextInputNextFrame = 1;
+            tree->Process(1.0 / 60.0);
+        }
+    };
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddKeyEvent(ImGuiMod_Shift, true);
+    io.AddKeyEvent(ImGuiKey_Z, true);
+    step_frames_with_text_input(2);
+    EXPECT_EQ(target_b->GetName(), "InitB");
+    io.AddKeyEvent(ImGuiKey_Z, false);
+    io.AddKeyEvent(ImGuiMod_Shift, false);
+    io.AddKeyEvent(ImGuiKey_Y, true);
+    step_frames_with_text_input(2);
+    EXPECT_EQ(target_b->GetName(), "InitB");
+    io.AddKeyEvent(ImGuiKey_Y, false);
+    io.AddKeyEvent(ImGuiKey_Z, true);
+    step_frames_with_text_input(2);
+    EXPECT_EQ(target_a->GetName(), "RenamedA");
+    io.AddKeyEvent(ImGuiKey_Z, false);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    step_frames(2);
+
+    // 7. After Stop and outside text input, Ctrl+Shift+Z resumes working cleanly.
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddKeyEvent(ImGuiMod_Shift, true);
+    io.AddKeyEvent(ImGuiKey_Z, true);
+    step_frames(2);
+    EXPECT_EQ(target_b->GetName(), "RenamedB");
+    io.AddKeyEvent(ImGuiKey_Z, false);
+    io.AddKeyEvent(ImGuiMod_Shift, false);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    step_frames(1);
+
+    tree->Finalize();
+    Object::Delete(tree);
+}

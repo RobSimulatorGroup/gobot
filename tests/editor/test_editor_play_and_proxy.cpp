@@ -3310,6 +3310,7 @@ class Script(gobot.NodeScript):
         EXPECT_FALSE(tb.can_pause);
         EXPECT_TRUE(tb.can_stop);
         EXPECT_FALSE(tb.can_step);
+        EXPECT_FALSE(tb.can_reset);
     }
     EXPECT_FALSE(editor->AddGroundToEditedScene());
     EXPECT_FALSE(editor->GetEngineContext()->ExecuteSceneCommand(
@@ -3379,12 +3380,13 @@ class Script(gobot.NodeScript):
     EXPECT_EQ(editor->GetSelected(), edited_child);
     EXPECT_EQ(editor->GetSelectedIds(), std::vector<ObjectID>({edited_child_id}));
     {
-        // While stopped but worker still retiring, Stop is off and Play/Step stay disabled.
+        // While stopped but worker still retiring, Stop is off and Play/Step/Reset stay disabled.
         const Editor::PlayToolbarState tb = editor->GetPlayToolbarState();
         EXPECT_FALSE(tb.can_play);
         EXPECT_FALSE(tb.can_pause);
         EXPECT_FALSE(tb.can_stop);
         EXPECT_FALSE(tb.can_step);
+        EXPECT_FALSE(tb.can_reset);
     }
 
     // Release gate and tick several frames: must stay stopped and NOT auto-restart.
@@ -3410,6 +3412,7 @@ class Script(gobot.NodeScript):
         EXPECT_FALSE(tb.can_pause);
         EXPECT_FALSE(tb.can_stop);
         EXPECT_TRUE(tb.can_step);
+        EXPECT_FALSE(tb.can_reset);
     }
     {
         Variant edited_var(edited_child);
@@ -3867,6 +3870,127 @@ TEST(TestEditorInteractions,
 
     ASSERT_TRUE(editor->StopScene());
     ASSERT_TRUE(pump_until([&]() { return !simulation.IsWorkerRetiring(); }));
+
+    editor_tree->Finalize();
+    Object::Delete(editor_tree);
+}
+
+TEST(editor_play_and_proxy, s47a3_topbar_reset_shares_state_machine_and_resets_play_or_standalone_world) {
+    using namespace gobot;
+    ProjectSettings project_settings;
+    Input input;
+    RenderServer render_server;
+    SimulationServer simulation;
+
+    auto* editor_tree = Object::New<SceneTree>();
+    editor_tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    editor_tree->GetRoot()->AddChild(editor);
+    ImGui::GetIO().DisplaySize = ImVec2(1600.0f, 1000.0f);
+    for (int i = 0; i < 3; ++i) {
+        editor_tree->Process(1.0 / 60.0);
+    }
+
+    auto* edited_root = editor->GetEditedSceneRoot();
+    ASSERT_NE(edited_root, nullptr);
+    auto* bot = Object::New<Robot3D>();
+    bot->SetName("TopbarResetBot");
+    bot->SetMode(RobotMode::Assembly);
+    auto* base = Object::New<Link3D>();
+    base->SetName("base");
+    bot->AddChild(base);
+    auto* hinge = Object::New<Joint3D>();
+    hinge->SetName("hinge");
+    hinge->SetJointType(JointType::Revolute);
+    hinge->SetParentLink("base");
+    hinge->SetChildLink("arm");
+    hinge->SetAxis(Vector3(0.0, 1.0, 0.0));
+    base->AddChild(hinge);
+    auto* arm = Object::New<Link3D>();
+    arm->SetName("arm");
+    arm->SetHasInertial(true);
+    arm->SetMass(static_cast<RealType>(1.0));
+    arm->SetInertiaDiagonal(Vector3(0.05, 0.05, 0.05));
+    hinge->AddChild(arm);
+    edited_root->AddChild(bot);
+
+    // 1. Idle state: Reset disabled and ResetScene() fails closed.
+    {
+        const Editor::PlayToolbarState tb = editor->GetPlayToolbarState();
+        EXPECT_TRUE(tb.can_play);
+        EXPECT_FALSE(tb.can_pause);
+        EXPECT_FALSE(tb.can_stop);
+        EXPECT_TRUE(tb.can_step);
+        EXPECT_FALSE(tb.can_reset);
+        EXPECT_FALSE(editor->ResetScene());
+    }
+
+    // 2. Active running Play session: Reset enabled, resets clock to 0, keeps running and RobotMode::Motion.
+    ScenePlayStartOptions opts;
+    opts.run_node_scripts = false;
+    opts.override_backend = PhysicsBackendType::Null;
+    ASSERT_TRUE(editor->PlayScene(opts)) << editor->GetScenePlaySessionLastError();
+    EXPECT_GT(editor->AdvancePlayPhysics(0.05), 0);
+    ASSERT_GT(simulation.GetFrameCount(), 0u);
+    ASSERT_GT(simulation.GetSimulationTime(), static_cast<RealType>(0.0));
+    {
+        const Editor::PlayToolbarState tb = editor->GetPlayToolbarState();
+        EXPECT_FALSE(tb.can_play);
+        EXPECT_TRUE(tb.can_pause);
+        EXPECT_TRUE(tb.can_stop);
+        EXPECT_TRUE(tb.can_step);
+        EXPECT_TRUE(tb.can_reset);
+    }
+
+    ASSERT_TRUE(editor->ResetScene());
+    EXPECT_TRUE(editor->IsScenePlaySessionRunning());
+    EXPECT_FALSE(simulation.IsPaused());
+    EXPECT_EQ(simulation.GetFrameCount(), 0u);
+    EXPECT_DOUBLE_EQ(static_cast<double>(simulation.GetSimulationTime()), 0.0);
+    {
+        auto* rt_bot = Object::PointerCastTo<Robot3D>(
+                editor->GetActiveSceneRoot()->GetNodeOrNull(NodePath("TopbarResetBot")));
+        ASSERT_NE(rt_bot, nullptr);
+        EXPECT_EQ(rt_bot->GetMode(), RobotMode::Motion);
+        EXPECT_EQ(bot->GetMode(), RobotMode::Assembly);
+    }
+
+    // 3. Paused Play session + StepScene: Reset enabled, resets clock to 0, preserves paused state and Motion mode.
+    ASSERT_TRUE(editor->PauseScene());
+    ASSERT_TRUE(editor->StepScene());
+    ASSERT_TRUE(editor->StepScene());
+    EXPECT_EQ(simulation.GetFrameCount(), 2u);
+    EXPECT_TRUE(editor->GetPlayToolbarState().can_reset);
+
+    ASSERT_TRUE(editor->ResetScene());
+    EXPECT_TRUE(editor->IsScenePlaySessionRunning());
+    EXPECT_TRUE(simulation.IsPaused());
+    EXPECT_EQ(simulation.GetFrameCount(), 0u);
+    EXPECT_DOUBLE_EQ(static_cast<double>(simulation.GetSimulationTime()), 0.0);
+    {
+        auto* rt_bot = Object::PointerCastTo<Robot3D>(
+                editor->GetActiveSceneRoot()->GetNodeOrNull(NodePath("TopbarResetBot")));
+        ASSERT_NE(rt_bot, nullptr);
+        EXPECT_EQ(rt_bot->GetMode(), RobotMode::Motion);
+    }
+
+    // 4. Stopped: Reset disabled again.
+    ASSERT_TRUE(editor->StopScene());
+    EXPECT_FALSE(editor->GetPlayToolbarState().can_reset);
+    EXPECT_FALSE(editor->ResetScene());
+
+    // 5. Standalone built world (matching PhysicsPanel -> Build World without Play Mode):
+    //    top-bar Reset shares the exact same eligibility and resets the standalone physics world!
+    simulation.SetBackendType(PhysicsBackendType::Null);
+    ASSERT_TRUE(simulation.BuildWorldFromScene(edited_root));
+    ASSERT_TRUE(simulation.StepOnce());
+    ASSERT_EQ(simulation.GetFrameCount(), 1u);
+    EXPECT_TRUE(editor->GetPlayToolbarState().can_reset);
+    ASSERT_TRUE(editor->ResetScene());
+    EXPECT_EQ(simulation.GetFrameCount(), 0u);
+    EXPECT_DOUBLE_EQ(static_cast<double>(simulation.GetSimulationTime()), 0.0);
+    simulation.ClearWorld();
+    EXPECT_FALSE(editor->GetPlayToolbarState().can_reset);
 
     editor_tree->Finalize();
     Object::Delete(editor_tree);

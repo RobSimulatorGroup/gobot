@@ -22,9 +22,12 @@
 #include "gobot/core/os/input.hpp"
 #include "gobot/editor/editor.hpp"
 #include "gobot/editor/imgui/asset_browser_panel.hpp"
+#include "gobot/editor/imgui/default_dock_layout.hpp"
 #include "gobot/editor/imgui/inspector_panel.hpp"
 #include "gobot/editor/imgui/motion_planning_panel.hpp"
 #include "gobot/editor/imgui/python_panel.hpp"
+#include "gobot/editor/imgui/scene_bundle_panel.hpp"
+#include "gobot/editor/imgui/scene_editor_panel.hpp"
 #include "gobot/editor/imgui/scene_view_3d_panel.hpp"
 #include "gobot/editor/motion_planning_session.hpp"
 #include "gobot/editor/node3d_editor.hpp"
@@ -899,6 +902,141 @@ TEST(TestEditorS247eUxPolish,
     f.StepFrames(2);
     EXPECT_TRUE(f.editor->IsSceneDirty());
     EXPECT_TRUE(target_box->GetPosition().isApprox(unsaved_box_pos, 1.0e-6));
+}
+
+TEST(TestEditorS247eUxPolish,
+     S47a3HiDpi169NarrowPanelsWrapCleanlyWhilePreservingDefaultLShapedLayout) {
+    ScopedTempDir proj("gobot_s47a3_hidpi_panels");
+    WriteTextFile(proj.Path() / "project.gobot", "{}\n");
+
+    S247eEditorFixture f(proj.Path(), ImVec2(1600.0f, 1000.0f));
+    f.StepFrames(4);
+
+    // Populate a simple robot scene and a few assets so AssetBrowser list view & SceneBundlePanel have real content.
+    {
+        auto* root = gobot::Object::New<gobot::Node3D>();
+        root->SetName("HiDpiWorkcell");
+        root->AddChild(BuildHumanoidSizedRobot("hero_bot", gobot::Vector3(0.0, 0.0, 0.68)));
+        ASSERT_TRUE(SaveNodeAsJscn(root, "res://hidpi_workcell.jscn"));
+    }
+    ASSERT_TRUE(f.editor->OpenSceneFromPath("res://hidpi_workcell.jscn"));
+    auto* browser = f.editor->GetAssetBrowserPanel();
+    auto* bundle_panel = dynamic_cast<gobot::SceneBundlePanel*>(
+            f.editor->FindEditorPanelNodeById("###scene_bundle"));
+    auto* scene_panel = dynamic_cast<gobot::SceneEditorPanel*>(
+            f.editor->FindEditorPanelNodeById("###scene_editor"));
+    ASSERT_NE(browser, nullptr);
+    ASSERT_NE(bundle_panel, nullptr);
+    ASSERT_NE(scene_panel, nullptr);
+    browser->RefreshIndex(true);
+    ASSERT_TRUE(browser->WaitForIndexIdleForTesting());
+    browser->SetViewMode(gobot::AssetBrowserPanel::ViewMode::List);
+    f.StepFrames(3);
+
+    // 1. Baseline 1600x1000 @ 1.0x: default L-shaped topology intact, 5 list columns, top bar uncollapsed & zero overlap.
+    {
+        const auto m_1x = f.editor->GetLastTopBarMetrics();
+        EXPECT_FALSE(m_1x.collapsed_to_dropdown);
+        EXPECT_LT(m_1x.left_menu_end_x, m_1x.workspace_start_x);
+        EXPECT_LT(m_1x.workspace_end_x, m_1x.play_toolbar_start_x);
+        EXPECT_LE(m_1x.play_toolbar_end_x, m_1x.window_width + 1.0f);
+        EXPECT_EQ(browser->GetLastListColumnCount(), 5);
+        EXPECT_LE(browser->GetLastToolbarOverflowX(), 1.0f);
+    }
+
+    // 2. Simulate real 1.69x HiDPI metrics (both UI scale override and FontGlobalScale) across 1600x1000 & 1280x720.
+    const float prev_font_scale = ImGui::GetIO().FontGlobalScale;
+    struct FontScaleRestore {
+        gobot::Editor* ed;
+        float prev;
+        ~FontScaleRestore() {
+            ImGui::GetIO().FontGlobalScale = prev;
+            if (ed != nullptr) {
+                ed->SetUIScaleOverrideForTesting(0.0f);
+            }
+        }
+    } restore_guard{f.editor, prev_font_scale};
+
+    constexpr float kHiDpiScale = 1.69f;
+    ImGui::GetIO().FontGlobalScale = kHiDpiScale;
+    f.editor->SetUIScaleOverrideForTesting(kHiDpiScale);
+
+    // Populate live validation report and an output dir so every SceneBundlePanel row is active.
+    bundle_panel->SetOutputBundleDir((proj.Path() / "out_bundle").string());
+    bundle_panel->SetVerifyBundleDir((proj.Path() / "out_bundle").string());
+    (void)bundle_panel->TriggerValidate(gobot::SceneBundleValidationSource::LiveScene);
+
+    for (const ImVec2 sz : {ImVec2(1600.0f, 1000.0f), ImVec2(1280.0f, 720.0f)}) {
+        ImGui::GetIO().DisplaySize = sz;
+        f.editor->ApplyWorkspacePreset(gobot::EditorWorkspacePreset::Default);
+        f.StepFrames(4);
+
+        // Default L-shaped topology preserved (SceneEditor left, Viewport center, Inspector right, AssetBrowser/Bundle bottom).
+        auto dock_of = [](const char* pid) -> ImGuiDockNode* {
+            if (::ImGuiWindow* w = ImGui::FindWindowByName(pid)) {
+                if (w->DockId != 0) return ImGui::DockBuilderGetNode(w->DockId);
+            }
+            if (ImGuiWindowSettings* s = ImGui::FindWindowSettingsByID(ImHashStr(pid))) {
+                return ImGui::DockBuilderGetNode(s->DockId);
+            }
+            return nullptr;
+        };
+        ASSERT_NE(dock_of("###scene_editor"), nullptr);
+        ASSERT_NE(dock_of("###scene_view3d"), nullptr);
+        ASSERT_NE(dock_of("###inspector"), nullptr);
+        ASSERT_NE(dock_of("###asset_browser"), nullptr);
+        ASSERT_NE(dock_of("###scene_bundle"), nullptr);
+        EXPECT_EQ(dock_of("###asset_browser")->ID, dock_of("###scene_bundle")->ID);
+        EXPECT_LT(dock_of("###scene_editor")->Pos.x, dock_of("###scene_view3d")->Pos.x);
+        EXPECT_LT(dock_of("###scene_view3d")->Pos.x, dock_of("###inspector")->Pos.x);
+
+        // Top bar (including the new Reset button) has zero overlap and zero right-edge overflow.
+        const auto m_top = f.editor->GetLastTopBarMetrics();
+        EXPECT_LT(m_top.left_menu_end_x, m_top.workspace_start_x) << sz.x << "x" << sz.y;
+        EXPECT_LT(m_top.workspace_end_x, m_top.play_toolbar_start_x) << sz.x << "x" << sz.y;
+        EXPECT_LE(m_top.play_toolbar_end_x, m_top.window_width + 1.0f) << sz.x << "x" << sz.y;
+
+        // AssetBrowser toolbar wraps cleanly and List View scales Type column + adapts column count.
+        f.editor->FocusAssetBrowserPanel();
+        browser->SetViewMode(gobot::AssetBrowserPanel::ViewMode::List);
+        f.StepFrames(3);
+        EXPECT_LE(browser->GetLastToolbarOverflowX(), 1.0f) << sz.x << "x" << sz.y;
+        EXPECT_GE(browser->GetLastListTypeColumnWidth(), 92.0f * kHiDpiScale - 1.0f)
+                << sz.x << "x" << sz.y;
+        if (sz.x <= 1280.0f) {
+            EXPECT_LE(browser->GetLastListColumnCount(), 3)
+                    << "Narrow 1280x720 @ 1.69x list view should drop low-priority columns";
+        }
+
+        // SceneBundlePanel Validate / Export / Audit tabs wrap cleanly with zero control overflow!
+        for (const auto tab : {gobot::SceneBundlePanel::Tab::Validate,
+                               gobot::SceneBundlePanel::Tab::Export,
+                               gobot::SceneBundlePanel::Tab::Audit}) {
+            bundle_panel->OpenAndFocusTab(tab, /*trigger_default_action=*/false);
+            f.StepFrames(3);
+            const auto lm = bundle_panel->GetLastLayoutMetrics();
+            EXPECT_GT(lm.avail_width, 100.0f) << sz.x << "x" << sz.y;
+            EXPECT_LE(lm.max_control_overflow_x, 1.0f)
+                    << "SceneBundlePanel overflowed at " << sz.x << "x" << sz.y
+                    << " tab=" << static_cast<int>(tab);
+            if (tab == gobot::SceneBundlePanel::Tab::Validate) {
+                EXPECT_TRUE(lm.validate_controls_wrapped)
+                        << "Validate controls should wrap cleanly at 1.69x HiDPI";
+            }
+        }
+
+        // SceneEditorPanel Play Mode read-only banner adapts & wraps with zero horizontal overflow!
+        gobot::ScenePlayStartOptions play_opts;
+        play_opts.run_node_scripts = false;
+        play_opts.override_backend = gobot::PhysicsBackendType::Null;
+        ASSERT_TRUE(f.editor->PlayScene(play_opts)) << f.editor->GetScenePlaySessionLastError();
+        f.StepFrames(3);
+        EXPECT_FALSE(scene_panel->GetLastReadOnlyBannerText().empty()) << sz.x << "x" << sz.y;
+        EXPECT_LE(scene_panel->GetLastReadOnlyBannerOverflowX(), 1.0f)
+                << "Runtime read-only banner clipped at " << sz.x << "x" << sz.y;
+        ASSERT_TRUE(f.editor->StopScene());
+        f.StepFrames(2);
+    }
 }
 
 } // namespace

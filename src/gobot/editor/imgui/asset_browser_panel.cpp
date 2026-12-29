@@ -805,27 +805,51 @@ void AssetBrowserPanel::RebuildFilteredEntries() {
 
 void AssetBrowserPanel::DrawToolbar(AssetBrowserResponsiveTier tier, bool effective_details_open) {
     const auto worker_status = index_worker_.GetStatus();
+    const Editor* editor = Editor::GetInstanceOrNull();
+    const float ui_scale = editor != nullptr
+                                   ? editor->GetEffectiveUIScale()
+                                   : std::clamp(ImGui::GetFontSize() / 18.0f, 0.75f, 4.0f);
+    const ImGuiStyle& style = ImGui::GetStyle();
     const float avail_row_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-    const float row_start_x = ImGui::GetCursorPosX();
+    const float row_start_x = ImGui::GetCursorScreenPos().x;
     const float row_right_x = row_start_x + avail_row_w;
+    last_toolbar_overflow_x_ = 0.0f;
+    auto record_toolbar_overflow = [&]() {
+        const float overflow = ImGui::GetItemRectMax().x - row_right_x;
+        if (overflow > last_toolbar_overflow_x_) {
+            last_toolbar_overflow_x_ = overflow;
+        }
+    };
+    auto calc_btn_w = [&](const char* label) -> float {
+        return ImGui::CalcTextSize(label, nullptr, true).x + style.FramePadding.x * 2.0f;
+    };
+    auto calc_chk_w = [&](const char* label) -> float {
+        return ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(label, nullptr, true).x;
+    };
     auto same_line_or_wrap = [&](float next_item_w) {
-        const float spacing_x = ImGui::GetStyle().ItemSpacing.x;
-        const float cur_right = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+        const float spacing_x = style.ItemSpacing.x;
+        const float cur_right = ImGui::GetItemRectMax().x;
         if (cur_right > row_start_x && cur_right + spacing_x + next_item_w <= row_right_x) {
             ImGui::SameLine();
         }
     };
 
+    float leading_w = 0.0f;
     if (tier == AssetBrowserResponsiveTier::Compact) {
-        if (ImGui::Button(ICON_MDI_FOLDER_OUTLINE " Folders##CompactFoldersBtn")) {
+        const char* folders_label = ICON_MDI_FOLDER_OUTLINE " Folders##CompactFoldersBtn";
+        if (ImGui::Button(folders_label)) {
             ImGui::OpenPopup("##CompactFoldersPopup");
         }
+        record_toolbar_overflow();
+        leading_w += calc_btn_w(folders_label) + style.ItemSpacing.x;
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Browse asset categories and project folders");
         }
         if (ImGui::BeginPopup("##CompactFoldersPopup")) {
-            ImGui::BeginChild("##CompactFoldersPopupChild", ImVec2(230.0f, 300.0f), false);
-            DrawCategoryAndDirectoryPane(220.0f);
+            ImGui::BeginChild("##CompactFoldersPopupChild",
+                              ImVec2(230.0f * ui_scale, 300.0f * ui_scale),
+                              false);
+            DrawCategoryAndDirectoryPane(220.0f * ui_scale);
             ImGui::EndChild();
             ImGui::EndPopup();
         }
@@ -834,13 +858,17 @@ void AssetBrowserPanel::DrawToolbar(AssetBrowserResponsiveTier tier, bool effect
 
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(ICON_MDI_MAGNIFY);
-    ImGui::SameLine(0.0f, 4.0f);
-
+    ImGui::SameLine(0.0f, 4.0f * ui_scale);
+    const float icon_reserve = leading_w + ImGui::CalcTextSize(ICON_MDI_MAGNIFY).x + 6.0f * ui_scale +
+                               (!search_buffer_.empty() ? (calc_btn_w(ICON_MDI_CLOSE) + 4.0f * ui_scale) : 0.0f);
+    const float max_search_w = std::max(72.0f, avail_row_w - icon_reserve);
     const float search_w = (tier == AssetBrowserResponsiveTier::Compact)
-                                   ? std::clamp(avail_row_w * 0.42f, 96.0f, 180.0f)
-                                   : std::clamp(avail_row_w * 0.26f, 120.0f, 240.0f);
+                                   ? std::clamp(avail_row_w * 0.16f, std::min(76.0f * ui_scale, max_search_w),
+                                                std::min(104.0f * ui_scale, max_search_w))
+                                   : std::clamp(avail_row_w * 0.26f, std::min(120.0f * ui_scale, max_search_w),
+                                                std::min(240.0f * ui_scale, max_search_w));
     ImGui::SetNextItemWidth(search_w);
-    const char* search_hint = (search_w >= 215.0f)
+    const char* search_hint = (search_w >= 215.0f * ui_scale)
             ? "Search name, label, group, tag..."
             : "Search assets...";
     if (ImGui::InputTextWithHint("##AssetSearch", search_hint, &search_buffer_)) {
@@ -850,14 +878,17 @@ void AssetBrowserPanel::DrawToolbar(AssetBrowserResponsiveTier tier, bool effect
             force_epoch_refresh_ = true;
         }
     }
+    record_toolbar_overflow();
     if (!search_buffer_.empty()) {
-        ImGui::SameLine(0.0f, 2.0f);
+        ImGui::SameLine(0.0f, 2.0f * ui_scale);
         if (ImGui::SmallButton(ICON_MDI_CLOSE "##ClearAssetSearch")) {
             SetSearchText({});
         }
+        record_toolbar_overflow();
     }
 
-    same_line_or_wrap(72.0f);
+    const char* type_filter_label = ICON_MDI_FILTER " Type##AssetTypeFilterBtn";
+    same_line_or_wrap(calc_btn_w(type_filter_label));
     const bool has_advanced_filter =
             query_.required_tool_mechanism_mask != ToolMechanism_None ||
             query_.required_sensor_mask != SensorCapability_None ||
@@ -867,9 +898,10 @@ void AssetBrowserPanel::DrawToolbar(AssetBrowserResponsiveTier tier, bool effect
     if (has_advanced_filter) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.44f, 0.72f, 1.0f));
     }
-    if (ImGui::Button(ICON_MDI_FILTER " Type##AssetTypeFilterBtn")) {
+    if (ImGui::Button(type_filter_label)) {
         ImGui::OpenPopup("##AssetTypeFilterPopup");
     }
+    record_toolbar_overflow();
     if (has_advanced_filter) {
         ImGui::PopStyleColor();
     }
@@ -948,7 +980,7 @@ void AssetBrowserPanel::DrawToolbar(AssetBrowserResponsiveTier tier, bool effect
                 break;
             }
         }
-        ImGui::SetNextItemWidth(175.0f);
+        ImGui::SetNextItemWidth(175.0f * ui_scale);
         if (ImGui::Combo("##AssetSort", &sort_idx, kSortLabels, 6)) {
             SetSortField(kSortValues[std::clamp(sort_idx, 0, 5)]);
         }
@@ -967,11 +999,12 @@ void AssetBrowserPanel::DrawToolbar(AssetBrowserResponsiveTier tier, bool effect
         ImGui::EndPopup();
     }
 
-    same_line_or_wrap(95.0f);
+    same_line_or_wrap(calc_chk_w("Compatible"));
     bool compat = query_.only_compatible_with_selection;
     if (ImGui::Checkbox("Compatible", &compat)) {
         SetOnlyCompatibleWithSelection(compat);
     }
+    record_toolbar_overflow();
     if (ImGui::IsItemHovered()) {
         if (selection_context_.selected_is_mount_joint) {
             ImGui::SetTooltip("Filter tools mountable on the selected terminal Joint3D.");
@@ -984,42 +1017,65 @@ void AssetBrowserPanel::DrawToolbar(AssetBrowserResponsiveTier tier, bool effect
         }
     }
 
-    same_line_or_wrap(68.0f);
-    if (ImGui::Button(view_mode_ == ViewMode::Grid
-                              ? (ICON_MDI_VIEW_GRID " Grid##AssetViewToggle")
-                              : (ICON_MDI_VIEW_LIST " List##AssetViewToggle"))) {
+    const char* view_toggle_label = view_mode_ == ViewMode::Grid
+                                            ? (ICON_MDI_VIEW_GRID " Grid##AssetViewToggle")
+                                            : (ICON_MDI_VIEW_LIST " List##AssetViewToggle");
+    same_line_or_wrap(calc_btn_w(view_toggle_label));
+    if (ImGui::Button(view_toggle_label)) {
         view_mode_ = (view_mode_ == ViewMode::Grid) ? ViewMode::List : ViewMode::Grid;
     }
+    record_toolbar_overflow();
 
     if (view_mode_ == ViewMode::Grid && tier != AssetBrowserResponsiveTier::Compact) {
-        same_line_or_wrap(82.0f);
-        ImGui::SetNextItemWidth(76.0f);
+        const float slider_w = std::clamp(76.0f * ui_scale, 76.0f, 132.0f);
+        same_line_or_wrap(slider_w);
+        ImGui::SetNextItemWidth(slider_w);
         ImGui::SliderFloat("##AssetTileSize", &tile_size_, 64.0f, 160.0f, "%.0fpx");
+        record_toolbar_overflow();
     }
 
-    same_line_or_wrap(32.0f);
-    if (ImGui::Button(ICON_MDI_REFRESH "##AssetRefreshBtn")) {
+    const char* refresh_label = ICON_MDI_REFRESH "##AssetRefreshBtn";
+    same_line_or_wrap(calc_btn_w(refresh_label));
+    if (ImGui::Button(refresh_label)) {
         RefreshIndex(/*force_reparse=*/ImGui::GetIO().KeyShift);
     }
+    record_toolbar_overflow();
     if (ImGui::IsItemHovered()) {
         ImGui::SetTooltip("Refresh project asset index & invalidate changed thumbnails\n(Shift+Click to force full reparse)");
     }
 
-    same_line_or_wrap(86.0f);
-    if (ImGui::Button(effective_details_open ? (ICON_MDI_CHEVRON_RIGHT " Details##ToggleDetails")
-                                             : (ICON_MDI_CHEVRON_LEFT " Details##ToggleDetails"))) {
+    const char* details_label =
+            (tier == AssetBrowserResponsiveTier::Compact)
+                    ? (effective_details_open ? (ICON_MDI_CHEVRON_RIGHT "##ToggleDetails")
+                                              : (ICON_MDI_CHEVRON_LEFT "##ToggleDetails"))
+                    : (effective_details_open ? (ICON_MDI_CHEVRON_RIGHT " Details##ToggleDetails")
+                                              : (ICON_MDI_CHEVRON_LEFT " Details##ToggleDetails"));
+    same_line_or_wrap(calc_btn_w(details_label));
+    if (ImGui::Button(details_label)) {
         if (tier == AssetBrowserResponsiveTier::Wide) {
             show_details_drawer_ = !show_details_drawer_;
         } else {
             narrow_details_drawer_open_ = !narrow_details_drawer_open_;
         }
     }
+    record_toolbar_overflow();
+    if (tier == AssetBrowserResponsiveTier::Compact && ImGui::IsItemHovered()) {
+        ImGui::SetTooltip(effective_details_open ? "Hide Asset Details drawer"
+                                                 : "Show Asset Details drawer");
+    }
 
-    same_line_or_wrap(64.0f);
+    char status_buf[64] = {};
     if (worker_status.running) {
-        ImGui::TextDisabled("Indexing %zu/%zu...", worker_status.scanned_count, worker_status.total_count);
+        std::snprintf(status_buf, sizeof(status_buf), "Indexing %zu/%zu...",
+                      worker_status.scanned_count, worker_status.total_count);
     } else if (snapshot_) {
-        ImGui::TextDisabled("%zu / %zu", filtered_indices_.size(), snapshot_->entries.size());
+        std::snprintf(status_buf, sizeof(status_buf), "%zu / %zu",
+                      filtered_indices_.size(), snapshot_->entries.size());
+    }
+    if (status_buf[0] != '\0') {
+        same_line_or_wrap(ImGui::CalcTextSize(status_buf).x);
+        ImGui::TextDisabled("%s", status_buf);
+        record_toolbar_overflow();
     }
 }
 
@@ -1266,9 +1322,15 @@ void AssetBrowserPanel::DrawAssetContentPane(float pane_width) {
 }
 
 void AssetBrowserPanel::DrawGridView() {
+    const Editor* editor = Editor::GetInstanceOrNull();
+    const float ui_scale = editor != nullptr
+                                   ? editor->GetEffectiveUIScale()
+                                   : std::clamp(ImGui::GetFontSize() / 18.0f, 0.75f, 4.0f);
     const float avail_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
-    const float spacing = 8.0f;
-    const float card_w = std::max(tile_size_ + 28.0f, 136.0f);
+    const float spacing = 8.0f * std::min(ui_scale, 1.5f);
+    const float desired_card_w = std::max(tile_size_ + 28.0f * ui_scale,
+                                          136.0f * std::min(ui_scale, 1.4f));
+    const float card_w = std::min(desired_card_w, std::max(110.0f, avail_w - 4.0f));
     const float label_h = ImGui::GetTextLineHeight() * 2.0f + 12.0f;
     const float card_h = tile_size_ + label_h;
     const float row_stride = card_h + spacing;
@@ -1494,19 +1556,48 @@ void AssetBrowserPanel::DrawGridView() {
 }
 
 void AssetBrowserPanel::DrawListView() {
+    const Editor* editor = Editor::GetInstanceOrNull();
+    const float ui_scale = editor != nullptr
+                                   ? editor->GetEffectiveUIScale()
+                                   : std::clamp(ImGui::GetFontSize() / 18.0f, 0.75f, 4.0f);
+    const float avail_w = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    const float center_dp_w = avail_w / std::max(0.75f, ui_scale);
+
+    const float cell_pad_x = ImGui::GetStyle().CellPadding.x * 2.0f;
+    const float type_col_w = std::max(
+            92.0f * ui_scale,
+            ImGui::CalcTextSize("End-Effector").x + cell_pad_x + 8.0f * ui_scale);
+    const float size_col_w = std::max(
+            72.0f * ui_scale,
+            ImGui::CalcTextSize("999.9 MB").x + cell_pad_x + 6.0f * ui_scale);
+
+    const bool show_size_and_path = (center_dp_w >= 620.0f);
+    const bool show_summary = (center_dp_w >= 360.0f);
+    const int col_count = show_size_and_path ? 5 : (show_summary ? 3 : 2);
+    const char* table_id = (col_count == 5)
+                                   ? "##AssetBrowserListTable_5"
+                                   : ((col_count == 3) ? "##AssetBrowserListTable_3"
+                                                       : "##AssetBrowserListTable_2");
+    last_list_column_count_ = col_count;
+    last_list_type_col_width_ = type_col_w;
+
     const ImGuiTableFlags table_flags =
             ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg |
             ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY |
             ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings;
-    if (!ImGui::BeginTable("##AssetBrowserListTable", 5, table_flags)) {
+    if (!ImGui::BeginTable(table_id, col_count, table_flags)) {
         return;
     }
     ImGui::TableSetupScrollFreeze(0, 1);
-    ImGui::TableSetupColumn("Asset", ImGuiTableColumnFlags_WidthStretch, 2.2f);
-    ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, 92.0f);
-    ImGui::TableSetupColumn("Robotics Summary", ImGuiTableColumnFlags_WidthStretch, 1.6f);
-    ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 72.0f);
-    ImGui::TableSetupColumn("Path", ImGuiTableColumnFlags_WidthStretch, 2.0f);
+    ImGui::TableSetupColumn("Asset", ImGuiTableColumnFlags_WidthStretch, show_size_and_path ? 2.2f : 2.6f);
+    ImGui::TableSetupColumn("Type", ImGuiTableColumnFlags_WidthFixed, type_col_w);
+    if (show_summary) {
+        ImGui::TableSetupColumn("Robotics Summary", ImGuiTableColumnFlags_WidthStretch, 1.6f);
+    }
+    if (show_size_and_path) {
+        ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, size_col_w);
+        ImGui::TableSetupColumn("Path", ImGuiTableColumnFlags_WidthStretch, 2.0f);
+    }
     ImGui::TableHeadersRow();
 
     const int total_items = static_cast<int>(filtered_indices_.size());
@@ -1532,6 +1623,7 @@ void AssetBrowserPanel::DrawListView() {
                     ExecuteDefaultOpenAction(entry);
                 }
             }
+            const bool row_hovered = ImGui::IsItemHovered();
             const ImVec2 rmin = ImGui::GetItemRectMin();
             const ImVec2 rmax = ImGui::GetItemRectMax();
             last_rendered_item_rects_[entry.res_path] = ItemRect{rmin.x, rmin.y, rmax.x, rmax.y};
@@ -1544,17 +1636,32 @@ void AssetBrowserPanel::DrawListView() {
             EmitAssetDragSource(entry, thumb);
             DrawAssetContextMenu(entry);
 
+            if (row_hovered && ImGui::GetDragDropPayload() == nullptr) {
+                ImGui::BeginTooltip();
+                ImGui::Text("%s %s", EntryIcon(entry), entry.file_name.c_str());
+                ImGui::TextDisabled("%s", entry.res_path.c_str());
+                ImGui::Text("Type: %s | %s | %s",
+                            CategoryDisplayName(entry.category),
+                            BuildCardSubtitle(entry).c_str(),
+                            FormatByteSize(entry.file_size_bytes).c_str());
+                ImGui::EndTooltip();
+            }
+
             ImGui::TableSetColumnIndex(1);
             ImGui::TextUnformatted(CategoryDisplayName(entry.category));
 
-            ImGui::TableSetColumnIndex(2);
-            ImGui::TextUnformatted(BuildCardSubtitle(entry).c_str());
+            int next_col = 2;
+            if (show_summary) {
+                ImGui::TableSetColumnIndex(next_col++);
+                ImGui::TextUnformatted(BuildCardSubtitle(entry).c_str());
+            }
+            if (show_size_and_path) {
+                ImGui::TableSetColumnIndex(next_col++);
+                ImGui::TextUnformatted(FormatByteSize(entry.file_size_bytes).c_str());
 
-            ImGui::TableSetColumnIndex(3);
-            ImGui::TextUnformatted(FormatByteSize(entry.file_size_bytes).c_str());
-
-            ImGui::TableSetColumnIndex(4);
-            ImGui::TextDisabled("%s", entry.directory_path.c_str());
+                ImGui::TableSetColumnIndex(next_col++);
+                ImGui::TextDisabled("%s", entry.directory_path.c_str());
+            }
 
             ImGui::PopID();
         }
@@ -1580,7 +1687,11 @@ void AssetBrowserPanel::DrawDetailsDrawer(float pane_width) {
 
     // Compact horizontal header: square studio thumbnail beside title, path, type & key counts
     // so Preview, Type, Mount, Action Buttons, Dependencies, and Used By stay visible above the fold.
-    const float preview_px = 64.0f;
+    const Editor* scale_editor = Editor::GetInstanceOrNull();
+    const float ui_scale = scale_editor != nullptr
+                                   ? scale_editor->GetEffectiveUIScale()
+                                   : std::clamp(ImGui::GetFontSize() / 18.0f, 0.75f, 4.0f);
+    const float preview_px = std::clamp(56.0f * ui_scale, 56.0f, 84.0f);
     AssetThumbnailView thumb;
     if (thumbnail_service_ && CanRequestThumbnail(*entry)) {
         thumb = thumbnail_service_->RequestOrGet(
@@ -1659,6 +1770,20 @@ void AssetBrowserPanel::DrawDetailsDrawer(float pane_width) {
         ImGui::PopTextWrapPos();
     }
 
+    const float details_action_start_x = ImGui::GetCursorScreenPos().x;
+    const float details_action_right_x = details_action_start_x + std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    const float action_btn_gap = 4.0f * ui_scale;
+    auto calc_small_btn_w = [&](const char* label) -> float {
+        return ImGui::CalcTextSize(label, nullptr, true).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+    };
+    auto details_same_line_or_wrap = [&](const char* label) {
+        const float cur_right = ImGui::GetItemRectMax().x;
+        if (cur_right > details_action_start_x &&
+            cur_right + action_btn_gap + calc_small_btn_w(label) <= details_action_right_x) {
+            ImGui::SameLine(0.0f, action_btn_gap);
+        }
+    };
+
     if (entry->file_kind == AssetFileKind::SceneJscn) {
         const char* primary_label =
                 (compat.compatible && compat.kind == AssetMountCompatibilityKind::MountableOnJoint)
@@ -1670,22 +1795,25 @@ void AssetBrowserPanel::DrawDetailsDrawer(float pane_width) {
             ExecutePrimaryInsertOrMountAction(*entry);
         }
         if (selection_context_.selected_is_scene_instance) {
-            ImGui::SameLine(0.0f, 4.0f);
-            if (ImGui::SmallButton(ICON_MDI_SWAP_HORIZONTAL " Replace")) {
+            const char* replace_label = ICON_MDI_SWAP_HORIZONTAL " Replace";
+            details_same_line_or_wrap(replace_label);
+            if (ImGui::SmallButton(replace_label)) {
                 ExecuteReplaceSelectedAction(*entry);
             }
         }
         if (!can_scene_edit) ImGui::EndDisabled();
 
-        ImGui::SameLine(0.0f, 4.0f);
+        const char* open_label = ICON_MDI_OPEN_IN_NEW " Open";
+        details_same_line_or_wrap(open_label);
         if (!entry->parse_ok) ImGui::BeginDisabled();
-        if (ImGui::SmallButton(ICON_MDI_OPEN_IN_NEW " Open")) {
+        if (ImGui::SmallButton(open_label)) {
             ExecuteDefaultOpenAction(*entry);
         }
         if (!entry->parse_ok) ImGui::EndDisabled();
         if (thumbnail_service_ && CanRequestThumbnail(*entry)) {
-            ImGui::SameLine(0.0f, 4.0f);
-            if (ImGui::SmallButton(ICON_MDI_REFRESH "##RebuildThumb")) {
+            const char* rebuild_label = ICON_MDI_REFRESH "##RebuildThumb";
+            details_same_line_or_wrap(rebuild_label);
+            if (ImGui::SmallButton(rebuild_label)) {
                 thumbnail_service_->InvalidateAsset(entry->res_path);
             }
             if (ImGui::IsItemHovered()) {
@@ -1710,8 +1838,9 @@ void AssetBrowserPanel::DrawDetailsDrawer(float pane_width) {
         }
         if (!can_exec) ImGui::EndDisabled();
         if (thumbnail_service_ && CanRequestThumbnail(*entry)) {
-            ImGui::SameLine(0.0f, 4.0f);
-            if (ImGui::SmallButton(ICON_MDI_REFRESH "##RebuildThumb")) {
+            const char* rebuild_label = ICON_MDI_REFRESH "##RebuildThumb";
+            details_same_line_or_wrap(rebuild_label);
+            if (ImGui::SmallButton(rebuild_label)) {
                 thumbnail_service_->InvalidateAsset(entry->res_path);
             }
             if (ImGui::IsItemHovered()) {
