@@ -232,14 +232,20 @@ public:
             state_valid_[i] = state_valid ? 1 : 0;
         }
     }
+    void ValidateRestoredClocks(const std::vector<SimulationEnvironmentClock>& clocks) const {
+        RequireOpen();
+        if (clocks.size() != clocks_.size() || std::any_of(clocks.begin(), clocks.end(),
+                [this](const auto& clock) {
+                    return !std::isfinite(clock.time) || clock.time < 0.0 ||
+                           clock.tick != clock.microstep / substeps_;
+                })) {
+            throw std::invalid_argument("Invalid restored simulation clocks");
+        }
+    }
     // Executor adapters call this only after successfully restoring the matching
     // backend checkpoint. It is not a public state-editing operation.
     void SetRestoredClocks(std::vector<SimulationEnvironmentClock> clocks) {
-        RequireOpen();
-        if (clocks.size() != clocks_.size() || std::any_of(clocks.begin(), clocks.end(),
-                [](const auto& clock) { return !std::isfinite(clock.time) || clock.time < 0; })) {
-            throw std::invalid_argument("Invalid restored simulation clocks");
-        }
+        ValidateRestoredClocks(clocks);
         clocks_ = std::move(clocks);
         for (std::size_t i = 0; i < clocks_.size(); ++i) {
             state_valid_[i] = clocks_[i].faulted ? 0 : 1;

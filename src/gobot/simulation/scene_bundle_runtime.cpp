@@ -1534,16 +1534,62 @@ bool SceneBundleRuntime::RestoreCheckpoint(const BundleRuntimeCheckpoint& checkp
         last_error_ = "BundleRuntimeCheckpoint clock cannot be faulted.";
         return false;
     }
-    if (!world_->RestoreCheckpoint(checkpoint.physics_checkpoint, {0})) {
-        last_error_ = world_->GetLastError();
+    if (!std::isfinite(checkpoint.clock.time) || checkpoint.clock.time < 0.0) {
+        last_error_ = "BundleRuntimeCheckpoint clock.time must be finite and non-negative.";
         return false;
     }
+    if (checkpoint.clock.microstep != checkpoint.clock.tick) {
+        last_error_ = "BundleRuntimeCheckpoint clock.microstep must equal clock.tick.";
+        return false;
+    }
+    const double expected_time_s =
+            static_cast<double>(checkpoint.clock.tick) * fixed_time_step_s_;
+    if (!std::isfinite(expected_time_s)) {
+        last_error_ = "BundleRuntimeCheckpoint clock.tick overflows representable simulation time.";
+        return false;
+    }
+    const double time_rel_tol =
+            (sizeof(RealType) >= sizeof(double)) ? 1.0e-9 : 1.0e-5;
+    const double time_tol =
+            (checkpoint.clock.tick == 0)
+                    ? 0.0
+                    : std::max(1.0e-9, expected_time_s * time_rel_tol);
+    if (std::abs(checkpoint.clock.time - expected_time_s) > time_tol) {
+        last_error_ =
+                "BundleRuntimeCheckpoint clock.time is inconsistent with clock.tick and fixed_time_step_s.";
+        return false;
+    }
+    if (checkpoint.physics_checkpoint->HasEnvironmentSimTime(0)) {
+        const double phys_time_s = checkpoint.physics_checkpoint->GetEnvironmentSimTime(0);
+        if (!std::isfinite(phys_time_s) || phys_time_s < 0.0) {
+            last_error_ = "BundleRuntimeCheckpoint physics simulation time is invalid.";
+            return false;
+        }
+        const double phys_tol =
+                (checkpoint.clock.tick == 0 && phys_time_s == 0.0)
+                        ? 0.0
+                        : std::max(1.0e-9, std::max(expected_time_s, phys_time_s) * time_rel_tol);
+        if (std::abs(checkpoint.clock.time - phys_time_s) > phys_tol) {
+            last_error_ =
+                    "BundleRuntimeCheckpoint clock.time does not match captured physics simulation time.";
+            return false;
+        }
+    }
+
+    std::vector<SimulationEnvironmentClock> restored_clocks{checkpoint.clock};
     try {
-        session_->SetRestoredClocks({checkpoint.clock});
+        session_->ValidateRestoredClocks(restored_clocks);
     } catch (const std::exception& error) {
         last_error_ = error.what();
         return false;
     }
+
+    if (!world_->RestoreCheckpoint(checkpoint.physics_checkpoint, {0})) {
+        last_error_ = world_->GetLastError();
+        return false;
+    }
+
+    session_->SetRestoredClocks(std::move(restored_clocks));
     accumulator_s_ = checkpoint.accumulator_s;
     paused_ = checkpoint.paused;
     last_error_.clear();

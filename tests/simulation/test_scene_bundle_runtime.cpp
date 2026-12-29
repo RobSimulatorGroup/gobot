@@ -158,14 +158,14 @@ void ReSignBundleDirectory(const std::filesystem::path& bundle_dir) {
 //         positioned 6 mm above payload_box top face so engagement succeeds immediately!)
 //   - Dynamic standalone RigidBody3D "payload_box" (1.2 kg) resting on table_top under suction_pad
 //   - Floating robot "free_drone" with non-identity quaternion and initial linear/angular velocities
-Node3D* CreateRuntimeTestWorkcell() {
+Node3D* CreateRuntimeTestWorkcell(double fixed_dt_s = 0.004) {
     auto* root = Object::New<Node3D>();
     root->SetName("RuntimeWorkcell");
     root->SetStableId("runtime_workcell");
 
     auto* ps = Object::New<PhysicsSettings>();
     ps->SetName("PhysicsSettings");
-    ps->SetFixedTimeStep(static_cast<RealType>(0.004));
+    ps->SetFixedTimeStep(static_cast<RealType>(fixed_dt_s));
     ps->SetGravity(Vector3(0.0, 0.0, static_cast<RealType>(-9.80665)));
     root->AddChild(ps);
 
@@ -1285,6 +1285,268 @@ TEST(SceneBundleRuntimeTest, checkpoint_capture_and_restore_determinism) {
     ASSERT_TRUE(runtime.QueryGeneralizedState(&gen_b));
     ExpectGeneralizedStatesBitExact(gen_a, gen_b, "checkpoint_branch_a_vs_b_gen");
     ExpectObservationsBitExact(obs_a, obs_b, true, "checkpoint_branch_a_vs_b_obs");
+}
+
+TEST(SceneBundleRuntimeTest, restore_checkpoint_failure_is_atomic_and_preserves_state) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend not compiled in.";
+    }
+
+    TempDirGuard tmp("checkpoint_atomic");
+    TempProject proj("checkpoint_atomic");
+    Node3D* root = CreateRuntimeTestWorkcell();
+    const auto bundle_dir = tmp.dir / "bundle";
+    std::string export_err;
+    ASSERT_TRUE(ExportWorkcellBundle(root, bundle_dir, true, &export_err)) << export_err;
+
+    // Export a second distinct bundle (different fixed_time_step -> different artifact digest)
+    // to verify foreign physics_checkpoint rejection is also atomic even if bundle_digest is forged.
+    const auto other_bundle_dir = tmp.dir / "other_bundle";
+    auto* other_root = CreateRuntimeTestWorkcell(/*fixed_dt_s=*/0.005);
+    ASSERT_TRUE(ExportWorkcellBundle(other_root, other_bundle_dir, true, &export_err)) << export_err;
+    Object::Delete(other_root);
+    Object::Delete(root);
+
+    SceneBundleRuntime rt_a;
+    SceneBundleRuntime rt_twin;
+    ASSERT_TRUE(rt_a.Load(bundle_dir.string(), MakeRuntimeLoadOptions(/*start_paused=*/false)).ok);
+    ASSERT_TRUE(rt_twin.Load(bundle_dir.string(), MakeRuntimeLoadOptions(/*start_paused=*/false)).ok);
+
+    // Drive both runtimes identically to tick 15 (t = 0.060 s) and capture a valid checkpoint.
+    for (SceneBundleRuntime* rt : {&rt_a, &rt_twin}) {
+        ASSERT_TRUE(rt->SetJointControl("arm_bot", "shoulder_joint", PhysicsJointControlMode::Position, 0.5));
+        ASSERT_TRUE(rt->AttachAttachmentPad({"gantry_bot", "suction_pad"}).IsValid());
+        ASSERT_TRUE(rt->SetJointControl("gantry_bot", "lift_joint", PhysicsJointControlMode::Position, 0.10));
+        ASSERT_TRUE(rt->Step(15).ok);
+    }
+
+    BundleRuntimeCheckpoint valid_cp;
+    ASSERT_TRUE(rt_a.CaptureCheckpoint(&valid_cp));
+    ASSERT_TRUE(valid_cp.IsValid());
+    ASSERT_EQ(valid_cp.clock.tick, 15U);
+    ASSERT_EQ(valid_cp.clock.microstep, 15U);
+    ASSERT_NEAR(valid_cp.clock.time, 0.060, 1.0e-5);
+
+    // Capture a foreign checkpoint from the second bundle at tick 12 (t = 0.060 s).
+    SceneBundleRuntime rt_other;
+    ASSERT_TRUE(rt_other.Load(other_bundle_dir.string(), MakeRuntimeLoadOptions(/*start_paused=*/false)).ok);
+    ASSERT_TRUE(rt_other.Step(12).ok);
+    BundleRuntimeCheckpoint foreign_cp;
+    ASSERT_TRUE(rt_other.CaptureCheckpoint(&foreign_cp));
+    ASSERT_TRUE(foreign_cp.IsValid());
+
+    // Advance both rt_a and rt_twin identically to tick 50 (t = 0.200 s) with active external force,
+    // engaged suction pad, unpaused state, and a non-zero sub-step accumulator (0.5 * dt).
+    const double half_dt = 0.5 * rt_a.GetFixedTimeStep();
+    for (SceneBundleRuntime* rt : {&rt_a, &rt_twin}) {
+        ASSERT_TRUE(rt->SetJointControl("arm_bot", "wrist_joint", PhysicsJointControlMode::Effort, 1.2));
+        ASSERT_TRUE(rt->SetLinkExternalForce("payload_box", "payload_box", {0.90, 0.0, 0.12}, {2.0, -1.0, 0.0}));
+        ASSERT_TRUE(rt->Step(35).ok);
+        const auto adv_half = rt->Advance(half_dt);
+        ASSERT_TRUE(adv_half.ok);
+        ASSERT_EQ(adv_half.ticks_executed, 0U);
+    }
+
+    ASSERT_EQ(rt_a.GetTick(), 50U);
+    ASSERT_NEAR(rt_a.GetSimTime(), 0.200, 1.0e-4);
+    ASSERT_FALSE(rt_a.IsPaused());
+    ASSERT_DOUBLE_EQ(rt_a.GetAccumulator(), half_dt);
+
+    const BundleRuntimeObservation obs_before = rt_a.GetObservation();
+    PhysicsGeneralizedState gen_before;
+    ASSERT_TRUE(rt_a.QueryGeneralizedState(&gen_before));
+    ASSERT_NEAR(gen_before.sim_time_s, 0.200, 1.0e-4);
+    ASSERT_EQ(obs_before.attachment_pads.size(), 1U);
+    ASSERT_TRUE(obs_before.attachment_pads[0].attached);
+    const DynamicAttachmentHandle pad_handle_before = obs_before.attachment_pads[0].active_handle;
+    ASSERT_TRUE(pad_handle_before.IsValid());
+
+    auto expect_unchanged_after_failed_restore =
+            [&](const std::string& case_name, const BundleRuntimeCheckpoint& bad_cp) {
+                SCOPED_TRACE(case_name);
+                EXPECT_FALSE(rt_a.RestoreCheckpoint(bad_cp));
+                EXPECT_FALSE(rt_a.GetLastError().empty());
+                EXPECT_FALSE(rt_a.IsFaulted());
+                EXPECT_TRUE(rt_a.IsStateValid());
+                EXPECT_FALSE(rt_a.IsPaused());
+                EXPECT_EQ(rt_a.GetEpisode(), obs_before.episode);
+                EXPECT_EQ(rt_a.GetTick(), 50U);
+                EXPECT_DOUBLE_EQ(rt_a.GetSimTime(), obs_before.sim_time_s);
+                EXPECT_DOUBLE_EQ(rt_a.GetAccumulator(), half_dt);
+
+                PhysicsGeneralizedState gen_now;
+                ASSERT_TRUE(rt_a.QueryGeneralizedState(&gen_now));
+                EXPECT_DOUBLE_EQ(gen_now.sim_time_s, gen_before.sim_time_s);
+                ExpectGeneralizedStatesBitExact(gen_before, gen_now, case_name + "_gen");
+
+                const BundleRuntimeObservation obs_now = rt_a.GetObservation();
+                ExpectObservationsBitExact(obs_before, obs_now, true, case_name + "_obs");
+                ASSERT_EQ(obs_now.attachment_pads.size(), 1U);
+                EXPECT_TRUE(obs_now.attachment_pads[0].attached);
+                EXPECT_EQ(obs_now.attachment_pads[0].active_handle.slot, pad_handle_before.slot);
+                EXPECT_EQ(obs_now.attachment_pads[0].active_handle.generation, pad_handle_before.generation);
+                ASSERT_EQ(obs_now.dynamic_attachments.size(), obs_before.dynamic_attachments.size());
+                for (std::size_t i = 0; i < obs_now.dynamic_attachments.size(); ++i) {
+                    EXPECT_EQ(obs_now.dynamic_attachments[i].active, obs_before.dynamic_attachments[i].active);
+                    EXPECT_EQ(obs_now.dynamic_attachments[i].handle.slot,
+                              obs_before.dynamic_attachments[i].handle.slot);
+                    EXPECT_EQ(obs_now.dynamic_attachments[i].handle.generation,
+                              obs_before.dynamic_attachments[i].handle.generation);
+                }
+            };
+
+    // 1. Negative time (e.g. clock.time = -1.0 and small negative value)
+    {
+        BundleRuntimeCheckpoint bad = valid_cp;
+        bad.clock.time = -1.0;
+        expect_unchanged_after_failed_restore("negative_time_minus_1", bad);
+    }
+    {
+        BundleRuntimeCheckpoint bad = valid_cp;
+        bad.clock.time = -1.0e-9;
+        expect_unchanged_after_failed_restore("negative_time_small", bad);
+    }
+    // 2. Non-finite clock.time (NaN, +Inf, -Inf)
+    {
+        BundleRuntimeCheckpoint bad = valid_cp;
+        bad.clock.time = std::numeric_limits<double>::quiet_NaN();
+        expect_unchanged_after_failed_restore("nan_time", bad);
+    }
+    {
+        BundleRuntimeCheckpoint bad = valid_cp;
+        bad.clock.time = std::numeric_limits<double>::infinity();
+        expect_unchanged_after_failed_restore("pos_inf_time", bad);
+    }
+    {
+        BundleRuntimeCheckpoint bad = valid_cp;
+        bad.clock.time = -std::numeric_limits<double>::infinity();
+        expect_unchanged_after_failed_restore("neg_inf_time", bad);
+    }
+    // 3. Clock internal & physics-time inconsistencies
+    {
+        BundleRuntimeCheckpoint bad = valid_cp;
+        bad.clock.microstep = 14U;
+        expect_unchanged_after_failed_restore("microstep_mismatch", bad);
+    }
+    {
+        BundleRuntimeCheckpoint bad = valid_cp;
+        bad.clock.tick = 14U;
+        bad.clock.microstep = 14U;
+        expect_unchanged_after_failed_restore("tick_less_than_time", bad);
+    }
+    {
+        BundleRuntimeCheckpoint bad = valid_cp;
+        bad.clock.time = valid_cp.clock.time + 0.001;
+        expect_unchanged_after_failed_restore("time_shifted_off_tick_dt", bad);
+    }
+    {
+        BundleRuntimeCheckpoint bad = valid_cp;
+        bad.clock.tick = 0U;
+        bad.clock.microstep = 0U;
+        expect_unchanged_after_failed_restore("zero_tick_nonzero_time", bad);
+    }
+    {
+        BundleRuntimeCheckpoint bad = valid_cp;
+        bad.clock.tick = 50U;
+        bad.clock.microstep = 50U;
+        bad.clock.time = 50.0 * rt_a.GetFixedTimeStep();
+        expect_unchanged_after_failed_restore("forged_consistent_clock_vs_physics_time", bad);
+    }
+    // 4. Faulted clock, invalid accumulator, mismatched digest, empty checkpoint
+    {
+        BundleRuntimeCheckpoint bad = valid_cp;
+        bad.clock.faulted = true;
+        expect_unchanged_after_failed_restore("faulted_clock", bad);
+    }
+    {
+        BundleRuntimeCheckpoint bad = valid_cp;
+        bad.accumulator_s = -1.0e-4;
+        expect_unchanged_after_failed_restore("negative_accumulator", bad);
+    }
+    {
+        BundleRuntimeCheckpoint bad = valid_cp;
+        bad.accumulator_s = std::numeric_limits<double>::quiet_NaN();
+        expect_unchanged_after_failed_restore("nan_accumulator", bad);
+    }
+    {
+        BundleRuntimeCheckpoint bad = valid_cp;
+        bad.accumulator_s = std::numeric_limits<double>::infinity();
+        expect_unchanged_after_failed_restore("inf_accumulator", bad);
+    }
+    {
+        BundleRuntimeCheckpoint bad = valid_cp;
+        bad.bundle_digest = "0000000000000000000000000000000000000000000000000000000000000000";
+        expect_unchanged_after_failed_restore("mismatched_bundle_digest", bad);
+    }
+    {
+        BundleRuntimeCheckpoint bad;
+        expect_unchanged_after_failed_restore("empty_invalid_checkpoint", bad);
+    }
+    // 5. Foreign physics_checkpoint with forged bundle_digest and forged matching clock
+    {
+        BundleRuntimeCheckpoint bad = valid_cp;
+        bad.physics_checkpoint = foreign_cp.physics_checkpoint;
+        expect_unchanged_after_failed_restore("foreign_physics_checkpoint_forged_digest", bad);
+    }
+
+    // 6. Continuing simulation after all failed restores must match the untouched twin bit-for-bit,
+    //    including consuming the preserved 0.5*dt accumulator and stepping with the preserved pad!
+    {
+        const auto adv_a = rt_a.Advance(half_dt);
+        const auto adv_twin = rt_twin.Advance(half_dt);
+        ASSERT_TRUE(adv_a.ok);
+        ASSERT_TRUE(adv_twin.ok);
+        EXPECT_EQ(adv_a.ticks_executed, 1U);
+        EXPECT_EQ(adv_twin.ticks_executed, 1U);
+        EXPECT_EQ(rt_a.GetTick(), 51U);
+        EXPECT_EQ(rt_twin.GetTick(), 51U);
+
+        for (int t = 0; t < 20; ++t) {
+            if (t == 5) {
+                ASSERT_TRUE(rt_a.SetJointControl("arm_bot", "shoulder_joint", PhysicsJointControlMode::Position, -0.2));
+                ASSERT_TRUE(rt_twin.SetJointControl("arm_bot", "shoulder_joint", PhysicsJointControlMode::Position, -0.2));
+            } else if (t == 10) {
+                ASSERT_TRUE(rt_a.ReleaseAttachmentPad({"gantry_bot", "suction_pad"}));
+                ASSERT_TRUE(rt_twin.ReleaseAttachmentPad({"gantry_bot", "suction_pad"}));
+            }
+            ASSERT_TRUE(rt_a.Step(1).ok);
+            ASSERT_TRUE(rt_twin.Step(1).ok);
+        }
+
+        PhysicsGeneralizedState gen_a_cont;
+        PhysicsGeneralizedState gen_twin_cont;
+        ASSERT_TRUE(rt_a.QueryGeneralizedState(&gen_a_cont));
+        ASSERT_TRUE(rt_twin.QueryGeneralizedState(&gen_twin_cont));
+        ExpectGeneralizedStatesBitExact(gen_a_cont, gen_twin_cont, "post_failed_restore_continue_gen");
+        ExpectObservationsBitExact(
+                rt_a.GetObservation(), rt_twin.GetObservation(), true, "post_failed_restore_continue_obs");
+    }
+
+    // 7. Verify paused=true is preserved when a failed restore passes a checkpoint with paused=false.
+    {
+        ASSERT_TRUE(rt_a.Pause());
+        ASSERT_TRUE(rt_a.IsPaused());
+        ASSERT_DOUBLE_EQ(rt_a.GetAccumulator(), 0.0);
+        BundleRuntimeCheckpoint bad = valid_cp;
+        bad.paused = false;
+        bad.clock.time = -0.5;
+        EXPECT_FALSE(rt_a.RestoreCheckpoint(bad));
+        EXPECT_TRUE(rt_a.IsPaused());
+        const auto adv_paused = rt_a.Advance(0.02);
+        EXPECT_TRUE(adv_paused.ok);
+        EXPECT_EQ(adv_paused.ticks_executed, 0U);
+        EXPECT_EQ(rt_a.GetTick(), 71U);
+    }
+
+    // 8. Finally, restoring the unmodified valid checkpoint still succeeds cleanly.
+    ASSERT_TRUE(rt_a.RestoreCheckpoint(valid_cp));
+    EXPECT_EQ(rt_a.GetTick(), 15U);
+    EXPECT_NEAR(rt_a.GetSimTime(), 0.060, 1.0e-5);
+    EXPECT_FALSE(rt_a.IsPaused());
+    PhysicsGeneralizedState gen_restored;
+    ASSERT_TRUE(rt_a.QueryGeneralizedState(&gen_restored));
+    EXPECT_NEAR(gen_restored.sim_time_s, 0.060, 1.0e-5);
+    EXPECT_TRUE(rt_a.GetObservation().attachment_pads[0].attached);
 }
 
 TEST(SceneBundleRuntimeTest, live_simulation_server_trajectory_parity) {

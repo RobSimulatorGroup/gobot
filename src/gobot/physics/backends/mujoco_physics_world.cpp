@@ -987,8 +987,16 @@ Ref<PhysicsRuntimeCheckpoint> MuJoCoPhysicsWorld::CaptureCheckpoint() const {
     checkpoint->backend_state_blobs_.resize(environment_count);
     checkpoint->dynamic_attachment_slots_.resize(environment_count);
     checkpoint->attachment_pad_states_.resize(environment_count);
+    checkpoint->environment_sim_times_s_.resize(environment_count, 0.0);
     for (std::size_t i = 0; i < environment_count; ++i) {
         checkpoint->backend_state_blobs_[i] = batch_runtime_->Capture(static_cast<int>(i));
+        {
+            mujoco_detail::MuJoCoBatch::Lease runtime_access(
+                    batch_runtime_.get(), static_cast<int>(i));
+            const auto* data = static_cast<const mjData*>(DataForEnvironment(i));
+            checkpoint->environment_sim_times_s_[i] =
+                    data != nullptr ? static_cast<double>(data->time) : 0.0;
+        }
         if (i < env_dynamic_attachments_.size()) {
             auto& saved_slots = checkpoint->dynamic_attachment_slots_[i];
             saved_slots.reserve(env_dynamic_attachments_[i].size());
@@ -1056,13 +1064,19 @@ bool MuJoCoPhysicsWorld::RestoreCheckpoint(
     if (checkpoint->backend_state_blobs_.size() != environment_count ||
         checkpoint->controller_states_.size() != joint_bindings_.size() * environment_count ||
         checkpoint->dynamic_attachment_slots_.size() != environment_count ||
-        checkpoint->attachment_pad_states_.size() != environment_count) {
+        checkpoint->attachment_pad_states_.size() != environment_count ||
+        checkpoint->environment_sim_times_s_.size() != environment_count) {
         SetLastError("MuJoCo runtime checkpoint payload has incompatible dimensions.");
         return false;
     }
     for (const std::size_t environment_index : resolved_indices) {
         if (checkpoint->backend_state_blobs_[environment_index].empty()) {
             SetLastError("MuJoCo runtime checkpoint payload is empty.");
+            return false;
+        }
+        if (!std::isfinite(checkpoint->environment_sim_times_s_[environment_index]) ||
+            checkpoint->environment_sim_times_s_[environment_index] < 0.0) {
+            SetLastError("MuJoCo runtime checkpoint simulation time is invalid.");
             return false;
         }
         if (checkpoint->dynamic_attachment_slots_[environment_index].size() !=
