@@ -2037,6 +2037,32 @@ struct PhysicsSceneState {
     std::size_t total_deformable_count{0};
 };
 
+struct PhysicsGeneralizedLinkPose {
+    std::size_t robot_index{0};
+    std::size_t link_index{0};
+    std::array<double, 3> position_m{0.0, 0.0, 0.0};
+    std::array<double, 4> quaternion_wxyz{1.0, 0.0, 0.0, 0.0};
+};
+
+// Backend-neutral double-precision snapshot of generalized coordinates,
+// internal solver/actuation buffers, and body world poses.
+struct PhysicsGeneralizedState {
+    double sim_time_s{0.0};
+    std::vector<double> qpos0;
+    std::vector<double> qpos;
+    std::vector<double> qvel;
+    std::vector<double> ctrl;
+    std::vector<double> act;
+    std::vector<double> qacc;
+    std::vector<double> qacc_warmstart;
+    std::vector<double> qfrc_applied;
+    std::vector<double> xfrc_applied;
+    std::vector<double> mocap_pos;
+    std::vector<double> mocap_quat;
+    std::vector<std::uint8_t> dynamic_eq_active;
+    std::vector<PhysicsGeneralizedLinkPose> link_world_poses;
+};
+
 struct PhysicsDynamicAttachmentCheckpointSlot {
     bool active{false};
     bool pending_first_step{false};
@@ -2071,6 +2097,14 @@ public:
     const std::string& GetArtifactDigest() const { return artifact_digest_; }
     std::size_t GetEnvironmentCount() const { return environment_count_; }
     RealType GetFixedTimeStep() const { return fixed_time_step_; }
+    bool HasEnvironmentSimTime(std::size_t environment_index = 0) const {
+        return environment_index < environment_sim_times_s_.size();
+    }
+    double GetEnvironmentSimTime(std::size_t environment_index = 0) const {
+        return environment_index < environment_sim_times_s_.size()
+                       ? environment_sim_times_s_[environment_index]
+                       : std::numeric_limits<double>::quiet_NaN();
+    }
 
 private:
     friend class PhysicsWorld;
@@ -2089,6 +2123,7 @@ private:
     std::vector<JointControllerRuntimeState> controller_states_;
     std::vector<std::vector<PhysicsDynamicAttachmentCheckpointSlot>> dynamic_attachment_slots_;
     std::vector<std::vector<PhysicsAttachmentPadCheckpointEntry>> attachment_pad_states_;
+    std::vector<double> environment_sim_times_s_;
 };
 
 } // namespace gobot

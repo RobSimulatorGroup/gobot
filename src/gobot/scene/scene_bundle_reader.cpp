@@ -326,6 +326,7 @@ bool SceneBundleReader::BuildPhysicsBundleContract(
     c.disable_nativeccd = d.physics_settings.disable_nativeccd;
     c.enable_sleep = d.physics_settings.enable_sleep;
     c.enable_contact_override = d.physics_settings.enable_contact_override;
+    c.content_digest = art.content_digest;
 
     const double auto_tol = bundle.preview_f32 ? 1.0e-5 : 1.0e-12;
     c.numeric_tolerance = auto_tol;

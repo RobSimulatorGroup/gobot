@@ -126,6 +126,22 @@ bool PhysicsWorld::Build(PhysicsSceneSnapshot scene_snapshot) {
     return true;
 }
 
+bool PhysicsWorld::BuildFromCompiledBundle(
+        PhysicsSceneSnapshot scene_snapshot,
+        const PhysicsBundleContract& contract,
+        PhysicsBundleVerificationReport* out_report) {
+    GOB_UNUSED(scene_snapshot);
+    GOB_UNUSED(contract);
+    SetLastError("Selected physics backend does not support loading compiled scene bundles.");
+    if (out_report != nullptr) {
+        *out_report = {};
+        out_report->ok = false;
+        out_report->error_code = "backend_unavailable";
+        out_report->error = last_error_;
+    }
+    return false;
+}
+
 bool PhysicsWorld::RestoreCompatibleState(const PhysicsSceneState& previous_state) {
     for (PhysicsRobotState& robot_state : scene_state_.robots) {
         const PhysicsRobotState* previous_robot_state = FindRobotState(previous_state, robot_state.name);
@@ -1175,6 +1191,13 @@ const PhysicsSceneArtifact* PhysicsWorld::GetSceneArtifact() const {
 
 const PhysicsSceneState& PhysicsWorld::GetSceneState() const {
     return scene_state_;
+}
+
+bool PhysicsWorld::QueryGeneralizedState(PhysicsGeneralizedState* out_state,
+                                         std::size_t environment_index) const {
+    GOB_UNUSED(out_state);
+    GOB_UNUSED(environment_index);
+    return false;
 }
 
 PhysicsJointState* PhysicsWorld::FindJointState(const std::string& robot_name,

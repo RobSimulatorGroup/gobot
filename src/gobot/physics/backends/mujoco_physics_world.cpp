@@ -422,6 +422,222 @@ bool MuJoCoPhysicsWorld::Build(PhysicsSceneSnapshot scene_snapshot) {
 #endif
 }
 
+bool MuJoCoPhysicsWorld::BuildFromCompiledBundle(
+        PhysicsSceneSnapshot scene_snapshot,
+        const PhysicsBundleContract& contract,
+        PhysicsBundleVerificationReport* out_report) {
+    GOBOT_PROFILE_ZONE("MuJoCoPhysicsWorld::BuildFromCompiledBundle");
+    auto fail = [&](const char* code, std::string message) {
+        SetLastError(message);
+        if (out_report != nullptr) {
+            *out_report = {};
+            out_report->ok = false;
+            out_report->error_code = code;
+            out_report->error = std::move(message);
+        }
+        return false;
+    };
+
+    if (!available_) {
+        return fail("backend_unavailable", GetUnavailableReason());
+    }
+
+#ifdef GOBOT_HAS_MUJOCO
+    if (contract.robots.size() != scene_snapshot.robots.size()) {
+        return fail("model_descriptor_mismatch",
+                    fmt::format("Compiled bundle robot count ({}) disagrees with snapshot robot count ({}).",
+                                contract.robots.size(), scene_snapshot.robots.size()));
+    }
+    for (std::size_t i = 0; i < contract.robots.size(); ++i) {
+        if (contract.robots[i].name != scene_snapshot.robots[i].name) {
+            return fail("model_descriptor_mismatch",
+                        fmt::format("Compiled bundle robot[{}] name '{}' disagrees with snapshot robot '{}'.",
+                                    i, contract.robots[i].name, scene_snapshot.robots[i].name));
+        }
+    }
+
+    std::unique_ptr<mjModel, mujoco_detail::ModelDeleter> loaded_model;
+    std::unique_ptr<mjData, mujoco_detail::DataDeleter> loaded_data;
+    PhysicsBundleVerificationReport report;
+    std::vector<int> dynamic_eq_ids;
+    if (!mujoco_detail::LoadAndVerifyBundleModel(
+                contract, &loaded_model, &loaded_data, &report, &dynamic_eq_ids)) {
+        SetLastError(report.error.empty() ? "Failed to verify compiled MuJoCo scene bundle." : report.error);
+        if (out_report != nullptr) {
+            *out_report = std::move(report);
+        }
+        return false;
+    }
+    loaded_data.reset();
+
+    PhysicsWorld::Build(std::move(scene_snapshot));
+    ClearExternalForces();
+    ClearDeformableExternalForces();
+    FreeModel();
+
+    model_ = loaded_model.release();
+
+    scene_artifact_ = {};
+    scene_artifact_.schema_version = 3;
+    scene_artifact_.backend = PhysicsBackendType::MuJoCoCpu;
+    scene_artifact_.producer = "gobot_scene_bundle";
+    scene_artifact_.format = "mjcf";
+    scene_artifact_.content = contract.compiled_xml_bytes;
+    if (!contract.content_digest.empty()) {
+        scene_artifact_.content_digest = contract.content_digest;
+    } else {
+        std::uint64_t digest = 14695981039346656037ULL;
+        for (const unsigned char byte : contract.compiled_xml_bytes) {
+            digest ^= byte;
+            digest *= 1099511628211ULL;
+        }
+        scene_artifact_.content_digest = fmt::format("fnv1a64:{:016x}", digest);
+    }
+    scene_artifact_.nq = report.nq;
+    scene_artifact_.nv = report.nv;
+    scene_artifact_.nu = report.nu;
+    scene_artifact_.nbody = report.nbody;
+    scene_artifact_.njoint = report.njoint;
+    scene_artifact_.ngeom = report.ngeom;
+    scene_artifact_.nsensor = report.nsensor;
+    scene_artifact_.nhfield = report.nhfield;
+    scene_artifact_.dynamic_weld_slot_count = contract.dynamic_weld_slot_count;
+    scene_artifact_.dynamic_connect_slot_count = contract.dynamic_connect_slot_count;
+    scene_artifact_.robot_names.reserve(contract.robots.size());
+    scene_artifact_.robot_prefixes.reserve(contract.robots.size());
+    robot_bindings_.reserve(contract.robots.size());
+    for (std::size_t index = 0; index < contract.robots.size(); ++index) {
+        scene_artifact_.robot_names.push_back(contract.robots[index].name);
+        scene_artifact_.robot_prefixes.push_back(contract.robots[index].runtime_prefix);
+        robot_bindings_.push_back({index, contract.robots[index].runtime_prefix});
+    }
+
+    dynamic_attachment_capacity_ = {
+            contract.dynamic_weld_slot_count,
+            contract.dynamic_connect_slot_count};
+    dynamic_attachment_eq_ids_ = std::move(dynamic_eq_ids);
+
+    has_bundle_initial_state_ = true;
+    bundle_initial_qpos_ = report.initial_qpos;
+    bundle_initial_qvel_ = report.initial_qvel;
+    bundle_initial_ctrl_ = report.initial_ctrl;
+
+    BuildLinkBindings();
+    BuildShapeBindings();
+    BuildAttachmentPadBindings();
+    BuildJointBindings();
+    BuildSensorBindings();
+
+    if (!ConfigureEnvironmentBatch(1)) {
+        const std::string batch_error =
+                last_error_.empty() ? "Failed to initialize MuJoCo batch runtime for bundle." : last_error_;
+        FreeModel();
+        return fail("model_load_failed", batch_error);
+    }
+
+    if (out_report != nullptr) {
+        *out_report = std::move(report);
+    }
+    last_error_.clear();
+    return true;
+#else
+    GOB_UNUSED(scene_snapshot);
+    GOB_UNUSED(contract);
+    return fail("backend_unavailable", GetUnavailableReason());
+#endif
+}
+
+bool MuJoCoPhysicsWorld::QueryGeneralizedState(PhysicsGeneralizedState* out_state,
+                                               std::size_t environment_index) const {
+    if (out_state == nullptr) {
+        return false;
+    }
+    *out_state = {};
+#ifdef GOBOT_HAS_MUJOCO
+    if (!available_ || !IsEnvironmentIndexValid(environment_index)) {
+        return false;
+    }
+    mujoco_detail::MuJoCoBatch::Lease runtime_access(
+            batch_runtime_.get(), static_cast<int>(environment_index));
+    const auto* model = static_cast<const mjModel*>(ModelForEnvironment(environment_index));
+    const auto* data = static_cast<const mjData*>(DataForEnvironment(environment_index));
+    if (model == nullptr || data == nullptr) {
+        return false;
+    }
+    out_state->sim_time_s = static_cast<double>(data->time);
+    if (model->nq > 0) {
+        if (model->qpos0 != nullptr) {
+            out_state->qpos0.assign(model->qpos0, model->qpos0 + model->nq);
+        }
+        if (data->qpos != nullptr) {
+            out_state->qpos.assign(data->qpos, data->qpos + model->nq);
+        }
+    }
+    if (model->nv > 0) {
+        if (data->qvel != nullptr) {
+            out_state->qvel.assign(data->qvel, data->qvel + model->nv);
+        }
+        if (data->qacc != nullptr) {
+            out_state->qacc.assign(data->qacc, data->qacc + model->nv);
+        }
+        if (data->qacc_warmstart != nullptr) {
+            out_state->qacc_warmstart.assign(data->qacc_warmstart, data->qacc_warmstart + model->nv);
+        }
+        if (data->qfrc_applied != nullptr) {
+            out_state->qfrc_applied.assign(data->qfrc_applied, data->qfrc_applied + model->nv);
+        }
+    }
+    if (model->nu > 0 && data->ctrl != nullptr) {
+        out_state->ctrl.assign(data->ctrl, data->ctrl + model->nu);
+    }
+    if (model->na > 0 && data->act != nullptr) {
+        out_state->act.assign(data->act, data->act + model->na);
+    }
+    if (model->nbody > 0 && data->xfrc_applied != nullptr) {
+        out_state->xfrc_applied.assign(data->xfrc_applied, data->xfrc_applied + 6 * model->nbody);
+    }
+    if (model->nmocap > 0) {
+        if (data->mocap_pos != nullptr) {
+            out_state->mocap_pos.assign(data->mocap_pos, data->mocap_pos + 3 * model->nmocap);
+        }
+        if (data->mocap_quat != nullptr) {
+            out_state->mocap_quat.assign(data->mocap_quat, data->mocap_quat + 4 * model->nmocap);
+        }
+    }
+    out_state->dynamic_eq_active.reserve(dynamic_attachment_eq_ids_.size());
+    for (const int eq_id : dynamic_attachment_eq_ids_) {
+        const std::uint8_t active =
+                (eq_id >= 0 && eq_id < model->neq && data->eq_active != nullptr && data->eq_active[eq_id] != 0)
+                        ? 1U
+                        : 0U;
+        out_state->dynamic_eq_active.push_back(active);
+    }
+    out_state->link_world_poses.reserve(link_bindings_.size());
+    for (const MuJoCoLinkBinding& binding : link_bindings_) {
+        if (binding.body_id < 0 || binding.body_id >= model->nbody) {
+            continue;
+        }
+        PhysicsGeneralizedLinkPose pose;
+        pose.robot_index = binding.robot_index;
+        pose.link_index = binding.link_index;
+        pose.position_m = {
+                static_cast<double>(data->xpos[3 * binding.body_id + 0]),
+                static_cast<double>(data->xpos[3 * binding.body_id + 1]),
+                static_cast<double>(data->xpos[3 * binding.body_id + 2])};
+        pose.quaternion_wxyz = {
+                static_cast<double>(data->xquat[4 * binding.body_id + 0]),
+                static_cast<double>(data->xquat[4 * binding.body_id + 1]),
+                static_cast<double>(data->xquat[4 * binding.body_id + 2]),
+                static_cast<double>(data->xquat[4 * binding.body_id + 3])};
+        out_state->link_world_poses.push_back(pose);
+    }
+    return true;
+#else
+    GOB_UNUSED(environment_index);
+    return false;
+#endif
+}
+
 void MuJoCoPhysicsWorld::Reset() {
     PhysicsWorld::Reset();
     if (!available_) {
@@ -433,18 +649,21 @@ void MuJoCoPhysicsWorld::Reset() {
     auto* model = static_cast<mjModel*>(ModelForEnvironment(0));
     auto* data = static_cast<mjData*>(DataForEnvironment(0));
     if (model && data) {
+        ApplyMuJoCoOptions(&model->opt, settings_);
         RestoreBaselineActuatorGains(static_cast<const mjModel*>(model_), model);
         RestoreBaselineDynamicEqualities(0);
         for (MuJoCoJointBinding& binding : joint_bindings_) {
             if (!binding.controllers.empty()) {
                 binding.controllers[0].Reset();
+                binding.controllers[0].SetGains(settings_.default_joint_gains);
             }
         }
         InitializeDynamicAttachmentStatesForEnvironment(0);
         AdvanceDynamicAttachmentGenerationBarrier(0);
         mujoco_detail::MuJoCoBatch::Reset(model, data);
-        SyncStateToMuJoCo(0);
+        RestoreAuthoritativeInitialStateToMuJoCo(0);
         SyncStateFromMuJoCo(0);
+        last_error_.clear();
     }
 #endif
 }
@@ -745,7 +964,7 @@ bool MuJoCoPhysicsWorld::ConfigureEnvironmentBatch(std::size_t environment_count
         InitializeDynamicAttachmentStatesForEnvironment(i);
         AdvanceDynamicAttachmentGenerationBarrier(i);
         mujoco_detail::MuJoCoBatch::Reset(environment_model, environment_data);
-        SyncStateToMuJoCo(i);
+        RestoreAuthoritativeInitialStateToMuJoCo(i);
         SyncStateFromMuJoCo(i);
     }
 
@@ -768,8 +987,16 @@ Ref<PhysicsRuntimeCheckpoint> MuJoCoPhysicsWorld::CaptureCheckpoint() const {
     checkpoint->backend_state_blobs_.resize(environment_count);
     checkpoint->dynamic_attachment_slots_.resize(environment_count);
     checkpoint->attachment_pad_states_.resize(environment_count);
+    checkpoint->environment_sim_times_s_.resize(environment_count, 0.0);
     for (std::size_t i = 0; i < environment_count; ++i) {
         checkpoint->backend_state_blobs_[i] = batch_runtime_->Capture(static_cast<int>(i));
+        {
+            mujoco_detail::MuJoCoBatch::Lease runtime_access(
+                    batch_runtime_.get(), static_cast<int>(i));
+            const auto* data = static_cast<const mjData*>(DataForEnvironment(i));
+            checkpoint->environment_sim_times_s_[i] =
+                    data != nullptr ? static_cast<double>(data->time) : 0.0;
+        }
         if (i < env_dynamic_attachments_.size()) {
             auto& saved_slots = checkpoint->dynamic_attachment_slots_[i];
             saved_slots.reserve(env_dynamic_attachments_[i].size());
@@ -837,13 +1064,19 @@ bool MuJoCoPhysicsWorld::RestoreCheckpoint(
     if (checkpoint->backend_state_blobs_.size() != environment_count ||
         checkpoint->controller_states_.size() != joint_bindings_.size() * environment_count ||
         checkpoint->dynamic_attachment_slots_.size() != environment_count ||
-        checkpoint->attachment_pad_states_.size() != environment_count) {
+        checkpoint->attachment_pad_states_.size() != environment_count ||
+        checkpoint->environment_sim_times_s_.size() != environment_count) {
         SetLastError("MuJoCo runtime checkpoint payload has incompatible dimensions.");
         return false;
     }
     for (const std::size_t environment_index : resolved_indices) {
         if (checkpoint->backend_state_blobs_[environment_index].empty()) {
             SetLastError("MuJoCo runtime checkpoint payload is empty.");
+            return false;
+        }
+        if (!std::isfinite(checkpoint->environment_sim_times_s_[environment_index]) ||
+            checkpoint->environment_sim_times_s_[environment_index] < 0.0) {
+            SetLastError("MuJoCo runtime checkpoint simulation time is invalid.");
             return false;
         }
         if (checkpoint->dynamic_attachment_slots_[environment_index].size() !=
@@ -976,6 +1209,15 @@ bool MuJoCoPhysicsWorld::RestoreCheckpoint(
                                                    environment_index]);
         }
         SyncStateFromMuJoCo(environment_index);
+        // Preserve exact checkpointed sensor state (sample_count, timestamp, noise state, values)
+        // so restoring a checkpoint does not spuriously re-sample sensors at the same timestamp.
+        const PhysicsSceneState& saved_scene_state = checkpoint->scene_states_[environment_index];
+        const std::size_t robot_count =
+                std::min(restored_state.robots.size(), saved_scene_state.robots.size());
+        for (std::size_t ri = 0; ri < robot_count; ++ri) {
+            restored_state.robots[ri].sensors = saved_scene_state.robots[ri].sensors;
+        }
+        restored_state.loose_sensors = saved_scene_state.loose_sensors;
     }
     if (resolved_indices.size() == environment_count) {
         external_forces_ = checkpoint->external_forces_;
@@ -1025,6 +1267,7 @@ bool MuJoCoPhysicsWorld::ResetEnvironment(std::size_t environment_index) {
         return false;
     }
 
+    ApplyMuJoCoOptions(&model->opt, settings_);
     RestoreBaselineActuatorGains(static_cast<const mjModel*>(model_), model);
     RestoreBaselineDynamicEqualities(environment_index);
     EnvironmentState(environment_index) = MakeSceneStateFromSnapshot();
@@ -1033,10 +1276,11 @@ bool MuJoCoPhysicsWorld::ResetEnvironment(std::size_t environment_index) {
     for (MuJoCoJointBinding& binding : joint_bindings_) {
         if (environment_index < binding.controllers.size()) {
             binding.controllers[environment_index].Reset();
+            binding.controllers[environment_index].SetGains(settings_.default_joint_gains);
         }
     }
     mujoco_detail::MuJoCoBatch::Reset(model, data);
-    SyncStateToMuJoCo(environment_index);
+    RestoreAuthoritativeInitialStateToMuJoCo(environment_index);
     SyncStateFromMuJoCo(environment_index);
     last_error_.clear();
     return true;
@@ -1940,6 +2184,10 @@ void MuJoCoPhysicsWorld::FreeModel() {
     batch_runtime_.reset();
     environment_states_.clear();
     env_contact_recycle_pools_.clear();
+    has_bundle_initial_state_ = false;
+    bundle_initial_qpos_.clear();
+    bundle_initial_qvel_.clear();
+    bundle_initial_ctrl_.clear();
 
     if (model_) {
         mj_deleteModel(static_cast<mjModel*>(model_));

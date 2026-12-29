@@ -151,6 +151,7 @@ struct PhysicsBundleContract {
     bool disable_nativeccd{false};
     bool enable_sleep{false};
     bool enable_contact_override{false};
+    std::string content_digest;
 };
 
 struct PhysicsBundleVerifiedLinkPose {

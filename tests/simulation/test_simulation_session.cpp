@@ -158,4 +158,50 @@ TEST(SimulationSessionContract, PreFlightValidateResetFailureHasZeroSideEffects)
     EXPECT_TRUE(session.GetClocks()[0].faulted);
     EXPECT_TRUE(session.GetClocks()[1].faulted);
 }
+
+TEST(SimulationSessionContract, ValidateAndSetRestoredClocksRejectsInvalidWithoutMutation) {
+    auto executor = std::make_shared<FakeExecutor>();
+    SimulationSession session(executor, 2, .002, 2);
+    ASSERT_TRUE(session.Step({3}).Completed());
+    ASSERT_EQ(session.GetClocks()[0].tick, 3u);
+    ASSERT_EQ(session.GetClocks()[0].microstep, 6u);
+    ASSERT_NEAR(session.GetClocks()[0].time, .012, 1e-14);
+
+    const auto expect_rejected = [&](const std::vector<SimulationEnvironmentClock>& bad_clocks) {
+        EXPECT_THROW(session.ValidateRestoredClocks(bad_clocks), std::invalid_argument);
+        EXPECT_THROW(session.SetRestoredClocks(bad_clocks), std::invalid_argument);
+        EXPECT_EQ(session.GetClocks()[0].tick, 3u);
+        EXPECT_EQ(session.GetClocks()[0].microstep, 6u);
+        EXPECT_NEAR(session.GetClocks()[0].time, .012, 1e-14);
+        EXPECT_FALSE(session.GetClocks()[0].faulted);
+        EXPECT_TRUE(session.IsEnvironmentStateValid(0));
+    };
+
+    // Wrong environment count
+    expect_rejected({{.tick = 1, .microstep = 2, .time = .004}});
+    // Negative time
+    expect_rejected({{.tick = 1, .microstep = 2, .time = -1.0}, {.tick = 1, .microstep = 2, .time = .004}});
+    // NaN time
+    expect_rejected({{.tick = 1, .microstep = 2, .time = std::numeric_limits<double>::quiet_NaN()},
+                     {.tick = 1, .microstep = 2, .time = .004}});
+    // +Inf / -Inf time
+    expect_rejected({{.tick = 1, .microstep = 2, .time = std::numeric_limits<double>::infinity()},
+                     {.tick = 1, .microstep = 2, .time = .004}});
+    expect_rejected({{.tick = 1, .microstep = 2, .time = -std::numeric_limits<double>::infinity()},
+                     {.tick = 1, .microstep = 2, .time = .004}});
+    // tick != microstep / substeps
+    expect_rejected({{.tick = 2, .microstep = 2, .time = .004}, {.tick = 1, .microstep = 2, .time = .004}});
+
+    // Valid restore (including mid-tick microstep consistent with tick = microstep / substeps)
+    const std::vector<SimulationEnvironmentClock> good_clocks{
+            {.episode = 2, .tick = 1, .microstep = 2, .time = .004, .faulted = false},
+            {.episode = 1, .tick = 0, .microstep = 1, .time = .002, .faulted = false},
+    };
+    EXPECT_NO_THROW(session.ValidateRestoredClocks(good_clocks));
+    EXPECT_NO_THROW(session.SetRestoredClocks(good_clocks));
+    EXPECT_EQ(session.GetClocks()[0].episode, 2u);
+    EXPECT_EQ(session.GetClocks()[0].tick, 1u);
+    EXPECT_EQ(session.GetClocks()[1].microstep, 1u);
+    EXPECT_DOUBLE_EQ(session.GetClocks()[1].time, .002);
+}
 } // namespace gobot

@@ -1262,6 +1262,63 @@ void MuJoCoPhysicsWorld::SyncStateToMuJoCo(std::size_t environment_index) {
                                                   environment_index);
 }
 
+void MuJoCoPhysicsWorld::RestoreAuthoritativeInitialStateToMuJoCo(std::size_t environment_index) {
+    GOBOT_PROFILE_ZONE("MuJoCoPhysicsWorld::RestoreAuthoritativeInitialStateToMuJoCo");
+    mujoco_detail::MuJoCoBatch::Lease runtime_access(
+            batch_runtime_.get(), static_cast<int>(environment_index));
+    auto* model = static_cast<mjModel*>(ModelForEnvironment(environment_index));
+    auto* data = static_cast<mjData*>(DataForEnvironment(environment_index));
+    if (!model || !data) {
+        return;
+    }
+
+    if (model->na > 0 && data->act != nullptr) {
+        mju_zero(data->act, model->na);
+    }
+    if (model->nv > 0 && data->qacc_warmstart != nullptr) {
+        mju_zero(data->qacc_warmstart, model->nv);
+    }
+    if (model->nv > 0 && data->qfrc_applied != nullptr) {
+        mju_zero(data->qfrc_applied, model->nv);
+    }
+    if (model->nbody > 0 && data->xfrc_applied != nullptr) {
+        mju_zero(data->xfrc_applied, 6 * model->nbody);
+    }
+    if (model->nu > 0 && data->ctrl != nullptr) {
+        mju_zero(data->ctrl, model->nu);
+    }
+    for (const int eq_id : dynamic_attachment_eq_ids_) {
+        if (eq_id >= 0 && eq_id < model->neq && data->eq_active != nullptr) {
+            data->eq_active[eq_id] = 0;
+        }
+    }
+    std::memset(data->warning, 0, sizeof(data->warning));
+
+    if (!has_bundle_initial_state_) {
+        SyncStateToMuJoCo(environment_index);
+        return;
+    }
+
+    if (model->nq > 0 && data->qpos != nullptr &&
+        bundle_initial_qpos_.size() == static_cast<std::size_t>(model->nq)) {
+        std::copy_n(bundle_initial_qpos_.data(), model->nq, data->qpos);
+    }
+    if (model->nv > 0 && data->qvel != nullptr &&
+        bundle_initial_qvel_.size() == static_cast<std::size_t>(model->nv)) {
+        std::copy_n(bundle_initial_qvel_.data(), model->nv, data->qvel);
+    }
+    if (model->nu > 0 && data->ctrl != nullptr &&
+        bundle_initial_ctrl_.size() == static_cast<std::size_t>(model->nu)) {
+        std::copy_n(bundle_initial_ctrl_.data(), model->nu, data->ctrl);
+    }
+
+    mujoco_detail::MuJoCoBatch::Forward(model, data);
+    UpdateSensorGlobalTransformsAndRaycastSensors(
+            EnvironmentState(environment_index),
+            static_cast<RealType>(data->time),
+            environment_index);
+}
+
 void MuJoCoPhysicsWorld::SyncContactsFromMuJoCo(std::size_t environment_index) {
     GOBOT_PROFILE_ZONE("MuJoCoPhysicsWorld::SyncContactsFromMuJoCo");
     mujoco_detail::MuJoCoBatch::Lease runtime_access(batch_runtime_.get(), static_cast<int>(environment_index));

@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "gobot/physics/physics_bundle_contract.hpp"
 #include "gobot/physics/physics_types.hpp"
 
 namespace gobot {
@@ -35,6 +36,11 @@ public:
     virtual void SetSettings(const PhysicsWorldSettings& settings);
 
     virtual bool Build(PhysicsSceneSnapshot scene_snapshot);
+
+    virtual bool BuildFromCompiledBundle(
+            PhysicsSceneSnapshot scene_snapshot,
+            const PhysicsBundleContract& contract,
+            PhysicsBundleVerificationReport* out_report = nullptr);
 
     virtual bool RestoreCompatibleState(const PhysicsSceneState& previous_state);
 
@@ -243,6 +249,9 @@ public:
     virtual const PhysicsSceneArtifact* GetSceneArtifact() const;
 
     virtual const PhysicsSceneState& GetSceneState() const;
+
+    virtual bool QueryGeneralizedState(PhysicsGeneralizedState* out_state,
+                                       std::size_t environment_index = 0) const;
 
     virtual PhysicsRaycastHit RaycastTerrain(const PhysicsRaycastQuery& query) const;
 

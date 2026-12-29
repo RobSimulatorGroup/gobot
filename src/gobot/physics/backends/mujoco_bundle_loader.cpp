@@ -362,7 +362,8 @@ bool ValidateModelNumericFiniteness(const mjModel* model, std::string* out_error
 bool LoadAndVerifyBundleModel(const PhysicsBundleContract& contract,
                               std::unique_ptr<mjModel, ModelDeleter>* out_model,
                               std::unique_ptr<mjData, DataDeleter>* out_data,
-                              PhysicsBundleVerificationReport* out_report) {
+                              PhysicsBundleVerificationReport* out_report,
+                              std::vector<int>* out_dynamic_eq_ids) {
     PhysicsBundleVerificationReport report;
     auto fail = [&](const char* code, std::string msg) -> bool {
         report.ok = false;
@@ -1381,6 +1382,9 @@ bool LoadAndVerifyBundleModel(const PhysicsBundleContract& contract,
     }
     if (out_report != nullptr) {
         *out_report = std::move(report);
+    }
+    if (out_dynamic_eq_ids != nullptr) {
+        *out_dynamic_eq_ids = std::move(dynamic_eq_ids);
     }
     return true;
 }
