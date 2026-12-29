@@ -2891,12 +2891,24 @@ def test_reactive_replanning_wrist_collision_surfaces():
             ctx.set_project_path(previous_project)
 
 
+_REACTIVE_EDITOR_TEST_PRIMARY_BUDGET_S = 0.30
+_REACTIVE_EDITOR_TEST_FALLBACK_BUDGET_S = 0.60
+
+
 def test_reactive_replanning_editor_round_trip(monkeypatch):
     from types import SimpleNamespace
 
     project = Path(__file__).resolve().parents[2] / "examples" / "reactive_replanning"
     playback = runpy.run_path(str(project / "scripts" / "play.py"))
     script = playback["Script"]()
+    assert script.replan_time_budget_s == pytest.approx(0.85 * playback["DT_TICK"])
+    assert script.replan_fallback_time_budget_s == pytest.approx(0.12)
+    # Explicit finite budget override for functional round-trip regression on shared CI runners;
+    # production real-time defaults, strict CCD, clearance, and safe-stop invariants remain intact.
+    script.set_replan_time_budgets(
+        primary_s=_REACTIVE_EDITOR_TEST_PRIMARY_BUDGET_S,
+        fallback_s=_REACTIVE_EDITOR_TEST_FALLBACK_BUDGET_S,
+    )
     ctx = gobot.app.context()
     previous_project = ctx.project_path
     try:
@@ -2907,6 +2919,7 @@ def test_reactive_replanning_editor_round_trip(monkeypatch):
         script._ready()
         assert script.init_event.wait(10)
         script._finish_init()
+        assert script.cfg.strict_ccd is True
         robot = next(robot for robot in snapshot["robots"] if robot["name"] == "panda")
         current = np.array([j["joint_position"] for j in robot["joints"] if j["type"] != 0])
         np.testing.assert_allclose(script.q_endpoints[0], current, rtol=0, atol=1e-5)
@@ -3106,6 +3119,12 @@ def test_reactive_replanning_editor_mid_motion_late_replan_and_tail_rounding():
     project = Path(__file__).resolve().parents[2] / "examples" / "reactive_replanning"
     playback = runpy.run_path(str(project / "scripts" / "play.py"))
     script = playback["Script"]()
+    assert script.replan_time_budget_s == pytest.approx(0.85 * playback["DT_TICK"])
+    assert script.replan_fallback_time_budget_s == pytest.approx(0.12)
+    script.set_replan_time_budgets(
+        primary_s=_REACTIVE_EDITOR_TEST_PRIMARY_BUDGET_S,
+        fallback_s=_REACTIVE_EDITOR_TEST_FALLBACK_BUDGET_S,
+    )
     ctx = gobot.app.context()
     previous_project = ctx.project_path
     try:
@@ -3117,6 +3136,7 @@ def test_reactive_replanning_editor_mid_motion_late_replan_and_tail_rounding():
         script._ready()
         assert script.init_event.wait(10)
         script._finish_init()
+        assert script.cfg.strict_ccd is True
         pairs = [i for i, pair in enumerate(observer.collision_pairs) if script.obs_shape in pair]
 
         # Advance cleanly into mid-motion (non-zero velocity) on the real non-blocking _process path.
@@ -3209,6 +3229,199 @@ def test_reactive_replanning_editor_mid_motion_late_replan_and_tail_rounding():
         script._process(0.013)
         assert script.holding
         assert script.t_on_active == dur
+    finally:
+        script._exit_tree()
+        ctx.clear_scene()
+        if previous_project:
+            ctx.set_project_path(previous_project)
+
+
+def test_reactive_replanning_editor_budget_exhaustion_safe_stop():
+    project = Path(__file__).resolve().parents[2] / "examples" / "reactive_replanning"
+    playback = runpy.run_path(str(project / "scripts" / "play.py"))
+    script = playback["Script"]()
+
+    # 1. Production real-time budgets must remain intact on freshly constructed Script instances.
+    default_primary = 0.85 * playback["DT_TICK"]
+    default_fallback = 0.12
+    max_budget = playback["MAX_REPLAN_TIME_BUDGET_S"]
+    assert script.replan_time_budget_s == pytest.approx(default_primary)
+    assert script.replan_fallback_time_budget_s == pytest.approx(default_fallback)
+
+    # 2. Invalid or unbounded budget overrides (especially 0.0, which disables C++ deadlines)
+    # must be rejected atomically with ValueError.
+    for bad in (0.0, -0.01, float("nan"), float("inf"), max_budget + 0.1, True, False, "0.1"):
+        with pytest.raises(ValueError):
+            script.set_replan_time_budgets(primary_s=bad, fallback_s=default_fallback)
+        with pytest.raises(ValueError):
+            script.set_replan_time_budgets(primary_s=0.25, fallback_s=bad)
+        assert script.replan_time_budget_s == pytest.approx(default_primary)
+        assert script.replan_fallback_time_budget_s == pytest.approx(default_fallback)
+
+    # Use explicit finite budgets during setup to reach the mid-motion obstacle-intercept phase.
+    script.set_replan_time_budgets(
+        primary_s=_REACTIVE_EDITOR_TEST_PRIMARY_BUDGET_S,
+        fallback_s=_REACTIVE_EDITOR_TEST_FALLBACK_BUDGET_S,
+    )
+    ctx = gobot.app.context()
+    previous_project = ctx.project_path
+    try:
+        ctx.set_project_path(str(project))
+        ctx.load_scene("res://world.jscn")
+        snapshot = ctx.compile_physics_scene_snapshot()
+        observer = PlanningWorld.from_snapshot(snapshot, {"panda": "panda_link0"}, default_acceleration_limit=10.0)
+        script._attach(ctx.root, ctx.root, ctx)
+        script._ready()
+        assert script.init_event.wait(10)
+        script._finish_init()
+        assert script.cfg.strict_ccd is True
+        pairs = [i for i, pair in enumerate(observer.collision_pairs) if script.obs_shape in pair]
+        assert pairs
+
+        last_applied: dict[str, object] = {"calls": 0}
+        orig_apply = script._apply_robot_ghost_and_obstacle
+
+        def spy_apply(q_live, q_orig, obs_pos, *args, **kwargs):
+            orig_apply(q_live, q_orig, obs_pos, *args, **kwargs)
+            last_applied["calls"] = int(last_applied["calls"]) + 1
+            last_applied["q_live"] = np.asarray(q_live, dtype=np.float64).copy()
+            last_applied["obs_pos"] = np.asarray(obs_pos, dtype=np.float64).copy()
+
+        script._apply_robot_ghost_and_obstacle = spy_apply
+
+        for _ in range(160):
+            if script._pending_replan is not None:
+                script._pending_replan["future"].result(timeout=10)
+            script._process(0.016)
+            _, dq, _ = script.active_traj.sample(script.t_on_active)
+            if (
+                not script.holding
+                and script.t_leg >= script.t_trigger + 0.04
+                and np.linalg.norm(dq) > 0.20
+                and 0.005 <= script.t_on_active <= script.verified_until - 0.005
+                and script._pending_replan is not None
+            ):
+                break
+        else:
+            pytest.fail("Did not reach mid-motion obstacle-intercept state")
+
+        # Drain the pre-scheduled job, then force real C++ budget exhaustion on BOTH primary and fallback.
+        script._pending_replan["future"].result(timeout=10)
+        script._pending_replan = None
+
+        tiny_budget_s = 1e-6
+        script.set_replan_time_budgets(primary_s=tiny_budget_s, fallback_s=tiny_budget_s)
+
+        orig_replan = script.planner.replan
+        observed_calls: list[dict] = []
+
+        def spy_replan(*args, **kwargs):
+            res = orig_replan(*args, **kwargs)
+            observed_calls.append(
+                {
+                    "time_budget_s": kwargs.get("time_budget_s"),
+                    "reuse_if_valid": kwargs.get("reuse_if_valid"),
+                    "first_feasible": kwargs["config"].first_feasible,
+                    "strict_ccd": kwargs["config"].strict_ccd,
+                    "success": res.success,
+                    "timed_out": res.diagnostics.timed_out,
+                    "reason": res.reason,
+                }
+            )
+            return res
+
+        script.planner.replan = spy_replan
+
+        def capture_link_local_poses() -> list[tuple[np.ndarray, np.ndarray]]:
+            return [
+                (
+                    np.asarray(link.position, dtype=np.float64).copy(),
+                    np.asarray(link.rotation_degrees, dtype=np.float64).copy(),
+                )
+                for link in script.links
+            ]
+
+        t_pre = float(script.t_on_active)
+        t_leg_pre = float(script.t_leg)
+        expected_verified_until = float(script.verified_until)
+        expected_t_leg_boundary = float(t_leg_pre + (expected_verified_until - t_pre))
+        source_traj = script.active_traj
+        pre_obs = np.asarray(script.obstacle_node.position, dtype=np.float64).copy()
+        pre_obs_state = np.asarray(script.obs_pos, dtype=np.float64).copy()
+        pre_link_poses = capture_link_local_poses()
+        apply_calls_before = int(last_applied["calls"])
+        q_pre, _, _ = source_traj.sample(t_pre)
+        assert apply_calls_before > 0
+        np.testing.assert_allclose(last_applied["q_live"], q_pre, atol=1e-9)
+        np.testing.assert_allclose(last_applied["obs_pos"], pre_obs, atol=1e-6)
+        np.testing.assert_allclose(
+            pre_obs,
+            script._leg_obstacle_center(script.leg_index, t_leg_pre),
+            atol=1e-6,
+        )
+
+        script._submit_replan_job(
+            leg_index=script.leg_index,
+            traj=source_traj,
+            t_switch=expected_verified_until,
+            t_leg_switch=expected_t_leg_boundary,
+        )
+        script._pending_replan["future"].result(timeout=10)
+
+        # Exactly 2 real C++ replan calls (primary + single first-feasible fallback; no infinite retries).
+        assert len(observed_calls) == 2
+        assert observed_calls[0]["time_budget_s"] == pytest.approx(tiny_budget_s)
+        assert observed_calls[0]["reuse_if_valid"] is True
+        assert observed_calls[0]["first_feasible"] is False
+        assert observed_calls[0]["strict_ccd"] is True
+        assert observed_calls[0]["success"] is False
+        assert observed_calls[0]["timed_out"] is True
+        assert observed_calls[0]["reason"] == "replan time budget exceeded"
+
+        assert observed_calls[1]["time_budget_s"] == pytest.approx(tiny_budget_s)
+        assert observed_calls[1]["reuse_if_valid"] is False
+        assert observed_calls[1]["first_feasible"] is True
+        assert observed_calls[1]["strict_ccd"] is True
+        assert observed_calls[1]["success"] is False
+        assert observed_calls[1]["timed_out"] is True
+        assert observed_calls[1]["reason"] == "replan time budget exceeded"
+
+        # Crossing the verified switch boundary must fail closed with RuntimeError before moving past it.
+        with pytest.raises(RuntimeError, match="replan time budget exceeded"):
+            script._process(0.030)
+
+        assert script.active_traj is source_traj
+        assert script._pending_replan is None
+        assert script.t_on_active == pytest.approx(expected_verified_until, abs=1e-9)
+        assert script.t_leg == pytest.approx(expected_t_leg_boundary, abs=1e-9)
+
+        # 1) Actual frozen scene state: neither the obstacle nor rendered robot links updated on the failing tick.
+        assert int(last_applied["calls"]) == apply_calls_before
+        np.testing.assert_allclose(last_applied["q_live"], q_pre, atol=1e-9)
+        np.testing.assert_allclose(script.obstacle_node.position, pre_obs, atol=1e-9)
+        np.testing.assert_allclose(script.obs_pos, pre_obs_state, atol=1e-9)
+        post_link_poses = capture_link_local_poses()
+        assert len(post_link_poses) == len(pre_link_poses)
+        for (pre_pos, pre_rot), (post_pos, post_rot) in zip(pre_link_poses, post_link_poses, strict=True):
+            np.testing.assert_allclose(post_pos, pre_pos, atol=1e-9)
+            np.testing.assert_allclose(post_rot, pre_rot, atol=1e-9)
+        observer.update_obstacle_pose(script.obs_shape, script.obstacle_node.position)
+        assert np.min(observer.collision_distances(q_pre, verify_original=True)[pairs]) >= script.cfg.world_margin - 1e-6
+
+        # 2) Theoretical verified safety boundary: verified_until robot pose vs synchronized obstacle pose at t_leg_boundary.
+        q_boundary, _, _ = source_traj.sample(expected_verified_until)
+        obs_boundary = script._leg_obstacle_center(script.leg_index, expected_t_leg_boundary)
+        assert float(np.linalg.norm(q_boundary - q_pre)) > 1e-3
+        assert float(np.linalg.norm(obs_boundary - pre_obs)) > 1e-4
+        observer.update_obstacle_pose(script.obs_shape, obs_boundary)
+        assert np.min(observer.collision_distances(q_boundary, verify_original=True)[pairs]) >= script.cfg.world_margin - 1e-6
+
+        # Direct attribute tampering with 0.0 (which would disable C++ deadlines) must still be rejected.
+        script.replan_time_budget_s = 0.0
+        with pytest.raises(ValueError, match="replan_time_budget_s"):
+            script._run_replan_worker(
+                script.leg_index, source_traj, expected_verified_until, expected_t_leg_boundary
+            )
     finally:
         script._exit_tree()
         ctx.clear_scene()
