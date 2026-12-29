@@ -54,7 +54,12 @@ bool EditedScene::SaveToPath(const std::string& path) const {
 bool EditedScene::ExportFlattenedSnapshot(const std::string& path,
                                           FlattenedExportReport* out_report) const {
     if (root_ == nullptr) {
-        LOG_ERROR("EditedScene cannot export flattened snapshot '{}': scene root is null.", path);
+        const std::string err = "EditedScene cannot export flattened snapshot '" + path + "': scene root is null.";
+        if (out_report != nullptr) {
+            *out_report = FlattenedExportReport{};
+            out_report->error = err;
+        }
+        LOG_ERROR("{}", err);
         return false;
     }
     return PackedScene::ExportFlattenedSnapshot(root_, path, out_report);

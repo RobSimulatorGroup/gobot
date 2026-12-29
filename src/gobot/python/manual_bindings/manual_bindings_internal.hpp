@@ -511,7 +511,10 @@ MeshInstance3D* CreatePlaneVisual(const std::string& name,
                                   const Vector2& size,
                                   const Vector3& position = Vector3::Zero());
 Node* LoadSceneRoot(const std::string& scene_path);
-bool SaveSceneRoot(Node* root, const std::string& path, bool flatten = false);
+bool SaveSceneRoot(Node* root,
+                   const std::string& path,
+                   bool flatten = false,
+                   std::string* out_error = nullptr);
 Ref<PythonScript> LoadPythonScriptResource(const std::string& script_path);
 void ImportMJCFScene(const std::string& xml_path,
                      const std::string& scene_path,

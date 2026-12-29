@@ -11,6 +11,7 @@
 #include "gobot/editor/property_inspector/editor_property_math.hpp"
 #include "gobot/scene/link_3d.hpp"
 #include "gobot/scene/rigid_body_3d.hpp"
+#include "gobot/scene/scene_identity.hpp"
 #include "imgui_internal.h"
 
 using gobot::test_editor::ContainsName;
@@ -5838,6 +5839,232 @@ TEST(TestEditorInteractions, s46b_robot_mode_edit_transaction_undo_redo_and_play
     EXPECT_EQ(editor->GetSceneChangeVersion(), pre_play_version);
     EXPECT_FALSE(context->CanUndoSceneCommand());
     EXPECT_FALSE(context->CanRedoSceneCommand());
+
+    tree->Finalize();
+    Object::Delete(tree);
+}
+
+TEST(TestEditorInteractions, s47a2_editor_export_flattened_snapshot_rejects_identity_conflicts_preserving_file_and_edit_state) {
+    using namespace gobot;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "gobot_s47a2_editor_flat_conflict_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(tmp_dir.string()));
+    RenderServer render_server;
+    SimulationServer simulation;
+    ResourceSaver saver;
+    ResourceLoader loader;
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    ResourceSaver::AddResourceFormatSaver(scene_saver);
+    ResourceLoader::AddResourceFormatLoader(scene_loader);
+    struct SceneFormatCleanup {
+        Ref<ResourceFormatSaverScene> saver;
+        Ref<ResourceFormatLoaderScene> loader;
+        std::filesystem::path dir;
+        ~SceneFormatCleanup() {
+            ResourceSaver::RemoveResourceFormatSaver(saver);
+            ResourceLoader::RemoveResourceFormatLoader(loader);
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{scene_saver, scene_loader, tmp_dir};
+
+    const std::string tool_path = "res://s47a2_tool.jscn";
+    const std::string world_path = "res://s47a2_workcell.jscn";
+    const std::string snapshot_path = "res://s47a2_snapshot.jscn";
+
+    // 1. Author a reusable tool scene with child stable_ids and a workcell mounting it twice.
+    {
+        auto* tool = Object::New<Node3D>();
+        tool->SetName("SharedTool");
+        auto* palm = Object::New<Link3D>();
+        palm->SetName("palm");
+        palm->SetStableId("palm");
+        auto* tip = Object::New<Node3D>();
+        tip->SetName("tip_pad");
+        tip->SetStableId("tip_pad");
+        palm->AddChild(tip);
+        tool->AddChild(palm);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(tool));
+        ASSERT_TRUE(ResourceSaver::Save(packed, tool_path));
+        Object::Delete(tool);
+    }
+    {
+        Ref<PackedScene> tool_asset = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(tool_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+        ASSERT_TRUE(tool_asset.IsValid());
+
+        auto* world = Object::New<Node3D>();
+        world->SetName("Workcell");
+        world->SetStableId("workcell");
+
+        Node* left = tool_asset->Instantiate();
+        ASSERT_NE(left, nullptr);
+        left->SetName("LeftTool");
+        left->SetSceneInstance(tool_asset);
+        left->SetStableId("left_tool");
+        ASSERT_TRUE(left->SetPropertyOverride(NodePath("."), "stable_id", Variant(std::string("left_tool"))));
+        world->AddChild(left);
+
+        Node* right = tool_asset->Instantiate();
+        ASSERT_NE(right, nullptr);
+        right->SetName("RightTool");
+        right->SetSceneInstance(tool_asset);
+        right->SetStableId("right_tool");
+        ASSERT_TRUE(right->SetPropertyOverride(NodePath("."), "stable_id", Variant(std::string("right_tool"))));
+        world->AddChild(right);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(world, PackedScene::PackMode::Authoring));
+        ASSERT_TRUE(ResourceSaver::Save(packed, world_path));
+        Object::Delete(world);
+    }
+
+    const std::string sentinel = "PREEXISTING_SNAPSHOT_BYTES_MUST_NOT_CHANGE\n";
+    {
+        std::ofstream out(settings.GlobalizePath(snapshot_path), std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out.write(sentinel.data(), static_cast<std::streamsize>(sentinel.size()));
+    }
+    auto read_bytes = [&](const std::string& res_path) -> std::string {
+        std::ifstream in(settings.GlobalizePath(res_path), std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+
+    auto* tree = Object::New<SceneTree>();
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    ImGui::GetIO().IniFilename = nullptr;
+    tree->GetRoot()->AddChild(editor);
+
+    ASSERT_TRUE(editor->OpenSceneFromPath(world_path));
+    EngineContext* context = editor->GetEngineContext();
+    ASSERT_NE(context, nullptr);
+    Node* world = editor->GetEditedSceneRoot();
+    ASSERT_NE(world, nullptr);
+    auto* left_tool = Object::PointerCastTo<Node3D>(world->GetNodeOrNull(NodePath("LeftTool")));
+    auto* right_tool = Object::PointerCastTo<Node3D>(world->GetNodeOrNull(NodePath("RightTool")));
+    Node* left_palm = world->GetNodeOrNull(NodePath("LeftTool/palm"));
+    Node* right_palm = world->GetNodeOrNull(NodePath("RightTool/palm"));
+    ASSERT_NE(left_tool, nullptr);
+    ASSERT_NE(right_tool, nullptr);
+    ASSERT_NE(left_palm, nullptr);
+    ASSERT_NE(right_palm, nullptr);
+
+    // 2. Clean-scene conflict rejection: target file bytes, dirty flag, Undo/Redo stack, and live IDs unchanged.
+    ASSERT_FALSE(editor->IsSceneDirty());
+    ASSERT_FALSE(context->CanUndoSceneCommand());
+    ASSERT_FALSE(context->CanRedoSceneCommand());
+    const std::uint64_t clean_change_ver = editor->GetSceneChangeVersion();
+    const std::size_t clean_cmd_ver = context->GetSceneCommandVersion();
+    {
+        FlattenedExportReport report;
+        EXPECT_FALSE(editor->ExportFlattenedSnapshot(snapshot_path, &report));
+        EXPECT_TRUE(report.HasIdentityConflicts());
+        ASSERT_EQ(report.identity_conflicts.size(), 2u);
+        EXPECT_NE(report.error.find("palm"), std::string::npos) << report.error;
+        EXPECT_NE(report.error.find("/Workcell/LeftTool/palm"), std::string::npos) << report.error;
+        EXPECT_NE(report.error.find("/Workcell/RightTool/palm"), std::string::npos) << report.error;
+        EXPECT_NE(report.error.find("tip_pad"), std::string::npos) << report.error;
+        EXPECT_EQ(read_bytes(snapshot_path), sentinel);
+        EXPECT_FALSE(editor->IsSceneDirty());
+        EXPECT_EQ(editor->GetCurrentScenePath(), world_path);
+        EXPECT_EQ(editor->GetSceneChangeVersion(), clean_change_ver);
+        EXPECT_EQ(context->GetSceneCommandVersion(), clean_cmd_ver);
+        EXPECT_FALSE(context->CanUndoSceneCommand());
+        EXPECT_FALSE(context->CanRedoSceneCommand());
+        EXPECT_EQ(left_palm->GetStableId(), "palm");
+        EXPECT_EQ(right_palm->GetStableId(), "palm");
+        EXPECT_TRUE(left_tool->GetSceneInstance().IsValid());
+        EXPECT_TRUE(right_tool->GetSceneInstance().IsValid());
+    }
+
+    // 3. Dirty-scene with active Undo AND Redo entries: failed export must leave all editor state untouched.
+    ASSERT_TRUE(context->ExecuteSceneCommand(
+            std::make_unique<SetNodePropertyCommand>(
+                    left_tool->GetInstanceId(), "position", Variant(Vector3(1.0, 0.0, 0.0)), false, "Move LeftTool")));
+    ASSERT_TRUE(context->ExecuteSceneCommand(
+            std::make_unique<SetNodePropertyCommand>(
+                    right_tool->GetInstanceId(), "position", Variant(Vector3(-1.0, 0.0, 0.0)), false, "Move RightTool")));
+    ASSERT_TRUE(context->UndoSceneCommand());
+    ASSERT_TRUE(editor->IsSceneDirty());
+    ASSERT_TRUE(context->CanUndoSceneCommand());
+    ASSERT_TRUE(context->CanRedoSceneCommand());
+    const std::uint64_t dirty_change_ver = editor->GetSceneChangeVersion();
+    const std::size_t dirty_cmd_ver = context->GetSceneCommandVersion();
+    const std::string undo_name_before = context->GetUndoSceneCommandName();
+    const std::string redo_name_before = context->GetRedoSceneCommandName();
+    const Vector3 left_pos_before = left_tool->GetPosition();
+    {
+        FlattenedExportReport report;
+        EXPECT_FALSE(editor->ExportFlattenedSnapshot(snapshot_path, &report));
+        EXPECT_TRUE(report.HasIdentityConflicts());
+        EXPECT_EQ(read_bytes(snapshot_path), sentinel);
+        EXPECT_TRUE(editor->IsSceneDirty());
+        EXPECT_EQ(editor->GetCurrentScenePath(), world_path);
+        EXPECT_EQ(editor->GetSceneChangeVersion(), dirty_change_ver);
+        EXPECT_EQ(context->GetSceneCommandVersion(), dirty_cmd_ver);
+        EXPECT_TRUE(context->CanUndoSceneCommand());
+        EXPECT_TRUE(context->CanRedoSceneCommand());
+        EXPECT_EQ(context->GetUndoSceneCommandName(), undo_name_before);
+        EXPECT_EQ(context->GetRedoSceneCommandName(), redo_name_before);
+        EXPECT_TRUE(left_tool->GetPosition().isApprox(left_pos_before, static_cast<RealType>(1e-6)));
+        EXPECT_EQ(left_palm->GetStableId(), "palm");
+        EXPECT_EQ(right_palm->GetStableId(), "palm");
+    }
+
+    // 4. Author unique stable_id overrides on descendants via Undoable commands -> export succeeds and reloads cleanly.
+    Node* left_tip = world->GetNodeOrNull(NodePath("LeftTool/palm/tip_pad"));
+    Node* right_tip = world->GetNodeOrNull(NodePath("RightTool/palm/tip_pad"));
+    ASSERT_NE(left_tip, nullptr);
+    ASSERT_NE(right_tip, nullptr);
+    ASSERT_TRUE(context->ExecuteSceneCommand(
+            std::make_unique<SetNodePropertyCommand>(
+                    left_palm->GetInstanceId(), "stable_id", Variant(std::string("left_palm")), false)));
+    ASSERT_TRUE(context->ExecuteSceneCommand(
+            std::make_unique<SetNodePropertyCommand>(
+                    left_tip->GetInstanceId(), "stable_id", Variant(std::string("left_tip_pad")), false)));
+    ASSERT_TRUE(context->ExecuteSceneCommand(
+            std::make_unique<SetNodePropertyCommand>(
+                    right_palm->GetInstanceId(), "stable_id", Variant(std::string("right_palm")), false)));
+    ASSERT_TRUE(context->ExecuteSceneCommand(
+            std::make_unique<SetNodePropertyCommand>(
+                    right_tip->GetInstanceId(), "stable_id", Variant(std::string("right_tip_pad")), false)));
+
+    FlattenedExportReport ok_report;
+    ASSERT_TRUE(editor->ExportFlattenedSnapshot(snapshot_path, &ok_report)) << ok_report.error;
+    EXPECT_FALSE(ok_report.HasIdentityConflicts());
+    EXPECT_TRUE(ok_report.error.empty());
+    EXPECT_EQ(ok_report.flattened_instance_count, 2u);
+    EXPECT_NE(read_bytes(snapshot_path), sentinel);
+    EXPECT_TRUE(left_tool->GetSceneInstance().IsValid());
+    EXPECT_TRUE(right_tool->GetSceneInstance().IsValid());
+
+    Ref<PackedScene> reloaded = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(snapshot_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+    ASSERT_TRUE(reloaded.IsValid());
+    Node* flat_root = reloaded->Instantiate();
+    ASSERT_NE(flat_root, nullptr);
+    EXPECT_EQ(ResolveNodeStableIdentity(flat_root->GetNodeOrNull(NodePath("LeftTool/palm")), flat_root).stable_key,
+              "left_palm");
+    EXPECT_EQ(ResolveNodeStableIdentity(flat_root->GetNodeOrNull(NodePath("LeftTool/palm/tip_pad")), flat_root).stable_key,
+              "left_tip_pad");
+    EXPECT_EQ(ResolveNodeStableIdentity(flat_root->GetNodeOrNull(NodePath("RightTool/palm")), flat_root).stable_key,
+              "right_palm");
+    EXPECT_EQ(ResolveNodeStableIdentity(flat_root->GetNodeOrNull(NodePath("RightTool/palm/tip_pad")), flat_root).stable_key,
+              "right_tip_pad");
+    EXPECT_EQ(ResolveNodeStableIdentity(flat_root->GetNodeOrNull(NodePath("LeftTool/palm")), flat_root).stable_id,
+              ResolveNodeStableIdentity(left_palm, world).stable_id);
+    EXPECT_EQ(ResolveNodeStableIdentity(flat_root->GetNodeOrNull(NodePath("RightTool/palm")), flat_root).stable_id,
+              ResolveNodeStableIdentity(right_palm, world).stable_id);
+    Object::Delete(flat_root);
 
     tree->Finalize();
     Object::Delete(tree);

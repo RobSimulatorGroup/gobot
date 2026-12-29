@@ -2422,6 +2422,49 @@ def main():
             assert reloaded_upper.root.name == "World"
             assert reloaded_upper.root.find("Robot/Wrist/Hand/FingerCam") is not None
 
+            # 6d. S4.7a.2: save_scene(..., flatten=True) rejects duplicate flattened stable_ids
+            #     before touching disk, reports conflicting ID + both node paths, preserves existing bytes,
+            #     and succeeds once unique per-instance stable_id overrides are applied.
+            mod_root = gobot.create_node("Node3D", "SharedMod")
+            mod_pad = gobot.create_node("Node3D", "Pad")
+            mod_pad.set("stable_id", "shared_pad")
+            mod_root.add_child(mod_pad)
+            mod_path = "res://s47a2_py_shared_mod.jscn"
+            gobot.save_scene(mod_root, mod_path)
+
+            conflict_world = gobot.create_node("Node3D", "ConflictWorld")
+            left_inst = conflict_world.add_scene_instance(mod_path)
+            left_inst.name = "LeftInst"
+            left_inst.set("stable_id", "left_inst")
+            right_inst = conflict_world.add_scene_instance(mod_path)
+            right_inst.name = "RightInst"
+            right_inst.set("stable_id", "right_inst")
+
+            conflict_snap_res = "res://s47a2_py_conflict_snap.jscn"
+            conflict_snap_disk = Path(p22_project) / "s47a2_py_conflict_snap.jscn"
+            sentinel_bytes = b"PYTHON_FLATTEN_SENTINEL_V1\n"
+            conflict_snap_disk.write_bytes(sentinel_bytes)
+
+            try:
+                gobot.save_scene(conflict_world, conflict_snap_res, flatten=True)
+                raise AssertionError("expected flatten=True to reject duplicate flattened stable_id")
+            except RuntimeError as exc:
+                msg = str(exc)
+                assert "shared_pad" in msg, msg
+                assert "/ConflictWorld/LeftInst/Pad" in msg, msg
+                assert "/ConflictWorld/RightInst/Pad" in msg, msg
+            assert conflict_snap_disk.read_bytes() == sentinel_bytes
+            assert conflict_world.find("LeftInst/Pad").get("stable_id") == "shared_pad"
+            assert conflict_world.find("RightInst/Pad").get("stable_id") == "shared_pad"
+
+            conflict_world.find("LeftInst/Pad").set("stable_id", "left_pad")
+            conflict_world.find("RightInst/Pad").set("stable_id", "right_pad")
+            gobot.save_scene(conflict_world, conflict_snap_res, flatten=True)
+            assert conflict_snap_disk.read_bytes() != sentinel_bytes
+            reloaded_valid = gobot.load_scene(conflict_snap_res)
+            assert reloaded_valid.root.find("LeftInst/Pad").get("stable_id") == "left_pad"
+            assert reloaded_valid.root.find("RightInst/Pad").get("stable_id") == "right_pad"
+
             default_ctx.clear_scene()
             p22_ctx.clear_scene()
 

@@ -42,16 +42,29 @@ enum class UnresolvedAttachmentReason {
     NameConflict
 };
 
+struct FlattenedIdentityConflict {
+    std::string stable_key;
+    std::uint64_t stable_id = 0;
+    std::string first_node_path;
+    std::string second_node_path;
+};
+
 struct FlattenedExportReport {
     std::size_t flattened_instance_count = 0;
     std::size_t excluded_unresolved_overrides = 0;
     std::size_t excluded_rejected_overrides = 0;
     std::size_t excluded_unresolved_attachments = 0;
+    std::vector<FlattenedIdentityConflict> identity_conflicts;
+    std::string error;
 
     [[nodiscard]] bool HasWarnings() const {
         return excluded_unresolved_overrides > 0 ||
                excluded_rejected_overrides > 0 ||
                excluded_unresolved_attachments > 0;
+    }
+
+    [[nodiscard]] bool HasIdentityConflicts() const {
+        return !identity_conflicts.empty();
     }
 };
 

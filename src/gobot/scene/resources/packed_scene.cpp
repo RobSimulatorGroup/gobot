@@ -13,8 +13,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <limits>
 #include <queue>
+#include <sstream>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -2354,16 +2356,125 @@ bool PackedScene::Pack(Node* root, PackMode mode) {
     return true;
 }
 
+namespace {
+
+std::string FormatHexStableId(std::uint64_t stable_id) {
+    std::ostringstream oss;
+    oss << "0x" << std::hex << std::setw(16) << std::setfill('0') << stable_id;
+    return oss.str();
+}
+
+std::string FormatFlattenedIdentityConflictsError(
+        const std::vector<FlattenedIdentityConflict>& conflicts) {
+    if (conflicts.empty()) {
+        return {};
+    }
+    constexpr std::size_t kMaxListed = 8;
+    std::ostringstream oss;
+    oss << "Flattened snapshot export rejected: detected " << conflicts.size()
+        << " stable_id conflict(s) in flattened output "
+           "(flattened scenes do not preserve scene-instance scoping; assign unique stable_id values "
+           "or overrides before exporting):";
+    const std::size_t listed = std::min(conflicts.size(), kMaxListed);
+    for (std::size_t i = 0; i < listed; ++i) {
+        const FlattenedIdentityConflict& c = conflicts[i];
+        oss << "\n- stable_id '" << c.stable_key << "' (" << FormatHexStableId(c.stable_id)
+            << ") conflicts between '" << c.first_node_path
+            << "' and '" << c.second_node_path << "'";
+    }
+    if (conflicts.size() > kMaxListed) {
+        oss << "\n... and " << (conflicts.size() - kMaxListed) << " more conflict(s).";
+    }
+    return oss.str();
+}
+
+} // namespace
+
 FlattenedExportReport PackedScene::CollectFlattenedExportReport(const Node* root) {
     FlattenedExportReport report;
     if (root == nullptr) {
         return report;
     }
 
-    auto visit = [&](const Node* node, auto&& self_ref) -> void {
+    struct SeenIdentity {
+        std::string node_path;
+        std::string stable_key;
+    };
+    std::unordered_map<std::string, SeenIdentity> seen_flat_by_key;
+    std::unordered_map<std::uint64_t, SeenIdentity> seen_flat_by_id;
+    std::unordered_map<std::string, SeenIdentity> seen_live_by_key;
+    std::unordered_map<std::uint64_t, SeenIdentity> seen_live_by_id;
+
+    auto visit = [&](const Node* node, const std::string& parent_path, auto&& self_ref) -> void {
         if (node == nullptr) {
             return;
         }
+        const std::string raw_name = node->GetName();
+        const std::string normalized_name = Node::NormalizeSerializedNodeName(raw_name);
+        const std::string& effective_name = normalized_name.empty() ? raw_name : normalized_name;
+        const std::string node_path = parent_path + "/" + effective_name;
+
+        // Compute the exact identity this node will resolve to after being flattened and reloaded
+        // from disk (where scene-instance bindings and in-memory expanded keys are absent).
+        const std::string& authored_id = node->GetStableId();
+        std::string flat_key;
+        std::uint64_t flat_id = 0;
+        if (!authored_id.empty()) {
+            flat_key = authored_id;
+            flat_id = HashStableIdentityFnv1a64("uid:" + flat_key);
+        } else {
+            flat_key = node_path;
+            flat_id = HashStableIdentityFnv1a64(flat_key);
+        }
+
+        bool recorded_conflict = false;
+        if (const auto key_it = seen_flat_by_key.find(flat_key); key_it != seen_flat_by_key.end()) {
+            report.identity_conflicts.push_back({
+                    flat_key,
+                    flat_id,
+                    key_it->second.node_path,
+                    node_path});
+            recorded_conflict = true;
+        } else if (const auto id_it = seen_flat_by_id.find(flat_id); id_it != seen_flat_by_id.end()) {
+            report.identity_conflicts.push_back({
+                    id_it->second.stable_key + " / " + flat_key,
+                    flat_id,
+                    id_it->second.node_path,
+                    node_path});
+            recorded_conflict = true;
+        } else {
+            seen_flat_by_key.emplace(flat_key, SeenIdentity{node_path, flat_key});
+            seen_flat_by_id.emplace(flat_id, SeenIdentity{node_path, flat_key});
+        }
+
+        // Also catch live resolved-identity collisions that may not collide solely on raw local IDs
+        // (for example, an inherited node with authored "/x" colliding with sibling path fallback "x"
+        // under the same enclosing instance).
+        const ResolvedStableIdentity live_resolved = ResolveNodeStableIdentity(node, root);
+        if (!recorded_conflict && !live_resolved.stable_key.empty() && live_resolved.stable_id != 0) {
+            if (const auto live_key_it = seen_live_by_key.find(live_resolved.stable_key);
+                live_key_it != seen_live_by_key.end()) {
+                report.identity_conflicts.push_back({
+                        live_resolved.stable_key,
+                        live_resolved.stable_id,
+                        live_key_it->second.node_path,
+                        node_path});
+            } else if (const auto live_id_it = seen_live_by_id.find(live_resolved.stable_id);
+                       live_id_it != seen_live_by_id.end()) {
+                report.identity_conflicts.push_back({
+                        live_id_it->second.stable_key + " / " + live_resolved.stable_key,
+                        live_resolved.stable_id,
+                        live_id_it->second.node_path,
+                        node_path});
+            }
+        }
+        if (!live_resolved.stable_key.empty() && live_resolved.stable_id != 0) {
+            seen_live_by_key.try_emplace(
+                    live_resolved.stable_key, SeenIdentity{node_path, live_resolved.stable_key});
+            seen_live_by_id.try_emplace(
+                    live_resolved.stable_id, SeenIdentity{node_path, live_resolved.stable_key});
+        }
+
         if (node->GetSceneInstance().IsValid()) {
             ++report.flattened_instance_count;
             for (const auto& entry : node->GetPropertyOverrides()) {
@@ -2376,33 +2487,61 @@ FlattenedExportReport PackedScene::CollectFlattenedExportReport(const Node* root
             report.excluded_unresolved_attachments += node->GetUnresolvedInstanceAttachments().size();
         }
         for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
-            self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+            self_ref(node->GetChild(static_cast<int>(i)), node_path, self_ref);
         }
     };
 
-    visit(root, visit);
+    visit(root, std::string{}, visit);
     return report;
 }
 
 bool PackedScene::ExportFlattenedSnapshot(Node* root,
                                           const std::string& path,
                                           FlattenedExportReport* out_report) {
+    if (out_report != nullptr) {
+        *out_report = FlattenedExportReport{};
+    }
     if (root == nullptr || path.empty()) {
+        const std::string err = (root == nullptr)
+                ? "Cannot export flattened snapshot: scene root is null."
+                : "Cannot export flattened snapshot: target path is empty.";
+        if (out_report != nullptr) {
+            out_report->error = err;
+        }
+        LOG_ERROR("{}", err);
         return false;
     }
 
-    const FlattenedExportReport report = CollectFlattenedExportReport(root);
-    if (out_report != nullptr) {
-        *out_report = report;
+    FlattenedExportReport report = CollectFlattenedExportReport(root);
+    if (report.HasIdentityConflicts()) {
+        report.error = FormatFlattenedIdentityConflictsError(report.identity_conflicts);
+        if (out_report != nullptr) {
+            *out_report = report;
+        }
+        LOG_ERROR("Export flattened snapshot '{}' aborted: {}", path, report.error);
+        return false;
     }
 
     Ref<PackedScene> packed_scene = MakeRef<PackedScene>();
     if (!packed_scene->Pack(root, PackMode::ExpandInstances)) {
+        report.error = "Failed to pack scene for flattened snapshot export.";
+        if (out_report != nullptr) {
+            *out_report = report;
+        }
+        LOG_ERROR("Export flattened snapshot '{}' failed: {}", path, report.error);
         return false;
     }
 
     if (!ResourceSaver::Save(packed_scene, path, ResourceSaverFlags::None)) {
+        report.error = "Failed to save flattened snapshot to '" + path + "'.";
+        if (out_report != nullptr) {
+            *out_report = report;
+        }
         return false;
+    }
+
+    if (out_report != nullptr) {
+        *out_report = report;
     }
 
     if (report.HasWarnings()) {

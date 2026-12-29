@@ -325,7 +325,10 @@ Node* LoadSceneRoot(const std::string& scene_path) {
     return scene_root;
 }
 
-bool SaveSceneRoot(Node* root, const std::string& path, bool flatten) {
+bool SaveSceneRoot(Node* root, const std::string& path, bool flatten, std::string* out_error) {
+    if (out_error != nullptr) {
+        out_error->clear();
+    }
     EngineContext* context = FindAppContextForSceneRoot(root);
     ProjectSettings::Scope project_scope((context == nullptr ? GetActiveAppContext() : *context).GetProjectSettings());
     if (root == nullptr) {
@@ -336,7 +339,14 @@ bool SaveSceneRoot(Node* root, const std::string& path, bool flatten) {
         // Non-destructive flattened snapshot export: delegate to the shared Scene-layer service
         // and skip ExternalizeLargeSceneMeshes so live built-in meshes never get path/revision
         // mutations or unexpected sidecars.
-        return PackedScene::ExportFlattenedSnapshot(root, global_path);
+        FlattenedExportReport report;
+        if (!PackedScene::ExportFlattenedSnapshot(root, global_path, &report)) {
+            if (out_error != nullptr) {
+                *out_error = std::move(report.error);
+            }
+            return false;
+        }
+        return true;
     }
 
     ScopedExternalMeshPaths scoped_mesh_paths;

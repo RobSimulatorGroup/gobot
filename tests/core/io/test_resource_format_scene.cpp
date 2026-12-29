@@ -17,12 +17,16 @@
 #include <gobot/core/io/python_script.hpp>
 #include <gobot/core/config/project_setting.hpp>
 #include <gobot/core/string_utils.hpp>
+#include <gobot/physics/physics_scene_compiler.hpp>
+#include <gobot/scene/attachment_pad_3d.hpp>
 #include <gobot/scene/camera_3d.hpp>
 #include <gobot/scene/collision_shape_3d.hpp>
 #include <gobot/scene/deformable_body_3d.hpp>
 #include <gobot/scene/joint_3d.hpp>
 #include <gobot/scene/light_3d.hpp>
 #include <gobot/scene/scene_command.hpp>
+#include <gobot/scene/scene_descriptor.hpp>
+#include <gobot/scene/scene_identity.hpp>
 #include <gobot/scene/scene_tree.hpp>
 #include <gobot/scene/resources/capsule_shape_3d.hpp>
 #include <gobot/scene/resources/cylinder_shape_3d.hpp>
@@ -9837,6 +9841,675 @@ TEST_F(TestResourceFormatScene, p3_2b_groups_instance_inheritance_overrides_expl
         EXPECT_TRUE(flat_world->GetNodeOrNull(NodePath("SquadInst/Member/Arm"))->GetPersistentGroups().empty());
 
         Object::Delete(flat_world);
+        Object::Delete(world);
+    }
+}
+
+TEST_F(TestResourceFormatScene, s47a2_export_flattened_snapshot_rejects_duplicate_and_nested_module_stable_ids) {
+    using namespace gobot;
+
+    const std::filesystem::path dir =
+            std::filesystem::path(project_settings.GetProjectPath()) / "s47a2_conflict_tests";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    struct DirCleanup {
+        std::filesystem::path path;
+        ~DirCleanup() {
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(path, cleanup_ec);
+        }
+    } cleanup{dir};
+
+    auto read_bytes = [&](const std::string& res_path) -> std::string {
+        std::ifstream in(project_settings.GlobalizePath(res_path), std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    auto write_bytes = [&](const std::string& res_path, const std::string& content) {
+        std::ofstream out(project_settings.GlobalizePath(res_path), std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(out.is_open());
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    };
+    auto count_temp_files = [&]() -> std::size_t {
+        std::size_t count = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+            if (entry.path().filename().string().starts_with(".gobot-save-")) {
+                ++count;
+            }
+        }
+        return count;
+    };
+
+    const std::string tool_path = "res://s47a2_conflict_tests/shared_tool.jscn";
+    const std::string finger_path = "res://s47a2_conflict_tests/finger.jscn";
+    const std::string gripper_path = "res://s47a2_conflict_tests/gripper.jscn";
+    const std::string dual_finger_gripper_path = "res://s47a2_conflict_tests/dual_finger_gripper.jscn";
+    const std::string arm_path = "res://s47a2_conflict_tests/arm.jscn";
+    const std::string existing_snap_path = "res://s47a2_conflict_tests/existing_snapshot.jscn";
+    const std::string new_snap_path = "res://s47a2_conflict_tests/never_created.jscn";
+    const std::string sentinel = "SENTINEL_EXISTING_FLATTENED_SNAPSHOT_V1\n";
+    write_bytes(existing_snap_path, sentinel);
+
+    // Build reusable SharedTool module (authored child stable_ids: "palm", "suction_pad").
+    {
+        auto* tool = Object::New<Node3D>();
+        tool->SetName("SharedTool");
+        auto* palm = Object::New<Link3D>();
+        palm->SetName("palm");
+        palm->SetStableId("palm");
+        auto* pad = Object::New<AttachmentPad3D>();
+        pad->SetName("suction_pad");
+        pad->SetStableId("suction_pad");
+        palm->AddChild(pad);
+        tool->AddChild(palm);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(tool));
+        ASSERT_TRUE(ResourceSaver::Save(packed, tool_path));
+        Object::Delete(tool);
+    }
+    Ref<PackedScene> tool_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(tool_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(tool_scene.IsValid());
+
+    // 1. Instantiating the same module twice (even with distinct instance root stable_ids!)
+    //    must be rejected before writing because flattened .jscn drops instance scoping.
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("World");
+
+        Node* left = tool_scene->Instantiate();
+        ASSERT_NE(left, nullptr);
+        left->SetName("LeftTool");
+        left->SetSceneInstance(tool_scene);
+        left->SetStableId("left_tool");
+        ASSERT_TRUE(left->SetPropertyOverride(NodePath("."), "stable_id", Variant(std::string("left_tool"))));
+        world->AddChild(left);
+
+        Node* right = tool_scene->Instantiate();
+        ASSERT_NE(right, nullptr);
+        right->SetName("RightTool");
+        right->SetSceneInstance(tool_scene);
+        right->SetStableId("right_tool");
+        ASSERT_TRUE(right->SetPropertyOverride(NodePath("."), "stable_id", Variant(std::string("right_tool"))));
+        world->AddChild(right);
+
+        // Confirm live scene has distinct InstanceScoped identities, yet flattened export still rejects!
+        Node* left_palm = world->GetNodeOrNull(NodePath("LeftTool/palm"));
+        Node* right_palm = world->GetNodeOrNull(NodePath("RightTool/palm"));
+        ASSERT_NE(left_palm, nullptr);
+        ASSERT_NE(right_palm, nullptr);
+        EXPECT_NE(ResolveNodeStableIdentity(left_palm, world).stable_id,
+                  ResolveNodeStableIdentity(right_palm, world).stable_id);
+
+        FlattenedExportReport report;
+        EXPECT_FALSE(PackedScene::ExportFlattenedSnapshot(world, existing_snap_path, &report));
+        EXPECT_TRUE(report.HasIdentityConflicts());
+        ASSERT_EQ(report.identity_conflicts.size(), 2u);
+        EXPECT_EQ(report.identity_conflicts[0].stable_key, "palm");
+        EXPECT_EQ(report.identity_conflicts[0].first_node_path, "/World/LeftTool/palm");
+        EXPECT_EQ(report.identity_conflicts[0].second_node_path, "/World/RightTool/palm");
+        EXPECT_EQ(report.identity_conflicts[1].stable_key, "suction_pad");
+        EXPECT_EQ(report.identity_conflicts[1].first_node_path, "/World/LeftTool/palm/suction_pad");
+        EXPECT_EQ(report.identity_conflicts[1].second_node_path, "/World/RightTool/palm/suction_pad");
+        EXPECT_NE(report.error.find("palm"), std::string::npos) << report.error;
+        EXPECT_NE(report.error.find("/World/LeftTool/palm"), std::string::npos) << report.error;
+        EXPECT_NE(report.error.find("/World/RightTool/palm"), std::string::npos) << report.error;
+        EXPECT_NE(report.error.find("suction_pad"), std::string::npos) << report.error;
+
+        // Pre-existing target file bytes MUST remain untouched, and no temp file may be created.
+        EXPECT_EQ(read_bytes(existing_snap_path), sentinel);
+        EXPECT_EQ(count_temp_files(), 0u);
+
+        // Non-existent target file must NOT be created on conflict.
+        FlattenedExportReport report2;
+        EXPECT_FALSE(PackedScene::ExportFlattenedSnapshot(world, new_snap_path, &report2));
+        EXPECT_FALSE(std::filesystem::exists(project_settings.GlobalizePath(new_snap_path)));
+
+        // Zero silent ID regeneration or mutation on live scene.
+        EXPECT_EQ(left_palm->GetStableId(), "palm");
+        EXPECT_EQ(right_palm->GetStableId(), "palm");
+        EXPECT_EQ(left->GetStableId(), "left_tool");
+        EXPECT_EQ(right->GetStableId(), "right_tool");
+        EXPECT_TRUE(left->GetSceneInstance().IsValid());
+        EXPECT_TRUE(right->GetSceneInstance().IsValid());
+
+        Object::Delete(world);
+    }
+
+    // 2. Multi-level nested instances producing duplicate IDs (3-level Arm -> Gripper -> Finger -> tip,
+    //    plus single Gripper internally instantiating Finger twice).
+    {
+        auto* finger = Object::New<Node3D>();
+        finger->SetName("Finger");
+        auto* tip = Object::New<Node3D>();
+        tip->SetName("tip");
+        tip->SetStableId("finger_tip");
+        finger->AddChild(tip);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(finger));
+        ASSERT_TRUE(ResourceSaver::Save(packed, finger_path));
+        Object::Delete(finger);
+    }
+    Ref<PackedScene> finger_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(finger_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(finger_scene.IsValid());
+
+    {
+        auto* gripper = Object::New<Node3D>();
+        gripper->SetName("Gripper");
+        gripper->SetStableId("gripper");
+        Node* finger_inst = finger_scene->Instantiate();
+        ASSERT_NE(finger_inst, nullptr);
+        finger_inst->SetName("Finger");
+        finger_inst->SetSceneInstance(finger_scene);
+        gripper->AddChild(finger_inst);
+        auto* cam = Object::New<Camera3D>();
+        cam->SetName("Cam");
+        cam->SetStableId("wrist_cam");
+        gripper->AddChild(cam);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(gripper));
+        ASSERT_TRUE(ResourceSaver::Save(packed, gripper_path));
+        Object::Delete(gripper);
+    }
+    Ref<PackedScene> gripper_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(gripper_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(gripper_scene.IsValid());
+
+    {
+        auto* dual_gripper = Object::New<Node3D>();
+        dual_gripper->SetName("DualGripper");
+        Node* left_finger = finger_scene->Instantiate();
+        left_finger->SetName("LeftFinger");
+        left_finger->SetSceneInstance(finger_scene);
+        left_finger->SetStableId("left_finger");
+        ASSERT_TRUE(left_finger->SetPropertyOverride(NodePath("."), "stable_id", Variant(std::string("left_finger"))));
+        dual_gripper->AddChild(left_finger);
+        Node* right_finger = finger_scene->Instantiate();
+        right_finger->SetName("RightFinger");
+        right_finger->SetSceneInstance(finger_scene);
+        right_finger->SetStableId("right_finger");
+        ASSERT_TRUE(right_finger->SetPropertyOverride(NodePath("."), "stable_id", Variant(std::string("right_finger"))));
+        dual_gripper->AddChild(right_finger);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(dual_gripper));
+        ASSERT_TRUE(ResourceSaver::Save(packed, dual_finger_gripper_path));
+        Object::Delete(dual_gripper);
+    }
+    Ref<PackedScene> dual_gripper_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(dual_finger_gripper_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(dual_gripper_scene.IsValid());
+
+    {
+        auto* arm = Object::New<Node3D>();
+        arm->SetName("Arm");
+        Node* gripper_inst = gripper_scene->Instantiate();
+        ASSERT_NE(gripper_inst, nullptr);
+        gripper_inst->SetName("Gripper");
+        gripper_inst->SetSceneInstance(gripper_scene);
+        arm->AddChild(gripper_inst);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(arm));
+        ASSERT_TRUE(ResourceSaver::Save(packed, arm_path));
+        Object::Delete(arm);
+    }
+    Ref<PackedScene> arm_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(arm_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(arm_scene.IsValid());
+
+    // 2a. Two 3-level nested Arm instances -> duplicate "gripper", "finger_tip", "wrist_cam".
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("NestedWorld");
+        Node* arm_a = arm_scene->Instantiate();
+        arm_a->SetName("ArmA");
+        arm_a->SetSceneInstance(arm_scene);
+        arm_a->SetStableId("arm_a");
+        ASSERT_TRUE(arm_a->SetPropertyOverride(NodePath("."), "stable_id", Variant(std::string("arm_a"))));
+        world->AddChild(arm_a);
+        Node* arm_b = arm_scene->Instantiate();
+        arm_b->SetName("ArmB");
+        arm_b->SetSceneInstance(arm_scene);
+        arm_b->SetStableId("arm_b");
+        ASSERT_TRUE(arm_b->SetPropertyOverride(NodePath("."), "stable_id", Variant(std::string("arm_b"))));
+        world->AddChild(arm_b);
+
+        FlattenedExportReport report;
+        EXPECT_FALSE(PackedScene::ExportFlattenedSnapshot(world, existing_snap_path, &report));
+        EXPECT_TRUE(report.HasIdentityConflicts());
+        EXPECT_NE(report.error.find("finger_tip"), std::string::npos) << report.error;
+        EXPECT_NE(report.error.find("/NestedWorld/ArmA/Gripper/Finger/tip"), std::string::npos) << report.error;
+        EXPECT_NE(report.error.find("/NestedWorld/ArmB/Gripper/Finger/tip"), std::string::npos) << report.error;
+        EXPECT_NE(report.error.find("gripper"), std::string::npos) << report.error;
+        EXPECT_EQ(read_bytes(existing_snap_path), sentinel);
+        Object::Delete(world);
+    }
+
+    // 2b. Single top-level instance whose nested child asset instantiates Finger twice.
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("SingleOuterWorld");
+        Node* dg = dual_gripper_scene->Instantiate();
+        dg->SetName("DualGripper");
+        dg->SetSceneInstance(dual_gripper_scene);
+        world->AddChild(dg);
+
+        FlattenedExportReport report;
+        EXPECT_FALSE(PackedScene::ExportFlattenedSnapshot(world, existing_snap_path, &report));
+        EXPECT_TRUE(report.HasIdentityConflicts());
+        ASSERT_EQ(report.identity_conflicts.size(), 1u);
+        EXPECT_EQ(report.identity_conflicts[0].stable_key, "finger_tip");
+        EXPECT_EQ(report.identity_conflicts[0].first_node_path, "/SingleOuterWorld/DualGripper/LeftFinger/tip");
+        EXPECT_EQ(report.identity_conflicts[0].second_node_path, "/SingleOuterWorld/DualGripper/RightFinger/tip");
+        EXPECT_EQ(read_bytes(existing_snap_path), sentinel);
+        Object::Delete(world);
+    }
+
+    // 3. Different node names with identical stable_id (ordinary nodes, cross-depth top-level vs nested,
+    //    and authored stable_id colliding with a PathFallback canonical path).
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("NameMismatchWorld");
+        auto* table_a = Object::New<Node3D>();
+        table_a->SetName("TableA");
+        table_a->SetStableId("shared_prop");
+        world->AddChild(table_a);
+        auto* crate_b = Object::New<Node3D>();
+        crate_b->SetName("CrateB");
+        crate_b->SetStableId("shared_prop");
+        world->AddChild(crate_b);
+
+        FlattenedExportReport report;
+        EXPECT_FALSE(PackedScene::ExportFlattenedSnapshot(world, existing_snap_path, &report));
+        EXPECT_TRUE(report.HasIdentityConflicts());
+        ASSERT_EQ(report.identity_conflicts.size(), 1u);
+        EXPECT_EQ(report.identity_conflicts[0].stable_key, "shared_prop");
+        EXPECT_EQ(report.identity_conflicts[0].first_node_path, "/NameMismatchWorld/TableA");
+        EXPECT_EQ(report.identity_conflicts[0].second_node_path, "/NameMismatchWorld/CrateB");
+        EXPECT_NE(report.error.find("shared_prop"), std::string::npos) << report.error;
+        EXPECT_NE(report.error.find("/NameMismatchWorld/TableA"), std::string::npos) << report.error;
+        EXPECT_NE(report.error.find("/NameMismatchWorld/CrateB"), std::string::npos) << report.error;
+        EXPECT_EQ(read_bytes(existing_snap_path), sentinel);
+        Object::Delete(world);
+    }
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("CrossDepthWorld");
+        auto* manual_sensor = Object::New<Camera3D>();
+        manual_sensor->SetName("ManualSensor");
+        manual_sensor->SetStableId("wrist_cam");
+        world->AddChild(manual_sensor);
+        Node* arm = arm_scene->Instantiate();
+        arm->SetName("Arm");
+        arm->SetSceneInstance(arm_scene);
+        world->AddChild(arm);
+
+        FlattenedExportReport report;
+        EXPECT_FALSE(PackedScene::ExportFlattenedSnapshot(world, existing_snap_path, &report));
+        EXPECT_TRUE(report.HasIdentityConflicts());
+        ASSERT_EQ(report.identity_conflicts.size(), 1u);
+        EXPECT_EQ(report.identity_conflicts[0].stable_key, "wrist_cam");
+        EXPECT_EQ(report.identity_conflicts[0].first_node_path, "/CrossDepthWorld/ManualSensor");
+        EXPECT_EQ(report.identity_conflicts[0].second_node_path, "/CrossDepthWorld/Arm/Gripper/Cam");
+        EXPECT_EQ(read_bytes(existing_snap_path), sentinel);
+        Object::Delete(world);
+    }
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("FallbackKeyWorld");
+        auto* plain_box = Object::New<Node3D>();
+        plain_box->SetName("PlainBox");
+        world->AddChild(plain_box);
+        auto* alias_node = Object::New<Node3D>();
+        alias_node->SetName("AliasNode");
+        alias_node->SetStableId("/FallbackKeyWorld/PlainBox");
+        world->AddChild(alias_node);
+
+        FlattenedExportReport report;
+        EXPECT_FALSE(PackedScene::ExportFlattenedSnapshot(world, existing_snap_path, &report));
+        EXPECT_TRUE(report.HasIdentityConflicts());
+        ASSERT_EQ(report.identity_conflicts.size(), 1u);
+        EXPECT_EQ(report.identity_conflicts[0].stable_key, "/FallbackKeyWorld/PlainBox");
+        EXPECT_EQ(report.identity_conflicts[0].first_node_path, "/FallbackKeyWorld/PlainBox");
+        EXPECT_EQ(report.identity_conflicts[0].second_node_path, "/FallbackKeyWorld/AliasNode");
+        EXPECT_EQ(read_bytes(existing_snap_path), sentinel);
+        Object::Delete(world);
+    }
+}
+
+TEST_F(TestResourceFormatScene, s47a2_export_flattened_snapshot_valid_multi_instance_preserves_references_and_identities) {
+    using namespace gobot;
+
+    const std::filesystem::path dir =
+            std::filesystem::path(project_settings.GetProjectPath()) / "s47a2_valid_multi_tests";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    struct DirCleanup {
+        std::filesystem::path path;
+        ~DirCleanup() {
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(path, cleanup_ec);
+        }
+    } cleanup{dir};
+
+    const std::string tool_path = "res://s47a2_valid_multi_tests/gripper_tool.jscn";
+    const std::string plain_box_path = "res://s47a2_valid_multi_tests/plain_box.jscn";
+    const std::string distinct_prop_path = "res://s47a2_valid_multi_tests/distinct_prop.jscn";
+    const std::string snap_overrides_path = "res://s47a2_valid_multi_tests/dual_tool_unique_overrides_flat.jscn";
+    const std::string snap_distinct_path = "res://s47a2_valid_multi_tests/distinct_modules_flat.jscn";
+    const std::string snap_fallback_path = "res://s47a2_valid_multi_tests/plain_multi_flat.jscn";
+
+    // Build reusable GripperTool module (Robot3D sub-assembly) with links, actuated + mimic joints, and attachment pad.
+    {
+        auto* tool = Object::New<Robot3D>();
+        tool->SetName("GripperTool");
+        tool->SetMode(RobotMode::Assembly);
+
+        auto* palm = Object::New<Link3D>();
+        palm->SetName("palm");
+        palm->SetStableId("palm");
+        palm->SetHasInertial(true);
+        palm->SetMass(static_cast<RealType>(0.4));
+        palm->SetInertiaDiagonal(Vector3(0.002, 0.002, 0.002));
+        tool->AddChild(palm);
+
+        auto* pad = Object::New<AttachmentPad3D>();
+        pad->SetName("suction_pad");
+        pad->SetStableId("suction_pad");
+        pad->SetPosition(Vector3(0.0, 0.0, -0.02));
+        palm->AddChild(pad);
+
+        auto* jaw_j = Object::New<Joint3D>();
+        jaw_j->SetName("jaw_joint");
+        jaw_j->SetStableId("jaw_joint");
+        jaw_j->SetJointType(JointType::Revolute);
+        jaw_j->SetParentLink("palm");
+        jaw_j->SetChildLink("jaw_link");
+        jaw_j->SetAxis(Vector3(1.0, 0.0, 0.0));
+        jaw_j->SetLowerLimit(static_cast<RealType>(0.0));
+        jaw_j->SetUpperLimit(static_cast<RealType>(1.5));
+        jaw_j->SetInitialPosition(static_cast<RealType>(0.35));
+        palm->AddChild(jaw_j);
+
+        auto* jaw_l = Object::New<Link3D>();
+        jaw_l->SetName("jaw_link");
+        jaw_l->SetStableId("jaw_link");
+        jaw_l->SetHasInertial(true);
+        jaw_l->SetMass(static_cast<RealType>(0.1));
+        jaw_l->SetInertiaDiagonal(Vector3(0.0004, 0.0004, 0.0004));
+        jaw_j->AddChild(jaw_l);
+
+        auto* mimic_j = Object::New<Joint3D>();
+        mimic_j->SetName("mimic_joint");
+        mimic_j->SetStableId("mimic_joint");
+        mimic_j->SetJointType(JointType::Revolute);
+        mimic_j->SetParentLink("palm");
+        mimic_j->SetChildLink("mimic_link");
+        mimic_j->SetMimicJoint("jaw_joint");
+        mimic_j->SetMimicMultiplier(static_cast<RealType>(-1.0));
+        mimic_j->SetAxis(Vector3(1.0, 0.0, 0.0));
+        mimic_j->SetLowerLimit(static_cast<RealType>(-1.5));
+        mimic_j->SetUpperLimit(static_cast<RealType>(0.0));
+        palm->AddChild(mimic_j);
+
+        auto* mimic_l = Object::New<Link3D>();
+        mimic_l->SetName("mimic_link");
+        mimic_l->SetStableId("mimic_link");
+        mimic_l->SetHasInertial(true);
+        mimic_l->SetMass(static_cast<RealType>(0.1));
+        mimic_l->SetInertiaDiagonal(Vector3(0.0004, 0.0004, 0.0004));
+        mimic_j->AddChild(mimic_l);
+
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(tool));
+        ASSERT_TRUE(ResourceSaver::Save(packed, tool_path));
+        Object::Delete(tool);
+    }
+    Ref<PackedScene> tool_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(tool_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(tool_scene.IsValid());
+
+    // Subcase A: Dual instances of the SAME module with explicit unique per-instance stable_id overrides.
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("DualWorkcell");
+        world->SetStableId("dual_workcell");
+
+        auto* bot = Object::New<Robot3D>();
+        bot->SetName("dual_bot");
+        bot->SetStableId("dual_bot");
+        world->AddChild(bot);
+
+        auto* base = Object::New<Link3D>();
+        base->SetName("base_link");
+        base->SetStableId("base_link");
+        base->SetHasInertial(true);
+        base->SetMass(static_cast<RealType>(5.0));
+        base->SetInertiaDiagonal(Vector3(0.08, 0.08, 0.08));
+        bot->AddChild(base);
+
+        auto mount_unique_tool = [&](const std::string& side, RealType y_offset) {
+            auto* mount = Object::New<Joint3D>();
+            mount->SetName(side + "_mount");
+            mount->SetStableId(side + "_mount");
+            mount->SetJointType(JointType::Fixed);
+            mount->SetParentLink("base_link");
+            mount->SetChildLink("palm");
+            mount->SetPosition(Vector3(0.25, y_offset, 0.50));
+            base->AddChild(mount);
+
+            Node* inst = tool_scene->Instantiate();
+            ASSERT_NE(inst, nullptr);
+            inst->SetName(side + "_tool");
+            inst->SetSceneInstance(tool_scene);
+            mount->AddChild(inst);
+
+            auto override_id = [&](const std::string& rel, const std::string& new_id) {
+                Node* target = (rel == ".") ? inst : inst->GetNodeOrNull(NodePath(rel));
+                ASSERT_NE(target, nullptr) << rel;
+                target->SetStableId(new_id);
+                ASSERT_TRUE(inst->SetPropertyOverride(NodePath(rel), "stable_id", Variant(new_id)));
+            };
+            override_id(".", side + "_tool");
+            override_id("palm", side + "_palm");
+            override_id("palm/suction_pad", side + "_suction_pad");
+            override_id("palm/jaw_joint", side + "_jaw_joint");
+            override_id("palm/jaw_joint/jaw_link", side + "_jaw_link");
+            override_id("palm/mimic_joint", side + "_mimic_joint");
+            override_id("palm/mimic_joint/mimic_link", side + "_mimic_link");
+        };
+        mount_unique_tool("left", static_cast<RealType>(0.25));
+        mount_unique_tool("right", static_cast<RealType>(-0.25));
+
+        std::unordered_map<std::string, ResolvedStableIdentity> expected_ids;
+        std::unordered_map<std::string, std::string> expected_authored;
+        auto collect_expected = [&](const Node* node, auto&& self_ref) -> void {
+            const std::string path = CanonicalScenePath(node, world);
+            expected_ids.emplace(path, ResolveNodeStableIdentity(node, world));
+            expected_authored.emplace(path, node->GetStableId());
+            for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+                self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+            }
+        };
+        collect_expected(world, collect_expected);
+
+        FlattenedExportReport report;
+        ASSERT_TRUE(PackedScene::ExportFlattenedSnapshot(world, snap_overrides_path, &report)) << report.error;
+        EXPECT_FALSE(report.HasIdentityConflicts());
+        EXPECT_TRUE(report.error.empty());
+        EXPECT_EQ(report.flattened_instance_count, 2u);
+
+        const Json snap_json = LoadJsonFile(project_settings.GlobalizePath(snap_overrides_path));
+        for (const Json& node_json : snap_json.at("__NODES__")) {
+            EXPECT_FALSE(node_json.contains("instance"));
+            EXPECT_FALSE(node_json.contains("overrides"));
+            EXPECT_FALSE(node_json.contains("parent_subpath"));
+        }
+
+        Ref<PackedScene> reloaded_scene = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(snap_overrides_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(reloaded_scene.IsValid());
+        Node* flat_root = reloaded_scene->Instantiate();
+        ASSERT_NE(flat_root, nullptr);
+
+        // Every node's authored stable_id AND resolved identity (key, hash, source) must match bit-for-bit.
+        std::size_t verified_count = 0;
+        auto verify_reloaded = [&](const Node* node, auto&& self_ref) -> void {
+            const std::string path = CanonicalScenePath(node, flat_root);
+            ASSERT_TRUE(expected_ids.contains(path)) << path;
+            const ResolvedStableIdentity got = ResolveNodeStableIdentity(node, flat_root);
+            const ResolvedStableIdentity& want = expected_ids.at(path);
+            EXPECT_EQ(node->GetStableId(), expected_authored.at(path)) << path;
+            EXPECT_EQ(got.stable_key, want.stable_key) << path;
+            EXPECT_EQ(got.stable_id, want.stable_id) << path;
+            EXPECT_EQ(got.source, want.source) << path;
+            ++verified_count;
+            for (std::size_t i = 0; i < node->GetChildCount(); ++i) {
+                self_ref(node->GetChild(static_cast<int>(i)), self_ref);
+            }
+        };
+        verify_reloaded(flat_root, verify_reloaded);
+        EXPECT_EQ(verified_count, expected_ids.size());
+
+        // Verify joint references & parameters survived flattening and reload intact.
+        for (const std::string& side : {"left", "right"}) {
+            auto* mount = Object::PointerCastTo<Joint3D>(
+                    flat_root->GetNodeOrNull(NodePath("dual_bot/base_link/" + side + "_mount")));
+            auto* jaw = Object::PointerCastTo<Joint3D>(
+                    flat_root->GetNodeOrNull(NodePath("dual_bot/base_link/" + side + "_mount/" + side + "_tool/palm/jaw_joint")));
+            auto* mimic = Object::PointerCastTo<Joint3D>(
+                    flat_root->GetNodeOrNull(NodePath("dual_bot/base_link/" + side + "_mount/" + side + "_tool/palm/mimic_joint")));
+            ASSERT_NE(mount, nullptr);
+            ASSERT_NE(jaw, nullptr);
+            ASSERT_NE(mimic, nullptr);
+            EXPECT_EQ(mount->GetParentLink(), "base_link");
+            EXPECT_EQ(mount->GetChildLink(), "palm");
+            EXPECT_EQ(jaw->GetParentLink(), "palm");
+            EXPECT_EQ(jaw->GetChildLink(), "jaw_link");
+            EXPECT_NEAR(static_cast<double>(jaw->GetInitialPosition()), 0.35, 1e-6);
+            EXPECT_EQ(mimic->GetParentLink(), "palm");
+            EXPECT_EQ(mimic->GetChildLink(), "mimic_link");
+            EXPECT_EQ(mimic->GetMimicJoint(), "jaw_joint");
+        }
+
+        // Reloaded flattened scene must compile in PhysicsSceneCompiler and extract in SceneDescriptor cleanly!
+        CompiledPhysicsScene compiled;
+        std::string compile_err;
+        ASSERT_TRUE(PhysicsSceneCompiler::Compile(flat_root, &compiled, &compile_err)) << compile_err;
+        ASSERT_EQ(compiled.snapshot.robots.size(), 1u);
+        EXPECT_EQ(compiled.snapshot.robots[0].attachment_pads.size(), 2u);
+
+        ReadOnlySceneExportOptions extract_opts;
+        extract_opts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+        extract_opts.require_authored_stable_ids = true;
+        extract_opts.fail_on_unresolved_overrides = true;
+        const ReadOnlySceneExportResult extracted =
+                ReadOnlySceneExtractor::Extract(flat_root, snap_overrides_path, extract_opts);
+        ASSERT_TRUE(extracted.ok) << extracted.error;
+        ASSERT_EQ(extracted.descriptor.robots.size(), 1u);
+        EXPECT_EQ(extracted.descriptor.robots[0].attachment_pads.size(), 2u);
+
+        Object::Delete(flat_root);
+        Object::Delete(world);
+    }
+
+    // Subcase B: Multiple instances of DIFFERENT modules with globally unique authored stable_ids.
+    {
+        auto* prop = Object::New<Node3D>();
+        prop->SetName("TableProp");
+        prop->SetStableId("table_prop");
+        auto* top = Object::New<Node3D>();
+        top->SetName("top");
+        top->SetStableId("table_top");
+        prop->AddChild(top);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(prop));
+        ASSERT_TRUE(ResourceSaver::Save(packed, distinct_prop_path));
+        Object::Delete(prop);
+    }
+    Ref<PackedScene> prop_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(distinct_prop_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(prop_scene.IsValid());
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("DistinctWorld");
+        Node* t_inst = tool_scene->Instantiate();
+        t_inst->SetName("SingleTool");
+        t_inst->SetSceneInstance(tool_scene);
+        t_inst->SetStableId("single_tool");
+        ASSERT_TRUE(t_inst->SetPropertyOverride(NodePath("."), "stable_id", Variant(std::string("single_tool"))));
+        world->AddChild(t_inst);
+        Node* p_inst = prop_scene->Instantiate();
+        p_inst->SetName("TableProp");
+        p_inst->SetSceneInstance(prop_scene);
+        world->AddChild(p_inst);
+
+        FlattenedExportReport report;
+        ASSERT_TRUE(PackedScene::ExportFlattenedSnapshot(world, snap_distinct_path, &report)) << report.error;
+        EXPECT_FALSE(report.HasIdentityConflicts());
+        EXPECT_EQ(report.flattened_instance_count, 2u);
+
+        Ref<PackedScene> reloaded = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(snap_distinct_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(reloaded.IsValid());
+        Node* flat_root = reloaded->Instantiate();
+        ASSERT_NE(flat_root, nullptr);
+        EXPECT_EQ(flat_root->GetNodeOrNull(NodePath("SingleTool/palm"))->GetStableId(), "palm");
+        EXPECT_EQ(flat_root->GetNodeOrNull(NodePath("TableProp/top"))->GetStableId(), "table_top");
+        Object::Delete(flat_root);
+        Object::Delete(world);
+    }
+
+    // Subcase C: Multiple instances of the SAME module with no authored stable_ids (pure PathFallback).
+    {
+        auto* box = Object::New<Node3D>();
+        box->SetName("PlainBox");
+        auto* mesh = Object::New<MeshInstance3D>();
+        mesh->SetName("Body");
+        box->AddChild(mesh);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(box));
+        ASSERT_TRUE(ResourceSaver::Save(packed, plain_box_path));
+        Object::Delete(box);
+    }
+    Ref<PackedScene> plain_box_scene = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load(plain_box_path, "PackedScene", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(plain_box_scene.IsValid());
+    {
+        auto* world = Object::New<Node3D>();
+        world->SetName("FallbackMultiWorld");
+        Node* box_a = plain_box_scene->Instantiate();
+        box_a->SetName("BoxA");
+        box_a->SetSceneInstance(plain_box_scene);
+        world->AddChild(box_a);
+        Node* box_b = plain_box_scene->Instantiate();
+        box_b->SetName("BoxB");
+        box_b->SetSceneInstance(plain_box_scene);
+        world->AddChild(box_b);
+
+        const ResolvedStableIdentity pre_a = ResolveNodeStableIdentity(world->GetNodeOrNull(NodePath("BoxA/Body")), world);
+        const ResolvedStableIdentity pre_b = ResolveNodeStableIdentity(world->GetNodeOrNull(NodePath("BoxB/Body")), world);
+        EXPECT_NE(pre_a.stable_id, pre_b.stable_id);
+
+        FlattenedExportReport report;
+        ASSERT_TRUE(PackedScene::ExportFlattenedSnapshot(world, snap_fallback_path, &report)) << report.error;
+        EXPECT_FALSE(report.HasIdentityConflicts());
+        EXPECT_EQ(report.flattened_instance_count, 2u);
+
+        Ref<PackedScene> reloaded = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load(snap_fallback_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(reloaded.IsValid());
+        Node* flat_root = reloaded->Instantiate();
+        ASSERT_NE(flat_root, nullptr);
+        const ResolvedStableIdentity post_a = ResolveNodeStableIdentity(flat_root->GetNodeOrNull(NodePath("BoxA/Body")), flat_root);
+        const ResolvedStableIdentity post_b = ResolveNodeStableIdentity(flat_root->GetNodeOrNull(NodePath("BoxB/Body")), flat_root);
+        EXPECT_EQ(post_a.stable_id, pre_a.stable_id);
+        EXPECT_EQ(post_a.stable_key, pre_a.stable_key);
+        EXPECT_EQ(post_b.stable_id, pre_b.stable_id);
+        EXPECT_EQ(post_b.stable_key, pre_b.stable_key);
+        Object::Delete(flat_root);
         Object::Delete(world);
     }
 }
