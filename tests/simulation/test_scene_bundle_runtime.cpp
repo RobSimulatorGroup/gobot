@@ -1447,6 +1447,13 @@ TEST(SceneBundleRuntimeTest, restore_checkpoint_failure_is_atomic_and_preserves_
     }
     {
         BundleRuntimeCheckpoint bad = valid_cp;
+        bad.clock.tick = 0U;
+        bad.clock.microstep = 0U;
+        bad.clock.time = 0.0;
+        expect_unchanged_after_failed_restore("zero_clock_vs_nonzero_physics_time", bad);
+    }
+    {
+        BundleRuntimeCheckpoint bad = valid_cp;
         bad.clock.tick = 50U;
         bad.clock.microstep = 50U;
         bad.clock.time = 50.0 * rt_a.GetFixedTimeStep();
@@ -1547,6 +1554,261 @@ TEST(SceneBundleRuntimeTest, restore_checkpoint_failure_is_atomic_and_preserves_
     ASSERT_TRUE(rt_a.QueryGeneralizedState(&gen_restored));
     EXPECT_NEAR(gen_restored.sim_time_s, 0.060, 1.0e-5);
     EXPECT_TRUE(rt_a.GetObservation().attachment_pads[0].attached);
+}
+
+TEST(SceneBundleRuntimeTest, long_run_checkpoint_clock_tolerance_is_bounded_by_step) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend not compiled in.";
+    }
+
+    TempDirGuard tmp("long_run_clock_tol");
+    TempProject proj("long_run_clock_tol");
+
+    // Lightweight, bounded 1-DOF damped pendulum with non-dyadic fixed_dt = 0.004 s (250 Hz)
+    // so long-run 60k / 100k stepping stays fast and finite across both f64 and f32 builds.
+    auto* root = Object::New<Node3D>();
+    root->SetName("LongRunWorkcell");
+    root->SetStableId("long_run_workcell");
+
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetFixedTimeStep(static_cast<RealType>(0.004));
+    ps->SetGravity(Vector3(0.0, 0.0, static_cast<RealType>(-9.80665)));
+    root->AddChild(ps);
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("pendulum_bot");
+    robot->SetStableId("pendulum_bot");
+    root->AddChild(robot);
+
+    auto* base = Object::New<Link3D>();
+    base->SetName("base_link");
+    base->SetStableId("pendulum_base");
+    base->SetPosition(Vector3(0.0, 0.0, static_cast<RealType>(1.0)));
+    base->SetHasInertial(true);
+    base->SetMass(static_cast<RealType>(4.0));
+    base->SetInertiaDiagonal(Vector3(0.05, 0.05, 0.05));
+    auto* base_col = Object::New<CollisionShape3D>();
+    base_col->SetName("base_col");
+    base_col->SetStableId("pendulum_base_col");
+    base_col->SetShape(MakeBox(0.10, 0.10, 0.10));
+    base->AddChild(base_col);
+    robot->AddChild(base);
+
+    auto* arm = Object::New<Link3D>();
+    arm->SetName("arm_link");
+    arm->SetStableId("pendulum_arm");
+    arm->SetPosition(Vector3(0.0, 0.0, static_cast<RealType>(-0.25)));
+    arm->SetHasInertial(true);
+    arm->SetMass(static_cast<RealType>(1.0));
+    arm->SetInertiaDiagonal(Vector3(0.015, 0.015, 0.01));
+    auto* arm_col = Object::New<CollisionShape3D>();
+    arm_col->SetName("arm_col");
+    arm_col->SetStableId("pendulum_arm_col");
+    arm_col->SetShape(MakeBox(0.06, 0.06, 0.40));
+    arm->AddChild(arm_col);
+    base->AddChild(arm);
+
+    auto* hinge = Object::New<Joint3D>();
+    hinge->SetName("hinge_joint");
+    hinge->SetStableId("pendulum_hinge");
+    hinge->SetParentLink("base_link");
+    hinge->SetChildLink("arm_link");
+    hinge->SetJointType(JointType::Revolute);
+    hinge->SetAxis(Vector3(0.0, 1.0, 0.0));
+    hinge->SetLowerLimit(static_cast<RealType>(-1.5));
+    hinge->SetUpperLimit(static_cast<RealType>(1.5));
+    hinge->SetControlLowerLimit(static_cast<RealType>(-1.5));
+    hinge->SetControlUpperLimit(static_cast<RealType>(1.5));
+    hinge->SetForceLowerLimit(static_cast<RealType>(-40.0));
+    hinge->SetForceUpperLimit(static_cast<RealType>(40.0));
+    hinge->SetDamping(static_cast<RealType>(0.5));
+    hinge->SetArmature(static_cast<RealType>(0.01));
+    hinge->SetDriveMode(JointDriveMode::Position);
+    hinge->SetDriveStiffness(static_cast<RealType>(60.0));
+    hinge->SetDriveDamping(static_cast<RealType>(6.0));
+    hinge->SetJointReferencePosition(static_cast<RealType>(0.0));
+    hinge->SetInitialPosition(static_cast<RealType>(0.35));
+    arm->AddChild(hinge);
+
+    const auto bundle_dir = tmp.dir / "bundle";
+    std::string export_err;
+    ASSERT_TRUE(ExportWorkcellBundle(root, bundle_dir, true, &export_err)) << export_err;
+    Object::Delete(root);
+
+    SceneBundleRuntime rt;
+    ASSERT_TRUE(rt.Load(bundle_dir.string(), MakeRuntimeLoadOptions(/*start_paused=*/false)).ok);
+    const double effective_dt_s =
+            static_cast<double>(static_cast<RealType>(rt.GetFixedTimeStep()));
+
+    // Step through 60,000 ticks (where uncapped 1e-5 relative tolerance reaches 0.6*dt > 0.5*dt)
+    // and 100,000 ticks (where uncapped 1e-5 relative tolerance reaches 1.0*dt).
+    ASSERT_TRUE(rt.Step(60000).ok);
+    ASSERT_EQ(rt.GetTick(), 60000U);
+    BundleRuntimeCheckpoint cp_60k;
+    ASSERT_TRUE(rt.CaptureCheckpoint(&cp_60k));
+
+    ASSERT_TRUE(rt.Step(1).ok);
+    ASSERT_EQ(rt.GetTick(), 60001U);
+    BundleRuntimeCheckpoint cp_60k_plus_1;
+    ASSERT_TRUE(rt.CaptureCheckpoint(&cp_60k_plus_1));
+    const BundleRuntimeObservation obs_60k_plus_1 = rt.GetObservation();
+    PhysicsGeneralizedState gen_60k_plus_1;
+    ASSERT_TRUE(rt.QueryGeneralizedState(&gen_60k_plus_1));
+
+    ASSERT_TRUE(rt.Step(39999).ok);
+    ASSERT_EQ(rt.GetTick(), 100000U);
+    BundleRuntimeCheckpoint cp_100k;
+    ASSERT_TRUE(rt.CaptureCheckpoint(&cp_100k));
+
+    ASSERT_TRUE(rt.Step(1).ok);
+    ASSERT_EQ(rt.GetTick(), 100001U);
+    BundleRuntimeCheckpoint cp_100k_plus_1;
+    ASSERT_TRUE(rt.CaptureCheckpoint(&cp_100k_plus_1));
+    const BundleRuntimeObservation obs_100k_plus_1 = rt.GetObservation();
+    PhysicsGeneralizedState gen_100k_plus_1;
+    ASSERT_TRUE(rt.QueryGeneralizedState(&gen_100k_plus_1));
+
+    // Advance further with a non-zero sub-step accumulator so we verify atomicity on rejection.
+    ASSERT_TRUE(rt.Step(25).ok);
+    const double quarter_dt_s = 0.25 * rt.GetFixedTimeStep();
+    const auto adv_quarter = rt.Advance(quarter_dt_s);
+    ASSERT_TRUE(adv_quarter.ok);
+    ASSERT_EQ(adv_quarter.ticks_executed, 0U);
+    ASSERT_EQ(rt.GetTick(), 100026U);
+
+    const BundleRuntimeObservation obs_before = rt.GetObservation();
+    PhysicsGeneralizedState gen_before;
+    ASSERT_TRUE(rt.QueryGeneralizedState(&gen_before));
+
+    auto expect_rejected_atomically =
+            [&](const std::string& label, const BundleRuntimeCheckpoint& bad_cp) {
+                SCOPED_TRACE(label);
+                EXPECT_FALSE(rt.RestoreCheckpoint(bad_cp));
+                EXPECT_FALSE(rt.GetLastError().empty());
+                EXPECT_EQ(rt.GetTick(), 100026U);
+                EXPECT_DOUBLE_EQ(rt.GetSimTime(), obs_before.sim_time_s);
+                EXPECT_DOUBLE_EQ(rt.GetAccumulator(), quarter_dt_s);
+                EXPECT_FALSE(rt.IsPaused());
+                PhysicsGeneralizedState gen_now;
+                ASSERT_TRUE(rt.QueryGeneralizedState(&gen_now));
+                ExpectGeneralizedStatesBitExact(gen_before, gen_now, label + "_gen");
+                ExpectObservationsBitExact(obs_before, rt.GetObservation(), true, label + "_obs");
+            };
+
+    struct LongRunPair {
+        const char* tag;
+        const BundleRuntimeCheckpoint* cp_n;
+        const BundleRuntimeCheckpoint* cp_n_plus_1;
+    };
+    const std::array<LongRunPair, 2> pairs{{
+            {"60k", &cp_60k, &cp_60k_plus_1},
+            {"100k", &cp_100k, &cp_100k_plus_1},
+    }};
+
+    for (const LongRunPair& pair : pairs) {
+        const std::string prefix(pair.tag);
+        const BundleRuntimeCheckpoint& cp_n = *pair.cp_n;
+        const BundleRuntimeCheckpoint& cp_n1 = *pair.cp_n_plus_1;
+
+        // 1. Off-by-+1 / -1 tick with original clock.time and physics snapshot.
+        {
+            BundleRuntimeCheckpoint bad = cp_n;
+            bad.clock.tick += 1U;
+            bad.clock.microstep = bad.clock.tick;
+            expect_rejected_atomically(prefix + "_off_by_plus_1_tick", bad);
+        }
+        {
+            BundleRuntimeCheckpoint bad = cp_n;
+            bad.clock.tick -= 1U;
+            bad.clock.microstep = bad.clock.tick;
+            expect_rejected_atomically(prefix + "_off_by_minus_1_tick", bad);
+        }
+        // 2. Half-step bridged +1 / -1 tick (midpoint clock.time between phys_time and expected_time).
+        {
+            BundleRuntimeCheckpoint bad = cp_n;
+            bad.clock.tick += 1U;
+            bad.clock.microstep = bad.clock.tick;
+            bad.clock.time = cp_n.clock.time + 0.5 * effective_dt_s;
+            expect_rejected_atomically(prefix + "_half_step_bridge_plus_1", bad);
+        }
+        {
+            BundleRuntimeCheckpoint bad = cp_n;
+            bad.clock.tick -= 1U;
+            bad.clock.microstep = bad.clock.tick;
+            bad.clock.time = cp_n.clock.time - 0.5 * effective_dt_s;
+            expect_rejected_atomically(prefix + "_half_step_bridge_minus_1", bad);
+        }
+        // 3. Same-tick sub-step clock shifts (+/-0.5*dt, +0.25*dt).
+        {
+            BundleRuntimeCheckpoint bad = cp_n;
+            bad.clock.time = cp_n.clock.time + 0.5 * effective_dt_s;
+            expect_rejected_atomically(prefix + "_same_tick_plus_half_dt", bad);
+        }
+        {
+            BundleRuntimeCheckpoint bad = cp_n;
+            bad.clock.time = cp_n.clock.time - 0.5 * effective_dt_s;
+            expect_rejected_atomically(prefix + "_same_tick_minus_half_dt", bad);
+        }
+        {
+            BundleRuntimeCheckpoint bad = cp_n;
+            bad.clock.time = cp_n.clock.time + 0.25 * effective_dt_s;
+            expect_rejected_atomically(prefix + "_same_tick_plus_quarter_dt", bad);
+        }
+        // 4. Cross-tick clock/physics swap between adjacent ticks N and N+1.
+        {
+            BundleRuntimeCheckpoint bad = cp_n;
+            bad.clock = cp_n1.clock;
+            expect_rejected_atomically(prefix + "_swap_phys_n_clock_n_plus_1", bad);
+        }
+        {
+            BundleRuntimeCheckpoint bad = cp_n1;
+            bad.clock = cp_n.clock;
+            expect_rejected_atomically(prefix + "_swap_phys_n_plus_1_clock_n", bad);
+        }
+    }
+
+    // 5. Extreme tick counts beyond exact double integer precision or mismatched huge ticks.
+    {
+        BundleRuntimeCheckpoint bad = cp_60k;
+        bad.clock.tick = (std::uint64_t{1} << 53) + 1U;
+        bad.clock.microstep = bad.clock.tick;
+        bad.clock.time = static_cast<double>(bad.clock.tick) * effective_dt_s;
+        expect_rejected_atomically("tick_exceeds_exact_double_range", bad);
+    }
+    {
+        BundleRuntimeCheckpoint bad = cp_60k;
+        bad.clock.tick = 1000000000ULL;
+        bad.clock.microstep = bad.clock.tick;
+        bad.clock.time = static_cast<double>(bad.clock.tick) * effective_dt_s;
+        expect_rejected_atomically("synthetic_1e9_clock_vs_60k_physics", bad);
+    }
+
+    // 6. Positive long-run restores at both 100,000 ticks and 60,000 ticks succeed and reproduce
+    //    the next tick bit-for-bit identically.
+    ASSERT_TRUE(rt.RestoreCheckpoint(cp_100k));
+    EXPECT_EQ(rt.GetTick(), 100000U);
+    EXPECT_DOUBLE_EQ(rt.GetSimTime(), cp_100k.clock.time);
+    ASSERT_TRUE(rt.Step(1).ok);
+    EXPECT_EQ(rt.GetTick(), 100001U);
+    {
+        PhysicsGeneralizedState gen_replayed_100k;
+        ASSERT_TRUE(rt.QueryGeneralizedState(&gen_replayed_100k));
+        ExpectGeneralizedStatesBitExact(gen_100k_plus_1, gen_replayed_100k, "long_run_100k_replay_gen");
+        ExpectObservationsBitExact(obs_100k_plus_1, rt.GetObservation(), true, "long_run_100k_replay_obs");
+    }
+
+    ASSERT_TRUE(rt.RestoreCheckpoint(cp_60k));
+    EXPECT_EQ(rt.GetTick(), 60000U);
+    EXPECT_DOUBLE_EQ(rt.GetSimTime(), cp_60k.clock.time);
+    ASSERT_TRUE(rt.Step(1).ok);
+    EXPECT_EQ(rt.GetTick(), 60001U);
+    {
+        PhysicsGeneralizedState gen_replayed_60k;
+        ASSERT_TRUE(rt.QueryGeneralizedState(&gen_replayed_60k));
+        ExpectGeneralizedStatesBitExact(gen_60k_plus_1, gen_replayed_60k, "long_run_60k_replay_gen");
+        ExpectObservationsBitExact(obs_60k_plus_1, rt.GetObservation(), true, "long_run_60k_replay_obs");
+    }
 }
 
 TEST(SceneBundleRuntimeTest, live_simulation_server_trajectory_parity) {

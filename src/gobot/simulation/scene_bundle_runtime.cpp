@@ -1542,38 +1542,58 @@ bool SceneBundleRuntime::RestoreCheckpoint(const BundleRuntimeCheckpoint& checkp
         last_error_ = "BundleRuntimeCheckpoint clock.microstep must equal clock.tick.";
         return false;
     }
+    constexpr std::uint64_t kMaxExactDoubleTick = std::uint64_t{1} << 53;
+    if (checkpoint.clock.tick > kMaxExactDoubleTick) {
+        last_error_ = "BundleRuntimeCheckpoint clock.tick exceeds exact representable tick range.";
+        return false;
+    }
+    const double effective_dt_s =
+            static_cast<double>(static_cast<RealType>(fixed_time_step_s_));
+    if (!std::isfinite(effective_dt_s) || effective_dt_s <= 0.0) {
+        last_error_ = "SceneBundleRuntime effective fixed_time_step_s is invalid.";
+        return false;
+    }
     const double expected_time_s =
-            static_cast<double>(checkpoint.clock.tick) * fixed_time_step_s_;
+            static_cast<double>(checkpoint.clock.tick) * effective_dt_s;
     if (!std::isfinite(expected_time_s)) {
         last_error_ = "BundleRuntimeCheckpoint clock.tick overflows representable simulation time.";
         return false;
     }
-    const double time_rel_tol =
-            (sizeof(RealType) >= sizeof(double)) ? 1.0e-9 : 1.0e-5;
-    const double time_tol =
+    // Both MuJoCo (mjtNum = double) and SimulationSession (double) accumulate effective_dt_s
+    // in double precision. Bound every clock/physics consistency tolerance strictly below a
+    // fraction of one fixed step (0.1 * effective_dt_s) so long runs can never admit an
+    // off-by-one-tick or half-step bridged checkpoint.
+    constexpr double kTimeRelTol = 1.0e-9;
+    const double max_step_tol = 0.1 * effective_dt_s;
+    const double min_abs_tol = std::min(1.0e-9, max_step_tol);
+    const double expected_tol =
             (checkpoint.clock.tick == 0)
                     ? 0.0
-                    : std::max(1.0e-9, expected_time_s * time_rel_tol);
-    if (std::abs(checkpoint.clock.time - expected_time_s) > time_tol) {
+                    : std::min(max_step_tol,
+                               std::max(min_abs_tol, expected_time_s * kTimeRelTol));
+    if (std::abs(checkpoint.clock.time - expected_time_s) > expected_tol) {
         last_error_ =
                 "BundleRuntimeCheckpoint clock.time is inconsistent with clock.tick and fixed_time_step_s.";
         return false;
     }
-    if (checkpoint.physics_checkpoint->HasEnvironmentSimTime(0)) {
-        const double phys_time_s = checkpoint.physics_checkpoint->GetEnvironmentSimTime(0);
-        if (!std::isfinite(phys_time_s) || phys_time_s < 0.0) {
-            last_error_ = "BundleRuntimeCheckpoint physics simulation time is invalid.";
-            return false;
-        }
-        const double phys_tol =
-                (checkpoint.clock.tick == 0 && phys_time_s == 0.0)
-                        ? 0.0
-                        : std::max(1.0e-9, std::max(expected_time_s, phys_time_s) * time_rel_tol);
-        if (std::abs(checkpoint.clock.time - phys_time_s) > phys_tol) {
-            last_error_ =
-                    "BundleRuntimeCheckpoint clock.time does not match captured physics simulation time.";
-            return false;
-        }
+    if (!checkpoint.physics_checkpoint->HasEnvironmentSimTime(0)) {
+        last_error_ = "BundleRuntimeCheckpoint is missing captured physics simulation time.";
+        return false;
+    }
+    const double phys_time_s = checkpoint.physics_checkpoint->GetEnvironmentSimTime(0);
+    if (!std::isfinite(phys_time_s) || phys_time_s < 0.0) {
+        last_error_ = "BundleRuntimeCheckpoint physics simulation time is invalid.";
+        return false;
+    }
+    if (std::abs(phys_time_s - expected_time_s) > expected_tol) {
+        last_error_ =
+                "BundleRuntimeCheckpoint physics simulation time is inconsistent with clock.tick and fixed_time_step_s.";
+        return false;
+    }
+    if (std::abs(checkpoint.clock.time - phys_time_s) > expected_tol) {
+        last_error_ =
+                "BundleRuntimeCheckpoint clock.time does not match captured physics simulation time.";
+        return false;
     }
 
     std::vector<SimulationEnvironmentClock> restored_clocks{checkpoint.clock};
