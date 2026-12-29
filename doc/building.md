@@ -168,8 +168,15 @@ stderr.
 
 If you invoke `<prefix>/gobot/gobot_scene_export` directly instead of the
 console script, ensure a compatible `libpython` is discoverable by the dynamic
-linker (or set `LD_LIBRARY_PATH`). Two optional environment variables override
-launcher discovery when needed:
+linker (or set `LD_LIBRARY_PATH`).
+
+For `auditwheel`-repaired manylinux wheels, `libgobot.so` may no longer declare
+a direct dependency on `libpython`. Invoking the native executable directly may
+therefore require `LD_PRELOAD` pointing to the matching Python shared library.
+Setting `LD_LIBRARY_PATH` alone may be insufficient. The `gobot-scene-export`
+console script handles this automatically.
+
+Two optional environment variables override launcher discovery when needed:
 
 - `GOBOT_PYTHON_LIBRARY`: explicit path to a `libpython` shared library file or
   directory.
