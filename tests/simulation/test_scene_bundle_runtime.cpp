@@ -2249,6 +2249,14 @@ TEST(SceneBundleRuntimeTest, cli_and_cpp_produce_bit_exact_tick_by_tick_parity_a
     EXPECT_TRUE(cli_report["pause_check"]["passed"].get<bool>());
     EXPECT_EQ(cli_report["pause_check"]["paused_advance_ticks_executed"].get<std::uint64_t>(), 0U);
     EXPECT_TRUE(cli_report["reset_check"]["passed"].get<bool>());
+    EXPECT_TRUE(cli_report["reset_check"]["trajectory_checked"].get<bool>());
+    ASSERT_TRUE(cli_report["reset_check"]["trajectory_exact"].is_boolean());
+    EXPECT_TRUE(cli_report["reset_check"]["trajectory_exact"].get<bool>());
+    EXPECT_TRUE(cli_report["controls"]["provided"].get<bool>());
+    EXPECT_FALSE(cli_report["controls"]["allow_truncated"].get<bool>());
+    EXPECT_EQ(cli_report["controls"]["total_actions"].get<std::uint64_t>(), 6U);
+    EXPECT_EQ(cli_report["controls"]["executed_actions"].get<std::uint64_t>(), 6U);
+    EXPECT_EQ(cli_report["controls"]["unexecuted_actions"].get<std::uint64_t>(), 0U);
     ASSERT_EQ(cli_report["trajectory"].size(), 21U);
 
     // 5. Execute C++ SceneBundleRuntime with the exact same continuous schedule and compare every tick 0..20 bit-for-bit!
@@ -2296,6 +2304,188 @@ TEST(SceneBundleRuntimeTest, cli_and_cpp_produce_bit_exact_tick_by_tick_parity_a
         ASSERT_TRUE(sr.ok) << sr.error;
         compare_tick(t + 1);
     }
+
+    EXPECT_FALSE(std::filesystem::exists(home_dir / "imgui.ini"));
+    EXPECT_FALSE(std::filesystem::exists(cwd_dir / "imgui.ini"));
+}
+
+TEST(SceneBundleRuntimeTest, cli_rejects_out_of_range_controls_and_distinguishes_unchecked_trajectory) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    const std::string cli_bin = GOBOT_BUNDLE_RUN_BIN;
+    ASSERT_TRUE(std::filesystem::is_regular_file(cli_bin)) << cli_bin;
+
+    TempDirGuard root_guard("s47b3_cli_p2_guards");
+    const std::filesystem::path src_proj_dir = root_guard.dir / "authoring_proj";
+    const std::filesystem::path bundle_dir = root_guard.dir / "standalone_bundle";
+    const std::filesystem::path home_dir = root_guard.dir / "home";
+    const std::filesystem::path cwd_dir = root_guard.dir / "cwd";
+    std::filesystem::create_directories(src_proj_dir);
+    std::filesystem::create_directories(home_dir);
+    std::filesystem::create_directories(cwd_dir);
+
+    const bool allow_f32 = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    {
+        ProjectSettings ps{false};
+        ProjectSettings::Scope ps_scope(&ps);
+        ASSERT_TRUE(ps.SetProjectPath(src_proj_dir.string()));
+        SceneInitializer::Init();
+
+        Node3D* workcell = CreateRuntimeTestWorkcell();
+        ASSERT_NE(workcell, nullptr);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(workcell));
+        ASSERT_TRUE(ResourceSaver::Save(packed, (src_proj_dir / "workcell.jscn").string()));
+        delete workcell;
+
+        ReadOnlySceneExportOptions exp_opts;
+        exp_opts.require_double_precision = !allow_f32;
+        exp_opts.include_compiled_mujoco_artifact = true;
+        exp_opts.check_initial_self_contacts = false;
+        const ReadOnlySceneExportResult exported =
+                ReadOnlySceneExtractor::LoadAndExtractFromPath("res://workcell.jscn", exp_opts);
+        ASSERT_TRUE(exported.ok) << exported.error;
+        std::string werr;
+        ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(exported, bundle_dir.string(), &werr)) << werr;
+
+        SceneInitializer::Destroy();
+    }
+    std::filesystem::remove_all(src_proj_dir);
+
+    auto make_run_args = [&](std::vector<std::string> extra) {
+        std::vector<std::string> args = {cli_bin, "run", "--bundle", bundle_dir.string()};
+        if (allow_f32) args.push_back("--allow-f32");
+        args.insert(args.end(), extra.begin(), extra.end());
+        return args;
+    };
+
+    // P2-1a: Default rejects control action at tick == steps (even if action targets an invalid joint).
+    const std::filesystem::path oob_controls_path = root_guard.dir / "controls_oob.json";
+    const Json oob_controls{
+            {"schema_version", 1},
+            {"actions",
+             Json::array({
+                     Json{{"tick", 0},
+                          {"op", "set_joint_control"},
+                          {"robot", "arm_bot"},
+                          {"joint", "shoulder_joint"},
+                          {"mode", "position"},
+                          {"target", 0.2}},
+                     Json{{"tick", 16},
+                          {"op", "set_joint_control"},
+                          {"robot", "arm_bot"},
+                          {"joint", "nonexistent_joint"},
+                          {"mode", "position"},
+                          {"target", 0.5}},
+                     Json{{"tick", 20}, {"op", "clear_external_forces"}},
+             })},
+    };
+    WriteWholeFile(oob_controls_path, oob_controls.dump(2) + "\n");
+
+    const CliSubprocessResult reject_oob = RunCliDisplayFree(
+            make_run_args({"--steps", "16", "--controls", oob_controls_path.string()}),
+            home_dir,
+            cwd_dir);
+    EXPECT_EQ(reject_oob.exit_code, 2);
+    EXPECT_NE(reject_oob.stderr_text.find("tick >= --steps"), std::string::npos) << reject_oob.stderr_text;
+    EXPECT_NE(reject_oob.stderr_text.find("--allow-truncated-controls"), std::string::npos)
+            << reject_oob.stderr_text;
+
+    // P2-1b: --steps 0 rejects action at tick == 0 by default.
+    const std::filesystem::path tick0_controls_path = root_guard.dir / "controls_tick0.json";
+    const Json tick0_controls{
+            {"schema_version", 1},
+            {"actions",
+             Json::array({
+                     Json{{"tick", 0}, {"op", "clear_external_forces"}},
+             })},
+    };
+    WriteWholeFile(tick0_controls_path, tick0_controls.dump(2) + "\n");
+
+    const CliSubprocessResult reject_steps0 = RunCliDisplayFree(
+            make_run_args({"--steps", "0", "--controls", tick0_controls_path.string()}),
+            home_dir,
+            cwd_dir);
+    EXPECT_EQ(reject_steps0.exit_code, 2);
+
+    // P2-1c: Explicit --allow-truncated-controls executes in-range actions and reports unexecuted count.
+    const CliSubprocessResult allow_oob = RunCliDisplayFree(
+            make_run_args({"--steps",
+                           "16",
+                           "--controls",
+                           oob_controls_path.string(),
+                           "--allow-truncated-controls"}),
+            home_dir,
+            cwd_dir);
+    ASSERT_EQ(allow_oob.exit_code, 0) << allow_oob.stderr_text;
+    const Json allow_oob_doc = Json::parse(allow_oob.stdout_text);
+    EXPECT_TRUE(allow_oob_doc["ok"].get<bool>());
+    EXPECT_TRUE(allow_oob_doc["controls"]["provided"].get<bool>());
+    EXPECT_TRUE(allow_oob_doc["controls"]["allow_truncated"].get<bool>());
+    EXPECT_EQ(allow_oob_doc["controls"]["total_actions"].get<std::uint64_t>(), 3U);
+    EXPECT_EQ(allow_oob_doc["controls"]["executed_actions"].get<std::uint64_t>(), 1U);
+    EXPECT_EQ(allow_oob_doc["controls"]["unexecuted_actions"].get<std::uint64_t>(), 2U);
+    EXPECT_FALSE(allow_oob_doc["reset_check"]["requested"].get<bool>());
+    EXPECT_FALSE(allow_oob_doc["reset_check"]["trajectory_checked"].get<bool>());
+    EXPECT_TRUE(allow_oob_doc["reset_check"]["trajectory_exact"].is_null());
+
+    // P2-1d: Boundary action at tick == steps - 1 (15) still executes and fails on nonexistent joint.
+    const std::filesystem::path bad_t15_path = root_guard.dir / "controls_bad_t15.json";
+    const Json bad_t15_controls{
+            {"schema_version", 1},
+            {"actions",
+             Json::array({
+                     Json{{"tick", 15},
+                          {"op", "set_joint_control"},
+                          {"robot", "arm_bot"},
+                          {"joint", "nonexistent_joint"},
+                          {"mode", "position"},
+                          {"target", 0.5}},
+             })},
+    };
+    WriteWholeFile(bad_t15_path, bad_t15_controls.dump(2) + "\n");
+
+    const CliSubprocessResult bad_t15_res = RunCliDisplayFree(
+            make_run_args({"--steps", "16", "--controls", bad_t15_path.string()}),
+            home_dir,
+            cwd_dir);
+    EXPECT_EQ(bad_t15_res.exit_code, 1);
+    const Json bad_t15_doc = Json::parse(bad_t15_res.stdout_text);
+    EXPECT_FALSE(bad_t15_doc["ok"].get<bool>());
+    EXPECT_EQ(bad_t15_doc["error_code"].get<std::string>(), "runtime_step_error");
+
+    // P2-2a: --reset-check WITHOUT --record-trajectory reports trajectory_checked=false, trajectory_exact=null.
+    const CliSubprocessResult reset_no_traj = RunCliDisplayFree(
+            make_run_args({"--steps", "10", "--reset-check"}),
+            home_dir,
+            cwd_dir);
+    ASSERT_EQ(reset_no_traj.exit_code, 0) << reset_no_traj.stderr_text;
+    const Json reset_no_traj_doc = Json::parse(reset_no_traj.stdout_text);
+    EXPECT_TRUE(reset_no_traj_doc["ok"].get<bool>());
+    EXPECT_TRUE(reset_no_traj_doc["reset_check"]["requested"].get<bool>());
+    EXPECT_TRUE(reset_no_traj_doc["reset_check"]["passed"].get<bool>());
+    EXPECT_TRUE(reset_no_traj_doc["reset_check"]["initial_state_exact"].get<bool>());
+    EXPECT_TRUE(reset_no_traj_doc["reset_check"]["final_state_exact"].get<bool>());
+    EXPECT_FALSE(reset_no_traj_doc["reset_check"]["trajectory_checked"].get<bool>());
+    EXPECT_TRUE(reset_no_traj_doc["reset_check"]["trajectory_exact"].is_null());
+
+    // P2-2b: --reset-check WITH --record-trajectory reports trajectory_checked=true, trajectory_exact=true.
+    const CliSubprocessResult reset_with_traj = RunCliDisplayFree(
+            make_run_args({"--steps", "10", "--reset-check", "--record-trajectory"}),
+            home_dir,
+            cwd_dir);
+    ASSERT_EQ(reset_with_traj.exit_code, 0) << reset_with_traj.stderr_text;
+    const Json reset_with_traj_doc = Json::parse(reset_with_traj.stdout_text);
+    EXPECT_TRUE(reset_with_traj_doc["ok"].get<bool>());
+    EXPECT_TRUE(reset_with_traj_doc["reset_check"]["requested"].get<bool>());
+    EXPECT_TRUE(reset_with_traj_doc["reset_check"]["passed"].get<bool>());
+    EXPECT_TRUE(reset_with_traj_doc["reset_check"]["initial_state_exact"].get<bool>());
+    EXPECT_TRUE(reset_with_traj_doc["reset_check"]["final_state_exact"].get<bool>());
+    EXPECT_TRUE(reset_with_traj_doc["reset_check"]["trajectory_checked"].get<bool>());
+    ASSERT_TRUE(reset_with_traj_doc["reset_check"]["trajectory_exact"].is_boolean());
+    EXPECT_TRUE(reset_with_traj_doc["reset_check"]["trajectory_exact"].get<bool>());
 
     EXPECT_FALSE(std::filesystem::exists(home_dir / "imgui.ini"));
     EXPECT_FALSE(std::filesystem::exists(cwd_dir / "imgui.ini"));

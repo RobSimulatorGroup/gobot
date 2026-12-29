@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -72,8 +73,8 @@ void PrintTopLevelHelp(std::ostream& os) {
        << "  gobot_bundle_run verify --bundle <dir> [--allow-f32] [--keyframe-tol <tol>] [--no-physics-check] [--json]\n"
        << "  gobot_bundle_run run --bundle <dir> [--steps <N>] [--pause-at <K>] [--reset-check]\n"
        << "                       [--record-trajectory] [--include-generalized-state]\n"
-       << "                       [--controls <file.json>] [--json-out <path>]\n"
-       << "                       [--allow-f32] [--keyframe-tol <tol>] [--json]\n"
+       << "                       [--controls <file.json>] [--allow-truncated-controls]\n"
+       << "                       [--json-out <path>] [--allow-f32] [--keyframe-tol <tol>] [--json]\n"
        << "\n"
        << "Exit codes:\n"
        << "  0  Success\n"
@@ -692,6 +693,7 @@ struct EpisodeExecutionOutput {
     bool pause_check_executed{false};
     bool pause_check_passed{true};
     std::uint64_t paused_advance_ticks{0};
+    std::uint64_t executed_control_actions{0};
     gobot::BundleRuntimeObservation initial_observation;
     gobot::PhysicsGeneralizedState initial_generalized_state;
     gobot::BundleRuntimeObservation final_observation;
@@ -731,6 +733,7 @@ EpisodeExecutionOutput ExecuteEpisode(
                     out.error = "Control action failed at tick " + std::to_string(t) + ": " + err;
                     return out;
                 }
+                ++out.executed_control_actions;
             }
         }
 
@@ -820,6 +823,9 @@ int RunRunCommand(int argc, char** argv) {
              cxxopts::value<bool>()->default_value("false"))
             ("controls", "Optional JSON control-action schedule file (schema_version=1)",
              cxxopts::value<std::string>()->default_value(""))
+            ("allow-truncated-controls",
+             "Allow control-schedule actions with tick >= steps to be skipped during truncated replay",
+             cxxopts::value<bool>()->default_value("false"))
             ("json-out", "Write full JSON report atomically to file",
              cxxopts::value<std::string>()->default_value(""))
             ("allow-f32", "Allow running non-production f32 preview bundles",
@@ -871,11 +877,36 @@ int RunRunCommand(int argc, char** argv) {
     }
 
     const std::string controls_path = args["controls"].as<std::string>();
+    const bool allow_truncated_controls = args["allow-truncated-controls"].as<bool>();
     std::map<std::uint64_t, std::vector<ScheduledControlAction>> actions_by_tick;
+    std::uint64_t total_control_actions = 0;
+    std::uint64_t unexecuted_control_actions = 0;
     if (!controls_path.empty()) {
         std::string ctrl_err;
         if (!LoadControlScheduleFile(controls_path, &actions_by_tick, &ctrl_err)) {
             std::cerr << "Error loading --controls: " << ctrl_err << std::endl;
+            return static_cast<int>(BundleRunExitCode::InvalidArguments);
+        }
+
+        std::optional<std::uint64_t> first_out_of_range_tick;
+        std::uint64_t max_out_of_range_tick = 0;
+        for (const auto& [tick, tick_actions] : actions_by_tick) {
+            total_control_actions += static_cast<std::uint64_t>(tick_actions.size());
+            if (tick >= steps) {
+                unexecuted_control_actions += static_cast<std::uint64_t>(tick_actions.size());
+                if (!first_out_of_range_tick.has_value()) {
+                    first_out_of_range_tick = tick;
+                }
+                max_out_of_range_tick = tick;
+            }
+        }
+        if (unexecuted_control_actions > 0 && !allow_truncated_controls) {
+            std::cerr << "Error: --controls contains " << unexecuted_control_actions
+                      << " action(s) with tick >= --steps (" << steps
+                      << ") (first out-of-range tick: " << *first_out_of_range_tick
+                      << ", max tick: " << max_out_of_range_tick
+                      << "). Increase --steps or pass --allow-truncated-controls to allow truncated replay."
+                      << std::endl;
             return static_cast<int>(BundleRunExitCode::InvalidArguments);
         }
     }
@@ -938,6 +969,8 @@ int RunRunCommand(int argc, char** argv) {
     gobot::Json reset_check_json{
             {"requested", reset_check},
             {"passed", true},
+            {"trajectory_checked", false},
+            {"trajectory_exact", nullptr},
     };
 
     if (reset_check) {
@@ -994,34 +1027,43 @@ int RunRunCommand(int argc, char** argv) {
         const bool final_gen_exact = ExactGeneralizedStateEqual(
                 ep0.final_generalized_state, ep1.final_generalized_state, &final_diff);
 
-        bool trajectory_exact = true;
+        const bool trajectory_checked = record_trajectory;
+        std::optional<bool> trajectory_exact;
         std::string traj_diff;
-        if (record_trajectory) {
+        if (trajectory_checked) {
+            bool traj_ok = true;
             if (ep0.trajectory.size() != ep1.trajectory.size()) {
-                trajectory_exact = false;
+                traj_ok = false;
                 traj_diff = "trajectory length differs";
+            } else if (include_generalized_state &&
+                       (ep0.trajectory_generalized.size() != ep0.trajectory.size() ||
+                        ep1.trajectory_generalized.size() != ep1.trajectory.size())) {
+                traj_ok = false;
+                traj_diff = "generalized_state trajectory length differs";
             } else {
                 for (std::size_t i = 0; i < ep0.trajectory.size(); ++i) {
                     if (NormalizedEpisodeObservationJson(ep0.trajectory[i]) !=
                         NormalizedEpisodeObservationJson(ep1.trajectory[i])) {
-                        trajectory_exact = false;
+                        traj_ok = false;
                         traj_diff = "observation differs at tick " + std::to_string(i);
                         break;
                     }
                     if (include_generalized_state &&
                         !ExactGeneralizedStateEqual(
                                 ep0.trajectory_generalized[i], ep1.trajectory_generalized[i], &traj_diff)) {
-                        trajectory_exact = false;
+                        traj_ok = false;
                         traj_diff = "generalized_state differs at tick " + std::to_string(i) + ": " + traj_diff;
                         break;
                     }
                 }
             }
+            trajectory_exact = traj_ok;
         }
 
+        const bool trajectory_gate_ok = !trajectory_checked || trajectory_exact.value_or(false);
         const bool reset_passed =
                 episode_incremented && initial_obs_exact && initial_gen_exact &&
-                final_obs_exact && final_gen_exact && trajectory_exact && ep1.pause_check_passed;
+                final_obs_exact && final_gen_exact && trajectory_gate_ok && ep1.pause_check_passed;
 
         std::string mismatch_detail;
         if (!episode_incremented) mismatch_detail = "episode counter did not increment by 1";
@@ -1029,7 +1071,7 @@ int RunRunCommand(int argc, char** argv) {
         else if (!initial_gen_exact) mismatch_detail = "t=0 generalized state differs: " + diff_detail;
         else if (!final_obs_exact) mismatch_detail = "final observation differs across reset replay";
         else if (!final_gen_exact) mismatch_detail = "final generalized state differs: " + final_diff;
-        else if (!trajectory_exact) mismatch_detail = "trajectory differs: " + traj_diff;
+        else if (trajectory_checked && !trajectory_exact.value_or(false)) mismatch_detail = "trajectory differs: " + traj_diff;
         else if (!ep1.pause_check_passed) mismatch_detail = "pause check failed during reset replay";
 
         reset_check_json = gobot::Json{
@@ -1039,7 +1081,8 @@ int RunRunCommand(int argc, char** argv) {
                 {"episode_after", ep1.final_observation.episode},
                 {"initial_state_exact", initial_obs_exact && initial_gen_exact},
                 {"final_state_exact", final_obs_exact && final_gen_exact},
-                {"trajectory_exact", trajectory_exact},
+                {"trajectory_checked", trajectory_checked},
+                {"trajectory_exact", trajectory_checked ? gobot::Json(*trajectory_exact) : gobot::Json(nullptr)},
                 {"mismatch_detail", mismatch_detail},
         };
 
@@ -1074,6 +1117,14 @@ int RunRunCommand(int argc, char** argv) {
                      {"executed", ep0.pause_check_executed},
                      {"paused_advance_ticks_executed", ep0.paused_advance_ticks},
                      {"passed", ep0.pause_check_passed},
+             }},
+            {"controls",
+             gobot::Json{
+                     {"provided", !controls_path.empty()},
+                     {"allow_truncated", allow_truncated_controls},
+                     {"total_actions", total_control_actions},
+                     {"executed_actions", ep0.executed_control_actions},
+                     {"unexecuted_actions", unexecuted_control_actions},
              }},
             {"reset_check", reset_check_json},
             {"initial_observation", gobot::SceneBundleRuntime::ToJson(ep0.initial_observation)},

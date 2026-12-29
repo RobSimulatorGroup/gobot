@@ -760,6 +760,11 @@ class TestSceneBundleRuntimePythonAndCli(unittest.TestCase):
             self.assertNotIn("trajectory", cont_stdout)
             self.assertEqual(cont_stdout["trajectory_count"], 26)
             self.assertTrue(cont_stdout["reset_check"]["passed"])
+            self.assertTrue(cont_stdout["reset_check"]["trajectory_checked"])
+            self.assertIs(cont_stdout["reset_check"]["trajectory_exact"], True)
+            self.assertEqual(cont_stdout["controls"]["total_actions"], 6)
+            self.assertEqual(cont_stdout["controls"]["executed_actions"], 6)
+            self.assertEqual(cont_stdout["controls"]["unexecuted_actions"], 0)
             cli_cont_doc = json.loads(cli_cont_out.read_text(encoding="utf-8"))
             self.assertEqual(len(cli_cont_doc["trajectory"]), 26)
 
@@ -918,7 +923,8 @@ out_path.write_text(json.dumps({"trajectory": traj, "trajectory_ep1": traj_ep1})
                     f"Python Reset replay parity failed at tick {t}",
                 )
 
-            # 5. CLI invalid-argument fail-closed checks (exit code 2).
+            # 5. CLI invalid-argument fail-closed checks (exit code 2), P2-1 control range guard,
+            #    and P2-2 reset_check trajectory_checked/trajectory_exact distinction.
             bad_proc = subprocess.run(
                 [cli_bin, "run", "--bundle", str(bundle_dir), "--steps", "5", "--pause-at", "9"],
                 capture_output=True,
@@ -938,6 +944,88 @@ out_path.write_text(json.dumps({"trajectory": traj, "trajectory_ep1": traj_ep1})
                 check=False,
             )
             self.assertEqual(bad_sub.returncode, 2)
+
+            oob_controls_path = root / "controls_oob.json"
+            oob_controls_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "actions": [
+                            {
+                                "tick": 0,
+                                "op": "set_joint_control",
+                                "robot": "arm_bot",
+                                "joint": "shoulder",
+                                "mode": "position",
+                                "target": 0.25,
+                            },
+                            {
+                                "tick": 16,
+                                "op": "set_joint_control",
+                                "robot": "arm_bot",
+                                "joint": "missing_joint",
+                                "mode": "position",
+                                "target": 0.5,
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            oob_cmd = [
+                cli_bin,
+                "run",
+                "--bundle",
+                str(bundle_dir),
+                "--steps",
+                "16",
+                "--controls",
+                str(oob_controls_path),
+            ]
+            if allow_f32:
+                oob_cmd.append("--allow-f32")
+            oob_reject = subprocess.run(
+                oob_cmd, capture_output=True, text=True, env=cli_env, cwd=iso_cwd, check=False
+            )
+            self.assertEqual(oob_reject.returncode, 2, oob_reject.stdout)
+            self.assertIn("tick >= --steps", oob_reject.stderr)
+
+            oob_allow = subprocess.run(
+                [*oob_cmd, "--allow-truncated-controls"],
+                capture_output=True,
+                text=True,
+                env=cli_env,
+                cwd=iso_cwd,
+                check=False,
+            )
+            self.assertEqual(oob_allow.returncode, 0, oob_allow.stderr)
+            oob_allow_doc = json.loads(oob_allow.stdout)
+            self.assertTrue(oob_allow_doc["ok"])
+            self.assertTrue(oob_allow_doc["controls"]["allow_truncated"])
+            self.assertEqual(oob_allow_doc["controls"]["total_actions"], 2)
+            self.assertEqual(oob_allow_doc["controls"]["executed_actions"], 1)
+            self.assertEqual(oob_allow_doc["controls"]["unexecuted_actions"], 1)
+
+            reset_no_traj_cmd = [
+                cli_bin,
+                "run",
+                "--bundle",
+                str(bundle_dir),
+                "--steps",
+                "8",
+                "--reset-check",
+            ]
+            if allow_f32:
+                reset_no_traj_cmd.append("--allow-f32")
+            reset_no_traj = subprocess.run(
+                reset_no_traj_cmd, capture_output=True, text=True, env=cli_env, cwd=iso_cwd, check=False
+            )
+            self.assertEqual(reset_no_traj.returncode, 0, reset_no_traj.stderr)
+            reset_no_traj_doc = json.loads(reset_no_traj.stdout)
+            self.assertTrue(reset_no_traj_doc["reset_check"]["requested"])
+            self.assertTrue(reset_no_traj_doc["reset_check"]["passed"])
+            self.assertFalse(reset_no_traj_doc["reset_check"]["trajectory_checked"])
+            self.assertIsNone(reset_no_traj_doc["reset_check"]["trajectory_exact"])
 
             # Confirm zero imgui.ini leakage in isolated HOME/CWD.
             self.assertFalse((iso_home / "imgui.ini").exists())
