@@ -3600,6 +3600,1906 @@ Json ReadOnlySceneExtractor::ToJson(const ReadOnlySceneDescriptor& d) {
     };
 }
 
+namespace {
+
+bool ParseStableIdentitySource(std::string_view text, StableIdentitySource* out_source) {
+    if (text == "path_fallback") {
+        *out_source = StableIdentitySource::PathFallback;
+        return true;
+    }
+    if (text == "authored") {
+        *out_source = StableIdentitySource::Authored;
+        return true;
+    }
+    if (text == "instance_scoped") {
+        *out_source = StableIdentitySource::InstanceScoped;
+        return true;
+    }
+    return false;
+}
+
+bool RequireObject(const Json& parent, const char* key, const Json** out_obj,
+                   const std::string& ctx, std::string* out_error) {
+    if (!parent.is_object() || !parent.contains(key) || !parent[key].is_object()) {
+        if (out_error) *out_error = ctx + ": missing or non-object field '" + key + "'.";
+        return false;
+    }
+    *out_obj = &parent[key];
+    return true;
+}
+
+bool RequireArray(const Json& parent, const char* key, const Json** out_arr,
+                  const std::string& ctx, std::string* out_error) {
+    if (!parent.is_object() || !parent.contains(key) || !parent[key].is_array()) {
+        if (out_error) *out_error = ctx + ": missing or non-array field '" + key + "'.";
+        return false;
+    }
+    *out_arr = &parent[key];
+    return true;
+}
+
+bool RequireString(const Json& parent, const char* key, std::string* out_val,
+                   const std::string& ctx, std::string* out_error) {
+    if (!parent.is_object() || !parent.contains(key) || !parent[key].is_string()) {
+        if (out_error) *out_error = ctx + ": missing or non-string field '" + key + "'.";
+        return false;
+    }
+    *out_val = parent[key].get<std::string>();
+    return true;
+}
+
+bool OptionalString(const Json& parent, const char* key, std::string* out_val,
+                    const std::string& ctx, std::string* out_error) {
+    if (!parent.contains(key)) {
+        return true;
+    }
+    if (!parent[key].is_string()) {
+        if (out_error) *out_error = ctx + ": field '" + key + "' must be a string.";
+        return false;
+    }
+    *out_val = parent[key].get<std::string>();
+    return true;
+}
+
+bool RequireBool(const Json& parent, const char* key, bool* out_val,
+                 const std::string& ctx, std::string* out_error) {
+    if (!parent.is_object() || !parent.contains(key) || !parent[key].is_boolean()) {
+        if (out_error) *out_error = ctx + ": missing or non-boolean field '" + key + "'.";
+        return false;
+    }
+    *out_val = parent[key].get<bool>();
+    return true;
+}
+
+bool OptionalBool(const Json& parent, const char* key, bool* out_val,
+                  const std::string& ctx, std::string* out_error) {
+    if (!parent.contains(key)) {
+        return true;
+    }
+    if (!parent[key].is_boolean()) {
+        if (out_error) *out_error = ctx + ": field '" + key + "' must be a boolean.";
+        return false;
+    }
+    *out_val = parent[key].get<bool>();
+    return true;
+}
+
+bool RequireFiniteDouble(const Json& parent, const char* key, double* out_val,
+                         const std::string& ctx, std::string* out_error) {
+    if (!parent.is_object() || !parent.contains(key) || !parent[key].is_number()) {
+        if (out_error) *out_error = ctx + ": missing or non-numeric field '" + key + "'.";
+        return false;
+    }
+    const double v = parent[key].get<double>();
+    if (!std::isfinite(v)) {
+        if (out_error) *out_error = ctx + ": field '" + key + "' must be finite.";
+        return false;
+    }
+    *out_val = v;
+    return true;
+}
+
+bool OptionalFiniteDouble(const Json& parent, const char* key, double* out_val,
+                          const std::string& ctx, std::string* out_error) {
+    if (!parent.contains(key)) {
+        return true;
+    }
+    return RequireFiniteDouble(parent, key, out_val, ctx, out_error);
+}
+
+bool RequireUint64(const Json& parent, const char* key, std::uint64_t* out_val,
+                   const std::string& ctx, std::string* out_error) {
+    if (!parent.is_object() || !parent.contains(key) || !parent[key].is_number_unsigned()) {
+        if (out_error) *out_error = ctx + ": missing or non-unsigned-integer field '" + key + "'.";
+        return false;
+    }
+    *out_val = parent[key].get<std::uint64_t>();
+    return true;
+}
+
+bool OptionalUint64(const Json& parent, const char* key, std::uint64_t* out_val,
+                    const std::string& ctx, std::string* out_error) {
+    if (!parent.contains(key)) {
+        return true;
+    }
+    return RequireUint64(parent, key, out_val, ctx, out_error);
+}
+
+bool RequireUint32(const Json& parent, const char* key, std::uint32_t* out_val,
+                   const std::string& ctx, std::string* out_error) {
+    std::uint64_t raw = 0;
+    if (!RequireUint64(parent, key, &raw, ctx, out_error)) {
+        return false;
+    }
+    if (raw > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
+        if (out_error) *out_error = ctx + ": field '" + key + "' exceeds uint32 range.";
+        return false;
+    }
+    *out_val = static_cast<std::uint32_t>(raw);
+    return true;
+}
+
+bool RequireInt(const Json& parent, const char* key, int* out_val,
+                const std::string& ctx, std::string* out_error) {
+    if (!parent.is_object() || !parent.contains(key) || !parent[key].is_number_integer()) {
+        if (out_error) *out_error = ctx + ": missing or non-integer field '" + key + "'.";
+        return false;
+    }
+    const std::int64_t raw = parent[key].get<std::int64_t>();
+    if (raw < static_cast<std::int64_t>(std::numeric_limits<int>::min()) ||
+        raw > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
+        if (out_error) *out_error = ctx + ": field '" + key + "' exceeds int32 range.";
+        return false;
+    }
+    *out_val = static_cast<int>(raw);
+    return true;
+}
+
+template <std::size_t N>
+bool ParseFixedDoubleArrayValue(const Json& val, std::array<double, N>* out_arr,
+                                const std::string& ctx, std::string* out_error) {
+    if (!val.is_array() || val.size() != N) {
+        if (out_error) {
+            *out_error = ctx + ": expected numeric array of length " + std::to_string(N) + ".";
+        }
+        return false;
+    }
+    for (std::size_t i = 0; i < N; ++i) {
+        if (!val[i].is_number()) {
+            if (out_error) *out_error = ctx + "[" + std::to_string(i) + "] must be numeric.";
+            return false;
+        }
+        const double v = val[i].get<double>();
+        if (!std::isfinite(v)) {
+            if (out_error) *out_error = ctx + "[" + std::to_string(i) + "] must be finite.";
+            return false;
+        }
+        (*out_arr)[i] = v;
+    }
+    return true;
+}
+
+template <std::size_t N>
+bool RequireFixedDoubleArray(const Json& parent, const char* key, std::array<double, N>* out_arr,
+                             const std::string& ctx, std::string* out_error) {
+    if (!parent.is_object() || !parent.contains(key)) {
+        if (out_error) *out_error = ctx + ": missing array field '" + key + "'.";
+        return false;
+    }
+    return ParseFixedDoubleArrayValue(parent[key], out_arr, ctx + "." + key, out_error);
+}
+
+template <std::size_t N>
+bool OptionalFixedDoubleArray(const Json& parent, const char* key, std::array<double, N>* out_arr,
+                              const std::string& ctx, std::string* out_error) {
+    if (!parent.contains(key)) {
+        return true;
+    }
+    return ParseFixedDoubleArrayValue(parent[key], out_arr, ctx + "." + key, out_error);
+}
+
+bool ValidateUnitQuaternionArray(const std::array<double, 4>& q, const std::string& ctx, std::string* out_error) {
+    const double norm = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (!std::isfinite(norm) || std::abs(norm - 1.0) > kQuaternionNormTolerance) {
+        if (out_error) *out_error = ctx + ": quaternion must be unit length.";
+        return false;
+    }
+    return true;
+}
+
+bool ParsePoseFromJson(const Json& obj, PoseDescriptor* out_pose, const std::string& ctx, std::string* out_error) {
+    if (!obj.is_object()) {
+        if (out_error) *out_error = ctx + ": pose must be an object.";
+        return false;
+    }
+    if (!RequireFixedDoubleArray(obj, "position_m", &out_pose->position_m, ctx, out_error) ||
+        !RequireFixedDoubleArray(obj, "quaternion_wxyz", &out_pose->quaternion_wxyz, ctx, out_error)) {
+        return false;
+    }
+    return ValidateUnitQuaternionArray(out_pose->quaternion_wxyz, ctx + ".quaternion_wxyz", out_error);
+}
+
+bool ParseStringVector(const Json& val, std::vector<std::string>* out_vec,
+                       const std::string& ctx, std::string* out_error) {
+    if (!val.is_array()) {
+        if (out_error) *out_error = ctx + ": expected string array.";
+        return false;
+    }
+    out_vec->clear();
+    out_vec->reserve(val.size());
+    for (std::size_t i = 0; i < val.size(); ++i) {
+        if (!val[i].is_string()) {
+            if (out_error) *out_error = ctx + "[" + std::to_string(i) + "] must be a string.";
+            return false;
+        }
+        out_vec->push_back(val[i].get<std::string>());
+    }
+    return true;
+}
+
+bool ParseIdentityFromJson(const Json& obj, EntityIdentityDescriptor* out_id,
+                           const std::string& ctx,
+                           std::unordered_set<std::uint64_t>* seen_ids,
+                           std::unordered_set<std::string>* seen_keys,
+                           bool register_unique,
+                           std::string* out_error) {
+    std::string src_str;
+    if (!RequireUint64(obj, "stable_id", &out_id->stable_id, ctx, out_error) ||
+        !RequireString(obj, "stable_key", &out_id->stable_key, ctx, out_error) ||
+        !RequireString(obj, "stable_id_source", &src_str, ctx, out_error) ||
+        !RequireString(obj, "name", &out_id->name, ctx, out_error) ||
+        !RequireString(obj, "scene_path", &out_id->scene_path, ctx, out_error) ||
+        !OptionalString(obj, "semantic_label", &out_id->semantic_label, ctx, out_error)) {
+        return false;
+    }
+    if (out_id->stable_id == 0 || out_id->stable_key.empty()) {
+        if (out_error) *out_error = ctx + ": zero stable_id or empty stable_key.";
+        return false;
+    }
+    if (!ParseStableIdentitySource(src_str, &out_id->stable_id_source)) {
+        if (out_error) *out_error = ctx + ": unknown stable_id_source '" + src_str + "'.";
+        return false;
+    }
+    if (obj.contains("persistent_groups")) {
+        if (!ParseStringVector(obj["persistent_groups"], &out_id->persistent_groups,
+                               ctx + ".persistent_groups", out_error)) {
+            return false;
+        }
+    }
+    if (register_unique) {
+        if (!seen_ids->insert(out_id->stable_id).second) {
+            if (out_error) {
+                *out_error = ctx + ": duplicate stable_id " + std::to_string(out_id->stable_id) + ".";
+            }
+            return false;
+        }
+        if (!seen_keys->insert(out_id->stable_key).second) {
+            if (out_error) {
+                *out_error = ctx + ": duplicate stable_key '" + out_id->stable_key + "'.";
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ParseMaterialFromJson(const Json& obj, PhysicsMaterialDescriptor* out_mat,
+                           const std::string& ctx, std::string* out_error) {
+    if (!obj.is_object()) {
+        if (out_error) *out_error = ctx + ": material must be an object.";
+        return false;
+    }
+    if (!RequireFiniteDouble(obj, "sliding_friction", &out_mat->sliding_friction, ctx, out_error) ||
+        !RequireFiniteDouble(obj, "torsional_friction", &out_mat->torsional_friction, ctx, out_error) ||
+        !RequireFiniteDouble(obj, "rolling_friction", &out_mat->rolling_friction, ctx, out_error) ||
+        !RequireFiniteDouble(obj, "restitution", &out_mat->restitution, ctx, out_error) ||
+        !RequireFiniteDouble(obj, "contact_compliance", &out_mat->contact_compliance, ctx, out_error) ||
+        !RequireFiniteDouble(obj, "contact_damping", &out_mat->contact_damping, ctx, out_error) ||
+        !RequireString(obj, "contact_friction_mode", &out_mat->contact_friction_mode, ctx, out_error) ||
+        !RequireInt(obj, "contact_priority", &out_mat->contact_priority, ctx, out_error) ||
+        !RequireFixedDoubleArray(obj, "contact_impedance", &out_mat->contact_impedance, ctx, out_error)) {
+        return false;
+    }
+    std::string mat_err;
+    if (!ValidateMaterial(*out_mat, &mat_err)) {
+        if (out_error) *out_error = ctx + ": " + mat_err;
+        return false;
+    }
+    return true;
+}
+
+bool ParseCollisionShapeFromJson(const Json& obj, CollisionShapeDescriptor* out_shape,
+                                 const std::string& ctx,
+                                 std::unordered_set<std::uint64_t>* seen_ids,
+                                 std::unordered_set<std::string>* seen_keys,
+                                 std::string* out_error) {
+    if (!ParseIdentityFromJson(obj, &out_shape->identity, ctx, seen_ids, seen_keys, true, out_error) ||
+        !RequireString(obj, "type", &out_shape->type, ctx, out_error) ||
+        !OptionalBool(obj, "convex", &out_shape->convex, ctx, out_error) ||
+        !OptionalBool(obj, "disabled", &out_shape->disabled, ctx, out_error)) {
+        return false;
+    }
+    const Json* local_pose_json = nullptr;
+    const Json* world_pose_json = nullptr;
+    const Json* mat_json = nullptr;
+    if (!RequireObject(obj, "local_pose", &local_pose_json, ctx, out_error) ||
+        !ParsePoseFromJson(*local_pose_json, &out_shape->local_pose, ctx + ".local_pose", out_error) ||
+        !RequireObject(obj, "world_pose", &world_pose_json, ctx, out_error) ||
+        !ParsePoseFromJson(*world_pose_json, &out_shape->world_pose, ctx + ".world_pose", out_error) ||
+        !OptionalFixedDoubleArray(obj, "box_size_m", &out_shape->box_size_m, ctx, out_error) ||
+        !OptionalFiniteDouble(obj, "radius_m", &out_shape->radius_m, ctx, out_error) ||
+        !OptionalFiniteDouble(obj, "height_m", &out_shape->height_m, ctx, out_error) ||
+        !OptionalString(obj, "mesh_asset_relpath", &out_shape->mesh_asset_relpath, ctx, out_error) ||
+        !OptionalString(obj, "mesh_asset_sha256", &out_shape->mesh_asset_sha256, ctx, out_error) ||
+        !OptionalUint64(obj, "mesh_vertex_count", &out_shape->mesh_vertex_count, ctx, out_error) ||
+        !OptionalUint64(obj, "mesh_index_count", &out_shape->mesh_index_count, ctx, out_error) ||
+        !RequireUint32(obj, "collision_layer", &out_shape->collision_layer, ctx, out_error) ||
+        !RequireUint32(obj, "collision_mask", &out_shape->collision_mask, ctx, out_error) ||
+        !RequireFiniteDouble(obj, "contact_offset_m", &out_shape->contact_offset_m, ctx, out_error) ||
+        !RequireFiniteDouble(obj, "rest_offset_m", &out_shape->rest_offset_m, ctx, out_error) ||
+        !RequireObject(obj, "material", &mat_json, ctx, out_error) ||
+        !ParseMaterialFromJson(*mat_json, &out_shape->material, ctx + ".material", out_error)) {
+        return false;
+    }
+
+    const std::string& st = out_shape->type;
+    if (st == "box") {
+        if (out_shape->box_size_m[0] <= 0.0 || out_shape->box_size_m[1] <= 0.0 || out_shape->box_size_m[2] <= 0.0) {
+            if (out_error) *out_error = ctx + ": box_size_m must be strictly positive.";
+            return false;
+        }
+    } else if (st == "sphere") {
+        if (out_shape->radius_m <= 0.0) {
+            if (out_error) *out_error = ctx + ": sphere radius_m must be strictly positive.";
+            return false;
+        }
+    } else if (st == "cylinder" || st == "capsule") {
+        if (out_shape->radius_m <= 0.0 || out_shape->height_m <= 0.0) {
+            if (out_error) *out_error = ctx + ": cylinder/capsule radius_m and height_m must be strictly positive.";
+            return false;
+        }
+    } else if (st == "mesh") {
+        if (!out_shape->mesh_asset_relpath.empty() && !IsSafeBundleRelativePath(out_shape->mesh_asset_relpath)) {
+            if (out_error) *out_error = ctx + ": unsafe mesh_asset_relpath.";
+            return false;
+        }
+        if (!out_shape->mesh_asset_sha256.empty() && !IsValidSha256HexString(out_shape->mesh_asset_sha256)) {
+            if (out_error) *out_error = ctx + ": invalid mesh_asset_sha256.";
+            return false;
+        }
+    } else if (st != "plane") {
+        if (out_error) *out_error = ctx + ": unknown collision shape type '" + st + "'.";
+        return false;
+    }
+    return true;
+}
+
+bool ValidateRowMajorSo3Matrix4(const std::array<double, 16>& m, const std::string& ctx, std::string* out_error) {
+    Matrix4d mat;
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c) {
+            mat(r, c) = m[static_cast<std::size_t>(r * 4 + c)];
+        }
+    }
+    std::string reason;
+    if (!ValidateMatrix4dRigid(mat, &reason)) {
+        if (out_error) *out_error = ctx + ": " + reason;
+        return false;
+    }
+    return true;
+}
+
+bool IsSupportedV1JointTypeString(std::string_view jt) {
+    return jt == "fixed" || jt == "revolute" || jt == "continuous" || jt == "prismatic" || jt == "floating";
+}
+
+bool IsSupportedDriveModeString(std::string_view dm) {
+    return dm == "passive" || dm == "position" || dm == "velocity" || dm == "effort";
+}
+
+bool IsSupportedSolverString(std::string_view solver) {
+    return solver == "pgs" || solver == "cg" || solver == "newton";
+}
+
+bool IsSupportedIntegratorString(std::string_view integrator) {
+    return integrator == "euler" || integrator == "rk4" ||
+           integrator == "implicit" || integrator == "implicitfast";
+}
+
+bool IsSupportedConeString(std::string_view cone) {
+    return cone == "pyramidal" || cone == "elliptic";
+}
+
+bool IsSupportedJacobianString(std::string_view jacobian) {
+    return jacobian == "dense" || jacobian == "sparse" || jacobian == "auto";
+}
+
+bool ValidateDescriptorSemanticConsistency(const ReadOnlySceneDescriptor& d, std::string* out_error) {
+    auto fail = [&](std::string msg) -> bool {
+        if (out_error != nullptr) {
+            *out_error = std::move(msg);
+        }
+        return false;
+    };
+
+    // 0. Validate physics_settings solver/integrator enums and bounds.
+    {
+        const PhysicsSettingsDescriptor& ps = d.physics_settings;
+        if (!IsSupportedSolverString(ps.solver)) {
+            return fail("physics_settings.mujoco_solver.solver has unsupported value '" + ps.solver + "'.");
+        }
+        if (!IsSupportedIntegratorString(ps.integrator)) {
+            return fail("physics_settings.mujoco_solver.integrator has unsupported value '" + ps.integrator + "'.");
+        }
+        if (!IsSupportedConeString(ps.cone)) {
+            return fail("physics_settings.mujoco_solver.cone has unsupported value '" + ps.cone + "'.");
+        }
+        if (!IsSupportedJacobianString(ps.jacobian)) {
+            return fail("physics_settings.mujoco_solver.jacobian has unsupported value '" + ps.jacobian + "'.");
+        }
+        if (ps.iterations < 0 || ps.line_search_iterations < 0 ||
+            ps.no_slip_iterations < 0 || ps.convex_collision_iterations < 0 ||
+            !std::isfinite(ps.tolerance) || ps.tolerance < 0.0 ||
+            !std::isfinite(ps.line_search_tolerance) || ps.line_search_tolerance < 0.0 ||
+            !std::isfinite(ps.no_slip_tolerance) || ps.no_slip_tolerance < 0.0 ||
+            !std::isfinite(ps.convex_collision_tolerance) || ps.convex_collision_tolerance < 0.0 ||
+            !std::isfinite(ps.impedance_ratio) || ps.impedance_ratio < 0.0) {
+            return fail("physics_settings.mujoco_solver contains negative or non-finite solver parameters.");
+        }
+    }
+
+    // 1. Validate per-robot names, link/joint references, parent-child topology, drive modes, and joint axes.
+    std::unordered_map<std::string, const RobotDescriptor*> robots_by_name;
+    std::unordered_map<std::string, std::unordered_map<std::string, const LinkDescriptor*>> links_by_robot;
+    std::unordered_map<std::string, std::unordered_map<std::string, const JointDescriptor*>> joints_by_robot;
+
+    for (std::size_t ri = 0; ri < d.robots.size(); ++ri) {
+        const RobotDescriptor& r = d.robots[ri];
+        if (r.identity.name.empty()) {
+            return fail("robots[" + std::to_string(ri) + "]: robot name must not be empty.");
+        }
+        if (!robots_by_name.emplace(r.identity.name, &r).second) {
+            return fail("Duplicate robot name '" + r.identity.name + "' in descriptor.");
+        }
+        auto& link_map = links_by_robot[r.identity.name];
+        for (std::size_t li = 0; li < r.links.size(); ++li) {
+            const LinkDescriptor& l = r.links[li];
+            if (l.identity.name.empty()) {
+                return fail("Robot '" + r.identity.name + "' links[" + std::to_string(li) +
+                            "]: link name must not be empty.");
+            }
+            if (l.role != "physical" && l.role != "virtual_root") {
+                return fail("Robot '" + r.identity.name + "' link '" + l.identity.name +
+                            "' has unsupported role '" + l.role + "'.");
+            }
+            if (!link_map.emplace(l.identity.name, &l).second) {
+                return fail("Robot '" + r.identity.name + "' contains duplicate link name '" +
+                            l.identity.name + "'.");
+            }
+        }
+        if (r.standalone_rigid_body) {
+            if (r.links.size() != 1 || !r.joints.empty() || r.links.front().role != "physical") {
+                return fail("Standalone RigidBody3D '" + r.identity.name +
+                            "' must have exactly one physical link and zero joints.");
+            }
+            if (r.identity.stable_id != r.links.front().identity.stable_id) {
+                return fail("Standalone RigidBody3D '" + r.identity.name +
+                            "' stable_id (" + std::to_string(r.identity.stable_id) +
+                            ") disagrees with its sole link stable_id (" +
+                            std::to_string(r.links.front().identity.stable_id) + ").");
+            }
+            continue;
+        }
+        auto& joint_map = joints_by_robot[r.identity.name];
+        std::unordered_map<std::string, std::vector<const JointDescriptor*>> parent_joints_by_child;
+        for (std::size_t ji = 0; ji < r.joints.size(); ++ji) {
+            const JointDescriptor& j = r.joints[ji];
+            if (j.identity.name.empty()) {
+                return fail("Robot '" + r.identity.name + "' joints[" + std::to_string(ji) +
+                            "]: joint name must not be empty.");
+            }
+            if (!joint_map.emplace(j.identity.name, &j).second) {
+                return fail("Robot '" + r.identity.name + "' contains duplicate joint name '" +
+                            j.identity.name + "'.");
+            }
+            if (!IsSupportedDriveModeString(j.actuator.drive_mode)) {
+                return fail("Joint '" + r.identity.name + "::" + j.identity.name +
+                            "' has invalid actuator.drive_mode '" + j.actuator.drive_mode + "'.");
+            }
+            const auto child_it = link_map.find(j.child_link);
+            if (child_it == link_map.end() || child_it->second == nullptr) {
+                return fail("Joint '" + r.identity.name + "::" + j.identity.name +
+                            "' references unknown child_link '" + j.child_link + "'.");
+            }
+            if (j.joint_type != "fixed" && child_it->second->role != "physical") {
+                return fail("Movable joint '" + r.identity.name + "::" + j.identity.name +
+                            "' child_link '" + j.child_link + "' must have role 'physical'.");
+            }
+            if (!j.parent_link.empty()) {
+                if (j.parent_link == j.child_link) {
+                    return fail("Joint '" + r.identity.name + "::" + j.identity.name +
+                                "' cannot connect link '" + j.child_link + "' to itself.");
+                }
+                const auto parent_it = link_map.find(j.parent_link);
+                if (parent_it == link_map.end() || parent_it->second == nullptr) {
+                    return fail("Joint '" + r.identity.name + "::" + j.identity.name +
+                                "' references unknown parent_link '" + j.parent_link + "'.");
+                }
+                if (j.joint_type == "floating" && parent_it->second->role != "virtual_root") {
+                    return fail("Floating joint '" + r.identity.name + "::" + j.identity.name +
+                                "' cannot attach to physical parent_link '" + j.parent_link + "'.");
+                }
+            }
+            if (j.joint_type == "revolute" || j.joint_type == "continuous" || j.joint_type == "prismatic") {
+                const double axis_norm = std::sqrt(
+                        j.axis[0] * j.axis[0] + j.axis[1] * j.axis[1] + j.axis[2] * j.axis[2]);
+                if (!std::isfinite(axis_norm) || axis_norm <= 1.0e-8) {
+                    return fail("Scalar joint '" + r.identity.name + "::" + j.identity.name +
+                                "' must have a finite non-zero axis.");
+                }
+            }
+            parent_joints_by_child[j.child_link].push_back(&j);
+        }
+
+        // Validate physical parent-child tree invariants for every physical link in this robot.
+        std::unordered_map<std::string, std::string> physical_parent_by_link;
+        for (const LinkDescriptor& l : r.links) {
+            if (l.role != "physical") {
+                continue;
+            }
+            const auto pjit = parent_joints_by_child.find(l.identity.name);
+            if (pjit == parent_joints_by_child.end() || pjit->second.empty()) {
+                physical_parent_by_link.emplace(l.identity.name, std::string{});
+                continue;
+            }
+            const auto& pjoints = pjit->second;
+            const std::string& resolved_parent = pjoints.front()->parent_link;
+            std::size_t movable_count = 0;
+            bool has_floating = false;
+            for (const JointDescriptor* pj : pjoints) {
+                if (pj->parent_link != resolved_parent) {
+                    return fail("Physical link '" + r.identity.name + "::" + l.identity.name +
+                                "' has parent joints with conflicting parent_link ('" +
+                                resolved_parent + "' vs '" + pj->parent_link + "').");
+                }
+                if (pj->joint_type != "fixed") {
+                    ++movable_count;
+                    if (pj->joint_type == "floating") {
+                        has_floating = true;
+                    }
+                }
+            }
+            if (movable_count > 0 && movable_count != pjoints.size()) {
+                return fail("Physical link '" + r.identity.name + "::" + l.identity.name +
+                            "' mixes fixed and movable parent joints.");
+            }
+            if (has_floating && movable_count > 1) {
+                return fail("Physical link '" + r.identity.name + "::" + l.identity.name +
+                            "' combines a floating joint with additional parent joints.");
+            }
+            std::string physical_parent;
+            if (!resolved_parent.empty()) {
+                const auto pit = link_map.find(resolved_parent);
+                if (pit != link_map.end() && pit->second != nullptr && pit->second->role == "physical") {
+                    physical_parent = resolved_parent;
+                }
+            }
+            physical_parent_by_link.emplace(l.identity.name, std::move(physical_parent));
+        }
+
+        // Verify the physical link parent-child graph is acyclic.
+        for (const auto& [link_name, _parent] : physical_parent_by_link) {
+            std::unordered_set<std::string> visited{link_name};
+            std::string cursor = _parent;
+            while (!cursor.empty()) {
+                if (!visited.insert(cursor).second) {
+                    return fail("Cyclic physical parent-child topology detected in robot '" +
+                                r.identity.name + "' involving link '" + link_name + "'.");
+                }
+                const auto next_it = physical_parent_by_link.find(cursor);
+                if (next_it == physical_parent_by_link.end()) {
+                    break;
+                }
+                cursor = next_it->second;
+            }
+        }
+    }
+
+    // 2. Validate compiled_physics_artifact robot/control topology completeness & unique ownership.
+    std::unordered_map<std::string, std::string> prefix_by_robot;
+    std::unordered_map<std::int32_t, const PhysicsArtifactControlTopology*> artifact_controls_by_index;
+    const bool has_artifact = d.compiled_physics_artifact.has_value();
+    if (has_artifact) {
+        const CompiledPhysicsArtifactDescriptor& art = *d.compiled_physics_artifact;
+        if (art.robots.size() != d.robots.size()) {
+            return fail("compiled_physics_artifact.robots count (" + std::to_string(art.robots.size()) +
+                        ") disagrees with descriptor robots count (" + std::to_string(d.robots.size()) + ").");
+        }
+        std::unordered_set<std::string> seen_prefixes;
+        for (const PhysicsArtifactRobotTopology& rt : art.robots) {
+            if (robots_by_name.find(rt.name) == robots_by_name.end()) {
+                return fail("compiled_physics_artifact.robots references unknown robot '" + rt.name + "'.");
+            }
+            if (rt.runtime_prefix.empty()) {
+                return fail("compiled_physics_artifact.robots['" + rt.name +
+                            "'] has empty runtime_prefix.");
+            }
+            if (!prefix_by_robot.emplace(rt.name, rt.runtime_prefix).second) {
+                return fail("compiled_physics_artifact.robots contains duplicate robot '" + rt.name + "'.");
+            }
+            if (!seen_prefixes.insert(rt.runtime_prefix).second) {
+                return fail("compiled_physics_artifact.robots contains duplicate runtime_prefix '" +
+                            rt.runtime_prefix + "'.");
+            }
+        }
+        if (art.controls.size() != static_cast<std::size_t>(art.nu)) {
+            return fail("compiled_physics_artifact.controls count (" + std::to_string(art.controls.size()) +
+                        ") disagrees with dimensions.nu (" + std::to_string(art.nu) + ").");
+        }
+        std::unordered_map<std::string, std::size_t> expected_ctrl_count_by_robot;
+        for (const PhysicsArtifactControlTopology& ct : art.controls) {
+            if (ct.index < 0 || static_cast<std::uint64_t>(ct.index) >= art.nu) {
+                return fail("compiled_physics_artifact.controls index " + std::to_string(ct.index) +
+                            " is out of range [0, " + std::to_string(art.nu) + ").");
+            }
+            if (!artifact_controls_by_index.emplace(ct.index, &ct).second) {
+                return fail("compiled_physics_artifact.controls contains duplicate index " +
+                            std::to_string(ct.index) + ".");
+            }
+            if (robots_by_name.find(ct.robot) == robots_by_name.end()) {
+                return fail("compiled_physics_artifact.controls[" + std::to_string(ct.index) +
+                            "] references unknown robot '" + ct.robot + "'.");
+            }
+            ++expected_ctrl_count_by_robot[ct.robot];
+        }
+
+        std::unordered_set<std::string> seen_robot_body_names;
+        std::unordered_set<std::string> seen_robot_joint_names;
+        std::unordered_set<std::int32_t> seen_robot_ctrl_indices;
+        for (const PhysicsArtifactRobotTopology& rt : art.robots) {
+            const RobotDescriptor& rd = *robots_by_name.at(rt.name);
+
+            std::unordered_set<std::string> expected_body_names;
+            for (const LinkDescriptor& l : rd.links) {
+                if (l.role != "virtual_root") {
+                    expected_body_names.insert(rt.runtime_prefix + l.identity.name);
+                }
+            }
+            std::unordered_set<std::string> expected_joint_names;
+            if (rd.standalone_rigid_body) {
+                expected_joint_names.insert(rt.runtime_prefix + "free_joint");
+            } else {
+                for (const JointDescriptor& j : rd.joints) {
+                    if (j.joint_type != "fixed") {
+                        expected_joint_names.insert(rt.runtime_prefix + j.identity.name);
+                    }
+                }
+            }
+
+            if (rt.body_names.size() != expected_body_names.size()) {
+                return fail("compiled_physics_artifact.robots['" + rt.name +
+                            "'].body_names count (" + std::to_string(rt.body_names.size()) +
+                            ") disagrees with expected physical link count (" +
+                            std::to_string(expected_body_names.size()) + ").");
+            }
+            for (const std::string& bname : rt.body_names) {
+                if (bname.empty()) {
+                    return fail("compiled_physics_artifact.robots['" + rt.name +
+                                "'].body_names contains an empty body name.");
+                }
+                if (!seen_robot_body_names.insert(bname).second) {
+                    return fail("compiled_physics_artifact.robots contains duplicate or shared body_name '" +
+                                bname + "'.");
+                }
+                if (expected_body_names.find(bname) == expected_body_names.end()) {
+                    return fail("compiled_physics_artifact.robots['" + rt.name +
+                                "'].body_names contains unexpected body '" + bname + "'.");
+                }
+            }
+
+            if (rt.joint_names.size() != expected_joint_names.size()) {
+                return fail("compiled_physics_artifact.robots['" + rt.name +
+                            "'].joint_names count (" + std::to_string(rt.joint_names.size()) +
+                            ") disagrees with expected movable joint count (" +
+                            std::to_string(expected_joint_names.size()) + ").");
+            }
+            for (const std::string& jname : rt.joint_names) {
+                if (jname.empty()) {
+                    return fail("compiled_physics_artifact.robots['" + rt.name +
+                                "'].joint_names contains an empty joint name.");
+                }
+                if (!seen_robot_joint_names.insert(jname).second) {
+                    return fail("compiled_physics_artifact.robots contains duplicate or shared joint_name '" +
+                                jname + "'.");
+                }
+                if (expected_joint_names.find(jname) == expected_joint_names.end()) {
+                    return fail("compiled_physics_artifact.robots['" + rt.name +
+                                "'].joint_names contains unexpected joint '" + jname + "'.");
+                }
+            }
+
+            const std::size_t expected_ctrl_count =
+                    expected_ctrl_count_by_robot.count(rt.name) ? expected_ctrl_count_by_robot.at(rt.name) : 0u;
+            if (rt.control_indices.size() != expected_ctrl_count) {
+                return fail("compiled_physics_artifact.robots['" + rt.name +
+                            "'].control_indices count (" + std::to_string(rt.control_indices.size()) +
+                            ") disagrees with controls owned by robot (" +
+                            std::to_string(expected_ctrl_count) + ").");
+            }
+            for (const std::int32_t cidx : rt.control_indices) {
+                const auto cit = artifact_controls_by_index.find(cidx);
+                if (cit == artifact_controls_by_index.end() || cit->second == nullptr) {
+                    return fail("compiled_physics_artifact.robots['" + rt.name +
+                                "'].control_indices references missing control index " + std::to_string(cidx) + ".");
+                }
+                if (!seen_robot_ctrl_indices.insert(cidx).second) {
+                    return fail("compiled_physics_artifact.robots contains duplicate control index " +
+                                std::to_string(cidx) + ".");
+                }
+                if (cit->second->robot != rt.name) {
+                    return fail("compiled_physics_artifact.robots['" + rt.name +
+                                "'].control_indices includes control " + std::to_string(cidx) +
+                                " owned by '" + cit->second->robot + "'.");
+                }
+            }
+        }
+
+        if (seen_robot_body_names.size() + 1u != static_cast<std::size_t>(art.nbody)) {
+            return fail("compiled_physics_artifact.robots body_names total (" +
+                        std::to_string(seen_robot_body_names.size()) +
+                        " + world) disagrees with dimensions.nbody (" +
+                        std::to_string(art.nbody) + ").");
+        }
+        if (seen_robot_joint_names.size() != static_cast<std::size_t>(art.njoint)) {
+            return fail("compiled_physics_artifact.robots joint_names total (" +
+                        std::to_string(seen_robot_joint_names.size()) +
+                        ") disagrees with dimensions.njoint (" +
+                        std::to_string(art.njoint) + ").");
+        }
+        if (seen_robot_ctrl_indices.size() != art.controls.size()) {
+            return fail("compiled_physics_artifact.robots control_indices total (" +
+                        std::to_string(seen_robot_ctrl_indices.size()) +
+                        ") disagrees with compiled_physics_artifact.controls count (" +
+                        std::to_string(art.controls.size()) + ").");
+        }
+    }
+
+    auto runtime_prefix_for = [&](const std::string& robot_name) -> std::string {
+        const auto it = prefix_by_robot.find(robot_name);
+        return it != prefix_by_robot.end() ? it->second : std::string{};
+    };
+
+    // 3. Cross-check 1:1 bijection & stable identity linkage for floating bases and scalar joints.
+    struct ExpectedFloatingBase {
+        std::string link_name;
+        std::string runtime_joint_name;
+        bool standalone_rigid_body{false};
+        std::uint64_t stable_id{0};
+        bool matched{false};
+    };
+    struct ExpectedScalarJoint {
+        std::string runtime_joint_name;
+        std::uint64_t stable_id{0};
+        std::string joint_type;
+        std::string drive_mode;
+        double reference_position{0.0};
+        const JointDescriptor* descriptor{nullptr};
+        bool matched{false};
+    };
+
+    std::unordered_map<std::string, ExpectedFloatingBase> expected_fbs;
+    std::unordered_map<std::string, ExpectedScalarJoint> expected_joints;
+    for (const RobotDescriptor& r : d.robots) {
+        const std::string prefix = runtime_prefix_for(r.identity.name);
+        if (r.standalone_rigid_body) {
+            const LinkDescriptor& link = r.links.front();
+            const std::string key = r.identity.name + "::free_joint";
+            expected_fbs.emplace(key, ExpectedFloatingBase{
+                    link.identity.name,
+                    prefix + "free_joint",
+                    true,
+                    link.identity.stable_id,
+                    false});
+            continue;
+        }
+        for (const JointDescriptor& j : r.joints) {
+            const std::string key = r.identity.name + "::" + j.identity.name;
+            if (j.joint_type == "floating") {
+                expected_fbs.emplace(key, ExpectedFloatingBase{
+                        j.child_link,
+                        prefix + j.identity.name,
+                        false,
+                        j.identity.stable_id,
+                        false});
+            } else if (j.joint_type == "revolute" || j.joint_type == "continuous" || j.joint_type == "prismatic") {
+                expected_joints.emplace(key, ExpectedScalarJoint{
+                        prefix + j.identity.name,
+                        j.identity.stable_id,
+                        j.joint_type,
+                        j.actuator.drive_mode,
+                        j.state_separation.reference_position,
+                        &j,
+                        false});
+            }
+        }
+    }
+
+    std::unordered_set<std::uint64_t> seen_initial_state_stable_ids;
+    std::unordered_set<std::string> seen_initial_state_runtime_joints;
+
+    if (d.initial_state.floating_bases.size() != expected_fbs.size()) {
+        return fail("initial_state.floating_bases count (" +
+                    std::to_string(d.initial_state.floating_bases.size()) +
+                    ") disagrees with descriptor floating-base count (" +
+                    std::to_string(expected_fbs.size()) + ").");
+    }
+    for (std::size_t i = 0; i < d.initial_state.floating_bases.size(); ++i) {
+        const InitialFloatingBaseStateDescriptor& fb = d.initial_state.floating_bases[i];
+        const std::string ctx = "initial_state.floating_bases[" + std::to_string(i) + "]";
+        const std::string key = fb.robot_name + "::" + fb.joint_name;
+        const auto it = expected_fbs.find(key);
+        if (it == expected_fbs.end()) {
+            return fail(ctx + ": unknown floating-base '" + key + "'.");
+        }
+        ExpectedFloatingBase& exp = it->second;
+        if (exp.matched) {
+            return fail(ctx + ": duplicate floating-base mapping '" + key + "'.");
+        }
+        if (fb.stable_id == 0 || fb.stable_id != exp.stable_id) {
+            return fail(ctx + ": stable_id (" + std::to_string(fb.stable_id) +
+                        ") disagrees with authoritative entity stable_id (" +
+                        std::to_string(exp.stable_id) + ") for '" + key + "'.");
+        }
+        if (fb.link_name != exp.link_name) {
+            return fail(ctx + ": link_name '" + fb.link_name + "' disagrees with '" + exp.link_name + "'.");
+        }
+        if (fb.standalone_rigid_body != exp.standalone_rigid_body) {
+            return fail(ctx + ": standalone_rigid_body disagrees with robot descriptor for '" + key + "'.");
+        }
+        if (fb.runtime_joint_name != exp.runtime_joint_name) {
+            return fail(ctx + ": runtime_joint_name '" + fb.runtime_joint_name +
+                        "' disagrees with expected '" + exp.runtime_joint_name + "'.");
+        }
+        if (!seen_initial_state_stable_ids.insert(fb.stable_id).second) {
+            return fail(ctx + ": duplicate initial_state stable_id " + std::to_string(fb.stable_id) + ".");
+        }
+        if (has_artifact && !seen_initial_state_runtime_joints.insert(fb.runtime_joint_name).second) {
+            return fail(ctx + ": duplicate initial_state runtime_joint_name '" + fb.runtime_joint_name + "'.");
+        }
+        exp.matched = true;
+    }
+
+    if (d.initial_state.joints.size() != expected_joints.size()) {
+        return fail("initial_state.joints count (" + std::to_string(d.initial_state.joints.size()) +
+                    ") disagrees with descriptor scalar joint count (" +
+                    std::to_string(expected_joints.size()) + ").");
+    }
+    for (std::size_t i = 0; i < d.initial_state.joints.size(); ++i) {
+        const InitialJointStateDescriptor& ij = d.initial_state.joints[i];
+        const std::string ctx = "initial_state.joints[" + std::to_string(i) + "]";
+        const std::string key = ij.robot_name + "::" + ij.joint_name;
+        const auto it = expected_joints.find(key);
+        if (it == expected_joints.end()) {
+            return fail(ctx + ": unknown or non-scalar joint '" + key + "'.");
+        }
+        ExpectedScalarJoint& exp = it->second;
+        if (exp.matched) {
+            return fail(ctx + ": duplicate scalar joint mapping '" + key + "'.");
+        }
+        if (ij.stable_id == 0 || ij.stable_id != exp.stable_id) {
+            return fail(ctx + ": stable_id (" + std::to_string(ij.stable_id) +
+                        ") disagrees with joint descriptor stable_id (" +
+                        std::to_string(exp.stable_id) + ") for '" + key + "'.");
+        }
+        if (ij.runtime_joint_name != exp.runtime_joint_name) {
+            return fail(ctx + ": runtime_joint_name '" + ij.runtime_joint_name +
+                        "' disagrees with expected '" + exp.runtime_joint_name + "'.");
+        }
+        if (ij.joint_type != exp.joint_type) {
+            return fail(ctx + ": joint_type '" + ij.joint_type +
+                        "' disagrees with joint descriptor '" + exp.joint_type + "'.");
+        }
+        if (!IsSupportedDriveModeString(ij.drive_mode) || ij.drive_mode != exp.drive_mode) {
+            return fail(ctx + ": drive_mode '" + ij.drive_mode +
+                        "' disagrees with joint descriptor actuator.drive_mode '" + exp.drive_mode + "'.");
+        }
+        if (!std::isfinite(ij.reference_position) || !std::isfinite(exp.reference_position) ||
+            std::abs(ij.reference_position - exp.reference_position) > 1.0e-12) {
+            return fail(ctx + ": reference_position disagrees with joint descriptor state_separation.reference_position.");
+        }
+        if (!seen_initial_state_stable_ids.insert(ij.stable_id).second) {
+            return fail(ctx + ": duplicate initial_state stable_id " + std::to_string(ij.stable_id) + ".");
+        }
+        if (has_artifact && !seen_initial_state_runtime_joints.insert(ij.runtime_joint_name).second) {
+            return fail(ctx + ": duplicate initial_state runtime_joint_name '" + ij.runtime_joint_name + "'.");
+        }
+        exp.matched = true;
+    }
+
+    // 4. Cross-check initial_state.actuators against joint drive_mode, affine_enabled, and artifact controls.
+    if (has_artifact) {
+        struct ExpectedCompiledActuator {
+            std::string robot_name;
+            std::string joint_name;
+            std::string runtime_joint_name;
+            bool is_affine{false};
+            std::string expected_mode;
+            bool matched{false};
+        };
+        std::unordered_map<std::string, ExpectedCompiledActuator> expected_actuators;
+        for (const auto& [scoped_key, ej] : expected_joints) {
+            const JointDescriptor& jd = *ej.descriptor;
+            const std::size_t sep = scoped_key.find("::");
+            const std::string robot_name = scoped_key.substr(0, sep);
+            const std::string joint_name = scoped_key.substr(sep + 2);
+            if (jd.actuator.drive_mode == "position") {
+                expected_actuators.emplace(
+                        ej.runtime_joint_name + "_position",
+                        ExpectedCompiledActuator{robot_name, joint_name, ej.runtime_joint_name, false, "position", false});
+            } else if (jd.actuator.drive_mode == "velocity") {
+                expected_actuators.emplace(
+                        ej.runtime_joint_name + "_velocity",
+                        ExpectedCompiledActuator{robot_name, joint_name, ej.runtime_joint_name, false, "velocity", false});
+            } else if (jd.actuator.drive_mode == "effort") {
+                expected_actuators.emplace(
+                        ej.runtime_joint_name + "_motor",
+                        ExpectedCompiledActuator{robot_name, joint_name, ej.runtime_joint_name, false, "direct", false});
+            }
+            if (jd.actuator.affine_enabled) {
+                expected_actuators.emplace(
+                        ej.runtime_joint_name + "_affine",
+                        ExpectedCompiledActuator{robot_name, joint_name, ej.runtime_joint_name, true, "direct", false});
+            }
+        }
+
+        if (d.initial_state.actuators.size() != expected_actuators.size() ||
+            artifact_controls_by_index.size() != expected_actuators.size()) {
+            return fail("Actuator count mismatch: initial_state.actuators=" +
+                        std::to_string(d.initial_state.actuators.size()) +
+                        ", compiled_physics_artifact.controls=" +
+                        std::to_string(artifact_controls_by_index.size()) +
+                        ", descriptor expected=" + std::to_string(expected_actuators.size()) + ".");
+        }
+
+        std::unordered_set<std::int32_t> seen_ctrl_indices;
+        for (std::size_t i = 0; i < d.initial_state.actuators.size(); ++i) {
+            const InitialActuatorStateDescriptor& act = d.initial_state.actuators[i];
+            const std::string ctx = "initial_state.actuators[" + std::to_string(i) + "]";
+            if (!seen_ctrl_indices.insert(act.control_index).second) {
+                return fail(ctx + ": duplicate control_index " + std::to_string(act.control_index) + ".");
+            }
+            const auto cit = artifact_controls_by_index.find(act.control_index);
+            if (cit == artifact_controls_by_index.end() || cit->second == nullptr) {
+                return fail(ctx + ": control_index " + std::to_string(act.control_index) +
+                            " is absent from compiled_physics_artifact.controls.");
+            }
+            const PhysicsArtifactControlTopology& ct = *cit->second;
+            if (ct.name != act.actuator_name || ct.robot != act.robot_name || ct.mode != act.mode) {
+                return fail(ctx + ": actuator metadata (name='" + act.actuator_name + "', robot='" +
+                            act.robot_name + "', mode='" + act.mode +
+                            "') disagrees with compiled_physics_artifact.controls[" +
+                            std::to_string(act.control_index) + "] (name='" + ct.name + "', robot='" +
+                            ct.robot + "', mode='" + ct.mode + "').");
+            }
+            const auto eit = expected_actuators.find(act.actuator_name);
+            if (eit == expected_actuators.end()) {
+                return fail(ctx + ": unexpected actuator '" + act.actuator_name +
+                            "' does not match any joint drive_mode or affine_enabled channel.");
+            }
+            ExpectedCompiledActuator& exp = eit->second;
+            if (exp.matched) {
+                return fail(ctx + ": duplicate actuator channel '" + act.actuator_name + "'.");
+            }
+            if (act.robot_name != exp.robot_name || act.joint_name != exp.joint_name) {
+                return fail(ctx + ": actuator '" + act.actuator_name + "' targets '" +
+                            act.robot_name + "::" + act.joint_name + "', expected '" +
+                            exp.robot_name + "::" + exp.joint_name + "'.");
+            }
+            if (ct.joint != exp.runtime_joint_name) {
+                return fail(ctx + ": artifact control joint '" + ct.joint +
+                            "' disagrees with expected runtime joint '" + exp.runtime_joint_name + "'.");
+            }
+            const bool mode_ok = exp.is_affine
+                                         ? (act.mode == "direct" || act.mode == "affine")
+                                         : (act.mode == exp.expected_mode);
+            if (!mode_ok) {
+                return fail(ctx + ": actuator '" + act.actuator_name + "' mode '" + act.mode +
+                            "' disagrees with expected '" + exp.expected_mode + "'.");
+            }
+            exp.matched = true;
+        }
+    } else {
+        std::unordered_set<std::string> matched_primary_joints;
+        std::unordered_set<std::string> seen_actuator_keys;
+        for (std::size_t i = 0; i < d.initial_state.actuators.size(); ++i) {
+            const InitialActuatorStateDescriptor& act = d.initial_state.actuators[i];
+            const std::string ctx = "initial_state.actuators[" + std::to_string(i) + "]";
+            const std::string key = act.robot_name + "::" + act.joint_name;
+            const auto jit = expected_joints.find(key);
+            if (jit == expected_joints.end()) {
+                return fail(ctx + ": references unknown or non-scalar joint '" + key + "'.");
+            }
+            if (!seen_actuator_keys.insert(key + "::" + act.actuator_name).second) {
+                return fail(ctx + ": duplicate actuator entry for '" + key + "' ('" + act.actuator_name + "').");
+            }
+            const JointDescriptor& jd = *jit->second.descriptor;
+            const bool is_affine_entry =
+                    jd.actuator.affine_enabled &&
+                    (act.mode == "affine" || act.mode == "direct") &&
+                    (act.actuator_name == act.joint_name + "_affine");
+            if (is_affine_entry) {
+                continue;
+            }
+            if (jd.actuator.drive_mode == "passive") {
+                return fail(ctx + ": passive joint '" + key + "' must not have a primary actuator.");
+            }
+            if (act.mode != jd.actuator.drive_mode) {
+                return fail(ctx + ": actuator mode '" + act.mode +
+                            "' disagrees with joint drive_mode '" + jd.actuator.drive_mode + "'.");
+            }
+            if (!matched_primary_joints.insert(key).second) {
+                return fail(ctx + ": duplicate primary actuator for joint '" + key + "'.");
+            }
+        }
+        for (const auto& [key, ej] : expected_joints) {
+            if (ej.drive_mode != "passive" && matched_primary_joints.find(key) == matched_primary_joints.end()) {
+                return fail("initial_state.actuators is missing actuator entry for non-passive joint '" + key + "'.");
+            }
+        }
+    }
+
+    return true;
+}
+
+} // namespace
+
+bool ReadOnlySceneExtractor::FromJson(const Json& json,
+                                      ReadOnlySceneDescriptor* out_descriptor,
+                                      std::string* out_error) {
+    if (out_error != nullptr) {
+        out_error->clear();
+    }
+    if (out_descriptor == nullptr) {
+        if (out_error) *out_error = "Output ReadOnlySceneDescriptor pointer must not be null.";
+        return false;
+    }
+    if (!json.is_object()) {
+        if (out_error) *out_error = "scene_descriptor.v1.json root must be a JSON object.";
+        return false;
+    }
+
+    ReadOnlySceneDescriptor d;
+    if (!RequireUint32(json, "schema_version", &d.schema_version, "descriptor", out_error)) {
+        return false;
+    }
+    if (d.schema_version != kReadOnlySceneDescriptorSchemaVersion) {
+        if (out_error) {
+            *out_error = "Unsupported scene_descriptor schema_version " + std::to_string(d.schema_version) +
+                         " (expected " + std::to_string(kReadOnlySceneDescriptorSchemaVersion) + ").";
+        }
+        return false;
+    }
+
+    // 1. Provenance
+    {
+        const Json* prov = nullptr;
+        if (!RequireObject(json, "provenance", &prov, "descriptor", out_error)) {
+            return false;
+        }
+        if (!RequireUint32(*prov, "schema_version", &d.provenance.schema_version, "provenance", out_error) ||
+            d.provenance.schema_version != kReadOnlySceneDescriptorSchemaVersion) {
+            if (out_error && out_error->empty()) {
+                *out_error = "provenance.schema_version does not match v1.";
+            }
+            return false;
+        }
+        if (!RequireString(*prov, "gobot_version", &d.provenance.gobot_version, "provenance", out_error) ||
+            !RequireString(*prov, "gobot_commit", &d.provenance.gobot_commit, "provenance", out_error) ||
+            !RequireString(*prov, "build_real_precision", &d.provenance.build_real_precision, "provenance", out_error) ||
+            !RequireBool(*prov, "allow_f32_preview", &d.provenance.allow_f32_preview, "provenance", out_error) ||
+            !RequireString(*prov, "source_scene_path", &d.provenance.source_scene_path, "provenance", out_error)) {
+            return false;
+        }
+        if (d.provenance.build_real_precision != "f64" && d.provenance.build_real_precision != "f32") {
+            if (out_error) {
+                *out_error = "provenance.build_real_precision must be 'f64' or 'f32'.";
+            }
+            return false;
+        }
+        const Json* ref_scenes = nullptr;
+        if (!RequireArray(*prov, "referenced_scenes", &ref_scenes, "provenance", out_error)) {
+            return false;
+        }
+        d.provenance.referenced_scenes.reserve(ref_scenes->size());
+        for (std::size_t i = 0; i < ref_scenes->size(); ++i) {
+            const std::string ctx = "provenance.referenced_scenes[" + std::to_string(i) + "]";
+            ReferencedSceneProvenance entry;
+            if (!RequireString((*ref_scenes)[i], "path", &entry.path, ctx, out_error) ||
+                !RequireString((*ref_scenes)[i], "sha256", &entry.sha256, ctx, out_error)) {
+                return false;
+            }
+            if (!IsValidSha256HexString(entry.sha256)) {
+                if (out_error) *out_error = ctx + ": invalid sha256.";
+                return false;
+            }
+            d.provenance.referenced_scenes.push_back(std::move(entry));
+        }
+        if (prov->contains("referenced_resources")) {
+            const Json* ref_res = nullptr;
+            if (!RequireArray(*prov, "referenced_resources", &ref_res, "provenance", out_error)) {
+                return false;
+            }
+            d.provenance.referenced_resources.reserve(ref_res->size());
+            for (std::size_t i = 0; i < ref_res->size(); ++i) {
+                const std::string ctx = "provenance.referenced_resources[" + std::to_string(i) + "]";
+                ReferencedResourceProvenance entry;
+                if (!RequireString((*ref_res)[i], "path", &entry.path, ctx, out_error) ||
+                    !RequireString((*ref_res)[i], "sha256", &entry.sha256, ctx, out_error) ||
+                    !OptionalString((*ref_res)[i], "type", &entry.type, ctx, out_error) ||
+                    !OptionalUint64((*ref_res)[i], "bytes", &entry.bytes, ctx, out_error)) {
+                    return false;
+                }
+                if (!IsValidSha256HexString(entry.sha256)) {
+                    if (out_error) *out_error = ctx + ": invalid sha256.";
+                    return false;
+                }
+                d.provenance.referenced_resources.push_back(std::move(entry));
+            }
+        }
+        if (prov->contains("scene_instances")) {
+            const Json* insts = nullptr;
+            if (!RequireArray(*prov, "scene_instances", &insts, "provenance", out_error)) {
+                return false;
+            }
+            d.provenance.scene_instances.reserve(insts->size());
+            for (std::size_t i = 0; i < insts->size(); ++i) {
+                const std::string ctx = "provenance.scene_instances[" + std::to_string(i) + "]";
+                SceneInstanceProvenance entry;
+                std::string src_str;
+                if (!RequireUint64((*insts)[i], "stable_id", &entry.stable_id, ctx, out_error) ||
+                    !RequireString((*insts)[i], "stable_key", &entry.stable_key, ctx, out_error) ||
+                    !RequireString((*insts)[i], "stable_id_source", &src_str, ctx, out_error) ||
+                    !RequireString((*insts)[i], "name", &entry.name, ctx, out_error) ||
+                    !RequireString((*insts)[i], "scene_path", &entry.scene_path, ctx, out_error) ||
+                    !RequireString((*insts)[i], "parent_scene_path", &entry.parent_scene_path, ctx, out_error) ||
+                    !RequireString((*insts)[i], "source_scene_path", &entry.source_scene_path, ctx, out_error)) {
+                    return false;
+                }
+                if (!ParseStableIdentitySource(src_str, &entry.stable_id_source)) {
+                    if (out_error) *out_error = ctx + ": unknown stable_id_source '" + src_str + "'.";
+                    return false;
+                }
+                d.provenance.scene_instances.push_back(std::move(entry));
+            }
+        }
+        const Json* staged = nullptr;
+        if (!RequireArray(*prov, "staged_assets", &staged, "provenance", out_error)) {
+            return false;
+        }
+        d.provenance.staged_assets.reserve(staged->size());
+        for (std::size_t i = 0; i < staged->size(); ++i) {
+            const std::string ctx = "provenance.staged_assets[" + std::to_string(i) + "]";
+            StagedAssetProvenance entry;
+            if (!RequireString((*staged)[i], "relpath", &entry.relpath, ctx, out_error) ||
+                !RequireString((*staged)[i], "sha256", &entry.sha256, ctx, out_error) ||
+                !RequireUint64((*staged)[i], "bytes", &entry.bytes, ctx, out_error)) {
+                return false;
+            }
+            if (!IsSafeBundleRelativePath(entry.relpath) || !IsValidSha256HexString(entry.sha256)) {
+                if (out_error) *out_error = ctx + ": invalid relpath or sha256.";
+                return false;
+            }
+            d.provenance.staged_assets.push_back(std::move(entry));
+        }
+    }
+
+    // 2. Conventions
+    {
+        const Json* conv = nullptr;
+        if (!RequireObject(json, "conventions", &conv, "descriptor", out_error)) {
+            return false;
+        }
+        if (!RequireString(*conv, "units", &d.conventions.units, "conventions", out_error) ||
+            !RequireString(*conv, "up_axis", &d.conventions.up_axis, "conventions", out_error) ||
+            !RequireString(*conv, "quaternion_order", &d.conventions.quaternion_order, "conventions", out_error) ||
+            !RequireString(*conv, "first_step_control_contract", &d.conventions.first_step_control_contract,
+                           "conventions", out_error)) {
+            return false;
+        }
+    }
+
+    // 3. Physics settings
+    {
+        const Json* ps_json = nullptr;
+        if (!RequireObject(json, "physics_settings", &ps_json, "descriptor", out_error)) {
+            return false;
+        }
+        auto& ps = d.physics_settings;
+        const Json* gains = nullptr;
+        const Json* mj = nullptr;
+        const Json* pool = nullptr;
+        if (!RequireBool(*ps_json, "has_scene_authored_settings", &ps.has_scene_authored_settings, "physics_settings", out_error) ||
+            !RequireString(*ps_json, "source_scene_path", &ps.source_scene_path, "physics_settings", out_error) ||
+            !RequireFixedDoubleArray(*ps_json, "gravity_mps2", &ps.gravity_mps2, "physics_settings", out_error) ||
+            !RequireFiniteDouble(*ps_json, "fixed_time_step_s", &ps.fixed_time_step_s, "physics_settings", out_error) ||
+            !RequireObject(*ps_json, "default_joint_gains", &gains, "physics_settings", out_error) ||
+            !RequireObject(*ps_json, "mujoco_solver", &mj, "physics_settings", out_error) ||
+            !RequireObject(*ps_json, "dynamic_attachment_pool", &pool, "physics_settings", out_error)) {
+            return false;
+        }
+        if (ps.fixed_time_step_s <= 0.0) {
+            if (out_error) *out_error = "physics_settings.fixed_time_step_s must be strictly positive.";
+            return false;
+        }
+        if (!RequireFiniteDouble(*gains, "stiffness", &ps.default_joint_stiffness, "physics_settings.default_joint_gains", out_error) ||
+            !RequireFiniteDouble(*gains, "damping", &ps.default_joint_damping, "physics_settings.default_joint_gains", out_error) ||
+            !RequireFiniteDouble(*gains, "effort_limit", &ps.default_joint_effort_limit, "physics_settings.default_joint_gains", out_error) ||
+            !RequireFiniteDouble(*gains, "velocity_limit", &ps.default_joint_velocity_limit, "physics_settings.default_joint_gains", out_error)) {
+            return false;
+        }
+        if (!RequireString(*mj, "solver", &ps.solver, "physics_settings.mujoco_solver", out_error) ||
+            !RequireString(*mj, "integrator", &ps.integrator, "physics_settings.mujoco_solver", out_error) ||
+            !RequireString(*mj, "cone", &ps.cone, "physics_settings.mujoco_solver", out_error) ||
+            !RequireString(*mj, "jacobian", &ps.jacobian, "physics_settings.mujoco_solver", out_error) ||
+            !RequireInt(*mj, "iterations", &ps.iterations, "physics_settings.mujoco_solver", out_error) ||
+            !RequireInt(*mj, "line_search_iterations", &ps.line_search_iterations, "physics_settings.mujoco_solver", out_error) ||
+            !RequireInt(*mj, "no_slip_iterations", &ps.no_slip_iterations, "physics_settings.mujoco_solver", out_error) ||
+            !RequireInt(*mj, "convex_collision_iterations", &ps.convex_collision_iterations, "physics_settings.mujoco_solver", out_error) ||
+            !RequireFiniteDouble(*mj, "tolerance", &ps.tolerance, "physics_settings.mujoco_solver", out_error) ||
+            !RequireFiniteDouble(*mj, "line_search_tolerance", &ps.line_search_tolerance, "physics_settings.mujoco_solver", out_error) ||
+            !RequireFiniteDouble(*mj, "no_slip_tolerance", &ps.no_slip_tolerance, "physics_settings.mujoco_solver", out_error) ||
+            !RequireFiniteDouble(*mj, "convex_collision_tolerance", &ps.convex_collision_tolerance, "physics_settings.mujoco_solver", out_error) ||
+            !RequireFiniteDouble(*mj, "impedance_ratio", &ps.impedance_ratio, "physics_settings.mujoco_solver", out_error) ||
+            !RequireBool(*mj, "enable_multiccd", &ps.enable_multiccd, "physics_settings.mujoco_solver", out_error) ||
+            !RequireBool(*mj, "disable_nativeccd", &ps.disable_nativeccd, "physics_settings.mujoco_solver", out_error) ||
+            !RequireBool(*mj, "disable_gravity", &ps.disable_gravity, "physics_settings.mujoco_solver", out_error) ||
+            !RequireBool(*mj, "enable_sleep", &ps.enable_sleep, "physics_settings.mujoco_solver", out_error) ||
+            !RequireBool(*mj, "enable_contact_override", &ps.enable_contact_override, "physics_settings.mujoco_solver", out_error) ||
+            !RequireFiniteDouble(*mj, "override_margin", &ps.override_margin, "physics_settings.mujoco_solver", out_error) ||
+            !RequireFixedDoubleArray(*mj, "override_solref", &ps.override_solref, "physics_settings.mujoco_solver", out_error) ||
+            !RequireFixedDoubleArray(*mj, "override_solimp", &ps.override_solimp, "physics_settings.mujoco_solver", out_error) ||
+            !RequireFixedDoubleArray(*mj, "override_friction", &ps.override_friction, "physics_settings.mujoco_solver", out_error) ||
+            !RequireInt(*mj, "memory_size_mb", &ps.memory_size_mb, "physics_settings.mujoco_solver", out_error)) {
+            return false;
+        }
+        if (!RequireString(*pool, "mode", &ps.dynamic_attachment_pool_mode, "physics_settings.dynamic_attachment_pool", out_error) ||
+            !RequireUint64(*pool, "weld_slot_capacity", &ps.dynamic_attachment_weld_slot_capacity, "physics_settings.dynamic_attachment_pool", out_error) ||
+            !RequireUint64(*pool, "connect_slot_capacity", &ps.dynamic_attachment_connect_slot_capacity, "physics_settings.dynamic_attachment_pool", out_error) ||
+            !RequireUint64(*pool, "resolved_weld_slots", &ps.resolved_dynamic_weld_slots, "physics_settings.dynamic_attachment_pool", out_error) ||
+            !RequireUint64(*pool, "resolved_connect_slots", &ps.resolved_dynamic_connect_slots, "physics_settings.dynamic_attachment_pool", out_error)) {
+            return false;
+        }
+    }
+
+    std::unordered_set<std::uint64_t> seen_ids;
+    std::unordered_set<std::string> seen_keys;
+
+    // 4. Robots
+    {
+        const Json* robots_arr = nullptr;
+        if (!RequireArray(json, "robots", &robots_arr, "descriptor", out_error)) {
+            return false;
+        }
+        d.robots.reserve(robots_arr->size());
+        for (std::size_t ri = 0; ri < robots_arr->size(); ++ri) {
+            const Json& rj = (*robots_arr)[ri];
+            const std::string rctx = "robots[" + std::to_string(ri) + "]";
+            RobotDescriptor r;
+            if (!RequireBool(rj, "standalone_rigid_body", &r.standalone_rigid_body, rctx, out_error) ||
+                !ParseIdentityFromJson(rj, &r.identity, rctx, &seen_ids, &seen_keys, !r.standalone_rigid_body, out_error) ||
+                !OptionalString(rj, "source_scene_path", &r.source_scene_path, rctx, out_error)) {
+                return false;
+            }
+            const Json* rpose = nullptr;
+            if (!RequireObject(rj, "world_pose", &rpose, rctx, out_error) ||
+                !ParsePoseFromJson(*rpose, &r.world_pose, rctx + ".world_pose", out_error)) {
+                return false;
+            }
+
+            // Links
+            const Json* links_arr = nullptr;
+            if (!RequireArray(rj, "links", &links_arr, rctx, out_error)) {
+                return false;
+            }
+            r.links.reserve(links_arr->size());
+            for (std::size_t li = 0; li < links_arr->size(); ++li) {
+                const Json& lj = (*links_arr)[li];
+                const std::string lctx = rctx + ".links[" + std::to_string(li) + "]";
+                LinkDescriptor l;
+                const Json* l_local = nullptr;
+                const Json* l_world = nullptr;
+                const Json* l_in = nullptr;
+                const Json* l_shapes = nullptr;
+                if (!ParseIdentityFromJson(lj, &l.identity, lctx, &seen_ids, &seen_keys, true, out_error) ||
+                    !RequireString(lj, "role", &l.role, lctx, out_error) ||
+                    !RequireObject(lj, "local_pose", &l_local, lctx, out_error) ||
+                    !ParsePoseFromJson(*l_local, &l.local_pose, lctx + ".local_pose", out_error) ||
+                    !RequireObject(lj, "world_pose", &l_world, lctx, out_error) ||
+                    !ParsePoseFromJson(*l_world, &l.world_pose, lctx + ".world_pose", out_error) ||
+                    !RequireObject(lj, "inertial", &l_in, lctx, out_error) ||
+                    !RequireFixedDoubleArray(lj, "initial_linear_velocity_world_mps",
+                                             &l.initial_linear_velocity_world_mps, lctx, out_error) ||
+                    !RequireFixedDoubleArray(lj, "initial_angular_velocity_world_radps",
+                                             &l.initial_angular_velocity_world_radps, lctx, out_error) ||
+                    !RequireArray(lj, "collision_shapes", &l_shapes, lctx, out_error)) {
+                    return false;
+                }
+                if (l.role != "physical" && l.role != "virtual_root") {
+                    if (out_error) *out_error = lctx + ": invalid link role '" + l.role + "'.";
+                    return false;
+                }
+                if (!RequireBool(*l_in, "has_inertial", &l.inertial.has_inertial, lctx + ".inertial", out_error) ||
+                    !RequireFiniteDouble(*l_in, "mass_kg", &l.inertial.mass_kg, lctx + ".inertial", out_error) ||
+                    !RequireFixedDoubleArray(*l_in, "com_m", &l.inertial.com_m, lctx + ".inertial", out_error) ||
+                    !RequireFixedDoubleArray(*l_in, "inertia_quat_wxyz", &l.inertial.inertia_quat_wxyz, lctx + ".inertial", out_error) ||
+                    !RequireFixedDoubleArray(*l_in, "diagonal", &l.inertial.diagonal, lctx + ".inertial", out_error) ||
+                    !RequireFixedDoubleArray(*l_in, "off_diagonal", &l.inertial.off_diagonal, lctx + ".inertial", out_error) ||
+                    !RequireFiniteDouble(*l_in, "gravity_compensation", &l.inertial.gravity_compensation, lctx + ".inertial", out_error)) {
+                    return false;
+                }
+                if (l.inertial.mass_kg < 0.0 ||
+                    !ValidateUnitQuaternionArray(l.inertial.inertia_quat_wxyz, lctx + ".inertial.inertia_quat_wxyz", out_error)) {
+                    if (out_error && out_error->empty()) {
+                        *out_error = lctx + ".inertial.mass_kg must be non-negative.";
+                    }
+                    return false;
+                }
+                l.collision_shapes.reserve(l_shapes->size());
+                for (std::size_t si = 0; si < l_shapes->size(); ++si) {
+                    CollisionShapeDescriptor s;
+                    if (!ParseCollisionShapeFromJson((*l_shapes)[si], &s,
+                                                     lctx + ".collision_shapes[" + std::to_string(si) + "]",
+                                                     &seen_ids, &seen_keys, out_error)) {
+                        return false;
+                    }
+                    l.collision_shapes.push_back(std::move(s));
+                }
+                r.links.push_back(std::move(l));
+            }
+
+            // Joints
+            const Json* joints_arr = nullptr;
+            if (!RequireArray(rj, "joints", &joints_arr, rctx, out_error)) {
+                return false;
+            }
+            r.joints.reserve(joints_arr->size());
+            for (std::size_t ji = 0; ji < joints_arr->size(); ++ji) {
+                const Json& jj = (*joints_arr)[ji];
+                const std::string jctx = rctx + ".joints[" + std::to_string(ji) + "]";
+                JointDescriptor j;
+                const Json* j_local = nullptr;
+                const Json* j_world = nullptr;
+                const Json* j_lim = nullptr;
+                const Json* j_dyn = nullptr;
+                const Json* j_sep = nullptr;
+                const Json* j_act = nullptr;
+                if (!ParseIdentityFromJson(jj, &j.identity, jctx, &seen_ids, &seen_keys, true, out_error) ||
+                    !RequireString(jj, "joint_type", &j.joint_type, jctx, out_error) ||
+                    !RequireString(jj, "parent_link", &j.parent_link, jctx, out_error) ||
+                    !RequireString(jj, "child_link", &j.child_link, jctx, out_error) ||
+                    !RequireFixedDoubleArray(jj, "axis", &j.axis, jctx, out_error) ||
+                    !RequireObject(jj, "local_pose", &j_local, jctx, out_error) ||
+                    !ParsePoseFromJson(*j_local, &j.local_pose, jctx + ".local_pose", out_error) ||
+                    !RequireObject(jj, "world_pose", &j_world, jctx, out_error) ||
+                    !ParsePoseFromJson(*j_world, &j.world_pose, jctx + ".world_pose", out_error) ||
+                    !RequireObject(jj, "limits", &j_lim, jctx, out_error) ||
+                    !RequireObject(jj, "dynamics", &j_dyn, jctx, out_error) ||
+                    !RequireObject(jj, "state_separation", &j_sep, jctx, out_error) ||
+                    !RequireObject(jj, "actuator", &j_act, jctx, out_error)) {
+                    return false;
+                }
+                if (!IsSupportedV1JointTypeString(j.joint_type)) {
+                    if (out_error) *out_error = jctx + ": unsupported v1 joint_type '" + j.joint_type + "'.";
+                    return false;
+                }
+                if (!RequireFiniteDouble(*j_lim, "lower", &j.limits.lower, jctx + ".limits", out_error) ||
+                    !RequireFiniteDouble(*j_lim, "upper", &j.limits.upper, jctx + ".limits", out_error) ||
+                    !RequireFiniteDouble(*j_lim, "effort", &j.limits.effort, jctx + ".limits", out_error) ||
+                    !RequireFiniteDouble(*j_lim, "velocity", &j.limits.velocity, jctx + ".limits", out_error) ||
+                    !RequireFiniteDouble(*j_lim, "stiffness", &j.limits.stiffness, jctx + ".limits", out_error) ||
+                    !RequireFiniteDouble(*j_lim, "damping", &j.limits.damping, jctx + ".limits", out_error) ||
+                    !RequireFiniteDouble(*j_lim, "compliance", &j.limits.compliance, jctx + ".limits", out_error) ||
+                    !RequireFiniteDouble(*j_lim, "damping_ratio", &j.limits.damping_ratio, jctx + ".limits", out_error) ||
+                    !RequireFixedDoubleArray(*j_lim, "impedance", &j.limits.impedance, jctx + ".limits", out_error)) {
+                    return false;
+                }
+                if (!RequireFiniteDouble(*j_dyn, "damping", &j.dynamics.damping, jctx + ".dynamics", out_error) ||
+                    !RequireFiniteDouble(*j_dyn, "armature", &j.dynamics.armature, jctx + ".dynamics", out_error) ||
+                    !RequireFiniteDouble(*j_dyn, "friction_loss", &j.dynamics.friction_loss, jctx + ".dynamics", out_error)) {
+                    return false;
+                }
+                if (!RequireFiniteDouble(*j_sep, "reference_position", &j.state_separation.reference_position, jctx + ".state_separation", out_error) ||
+                    !RequireFiniteDouble(*j_sep, "initial_position", &j.state_separation.initial_position, jctx + ".state_separation", out_error) ||
+                    !RequireFiniteDouble(*j_sep, "authored_initial_position", &j.state_separation.authored_initial_position, jctx + ".state_separation", out_error) ||
+                    !RequireBool(*j_sep, "has_authored_initial_position", &j.state_separation.has_authored_initial_position, jctx + ".state_separation", out_error) ||
+                    !RequireFiniteDouble(*j_sep, "initial_velocity", &j.state_separation.initial_velocity, jctx + ".state_separation", out_error)) {
+                    return false;
+                }
+                if (!RequireString(*j_act, "drive_mode", &j.actuator.drive_mode, jctx + ".actuator", out_error) ||
+                    !RequireFiniteDouble(*j_act, "initial_target_position", &j.actuator.initial_target_position, jctx + ".actuator", out_error) ||
+                    !RequireFiniteDouble(*j_act, "initial_target_velocity", &j.actuator.initial_target_velocity, jctx + ".actuator", out_error) ||
+                    !RequireFiniteDouble(*j_act, "initial_target_effort", &j.actuator.initial_target_effort, jctx + ".actuator", out_error) ||
+                    !RequireFiniteDouble(*j_act, "stiffness", &j.actuator.stiffness, jctx + ".actuator", out_error) ||
+                    !RequireFiniteDouble(*j_act, "damping", &j.actuator.damping, jctx + ".actuator", out_error) ||
+                    !RequireFiniteDouble(*j_act, "control_lower_limit", &j.actuator.control_lower_limit, jctx + ".actuator", out_error) ||
+                    !RequireFiniteDouble(*j_act, "control_upper_limit", &j.actuator.control_upper_limit, jctx + ".actuator", out_error) ||
+                    !RequireFiniteDouble(*j_act, "force_lower_limit", &j.actuator.force_lower_limit, jctx + ".actuator", out_error) ||
+                    !RequireFiniteDouble(*j_act, "force_upper_limit", &j.actuator.force_upper_limit, jctx + ".actuator", out_error) ||
+                    !RequireFixedDoubleArray(*j_act, "gear", &j.actuator.gear, jctx + ".actuator", out_error) ||
+                    !RequireBool(*j_act, "affine_enabled", &j.actuator.affine_enabled, jctx + ".actuator", out_error) ||
+                    !RequireFiniteDouble(*j_act, "affine_control_gain", &j.actuator.affine_control_gain, jctx + ".actuator", out_error) ||
+                    !RequireFiniteDouble(*j_act, "affine_force_offset", &j.actuator.affine_force_offset, jctx + ".actuator", out_error) ||
+                    !RequireFiniteDouble(*j_act, "affine_position_gain", &j.actuator.affine_position_gain, jctx + ".actuator", out_error) ||
+                    !RequireFiniteDouble(*j_act, "affine_velocity_gain", &j.actuator.affine_velocity_gain, jctx + ".actuator", out_error) ||
+                    !RequireFiniteDouble(*j_act, "affine_inherit_range", &j.actuator.affine_inherit_range, jctx + ".actuator", out_error) ||
+                    !RequireInt(*j_act, "command_delay_steps", &j.actuator.command_delay_steps, jctx + ".actuator", out_error) ||
+                    !RequireFiniteDouble(*j_act, "command_deadband", &j.actuator.command_deadband, jctx + ".actuator", out_error) ||
+                    !RequireFiniteDouble(*j_act, "command_slew_rate", &j.actuator.command_slew_rate, jctx + ".actuator", out_error) ||
+                    !RequireFiniteDouble(*j_act, "strength_scale", &j.actuator.strength_scale, jctx + ".actuator", out_error) ||
+                    !RequireFiniteDouble(*j_act, "motor_velocity_limit", &j.actuator.motor_velocity_limit, jctx + ".actuator", out_error) ||
+                    !RequireFiniteDouble(*j_act, "motor_stall_effort", &j.actuator.motor_stall_effort, jctx + ".actuator", out_error)) {
+                    return false;
+                }
+                if (jj.contains("mimic") && !jj["mimic"].is_null()) {
+                    const Json& mj_mimic = jj["mimic"];
+                    if (!mj_mimic.is_object()) {
+                        if (out_error) *out_error = jctx + ".mimic must be an object or null.";
+                        return false;
+                    }
+                    JointMimicDescriptor m;
+                    if (!RequireString(mj_mimic, "mimic_joint", &m.mimic_joint, jctx + ".mimic", out_error) ||
+                        !RequireFiniteDouble(mj_mimic, "multiplier", &m.multiplier, jctx + ".mimic", out_error) ||
+                        !RequireFiniteDouble(mj_mimic, "offset", &m.offset, jctx + ".mimic", out_error) ||
+                        !RequireFiniteDouble(mj_mimic, "stiffness", &m.stiffness, jctx + ".mimic", out_error) ||
+                        !RequireFiniteDouble(mj_mimic, "damping", &m.damping, jctx + ".mimic", out_error) ||
+                        !RequireFiniteDouble(mj_mimic, "compliance", &m.compliance, jctx + ".mimic", out_error) ||
+                        !RequireFiniteDouble(mj_mimic, "damping_ratio", &m.damping_ratio, jctx + ".mimic", out_error) ||
+                        !RequireFixedDoubleArray(mj_mimic, "impedance", &m.impedance, jctx + ".mimic", out_error)) {
+                        return false;
+                    }
+                    j.mimic = std::move(m);
+                }
+                r.joints.push_back(std::move(j));
+            }
+
+            // Attachment pads
+            const Json* pads_arr = nullptr;
+            if (!RequireArray(rj, "attachment_pads", &pads_arr, rctx, out_error)) {
+                return false;
+            }
+            r.attachment_pads.reserve(pads_arr->size());
+            for (std::size_t pi = 0; pi < pads_arr->size(); ++pi) {
+                const Json& pj = (*pads_arr)[pi];
+                const std::string pctx = rctx + ".attachment_pads[" + std::to_string(pi) + "]";
+                AttachmentPadDescriptor p;
+                const Json* p_local = nullptr;
+                const Json* p_world = nullptr;
+                const Json* p_offsets = nullptr;
+                const Json* p_lim = nullptr;
+                const Json* p_comp = nullptr;
+                if (!ParseIdentityFromJson(pj, &p.identity, pctx, &seen_ids, &seen_keys, true, out_error) ||
+                    !RequireString(pj, "host_link_name", &p.host_link_name, pctx, out_error) ||
+                    !RequireBool(pj, "enabled", &p.enabled, pctx, out_error) ||
+                    !RequireObject(pj, "local_pose", &p_local, pctx, out_error) ||
+                    !ParsePoseFromJson(*p_local, &p.local_pose, pctx + ".local_pose", out_error) ||
+                    !RequireObject(pj, "world_pose", &p_world, pctx, out_error) ||
+                    !ParsePoseFromJson(*p_world, &p.world_pose, pctx + ".world_pose", out_error) ||
+                    !RequireString(pj, "mechanism", &p.mechanism, pctx, out_error) ||
+                    !RequireString(pj, "constraint_type", &p.constraint_type, pctx, out_error) ||
+                    !RequireFixedDoubleArray(pj, "pad_normal_local", &p.pad_normal_local, pctx, out_error) ||
+                    !RequireFiniteDouble(pj, "pad_radius_m", &p.pad_radius_m, pctx, out_error) ||
+                    !RequireArray(pj, "contact_point_offsets_m", &p_offsets, pctx, out_error) ||
+                    !RequireFiniteDouble(pj, "engagement_distance_m", &p.engagement_distance_m, pctx, out_error) ||
+                    !RequireFiniteDouble(pj, "max_alignment_angle_deg", &p.max_alignment_angle_deg, pctx, out_error) ||
+                    !RequireUint32(pj, "min_engaged_points", &p.min_engaged_points, pctx, out_error) ||
+                    !RequireObject(pj, "overload_limits", &p_lim, pctx, out_error) ||
+                    !RequireObject(pj, "compliance", &p_comp, pctx, out_error)) {
+                    return false;
+                }
+                p.contact_point_offsets_m.reserve(p_offsets->size());
+                for (std::size_t oi = 0; oi < p_offsets->size(); ++oi) {
+                    std::array<double, 3> pt{};
+                    if (!ParseFixedDoubleArrayValue((*p_offsets)[oi], &pt,
+                                                    pctx + ".contact_point_offsets_m[" + std::to_string(oi) + "]",
+                                                    out_error)) {
+                        return false;
+                    }
+                    p.contact_point_offsets_m.push_back(pt);
+                }
+                if (!RequireFiniteDouble(*p_lim, "max_normal_tension_n", &p.overload_limits.max_normal_tension_n, pctx + ".overload_limits", out_error) ||
+                    !RequireFiniteDouble(*p_lim, "max_tangential_shear_n", &p.overload_limits.max_tangential_shear_n, pctx + ".overload_limits", out_error) ||
+                    !RequireFiniteDouble(*p_lim, "max_peel_moment_nm", &p.overload_limits.max_peel_moment_nm, pctx + ".overload_limits", out_error) ||
+                    !RequireFiniteDouble(*p_lim, "max_twist_moment_nm", &p.overload_limits.max_twist_moment_nm, pctx + ".overload_limits", out_error) ||
+                    !RequireFiniteDouble(*p_lim, "overload_break_time_s", &p.overload_limits.overload_break_time_s, pctx + ".overload_limits", out_error) ||
+                    !OptionalFiniteDouble(*p_lim, "max_total_force_n", &p.overload_limits.max_total_force_n, pctx + ".overload_limits", out_error) ||
+                    !OptionalFiniteDouble(*p_lim, "max_total_torque_nm", &p.overload_limits.max_total_torque_nm, pctx + ".overload_limits", out_error)) {
+                    return false;
+                }
+                if (p.overload_limits.max_normal_tension_n <= 0.0 ||
+                    p.overload_limits.max_tangential_shear_n <= 0.0 ||
+                    p.overload_limits.max_peel_moment_nm <= 0.0 ||
+                    p.overload_limits.max_twist_moment_nm <= 0.0 ||
+                    p.overload_limits.overload_break_time_s < 0.0 ||
+                    p.overload_limits.max_total_force_n < 0.0 ||
+                    p.overload_limits.max_total_torque_nm < 0.0) {
+                    if (out_error) *out_error = pctx + ".overload_limits contains non-positive or negative limits.";
+                    return false;
+                }
+                if (!RequireFixedDoubleArray(*p_comp, "solref", &p.compliance.solref, pctx + ".compliance", out_error) ||
+                    !RequireFixedDoubleArray(*p_comp, "solimp", &p.compliance.solimp, pctx + ".compliance", out_error) ||
+                    !RequireFiniteDouble(*p_comp, "torquescale", &p.compliance.torquescale, pctx + ".compliance", out_error)) {
+                    return false;
+                }
+                r.attachment_pads.push_back(std::move(p));
+            }
+
+            // Sensors
+            const Json* sensors_arr = nullptr;
+            if (!RequireArray(rj, "sensors", &sensors_arr, rctx, out_error)) {
+                return false;
+            }
+            r.sensors.reserve(sensors_arr->size());
+            for (std::size_t si = 0; si < sensors_arr->size(); ++si) {
+                const Json& sj = (*sensors_arr)[si];
+                const std::string sctx = rctx + ".sensors[" + std::to_string(si) + "]";
+                SensorDescriptor s;
+                const Json* s_local = nullptr;
+                const Json* s_world = nullptr;
+                if (!ParseIdentityFromJson(sj, &s.identity, sctx, &seen_ids, &seen_keys, true, out_error) ||
+                    !RequireString(sj, "type", &s.type, sctx, out_error) ||
+                    !RequireString(sj, "link_name", &s.link_name, sctx, out_error) ||
+                    !RequireObject(sj, "local_pose", &s_local, sctx, out_error) ||
+                    !ParsePoseFromJson(*s_local, &s.local_pose, sctx + ".local_pose", out_error) ||
+                    !RequireObject(sj, "world_pose", &s_world, sctx, out_error) ||
+                    !ParsePoseFromJson(*s_world, &s.world_pose, sctx + ".world_pose", out_error) ||
+                    !RequireBool(sj, "enabled", &s.enabled, sctx, out_error) ||
+                    !RequireFiniteDouble(sj, "sensor_period_s", &s.sensor_period_s, sctx, out_error) ||
+                    !RequireFiniteDouble(sj, "noise_stddev", &s.noise_stddev, sctx, out_error) ||
+                    !RequireBool(sj, "has_noise_model", &s.has_noise_model, sctx, out_error)) {
+                    return false;
+                }
+                r.sensors.push_back(std::move(s));
+            }
+
+            // Collision exclusions
+            const Json* excl_arr = nullptr;
+            if (!RequireArray(rj, "collision_exclusions", &excl_arr, rctx, out_error)) {
+                return false;
+            }
+            r.collision_exclusions.reserve(excl_arr->size());
+            for (std::size_t ei = 0; ei < excl_arr->size(); ++ei) {
+                const Json& pair = (*excl_arr)[ei];
+                if (!pair.is_array() || pair.size() != 2 || !pair[0].is_string() || !pair[1].is_string()) {
+                    if (out_error) *out_error = rctx + ".collision_exclusions[" + std::to_string(ei) + "] must be a 2-string array.";
+                    return false;
+                }
+                r.collision_exclusions.push_back({pair[0].get<std::string>(), pair[1].get<std::string>()});
+            }
+
+            d.robots.push_back(std::move(r));
+        }
+    }
+
+    // 5. Cameras
+    {
+        const Json* cams_arr = nullptr;
+        if (!RequireArray(json, "cameras", &cams_arr, "descriptor", out_error)) {
+            return false;
+        }
+        d.cameras.reserve(cams_arr->size());
+        for (std::size_t ci = 0; ci < cams_arr->size(); ++ci) {
+            const Json& cj = (*cams_arr)[ci];
+            const std::string cctx = "cameras[" + std::to_string(ci) + "]";
+            CameraDescriptor c;
+            const Json* c_world = nullptr;
+            const Json* c_intr = nullptr;
+            const Json* c_extr = nullptr;
+            if (!ParseIdentityFromJson(cj, &c.identity, cctx, &seen_ids, &seen_keys, true, out_error) ||
+                !RequireString(cj, "frame_id", &c.frame_id, cctx, out_error) ||
+                !RequireString(cj, "parent_robot_name", &c.parent_robot_name, cctx, out_error) ||
+                !RequireString(cj, "parent_link_name", &c.parent_link_name, cctx, out_error) ||
+                !RequireObject(cj, "world_pose", &c_world, cctx, out_error) ||
+                !ParsePoseFromJson(*c_world, &c.world_pose, cctx + ".world_pose", out_error) ||
+                !RequireObject(cj, "intrinsics", &c_intr, cctx, out_error) ||
+                !RequireObject(cj, "extrinsics", &c_extr, cctx, out_error) ||
+                !RequireFiniteDouble(cj, "stereo_baseline_m", &c.stereo_baseline_m, cctx, out_error)) {
+                return false;
+            }
+            if (cj.contains("local_pose_in_parent_link") && !cj["local_pose_in_parent_link"].is_null()) {
+                PoseDescriptor lp;
+                if (!ParsePoseFromJson(cj["local_pose_in_parent_link"], &lp,
+                                       cctx + ".local_pose_in_parent_link", out_error)) {
+                    return false;
+                }
+                c.local_pose_in_parent_link = lp;
+            }
+            if (!RequireInt(*c_intr, "width", &c.intrinsics.width, cctx + ".intrinsics", out_error) ||
+                !RequireInt(*c_intr, "height", &c.intrinsics.height, cctx + ".intrinsics", out_error) ||
+                !RequireFiniteDouble(*c_intr, "fx", &c.intrinsics.fx, cctx + ".intrinsics", out_error) ||
+                !RequireFiniteDouble(*c_intr, "fy", &c.intrinsics.fy, cctx + ".intrinsics", out_error) ||
+                !RequireFiniteDouble(*c_intr, "cx", &c.intrinsics.cx, cctx + ".intrinsics", out_error) ||
+                !RequireFiniteDouble(*c_intr, "cy", &c.intrinsics.cy, cctx + ".intrinsics", out_error) ||
+                !RequireFiniteDouble(*c_intr, "z_near", &c.intrinsics.z_near, cctx + ".intrinsics", out_error) ||
+                !RequireFiniteDouble(*c_intr, "z_far", &c.intrinsics.z_far, cctx + ".intrinsics", out_error) ||
+                !RequireFiniteDouble(*c_intr, "fov_y_deg", &c.intrinsics.fov_y_deg, cctx + ".intrinsics", out_error) ||
+                !RequireString(*c_intr, "optical_frame", &c.intrinsics.optical_frame, cctx + ".intrinsics", out_error) ||
+                !RequireString(*c_intr, "intrinsics_mode", &c.intrinsics.intrinsics_mode, cctx + ".intrinsics", out_error)) {
+                return false;
+            }
+            if (!RequireString(*c_extr, "optical_frame", &c.extrinsics.optical_frame, cctx + ".extrinsics", out_error) ||
+                !RequireFixedDoubleArray(*c_extr, "world_position_m", &c.extrinsics.world_position_m, cctx + ".extrinsics", out_error) ||
+                !RequireFixedDoubleArray(*c_extr, "world_from_camera_gl", &c.extrinsics.world_from_camera_gl, cctx + ".extrinsics", out_error) ||
+                !RequireFixedDoubleArray(*c_extr, "world_from_optical", &c.extrinsics.world_from_optical, cctx + ".extrinsics", out_error) ||
+                !RequireFixedDoubleArray(*c_extr, "world_from_opencv", &c.extrinsics.world_from_opencv, cctx + ".extrinsics", out_error)) {
+                return false;
+            }
+            if (!ValidateRowMajorSo3Matrix4(c.extrinsics.world_from_camera_gl, cctx + ".world_from_camera_gl", out_error) ||
+                !ValidateRowMajorSo3Matrix4(c.extrinsics.world_from_optical, cctx + ".world_from_optical", out_error) ||
+                !ValidateRowMajorSo3Matrix4(c.extrinsics.world_from_opencv, cctx + ".world_from_opencv", out_error)) {
+                return false;
+            }
+            d.cameras.push_back(std::move(c));
+        }
+    }
+
+    // 6. Terrains
+    {
+        const Json* terrains_arr = nullptr;
+        if (!RequireArray(json, "terrains", &terrains_arr, "descriptor", out_error)) {
+            return false;
+        }
+        d.terrains.reserve(terrains_arr->size());
+        for (std::size_t ti = 0; ti < terrains_arr->size(); ++ti) {
+            const Json& tj = (*terrains_arr)[ti];
+            const std::string tctx = "terrains[" + std::to_string(ti) + "]";
+            TerrainDescriptor t;
+            const Json* t_mat = nullptr;
+            const Json* t_boxes = nullptr;
+            if (!ParseIdentityFromJson(tj, &t.identity, tctx, &seen_ids, &seen_keys, true, out_error) ||
+                !RequireUint32(tj, "collision_layer", &t.collision_layer, tctx, out_error) ||
+                !RequireUint32(tj, "collision_mask", &t.collision_mask, tctx, out_error) ||
+                !RequireFiniteDouble(tj, "contact_offset_m", &t.contact_offset_m, tctx, out_error) ||
+                !RequireFiniteDouble(tj, "rest_offset_m", &t.rest_offset_m, tctx, out_error) ||
+                !RequireObject(tj, "material", &t_mat, tctx, out_error) ||
+                !ParseMaterialFromJson(*t_mat, &t.material, tctx + ".material", out_error) ||
+                !RequireArray(tj, "boxes", &t_boxes, tctx, out_error) ||
+                !RequireUint64(tj, "heightfield_count", &t.heightfield_count, tctx, out_error) ||
+                !RequireUint64(tj, "mesh_patch_count", &t.mesh_patch_count, tctx, out_error)) {
+                return false;
+            }
+            t.boxes.reserve(t_boxes->size());
+            for (std::size_t bi = 0; bi < t_boxes->size(); ++bi) {
+                const Json& bj = (*t_boxes)[bi];
+                const std::string bctx = tctx + ".boxes[" + std::to_string(bi) + "]";
+                TerrainBoxDescriptor tb;
+                const Json* b_pose = nullptr;
+                if (!RequireObject(bj, "world_pose", &b_pose, bctx, out_error) ||
+                    !ParsePoseFromJson(*b_pose, &tb.world_pose, bctx + ".world_pose", out_error) ||
+                    !RequireFixedDoubleArray(bj, "size_m", &tb.size_m, bctx, out_error)) {
+                    return false;
+                }
+                if (tb.size_m[0] <= 0.0 || tb.size_m[1] <= 0.0 || tb.size_m[2] <= 0.0) {
+                    if (out_error) *out_error = bctx + ": box size_m must be strictly positive.";
+                    return false;
+                }
+                t.boxes.push_back(std::move(tb));
+            }
+            d.terrains.push_back(std::move(t));
+        }
+    }
+
+    // 7. Loose collision shapes
+    {
+        const Json* shapes_arr = nullptr;
+        if (!RequireArray(json, "loose_collision_shapes", &shapes_arr, "descriptor", out_error)) {
+            return false;
+        }
+        d.loose_collision_shapes.reserve(shapes_arr->size());
+        for (std::size_t si = 0; si < shapes_arr->size(); ++si) {
+            CollisionShapeDescriptor s;
+            if (!ParseCollisionShapeFromJson((*shapes_arr)[si], &s,
+                                             "loose_collision_shapes[" + std::to_string(si) + "]",
+                                             &seen_ids, &seen_keys, out_error)) {
+                return false;
+            }
+            d.loose_collision_shapes.push_back(std::move(s));
+        }
+    }
+
+    // 8. Authoritative initial_state
+    {
+        const Json* init_obj = nullptr;
+        if (!RequireObject(json, "initial_state", &init_obj, "descriptor", out_error)) {
+            return false;
+        }
+        const Json* fbs_arr = nullptr;
+        const Json* jnts_arr = nullptr;
+        const Json* acts_arr = nullptr;
+        if (!RequireString(*init_obj, "first_step_control_contract", &d.initial_state.first_step_control_contract,
+                           "initial_state", out_error) ||
+            !RequireArray(*init_obj, "floating_bases", &fbs_arr, "initial_state", out_error) ||
+            !RequireArray(*init_obj, "joints", &jnts_arr, "initial_state", out_error) ||
+            !RequireArray(*init_obj, "actuators", &acts_arr, "initial_state", out_error)) {
+            return false;
+        }
+
+        d.initial_state.floating_bases.reserve(fbs_arr->size());
+        for (std::size_t i = 0; i < fbs_arr->size(); ++i) {
+            const Json& fbj = (*fbs_arr)[i];
+            const std::string ctx = "initial_state.floating_bases[" + std::to_string(i) + "]";
+            InitialFloatingBaseStateDescriptor fb;
+            if (!RequireString(fbj, "robot_name", &fb.robot_name, ctx, out_error) ||
+                !RequireString(fbj, "link_name", &fb.link_name, ctx, out_error) ||
+                !RequireString(fbj, "joint_name", &fb.joint_name, ctx, out_error) ||
+                !RequireString(fbj, "runtime_joint_name", &fb.runtime_joint_name, ctx, out_error) ||
+                !RequireBool(fbj, "standalone_rigid_body", &fb.standalone_rigid_body, ctx, out_error) ||
+                !RequireUint64(fbj, "stable_id", &fb.stable_id, ctx, out_error) ||
+                !RequireFixedDoubleArray(fbj, "position_m", &fb.position_m, ctx, out_error) ||
+                !RequireFixedDoubleArray(fbj, "quaternion_wxyz", &fb.quaternion_wxyz, ctx, out_error) ||
+                !RequireFixedDoubleArray(fbj, "linear_velocity_world_mps", &fb.linear_velocity_world_mps, ctx, out_error) ||
+                !RequireFixedDoubleArray(fbj, "angular_velocity_world_radps", &fb.angular_velocity_world_radps, ctx, out_error)) {
+                return false;
+            }
+            if (!ValidateUnitQuaternionArray(fb.quaternion_wxyz, ctx + ".quaternion_wxyz", out_error)) {
+                return false;
+            }
+            d.initial_state.floating_bases.push_back(std::move(fb));
+        }
+
+        d.initial_state.joints.reserve(jnts_arr->size());
+        for (std::size_t i = 0; i < jnts_arr->size(); ++i) {
+            const Json& jj = (*jnts_arr)[i];
+            const std::string ctx = "initial_state.joints[" + std::to_string(i) + "]";
+            InitialJointStateDescriptor ij;
+            if (!RequireString(jj, "robot_name", &ij.robot_name, ctx, out_error) ||
+                !RequireString(jj, "joint_name", &ij.joint_name, ctx, out_error) ||
+                !RequireString(jj, "runtime_joint_name", &ij.runtime_joint_name, ctx, out_error) ||
+                !RequireUint64(jj, "stable_id", &ij.stable_id, ctx, out_error) ||
+                !RequireString(jj, "joint_type", &ij.joint_type, ctx, out_error) ||
+                !RequireFiniteDouble(jj, "reference_position", &ij.reference_position, ctx, out_error) ||
+                !RequireFiniteDouble(jj, "initial_position", &ij.initial_position, ctx, out_error) ||
+                !RequireFiniteDouble(jj, "initial_velocity", &ij.initial_velocity, ctx, out_error) ||
+                !RequireString(jj, "drive_mode", &ij.drive_mode, ctx, out_error) ||
+                !RequireFiniteDouble(jj, "initial_target_position", &ij.initial_target_position, ctx, out_error) ||
+                !RequireFiniteDouble(jj, "initial_target_velocity", &ij.initial_target_velocity, ctx, out_error) ||
+                !RequireFiniteDouble(jj, "initial_target_effort", &ij.initial_target_effort, ctx, out_error)) {
+                return false;
+            }
+            if (ij.joint_type != "revolute" && ij.joint_type != "continuous" && ij.joint_type != "prismatic") {
+                if (out_error) *out_error = ctx + ": unsupported scalar joint_type '" + ij.joint_type + "'.";
+                return false;
+            }
+            d.initial_state.joints.push_back(std::move(ij));
+        }
+
+        d.initial_state.actuators.reserve(acts_arr->size());
+        for (std::size_t i = 0; i < acts_arr->size(); ++i) {
+            const Json& aj = (*acts_arr)[i];
+            const std::string ctx = "initial_state.actuators[" + std::to_string(i) + "]";
+            InitialActuatorStateDescriptor act;
+            int cidx = -1;
+            if (!RequireInt(aj, "control_index", &cidx, ctx, out_error) ||
+                !RequireString(aj, "actuator_name", &act.actuator_name, ctx, out_error) ||
+                !RequireString(aj, "robot_name", &act.robot_name, ctx, out_error) ||
+                !RequireString(aj, "joint_name", &act.joint_name, ctx, out_error) ||
+                !RequireString(aj, "mode", &act.mode, ctx, out_error) ||
+                !RequireFiniteDouble(aj, "initial_ctrl", &act.initial_ctrl, ctx, out_error)) {
+                return false;
+            }
+            act.control_index = static_cast<std::int32_t>(cidx);
+            d.initial_state.actuators.push_back(std::move(act));
+        }
+    }
+
+    // 9. Diagnostics (optional)
+    if (json.contains("diagnostics") && !json["diagnostics"].is_null()) {
+        const Json* diags_arr = nullptr;
+        if (!RequireArray(json, "diagnostics", &diags_arr, "descriptor", out_error)) {
+            return false;
+        }
+        d.diagnostics.reserve(diags_arr->size());
+        for (std::size_t i = 0; i < diags_arr->size(); ++i) {
+            const Json& dj = (*diags_arr)[i];
+            const std::string ctx = "diagnostics[" + std::to_string(i) + "]";
+            PhysicsSceneCompileDiagnostic diag;
+            std::string sev;
+            if (!RequireString(dj, "message", &diag.message, ctx, out_error) ||
+                !RequireString(dj, "path", &diag.path, ctx, out_error) ||
+                !RequireString(dj, "severity", &sev, ctx, out_error)) {
+                return false;
+            }
+            diag.severity = (sev == "error") ? PhysicsSceneCompileSeverity::Error
+                                             : PhysicsSceneCompileSeverity::Warning;
+            d.diagnostics.push_back(std::move(diag));
+        }
+    }
+
+    // 10. Compiled physics artifact (nullable)
+    if (json.contains("compiled_physics_artifact") && !json["compiled_physics_artifact"].is_null()) {
+        const Json* art_obj = nullptr;
+        if (!RequireObject(json, "compiled_physics_artifact", &art_obj, "descriptor", out_error)) {
+            return false;
+        }
+        CompiledPhysicsArtifactDescriptor art;
+        const Json* dims = nullptr;
+        const Json* art_robots = nullptr;
+        const Json* art_controls = nullptr;
+        if (!RequireString(*art_obj, "backend", &art.backend, "compiled_physics_artifact", out_error) ||
+            !RequireUint32(*art_obj, "schema_version", &art.schema_version, "compiled_physics_artifact", out_error) ||
+            !RequireString(*art_obj, "xml_relpath", &art.xml_relpath, "compiled_physics_artifact", out_error) ||
+            !RequireString(*art_obj, "xml_sha256", &art.xml_sha256, "compiled_physics_artifact", out_error) ||
+            !RequireString(*art_obj, "content_digest", &art.content_digest, "compiled_physics_artifact", out_error) ||
+            !RequireObject(*art_obj, "dimensions", &dims, "compiled_physics_artifact", out_error) ||
+            !RequireUint64(*art_obj, "dynamic_weld_slot_count", &art.dynamic_weld_slot_count, "compiled_physics_artifact", out_error) ||
+            !RequireUint64(*art_obj, "dynamic_connect_slot_count", &art.dynamic_connect_slot_count, "compiled_physics_artifact", out_error) ||
+            !RequireArray(*art_obj, "robots", &art_robots, "compiled_physics_artifact", out_error) ||
+            !RequireArray(*art_obj, "controls", &art_controls, "compiled_physics_artifact", out_error)) {
+            return false;
+        }
+        if (!IsSafeBundleRelativePath(art.xml_relpath) || !IsValidSha256HexString(art.xml_sha256)) {
+            if (out_error) *out_error = "compiled_physics_artifact has unsafe xml_relpath or invalid xml_sha256.";
+            return false;
+        }
+        if (!RequireUint64(*dims, "nq", &art.nq, "compiled_physics_artifact.dimensions", out_error) ||
+            !RequireUint64(*dims, "nv", &art.nv, "compiled_physics_artifact.dimensions", out_error) ||
+            !RequireUint64(*dims, "nu", &art.nu, "compiled_physics_artifact.dimensions", out_error) ||
+            !RequireUint64(*dims, "nbody", &art.nbody, "compiled_physics_artifact.dimensions", out_error) ||
+            !RequireUint64(*dims, "njoint", &art.njoint, "compiled_physics_artifact.dimensions", out_error) ||
+            !RequireUint64(*dims, "ngeom", &art.ngeom, "compiled_physics_artifact.dimensions", out_error) ||
+            !RequireUint64(*dims, "nsensor", &art.nsensor, "compiled_physics_artifact.dimensions", out_error) ||
+            !RequireUint64(*dims, "nhfield", &art.nhfield, "compiled_physics_artifact.dimensions", out_error)) {
+            return false;
+        }
+        art.robots.reserve(art_robots->size());
+        for (std::size_t i = 0; i < art_robots->size(); ++i) {
+            const Json& rtj = (*art_robots)[i];
+            const std::string ctx = "compiled_physics_artifact.robots[" + std::to_string(i) + "]";
+            PhysicsArtifactRobotTopology rt;
+            const Json* ctrl_arr = nullptr;
+            if (!RequireString(rtj, "name", &rt.name, ctx, out_error) ||
+                !RequireString(rtj, "runtime_prefix", &rt.runtime_prefix, ctx, out_error) ||
+                !rtj.contains("body_names") || !ParseStringVector(rtj["body_names"], &rt.body_names, ctx + ".body_names", out_error) ||
+                !rtj.contains("joint_names") || !ParseStringVector(rtj["joint_names"], &rt.joint_names, ctx + ".joint_names", out_error) ||
+                !RequireArray(rtj, "control_indices", &ctrl_arr, ctx, out_error)) {
+                return false;
+            }
+            rt.control_indices.reserve(ctrl_arr->size());
+            for (std::size_t ci = 0; ci < ctrl_arr->size(); ++ci) {
+                if (!(*ctrl_arr)[ci].is_number_integer()) {
+                    if (out_error) *out_error = ctx + ".control_indices[" + std::to_string(ci) + "] must be an integer.";
+                    return false;
+                }
+                rt.control_indices.push_back((*ctrl_arr)[ci].get<std::int32_t>());
+            }
+            art.robots.push_back(std::move(rt));
+        }
+        art.controls.reserve(art_controls->size());
+        for (std::size_t i = 0; i < art_controls->size(); ++i) {
+            const Json& ctj = (*art_controls)[i];
+            const std::string ctx = "compiled_physics_artifact.controls[" + std::to_string(i) + "]";
+            PhysicsArtifactControlTopology ct;
+            int idx = -1;
+            if (!RequireInt(ctj, "index", &idx, ctx, out_error) ||
+                !RequireString(ctj, "name", &ct.name, ctx, out_error) ||
+                !RequireString(ctj, "joint", &ct.joint, ctx, out_error) ||
+                !RequireString(ctj, "mode", &ct.mode, ctx, out_error) ||
+                !RequireString(ctj, "robot", &ct.robot, ctx, out_error)) {
+                return false;
+            }
+            ct.index = static_cast<std::int32_t>(idx);
+            art.controls.push_back(std::move(ct));
+        }
+        d.compiled_physics_artifact = std::move(art);
+    }
+
+    if (!ValidateDescriptorSemanticConsistency(d, out_error)) {
+        return false;
+    }
+
+    *out_descriptor = std::move(d);
+    return true;
+}
+
 Json ReadOnlySceneExtractor::ToJson(const InitialSelfContactCheckReport& report) {
     Json pairs_json = Json::array();
     for (const InitialSelfContactPair& p : report.pairs) {

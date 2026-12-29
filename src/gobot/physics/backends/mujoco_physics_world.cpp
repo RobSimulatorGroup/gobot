@@ -22,6 +22,7 @@
 #include "gobot/physics/backends/mujoco_scene_compiler.hpp"
 #include "gobot/physics/joint_controller.hpp"
 #include "gobot/physics/physics_server.hpp"
+#include "mujoco_bundle_loader.hpp"
 #include "mujoco_compiled_model.hpp"
 #include "mujoco_physics_world_internal.hpp"
 
@@ -45,7 +46,8 @@ const bool s_mujoco_backend_registered = PhysicsServer::RegisterBackend(
                         : MuJoCoPhysicsWorld::GetUnavailableReason()
         },
         &CreateMuJoCoPhysicsWorld,
-        &MuJoCoSceneCompiler::Compile);
+        &MuJoCoSceneCompiler::Compile,
+        &mujoco_detail::VerifyCompiledBundle);
 
 #ifdef GOBOT_HAS_MUJOCO
 using namespace mujoco_detail;

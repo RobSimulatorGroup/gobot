@@ -708,6 +708,15 @@ public:
     // Converts a ReadOnlySceneDescriptor to canonical deterministic JSON.
     static Json ToJson(const ReadOnlySceneDescriptor& descriptor);
 
+    // Parses canonical v1 ReadOnlySceneDescriptor JSON back into a strongly-typed struct.
+    // Fails closed on unsupported schema version, malformed types, non-finite values, non-unit
+    // quaternions, invalid SO(3) extrinsics, unsupported v1 joint types, or duplicate identities.
+    // Historical v1 note: physics_settings.default_joint_effort_limit / default_joint_velocity_limit
+    // are preserved verbatim for round-trip compatibility and must not be interpreted as actuator clamps.
+    static bool FromJson(const Json& json,
+                         ReadOnlySceneDescriptor* out_descriptor,
+                         std::string* out_error = nullptr);
+
     // Converts an InitialSelfContactCheckReport to canonical deterministic JSON.
     static Json ToJson(const InitialSelfContactCheckReport& report);
 
