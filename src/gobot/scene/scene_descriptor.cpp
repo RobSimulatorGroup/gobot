@@ -1858,7 +1858,8 @@ void RunInitialSelfContactPreflight(const PhysicsSceneSnapshot& snapshot,
                                     const ReadOnlySceneDescriptor& desc,
                                     const ReadOnlySceneExportOptions& options,
                                     InitialSelfContactCheckReport* out_report,
-                                    std::vector<PhysicsSceneCompileDiagnostic>* out_diagnostics) {
+                                    std::vector<PhysicsSceneCompileDiagnostic>* out_diagnostics,
+                                    const Ref<PhysicsWorld>& prebuilt_world = {}) {
     InitialSelfContactCheckReport report;
     report.enabled = options.check_initial_self_contacts;
     report.penetration_threshold_m = options.initial_self_contact_penetration_threshold_m;
@@ -1901,27 +1902,33 @@ void RunInitialSelfContactPreflight(const PhysicsSceneSnapshot& snapshot,
 
     // Evaluate t=0 forward kinematics + collision contacts with complete authored initial state
     // (MuJoCoPhysicsWorld::Build runs SyncStateToMuJoCo -> mj_forward without stepping time).
-    // Preserve effective_settings.dynamic_attachment_pool (already validated against scene-declared
-    // AttachmentPad3D nodes) while disabling sleep so MuJoCoBatch executes cleanly.
-    PhysicsWorldSettings preflight_settings = effective_settings;
-    preflight_settings.mujoco_solver.enable_sleep = false;
+    // When export already compiled and evaluated an identical sleep-free MuJoCo world, reuse it
+    // directly to avoid redundant mj_compile() and mj_forward() passes while keeping diagnostics
+    // 100% identical.
+    Ref<PhysicsWorld> world = prebuilt_world;
+    if (!world.IsValid()) {
+        // Preserve effective_settings.dynamic_attachment_pool (already validated against
+        // scene-declared AttachmentPad3D nodes) while disabling sleep so MuJoCoBatch executes cleanly.
+        PhysicsWorldSettings preflight_settings = effective_settings;
+        preflight_settings.mujoco_solver.enable_sleep = false;
 
-    Ref<PhysicsWorld> world = PhysicsServer::CreateWorld(PhysicsBackendType::MuJoCoCpu, preflight_settings);
-    if (!world.IsValid() || !world->Build(snapshot)) {
-        report.executed = false;
-        report.status = "error";
-        report.reason = world.IsValid() && !world->GetLastError().empty()
-                                ? world->GetLastError()
-                                : "Failed to initialize MuJoCo CPU physics world for t=0 preflight.";
-        if (out_diagnostics != nullptr) {
-            out_diagnostics->push_back({
-                    options.fail_on_initial_self_contact ? PhysicsSceneCompileSeverity::Error
-                                                         : PhysicsSceneCompileSeverity::Warning,
-                    {},
-                    "Initial self-contact preflight could not execute: " + report.reason});
+        world = PhysicsServer::CreateWorld(PhysicsBackendType::MuJoCoCpu, preflight_settings);
+        if (!world.IsValid() || !world->Build(snapshot)) {
+            report.executed = false;
+            report.status = "error";
+            report.reason = world.IsValid() && !world->GetLastError().empty()
+                                    ? world->GetLastError()
+                                    : "Failed to initialize MuJoCo CPU physics world for t=0 preflight.";
+            if (out_diagnostics != nullptr) {
+                out_diagnostics->push_back({
+                        options.fail_on_initial_self_contact ? PhysicsSceneCompileSeverity::Error
+                                                             : PhysicsSceneCompileSeverity::Warning,
+                        {},
+                        "Initial self-contact preflight could not execute: " + report.reason});
+            }
+            *out_report = std::move(report);
+            return;
         }
-        *out_report = std::move(report);
-        return;
     }
 
     report.executed = true;
@@ -2739,10 +2746,35 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
 
     // Optional Stage A compiled MuJoCo XML artifact (D4)
     std::unordered_map<std::string, std::string> robot_runtime_prefixes;
+    Ref<PhysicsWorld> reused_preflight_world;
     if (options.include_compiled_mujoco_artifact) {
         PhysicsSceneArtifact artifact;
         std::string artifact_err;
-        if (!PhysicsServer::CompileSceneArtifact(
+        bool compiled_artifact_ok = false;
+
+        const bool has_articulated_robot = std::any_of(
+                desc.robots.begin(), desc.robots.end(),
+                [](const RobotDescriptor& r) { return !r.standalone_rigid_body; });
+        const bool can_share_preflight_world =
+                options.check_initial_self_contacts &&
+                has_articulated_robot &&
+                !effective_settings.mujoco_solver.enable_sleep &&
+                PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu);
+
+        if (can_share_preflight_world) {
+            Ref<PhysicsWorld> shared_world =
+                    PhysicsServer::CreateWorld(PhysicsBackendType::MuJoCoCpu, effective_settings);
+            if (shared_world.IsValid() && shared_world->Build(compiled.snapshot)) {
+                if (const PhysicsSceneArtifact* built_artifact = shared_world->GetSceneArtifact()) {
+                    artifact = *built_artifact;
+                    reused_preflight_world = std::move(shared_world);
+                    compiled_artifact_ok = true;
+                }
+            }
+        }
+
+        if (!compiled_artifact_ok &&
+            !PhysicsServer::CompileSceneArtifact(
                     PhysicsBackendType::MuJoCoCpu,
                     compiled.snapshot,
                     effective_settings,
@@ -2929,7 +2961,8 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
             desc,
             options,
             &result.initial_self_contact_check,
-            &result.diagnostics);
+            &result.diagnostics,
+            reused_preflight_world);
 
     if (options.fail_on_initial_self_contact) {
         if (!result.initial_self_contact_check.executed) {

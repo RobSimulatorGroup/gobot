@@ -28,8 +28,31 @@ struct ModelDeleter {
     void operator()(mjModel* model) const { mj_deleteModel(model); }
 };
 
+struct SpecDeleter {
+    void operator()(mjSpec* spec) const { mj_deleteSpec(spec); }
+};
+
+struct InitialStateKeyframeData {
+    bool valid{false};
+    bool emit_qpos{false};
+    bool emit_qvel{false};
+    bool emit_ctrl{false};
+    std::vector<double> qpos;
+    std::vector<double> qvel;
+    std::vector<double> ctrl;
+};
+
+struct CompileModelOptions {
+    // When false, CompileModel skips mj_saveXMLString + high-precision XML rewriting and
+    // transfers the single-compiled mjSpec and validated initial_state keyframe to CompiledModel
+    // so MuJoCoPhysicsWorld can lazily materialize GetSceneArtifact() on demand.
+    bool serialize_xml{true};
+};
+
 struct CompiledModel {
     std::unique_ptr<mjModel, ModelDeleter> model;
+    std::unique_ptr<mjSpec, SpecDeleter> spec;
+    InitialStateKeyframeData initial_state_keyframe;
     PhysicsSceneArtifact artifact;
     std::vector<std::string> robot_prefixes;
     std::vector<int> dynamic_weld_eq_ids;
@@ -38,8 +61,20 @@ struct CompiledModel {
 
 bool CompileModel(const PhysicsSceneSnapshot& snapshot,
                   const PhysicsWorldSettings& settings,
+                  const CompileModelOptions& options,
                   CompiledModel* result,
                   std::string* error);
+
+bool CompileModel(const PhysicsSceneSnapshot& snapshot,
+                  const PhysicsWorldSettings& settings,
+                  CompiledModel* result,
+                  std::string* error);
+
+bool SerializeCompiledSpec(const mjSpec* spec,
+                           const InitialStateKeyframeData& keyframe,
+                           std::string* out_xml,
+                           std::string* out_digest,
+                           std::string* error);
 
 inline bool EndsWith(const std::string& value, const std::string& suffix) {
     return value.size() >= suffix.size() &&

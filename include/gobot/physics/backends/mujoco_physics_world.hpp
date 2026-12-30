@@ -8,6 +8,8 @@
 
 #include <cstddef>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -534,9 +536,13 @@ private:
                                  BatchEnvironmentTask task);
 
     bool available_{false};
-    PhysicsSceneArtifact scene_artifact_;
+    mutable PhysicsSceneArtifact scene_artifact_;
 
 #ifdef GOBOT_HAS_MUJOCO
+    struct PendingArtifactState;
+    mutable std::mutex artifact_mutex_;
+    mutable bool artifact_xml_ready_{false};
+    mutable std::unique_ptr<PendingArtifactState> pending_artifact_;
     void* model_{nullptr};
     std::unique_ptr<mujoco_detail::MuJoCoBatch> batch_runtime_;
     std::vector<PhysicsSceneState> environment_states_;

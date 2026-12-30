@@ -1621,4 +1621,155 @@ TEST(TestSceneBundleWorkflow, cross_precision_high_precision_f64_bundle_verify_a
     EXPECT_EQ(stale_vr.error_code, "stale_bundle");
 }
 
+TEST(TestSceneBundleWorkflow, export_with_artifact_and_preflight_matches_standalone_preflight_and_sleep_fallback) {
+    WorkflowTempProject project("s47b4_preflight_reuse");
+
+    auto build_scene = [&](double jaw_initial_pos, bool enable_sleep, const std::string& filename) -> std::string {
+        auto* root = Object::New<Node3D>();
+        root->SetName("Workstation");
+
+        auto* ps = Object::New<PhysicsSettings>();
+        ps->SetName("PhysicsSettings");
+        ps->SetFixedTimeStep(static_cast<RealType>(0.002));
+        ps->SetEnableSleep(enable_sleep);
+        root->AddChild(ps);
+
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("dual_jaw_bot");
+        robot->SetStableId("dual_jaw_bot");
+        root->AddChild(robot);
+
+        auto* base_link = Object::New<Link3D>();
+        base_link->SetName("base_link");
+        base_link->SetStableId("base_link");
+        base_link->SetHasInertial(true);
+        base_link->SetMass(static_cast<RealType>(5.0));
+        base_link->SetInertiaDiagonal(Vector3(0.05, 0.05, 0.05));
+        robot->AddChild(base_link);
+
+        auto* pad = Object::New<AttachmentPad3D>();
+        pad->SetName("tool_pad");
+        pad->SetStableId("tool_pad");
+        pad->SetConstraintType(AttachmentPadConstraintType::Weld);
+        base_link->AddChild(pad);
+
+        auto add_jaw = [&](const std::string& side, double sign_x, double init_pos) {
+            auto* j = Object::New<Joint3D>();
+            j->SetName(side + "_jaw_joint");
+            j->SetStableId(side + "_jaw_joint");
+            j->SetJointType(JointType::Revolute);
+            j->SetParentLink("base_link");
+            j->SetChildLink(side + "_jaw_link");
+            j->SetPosition(Vector3(sign_x * 0.05, 0.0, 0.50));
+            j->SetAxis(Vector3(0.0, -sign_x, 0.0));
+            j->SetLowerLimit(static_cast<RealType>(0.0));
+            j->SetUpperLimit(static_cast<RealType>(2.0));
+            j->SetJointReferencePosition(static_cast<RealType>(0.0));
+            j->SetInitialPosition(static_cast<RealType>(init_pos));
+            j->SetDriveMode(JointDriveMode::Position);
+            j->SetDriveStiffness(static_cast<RealType>(20.0));
+            j->SetDriveDamping(static_cast<RealType>(1.0));
+            base_link->AddChild(j);
+
+            auto* link = Object::New<Link3D>();
+            link->SetName(side + "_jaw_link");
+            link->SetStableId(side + "_jaw_link");
+            link->SetHasInertial(true);
+            link->SetMass(static_cast<RealType>(0.25));
+            link->SetInertiaDiagonal(Vector3(0.001, 0.001, 0.001));
+            j->AddChild(link);
+
+            auto* col = Object::New<CollisionShape3D>();
+            col->SetName(side + "_jaw_pad");
+            col->SetStableId(side + "_jaw_pad");
+            col->SetPosition(Vector3(-sign_x * 0.025, 0.0, -0.06));
+            auto box = MakeRef<BoxShape3D>();
+            box->SetSize(Vector3(0.06, 0.04, 0.04));
+            col->SetShape(box);
+            link->AddChild(col);
+        };
+        add_jaw("left", -1.0, jaw_initial_pos);
+        add_jaw("right", 1.0, jaw_initial_pos);
+
+        SaveSceneTree(root, project.dir / filename);
+        Object::Delete(root);
+        return "res://" + filename;
+    };
+
+    const std::string overlap_scene = build_scene(0.0, false, "overlap_nosleep.jscn");
+    const std::string clean_scene = build_scene(0.5, false, "clean_nosleep.jscn");
+    const std::string overlap_sleep_scene = build_scene(0.0, true, "overlap_sleep.jscn");
+
+    ReadOnlySceneExportOptions shared_opts = DefaultTestExportOptions(true);
+    shared_opts.check_initial_self_contacts = true;
+    shared_opts.initial_self_contact_penetration_threshold_m = 0.001;
+    shared_opts.fail_on_initial_self_contact = false;
+
+    ReadOnlySceneExportOptions standalone_preflight_opts = DefaultTestExportOptions(false);
+    standalone_preflight_opts.check_initial_self_contacts = true;
+    standalone_preflight_opts.initial_self_contact_penetration_threshold_m = 0.001;
+    standalone_preflight_opts.fail_on_initial_self_contact = false;
+
+    ReadOnlySceneExportOptions artifact_only_opts = DefaultTestExportOptions(true);
+    artifact_only_opts.check_initial_self_contacts = false;
+
+#ifdef GOBOT_HAS_MUJOCO
+    const ReadOnlySceneExportResult res_shared =
+            ReadOnlySceneExtractor::LoadAndExtractFromPath(overlap_scene, shared_opts);
+    const ReadOnlySceneExportResult res_standalone =
+            ReadOnlySceneExtractor::LoadAndExtractFromPath(overlap_scene, standalone_preflight_opts);
+    const ReadOnlySceneExportResult res_art_only =
+            ReadOnlySceneExtractor::LoadAndExtractFromPath(overlap_scene, artifact_only_opts);
+
+    ASSERT_TRUE(res_shared.ok) << res_shared.error;
+    ASSERT_TRUE(res_standalone.ok) << res_standalone.error;
+    ASSERT_TRUE(res_art_only.ok) << res_art_only.error;
+
+    // 1. Shared world preflight matches standalone preflight report identically.
+    EXPECT_EQ(ReadOnlySceneExtractor::ToJson(res_shared.initial_self_contact_check),
+              ReadOnlySceneExtractor::ToJson(res_standalone.initial_self_contact_check));
+    EXPECT_EQ(res_shared.initial_self_contact_check.status, "warning");
+    ASSERT_EQ(res_shared.initial_self_contact_check.pairs.size(), 1u);
+
+    // 2. Compiled XML from shared preflight world matches artifact-only compile byte-for-byte.
+    ASSERT_TRUE(res_shared.mujoco_artifact.has_value());
+    ASSERT_TRUE(res_art_only.mujoco_artifact.has_value());
+    EXPECT_EQ(res_shared.mujoco_artifact->content_digest, res_art_only.mujoco_artifact->content_digest);
+    EXPECT_EQ(res_shared.mujoco_artifact->content, res_art_only.mujoco_artifact->content);
+
+    // 3. Strict fail_on_initial_self_contact gate on shared world path fails overlapping & passes clean.
+    ReadOnlySceneExportOptions strict_shared = shared_opts;
+    strict_shared.fail_on_initial_self_contact = true;
+    const ReadOnlySceneExportResult res_strict_overlap =
+            ReadOnlySceneExtractor::LoadAndExtractFromPath(overlap_scene, strict_shared);
+    EXPECT_FALSE(res_strict_overlap.ok);
+    EXPECT_EQ(res_strict_overlap.error_code, ReadOnlySceneExportErrorCode::InitialSelfContactDetected);
+    EXPECT_EQ(res_strict_overlap.initial_self_contact_check.status, "failed");
+
+    strict_shared.initial_self_contact_penetration_threshold_m = 0.0;
+    const ReadOnlySceneExportResult res_strict_clean =
+            ReadOnlySceneExtractor::LoadAndExtractFromPath(clean_scene, strict_shared);
+    ASSERT_TRUE(res_strict_clean.ok) << res_strict_clean.error;
+    EXPECT_EQ(res_strict_clean.initial_self_contact_check.status, "passed");
+    EXPECT_TRUE(res_strict_clean.initial_self_contact_check.pairs.empty());
+
+    // 4. enable_sleep=true fallback preserves <flag sleep="enable"/> in exported XML while still
+    //    executing t=0 self-contact preflight cleanly with sleep disabled.
+    const ReadOnlySceneExportResult res_sleep =
+            ReadOnlySceneExtractor::LoadAndExtractFromPath(overlap_sleep_scene, shared_opts);
+    ASSERT_TRUE(res_sleep.ok) << res_sleep.error;
+    ASSERT_TRUE(res_sleep.mujoco_artifact.has_value());
+    EXPECT_NE(res_sleep.mujoco_artifact->content.find("<flag sleep=\"enable\"/>"), std::string::npos);
+    EXPECT_TRUE(res_sleep.initial_self_contact_check.executed);
+    EXPECT_EQ(res_sleep.initial_self_contact_check.status, "warning");
+    EXPECT_EQ(ReadOnlySceneExtractor::ToJson(res_sleep.initial_self_contact_check),
+              ReadOnlySceneExtractor::ToJson(res_standalone.initial_self_contact_check));
+#else
+    const ReadOnlySceneExportResult res_shared =
+            ReadOnlySceneExtractor::LoadAndExtractFromPath(overlap_scene, shared_opts);
+    EXPECT_FALSE(res_shared.ok);
+    EXPECT_EQ(res_shared.error_code, ReadOnlySceneExportErrorCode::ArtifactCompileFailed);
+#endif
+}
+
 } // namespace

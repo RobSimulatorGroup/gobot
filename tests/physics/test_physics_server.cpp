@@ -6062,4 +6062,173 @@ TEST(TestPhysicsServer, joint_mounted_sub_robot_validation_rejects_invalid_topol
         Object::Delete(root);
     }
 }
+
+TEST(TestPhysicsServer, mujoco_lazy_artifact_matches_compile_scene_artifact_and_preserves_keyframe_and_memory) {
+    using namespace gobot;
+
+    auto* root = Object::New<Node3D>();
+    root->SetName("LazyArtifactScene");
+
+    // Include terrain heightfield + articulated robot with mimic equality + free body with non-zero
+    // initial state to exercise single-compile XML estimation, keyframe injection, and solimp fidelity.
+    auto* terrain = Object::New<Terrain3D>();
+    terrain->SetName("terrain");
+    TerrainHeightField hf;
+    hf.center = {0.0, 0.0, -0.5};
+    hf.size = {4.0, 4.0};
+    hf.rows = 5;
+    hf.cols = 5;
+    hf.heights.assign(25, 0.05);
+    terrain->AddHeightField(hf);
+    root->AddChild(terrain);
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("opt_bot");
+    root->AddChild(robot);
+
+    auto* palm = Object::New<Link3D>();
+    palm->SetName("palm");
+    palm->SetHasInertial(true);
+    palm->SetMass(2.0);
+    palm->SetInertiaDiagonal({0.02, 0.02, 0.02});
+    robot->AddChild(palm);
+
+    auto* master = Object::New<Joint3D>();
+    master->SetName("master_joint");
+    master->SetJointType(JointType::Revolute);
+    master->SetParentLink("palm");
+    master->SetChildLink("arm");
+    master->SetAxis({0.0, 1.0, 0.0});
+    master->SetLowerLimit(-1.5);
+    master->SetUpperLimit(1.5);
+    master->SetJointReferencePosition(0.0);
+    master->SetInitialPosition(0.25);
+    master->SetInitialVelocity(-0.15);
+    master->SetDriveMode(JointDriveMode::Position);
+    master->SetDriveStiffness(150.0);
+    master->SetDriveDamping(12.0);
+    palm->AddChild(master);
+
+    auto* arm = Object::New<Link3D>();
+    arm->SetName("arm");
+    arm->SetHasInertial(true);
+    arm->SetMass(0.8);
+    arm->SetInertiaDiagonal({0.01, 0.01, 0.01});
+    master->AddChild(arm);
+
+    auto* follower = Object::New<Joint3D>();
+    follower->SetName("follower_joint");
+    follower->SetJointType(JointType::Revolute);
+    follower->SetParentLink("palm");
+    follower->SetChildLink("counter");
+    follower->SetAxis({0.0, 1.0, 0.0});
+    follower->SetLowerLimit(-1.5);
+    follower->SetUpperLimit(1.5);
+    follower->SetMimicJoint("master_joint");
+    follower->SetMimicMultiplier(-0.5);
+    follower->SetMimicOffset(0.01);
+    follower->SetMimicCompliance(RealType(0.004 * 0.004));
+    follower->SetMimicDampingRatio(RealType(0.92));
+    follower->SetMimicImpedance({RealType(0.94), RealType(0.98), RealType(0.002), RealType(0.45), RealType(2.2)});
+    palm->AddChild(follower);
+
+    auto* counter = Object::New<Link3D>();
+    counter->SetName("counter");
+    counter->SetHasInertial(true);
+    counter->SetMass(0.4);
+    counter->SetInertiaDiagonal({0.005, 0.005, 0.005});
+    follower->AddChild(counter);
+
+    auto* cargo = Object::New<RigidBody3D>();
+    cargo->SetName("cargo");
+    cargo->SetPosition({0.8, 0.1, 0.6});
+    cargo->SetHasInertial(true);
+    cargo->SetMass(1.0);
+    cargo->SetInertiaDiagonal({0.01, 0.01, 0.01});
+    cargo->SetInitialLinearVelocity({0.1, -0.2, 0.0});
+    cargo->SetInitialAngularVelocity({0.0, 0.0, 0.3});
+    auto* cargo_col = Object::New<CollisionShape3D>();
+    cargo_col->SetName("cargo_box");
+    auto cargo_box = MakeRef<BoxShape3D>();
+    cargo_box->SetSize({0.15, 0.15, 0.15});
+    cargo_col->SetShape(cargo_box);
+    cargo->AddChild(cargo_col);
+    root->AddChild(cargo);
+
+    CompiledPhysicsScene compiled;
+    std::string err;
+    ASSERT_TRUE(PhysicsSceneCompiler::Compile(root, &compiled, &err)) << err;
+
+    for (const int memory_mb : {0, 64}) {
+        PhysicsWorldSettings settings;
+        settings.fixed_time_step = RealType(0.002);
+        settings.gravity = {0.0, 0.0, -9.81};
+        settings.mujoco_solver.memory_size_mb = memory_mb;
+
+        PhysicsSceneArtifact direct_artifact;
+        ASSERT_TRUE(PhysicsServer::CompileSceneArtifact(
+                PhysicsBackendType::MuJoCoCpu, compiled.snapshot, settings, &direct_artifact, &err))
+                << err;
+
+        PhysicsServer physics_server;
+        Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu, settings);
+        ASSERT_TRUE(world.IsValid());
+        ASSERT_TRUE(world->Build(compiled.snapshot)) << world->GetLastError();
+
+        // Mutate runtime settings and step physics BEFORE ever calling GetSceneArtifact():
+        // lazy serialization must still reproduce the exact build-time artifact byte-for-byte.
+        PhysicsWorldSettings mutated = settings;
+        mutated.gravity = {0.0, 0.0, -1.62};
+        world->SetSettings(mutated);
+        for (int s = 0; s < 5; ++s) {
+            ASSERT_TRUE(world->Step(mutated.fixed_time_step).completed);
+        }
+
+        const PhysicsSceneArtifact* lazy_artifact = world->GetSceneArtifact();
+        ASSERT_NE(lazy_artifact, nullptr);
+        EXPECT_EQ(lazy_artifact->content_digest, direct_artifact.content_digest);
+        EXPECT_EQ(lazy_artifact->content, direct_artifact.content);
+        EXPECT_EQ(world->GetSceneArtifact(), lazy_artifact);
+
+        if (memory_mb == 0) {
+            EXPECT_NE(lazy_artifact->content.find("<size nkey=\"1\"/>"), std::string::npos);
+        } else {
+            EXPECT_NE(lazy_artifact->content.find("<size memory=\"64M\" nkey=\"1\"/>"), std::string::npos);
+        }
+        EXPECT_NE(lazy_artifact->content.find("<keyframe>"), std::string::npos);
+        EXPECT_NE(lazy_artifact->content.find("<key name=\"initial_state\""), std::string::npos);
+        EXPECT_NE(lazy_artifact->content.find("qpos=\""), std::string::npos);
+        EXPECT_NE(lazy_artifact->content.find("qvel=\""), std::string::npos);
+        EXPECT_NE(lazy_artifact->content.find("ctrl=\""), std::string::npos);
+
+        // Verify single-compile preserved authored mimic solimp without double-compile mutation.
+        const double kTol = sizeof(RealType) == 8 ? 1e-12 : 1e-5;
+        const auto eq_solimp = ParseXmlElementNumericAttr(
+                lazy_artifact->content, "name=\"opt_bot_follower_joint_mimic\"", "solimp");
+        ASSERT_EQ(eq_solimp.size(), 5u) << lazy_artifact->content;
+        EXPECT_NEAR(eq_solimp[0], 0.94, kTol);
+        EXPECT_NEAR(eq_solimp[1], 0.98, kTol);
+        EXPECT_NEAR(eq_solimp[2], 0.002, kTol);
+        EXPECT_NEAR(eq_solimp[3], 0.45, kTol);
+        EXPECT_NEAR(eq_solimp[4], 2.2, kTol);
+    }
+
+    // Negative control: non-finite initial velocity must fail closed immediately during Build()
+    // even when GetSceneArtifact() is never called.
+    {
+        PhysicsSceneSnapshot bad_snapshot = compiled.snapshot;
+        ASSERT_FALSE(bad_snapshot.robots.empty());
+        ASSERT_FALSE(bad_snapshot.robots.front().joints.empty());
+        bad_snapshot.robots.front().joints.front().initial_velocity =
+                std::numeric_limits<RealType>::quiet_NaN();
+
+        PhysicsServer physics_server;
+        Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu);
+        ASSERT_TRUE(world.IsValid());
+        EXPECT_FALSE(world->Build(bad_snapshot));
+        EXPECT_NE(world->GetLastError().find("non-finite"), std::string::npos) << world->GetLastError();
+    }
+
+    Object::Delete(root);
+}
 #endif
