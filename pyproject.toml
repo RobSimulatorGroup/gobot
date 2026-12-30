@@ -53,6 +53,7 @@ Issues = "https://github.com/RobSimulatorGroup/gobot/issues"
 [project.scripts]
 gobot_editor = "gobot_cli.editor:editor"
 gobot-scene-export = "gobot_cli.scene_export:main"
+gobot-bundle-run = "gobot_cli.bundle_run:main"
 gobot-train = "gobot.rl.train:main"
 
 [dependency-groups]

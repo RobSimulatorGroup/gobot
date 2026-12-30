@@ -192,3 +192,45 @@ Precision contract on `f32` builds:
   production `f64` bundles. Pass `--allow-f32` only for explicitly tagged
   non-production preview bundles (`allow_f32_preview=true`), which strict `f64`
   consumers reject by default.
+
+## Scene Bundle Runtime CLI & Headless Python Runtime
+
+Both `cmake --install --component python` and Python wheels also install the
+standalone headless runtime binary `gobot/gobot_bundle_run` alongside
+`libgobot.so` (`INSTALL_RPATH=$ORIGIN`) and expose the `gobot-bundle-run`
+console script:
+
+```bash
+gobot-bundle-run info --json
+gobot-bundle-run verify --bundle /path/to/bundle
+gobot-bundle-run run --bundle /path/to/bundle --steps 25 --pause-at 10 --reset-check --json-out run.json
+```
+
+Prefer `gobot-bundle-run` in Python environments (including `uv`, `pyenv`, and
+`auditwheel`-repaired manylinux wheels). Just like `gobot-scene-export`, the
+console launcher resolves the active interpreter's `libpython` through
+`sysconfig` and sets `LD_LIBRARY_PATH` / `LD_PRELOAD` only for the child
+process without importing `gobot._core` or emitting banner output.
+
+If you invoke `<prefix>/gobot/gobot_bundle_run` directly on an
+`auditwheel`-repaired manylinux wheel, `libgobot.so` may no longer declare a
+direct dependency on `libpython`, so direct invocation may require `LD_PRELOAD`
+pointing to the matching Python shared library in addition to `LD_LIBRARY_PATH`.
+The `gobot-bundle-run` console script handles this automatically.
+
+Optional launcher overrides:
+
+- `GOBOT_PYTHON_LIBRARY`: explicit path to a `libpython` shared library file or
+  directory.
+- `GOBOT_BUNDLE_RUN_EXECUTABLE`: explicit path to a `gobot_bundle_run`
+  executable.
+
+Precision and backend contract:
+
+- Both `gobot.SceneBundleRuntime` (Python) and `gobot_bundle_run` (CLI) run
+  strict `f64` Scene Bundle v1 artifacts without a source project, Editor, or
+  display server, and reject `f32` preview bundles by default
+  (`precision_mismatch`) unless explicitly opted in (`allow_f32_preview=True`
+  / `--allow-f32`).
+- Builds compiled with `GOB_BUILD_MUJOCO=OFF` fail closed with
+  `backend_unavailable` when executing physics verification or stepping.

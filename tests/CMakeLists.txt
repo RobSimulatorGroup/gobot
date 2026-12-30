@@ -578,6 +578,9 @@ if(GOB_BUILD_MUJOCO AND GOBOT_MUJOCO_TARGET)
     target_link_libraries(test_scene_bundle_reader ${GOBOT_MUJOCO_TARGET})
 endif()
 package_add_test(test_scene_bundle_runtime simulation/test_scene_bundle_runtime.cpp)
+target_compile_definitions(test_scene_bundle_runtime PRIVATE
+        GOBOT_BUNDLE_RUN_BIN="$<TARGET_FILE:gobot_bundle_run>")
+add_dependencies(test_scene_bundle_runtime gobot_bundle_run)
 package_add_test(test_simulation_scene_sync simulation/test_simulation_scene_sync.cpp)
 package_add_test(test_locomotion_command_runtime simulation/test_locomotion_command_runtime.cpp)
 package_add_test(test_locomotion_batch_runtime simulation/test_locomotion_batch_runtime.cpp)
@@ -677,6 +680,28 @@ add_test(
 set_tests_properties(test_python_scene_export_cli
         PROPERTIES
             ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};GOBOT_SCENE_EXPORT_BIN=$<TARGET_FILE:gobot_scene_export>"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
+
+add_test(
+        NAME test_python_bundle_run_cli
+        COMMAND ${Python3_EXECUTABLE} -S
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_bundle_run_cli.py
+)
+set_tests_properties(test_python_bundle_run_cli
+        PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};GOBOT_BUNDLE_RUN_BIN=$<TARGET_FILE:gobot_bundle_run>"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
+
+add_test(
+        NAME test_python_scene_bundle_runtime
+        COMMAND ${Python3_EXECUTABLE} -S
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_scene_bundle_runtime.py
+)
+set_tests_properties(test_python_scene_bundle_runtime
+        PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};GOBOT_SCENE_EXPORT_BIN=$<TARGET_FILE:gobot_scene_export>;GOBOT_BUNDLE_RUN_BIN=$<TARGET_FILE:gobot_bundle_run>"
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
 )
 

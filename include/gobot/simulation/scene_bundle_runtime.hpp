@@ -313,6 +313,12 @@ public:
     bool CaptureCheckpoint(BundleRuntimeCheckpoint* out_checkpoint) const;
     bool RestoreCheckpoint(const BundleRuntimeCheckpoint& checkpoint);
 
+    // Canonical JSON serialization shared by C++ tooling, CLI reports, and parity harnesses.
+    static Json ToJson(const SceneBundleRuntimeLoadResult& result);
+    static Json ToJson(const BundleRuntimeStepResult& result);
+    static Json ToJson(const BundleRuntimeObservation& observation);
+    static Json ToJson(const PhysicsGeneralizedState& state);
+
 private:
     struct PadIdentityMeta {
         std::string robot_name;

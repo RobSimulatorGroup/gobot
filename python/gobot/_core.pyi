@@ -1318,6 +1318,152 @@ class _SimulationDataWorker:
     ready: bool
     pending: bool
 
+class SceneBundleLoadErrorCode:
+    Ok: SceneBundleLoadErrorCode
+    InvalidArgument: SceneBundleLoadErrorCode
+    MissingDirectoryOrFile: SceneBundleLoadErrorCode
+    IntegrityMismatch: SceneBundleLoadErrorCode
+    UnsupportedSchemaVersion: SceneBundleLoadErrorCode
+    JsonParseError: SceneBundleLoadErrorCode
+    ValidationError: SceneBundleLoadErrorCode
+    PrecisionMismatch: SceneBundleLoadErrorCode
+    MissingCompiledPhysicsArtifact: SceneBundleLoadErrorCode
+    BackendUnavailable: SceneBundleLoadErrorCode
+    PhysicsModelLoadFailed: SceneBundleLoadErrorCode
+    ModelDescriptorMismatch: SceneBundleLoadErrorCode
+    InitialStateMismatch: SceneBundleLoadErrorCode
+    Cancelled: SceneBundleLoadErrorCode
+
+class SceneBundleRuntimeLoadResult:
+    ok: bool
+    error_code: SceneBundleLoadErrorCode
+    error_code_name: str
+    error: str
+    def __bool__(self) -> bool: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+class BundleRuntimeStepResult:
+    ok: bool
+    ticks_executed: int
+    advanced_time_s: float
+    paused: bool
+    faulted: bool
+    state_valid: bool
+    error: str
+    def __bool__(self) -> bool: ...
+    def to_dict(self) -> dict[str, Any]: ...
+
+class BundleRuntimeCheckpoint:
+    def __init__(self) -> None: ...
+    valid: bool
+    bundle_digest: str
+    paused: bool
+    accumulator_s: float
+    clock: SimulationEnvironmentClock
+    def __bool__(self) -> bool: ...
+
+class SceneBundleRuntime:
+    def __init__(self) -> None: ...
+    def __enter__(self) -> SceneBundleRuntime: ...
+    def __exit__(self, exc_type: Any, exc_value: Any, traceback: Any) -> bool: ...
+    def load(
+        self,
+        bundle_dir: Any,
+        allow_f32_preview: bool = False,
+        keyframe_tolerance: float = 0.0,
+        start_paused: bool = True,
+        default_max_sub_steps: int = 8,
+    ) -> SceneBundleRuntimeLoadResult: ...
+    def unload(self) -> None: ...
+    is_loaded: bool
+    last_error: str
+    def get_bundle_info(self) -> dict[str, Any] | None: ...
+    def get_descriptor(self) -> dict[str, Any] | None: ...
+    def set_paused(self, paused: bool) -> bool: ...
+    def play(self) -> bool: ...
+    def pause(self) -> bool: ...
+    is_paused: bool
+    def step(self, ticks: int = 1) -> BundleRuntimeStepResult: ...
+    def advance(self, dt_s: float, max_sub_steps: int = 0) -> BundleRuntimeStepResult: ...
+    def reset(self) -> bool: ...
+    episode: int
+    tick: int
+    sim_time_s: float
+    fixed_time_step_s: float
+    accumulator_s: float
+    is_faulted: bool
+    is_state_valid: bool
+    def set_joint_control(
+        self,
+        robot_name: str,
+        joint_name: str,
+        control_mode: PhysicsJointControlMode | str,
+        target: float,
+    ) -> bool: ...
+    def set_joint_command(
+        self,
+        robot_name: str,
+        joint_name: str,
+        command: JointControllerCommand | dict[str, Any],
+    ) -> bool: ...
+    def set_joint_gains(
+        self,
+        robot_name: str,
+        joint_name: str,
+        gains: JointControllerGains | dict[str, Any],
+    ) -> bool: ...
+    def clear_joint_gains(self, robot_name: str, joint_name: str) -> bool: ...
+    def set_link_external_force(
+        self,
+        robot_name: str,
+        link_name: str,
+        point_world_m: Sequence[float],
+        force_world_n: Sequence[float],
+    ) -> bool: ...
+    def set_link_spring_force(
+        self,
+        robot_name: str,
+        link_name: str,
+        local_point_m: Sequence[float],
+        target_point_world_m: Sequence[float],
+        force_hint_n: Sequence[float],
+    ) -> bool: ...
+    def clear_external_forces(self) -> None: ...
+    def get_dynamic_attachment_pool_capacity(self) -> dict[str, int]: ...
+    def create_dynamic_attachment(self, spec: dict[str, Any]) -> dict[str, Any]: ...
+    def release_dynamic_attachment(self, handle: dict[str, Any]) -> bool: ...
+    def clear_dynamic_attachments(self) -> None: ...
+    def query_attachment_pad_engagement(
+        self,
+        robot_name: str,
+        pad_name: str,
+        options: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+    def attach_attachment_pad(
+        self,
+        robot_name: str,
+        pad_name: str,
+        options: dict[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+    def release_attachment_pad(self, robot_name: str, pad_name: str) -> bool: ...
+    def query_attachment_pad_wrench(
+        self,
+        robot_name: str,
+        pad_name: str,
+        reference_point_world: Sequence[float] | None = None,
+    ) -> dict[str, Any]: ...
+    def set_attachment_pad_observation_fault(
+        self,
+        robot_name: str,
+        pad_name: str,
+        faulted: bool,
+        reason: str = "missing_equality_rows",
+    ) -> bool: ...
+    def get_observation(self, as_numpy: bool = False) -> dict[str, Any]: ...
+    def get_generalized_state(self, as_numpy: bool = True) -> dict[str, Any] | None: ...
+    def capture_checkpoint(self) -> BundleRuntimeCheckpoint | None: ...
+    def restore_checkpoint(self, checkpoint: BundleRuntimeCheckpoint) -> bool: ...
+
 SCENE_DOCUMENT_VERSION: int
 
 app: ModuleType

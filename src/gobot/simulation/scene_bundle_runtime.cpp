@@ -1616,4 +1616,341 @@ bool SceneBundleRuntime::RestoreCheckpoint(const BundleRuntimeCheckpoint& checkp
     return true;
 }
 
+namespace {
+
+const char* JointControlModeToString(PhysicsJointControlMode mode) noexcept {
+    switch (mode) {
+        case PhysicsJointControlMode::Passive: return "passive";
+        case PhysicsJointControlMode::Position: return "position";
+        case PhysicsJointControlMode::Velocity: return "velocity";
+        case PhysicsJointControlMode::Effort: return "effort";
+    }
+    return "unknown";
+}
+
+const char* WrenchValidityToString(AttachmentWrenchValidity validity) noexcept {
+    switch (validity) {
+        case AttachmentWrenchValidity::Unattached: return "unattached";
+        case AttachmentWrenchValidity::PendingFirstStep: return "pending_first_step";
+        case AttachmentWrenchValidity::Valid: return "valid";
+        case AttachmentWrenchValidity::Invalid: return "invalid";
+    }
+    return "invalid";
+}
+
+Json Array3ToJson(const std::array<double, 3>& v) {
+    return Json::array({v[0], v[1], v[2]});
+}
+
+Json Array4ToJson(const std::array<double, 4>& v) {
+    return Json::array({v[0], v[1], v[2], v[3]});
+}
+
+Json Vector3dToJson(const Vector3d& v) {
+    return Json::array({v.x(), v.y(), v.z()});
+}
+
+Json BodyRefToJson(const DynamicAttachmentBodyRef& ref) {
+    return Json{
+            {"robot_name", ref.robot_name},
+            {"link_name", ref.link_name},
+            {"is_world", ref.IsWorld()},
+    };
+}
+
+Json DynamicAttachmentHandleToJson(const DynamicAttachmentHandle& handle) {
+    return Json{
+            {"slot", handle.slot},
+            {"generation", handle.generation},
+            {"valid", handle.IsValid()},
+    };
+}
+
+Json DynamicAttachmentStateToJson(const DynamicAttachmentState& attachment) {
+    Json solimp = Json::array();
+    for (double v : attachment.compliance.solimp) {
+        solimp.push_back(v);
+    }
+    return Json{
+            {"handle", DynamicAttachmentHandleToJson(attachment.handle)},
+            {"attachment_id", attachment.attachment_id},
+            {"type", attachment.type == DynamicAttachmentType::Connect ? "connect" : "weld"},
+            {"active", attachment.active},
+            {"body_a", BodyRefToJson(attachment.body_a)},
+            {"body_b", BodyRefToJson(attachment.body_b)},
+            {"attached_at_time_s", attachment.attached_at_time_s},
+            {"measured_time_s", attachment.measured_time_s},
+            {"wrench_validity", WrenchValidityToString(attachment.wrench_validity)},
+            {"invalid_reason", AttachmentWrenchInvalidReasonToString(attachment.invalid_reason)},
+            {"anchor_a_world", Vector3dToJson(attachment.anchor_a_world)},
+            {"anchor_b_world", Vector3dToJson(attachment.anchor_b_world)},
+            {"force_world", Vector3dToJson(attachment.force_world)},
+            {"torque_world", Vector3dToJson(attachment.torque_world)},
+            {"compliance",
+             Json{
+                     {"solref", Json::array({attachment.compliance.solref[0], attachment.compliance.solref[1]})},
+                     {"solimp", std::move(solimp)},
+                     {"torquescale", attachment.compliance.torquescale},
+             }},
+    };
+}
+
+Json AttachmentPadWrenchToJson(const AttachmentPadWrench& wrench) {
+    return Json{
+            {"wrench_validity", WrenchValidityToString(wrench.wrench_validity)},
+            {"invalid_reason", AttachmentWrenchInvalidReasonToString(wrench.invalid_reason)},
+            {"constraint_type", wrench.constraint_type == DynamicAttachmentType::Connect ? "connect" : "weld"},
+            {"measured_time_s", wrench.measured_time_s},
+            {"linear_forces_observable", wrench.linear_forces_observable},
+            {"rotational_moments_observable", wrench.rotational_moments_observable},
+            {"pad_origin_world", Vector3dToJson(wrench.pad_origin_world)},
+            {"pad_normal_world", Vector3dToJson(wrench.pad_normal_world)},
+            {"anchor_a_world", Vector3dToJson(wrench.anchor_a_world)},
+            {"reference_point_world", Vector3dToJson(wrench.reference_point_world)},
+            {"moment_arm_world", Vector3dToJson(wrench.moment_arm_world)},
+            {"force_world", Vector3dToJson(wrench.force_world)},
+            {"force_pad", Vector3dToJson(wrench.force_pad)},
+            {"lever_arm_torque_world", Vector3dToJson(wrench.lever_arm_torque_world)},
+            {"direct_constraint_torque_world", Vector3dToJson(wrench.direct_constraint_torque_world)},
+            {"total_torque_at_ref_world", Vector3dToJson(wrench.total_torque_at_ref_world)},
+            {"torque_pad", Vector3dToJson(wrench.torque_pad)},
+            {"normal_force_signed_n", wrench.normal_force_signed_n},
+            {"normal_tension_n", wrench.normal_tension_n},
+            {"tangential_shear_n", wrench.tangential_shear_n},
+            {"total_force_n", wrench.total_force_n},
+            {"twist_moment_signed_nm", wrench.twist_moment_signed_nm},
+            {"twist_moment_nm", wrench.twist_moment_nm},
+            {"peel_moment_nm", wrench.peel_moment_nm},
+            {"total_torque_nm", wrench.total_torque_nm},
+            {"direct_contact_observable", wrench.direct_contact_observable},
+            {"direct_contact_count", wrench.direct_contact_count},
+            {"direct_contact_force_world", Vector3dToJson(wrench.direct_contact_force_world)},
+            {"direct_contact_force_pad", Vector3dToJson(wrench.direct_contact_force_pad)},
+            {"direct_contact_torque_at_ref_world", Vector3dToJson(wrench.direct_contact_torque_at_ref_world)},
+            {"direct_contact_torque_pad", Vector3dToJson(wrench.direct_contact_torque_pad)},
+            {"combined_force_observable", wrench.combined_force_observable},
+            {"combined_torque_observable", wrench.combined_torque_observable},
+            {"combined_force_world", Vector3dToJson(wrench.combined_force_world)},
+            {"combined_force_pad", Vector3dToJson(wrench.combined_force_pad)},
+            {"combined_torque_at_ref_world", Vector3dToJson(wrench.combined_torque_at_ref_world)},
+            {"combined_torque_pad", Vector3dToJson(wrench.combined_torque_pad)},
+    };
+}
+
+Json AttachmentPadOverloadStateToJson(const AttachmentPadOverloadState& overload) {
+    return Json{
+            {"status", AttachmentPadLoadStatusToString(overload.status)},
+            {"overload_elapsed_s", overload.overload_elapsed_s},
+            {"overload_break_time_s", overload.overload_break_time_s},
+            {"normal_tension_exceeded", overload.normal_tension_exceeded},
+            {"tangential_shear_exceeded", overload.tangential_shear_exceeded},
+            {"total_force_exceeded", overload.total_force_exceeded},
+            {"peel_moment_exceeded", overload.peel_moment_exceeded},
+            {"twist_moment_exceeded", overload.twist_moment_exceeded},
+            {"total_torque_exceeded", overload.total_torque_exceeded},
+            {"overload_break_count", overload.overload_break_count},
+            {"last_overload_break_time_s", overload.last_overload_break_time_s},
+            {"observation_fault_active", overload.observation_fault_active},
+            {"observation_fault_reason",
+             AttachmentWrenchInvalidReasonToString(overload.observation_fault_reason)},
+    };
+}
+
+} // namespace
+
+Json SceneBundleRuntime::ToJson(const SceneBundleRuntimeLoadResult& result) {
+    return Json{
+            {"ok", result.ok},
+            {"error_code", ToString(result.error_code)},
+            {"error", result.error},
+    };
+}
+
+Json SceneBundleRuntime::ToJson(const BundleRuntimeStepResult& result) {
+    return Json{
+            {"ok", result.ok},
+            {"ticks_executed", result.ticks_executed},
+            {"advanced_time_s", result.advanced_time_s},
+            {"paused", result.paused},
+            {"faulted", result.faulted},
+            {"state_valid", result.state_valid},
+            {"error", result.error},
+    };
+}
+
+Json SceneBundleRuntime::ToJson(const BundleRuntimeObservation& obs) {
+    Json robots = Json::array();
+    for (const BundleRuntimeRobotObservation& r : obs.robots) {
+        Json links = Json::array();
+        for (const BundleRuntimeLinkObservation& l : r.links) {
+            links.push_back(Json{
+                    {"name", l.name},
+                    {"stable_id", l.stable_id},
+                    {"stable_key", l.stable_key},
+                    {"scene_path", l.scene_path},
+                    {"role", l.role},
+                    {"position_m", Array3ToJson(l.position_m)},
+                    {"quaternion_wxyz", Array4ToJson(l.quaternion_wxyz)},
+                    {"linear_velocity_world_mps", Array3ToJson(l.linear_velocity_world_mps)},
+                    {"angular_velocity_world_radps", Array3ToJson(l.angular_velocity_world_radps)},
+            });
+        }
+
+        Json joints = Json::array();
+        for (const BundleRuntimeJointObservation& j : r.joints) {
+            joints.push_back(Json{
+                    {"name", j.name},
+                    {"stable_id", j.stable_id},
+                    {"stable_key", j.stable_key},
+                    {"scene_path", j.scene_path},
+                    {"joint_type", j.joint_type},
+                    {"position", j.position},
+                    {"velocity", j.velocity},
+                    {"effort", j.effort},
+                    {"applied_effort", j.applied_effort},
+                    {"control_mode", JointControlModeToString(j.control_mode)},
+                    {"target_position", j.target_position},
+                    {"target_velocity", j.target_velocity},
+                    {"target_effort", j.target_effort},
+                    {"compensate_bias", j.compensate_bias},
+                    {"commanded_target", j.commanded_target},
+                    {"applied_target", j.applied_target},
+                    {"tracking_error", j.tracking_error},
+                    {"command_delayed", j.command_delayed},
+                    {"command_deadband_applied", j.command_deadband_applied},
+                    {"command_rate_limited", j.command_rate_limited},
+                    {"effort_saturated", j.effort_saturated},
+            });
+        }
+
+        Json sensors = Json::array();
+        for (const BundleRuntimeSensorObservation& s : r.sensors) {
+            sensors.push_back(Json{
+                    {"name", s.name},
+                    {"link_name", s.link_name},
+                    {"stable_id", s.stable_id},
+                    {"stable_key", s.stable_key},
+                    {"scene_path", s.scene_path},
+                    {"type", s.type},
+                    {"enabled", s.enabled},
+                    {"timestamp_s", s.timestamp_s},
+                    {"sample_count", s.sample_count},
+                    {"values", s.values},
+            });
+        }
+
+        robots.push_back(Json{
+                {"name", r.name},
+                {"stable_id", r.stable_id},
+                {"stable_key", r.stable_key},
+                {"scene_path", r.scene_path},
+                {"standalone_rigid_body", r.standalone_rigid_body},
+                {"links", std::move(links)},
+                {"joints", std::move(joints)},
+                {"sensors", std::move(sensors)},
+        });
+    }
+
+    Json contacts = Json::array();
+    for (const BundleRuntimeContactObservation& c : obs.contacts) {
+        contacts.push_back(Json{
+                {"robot_name", c.robot_name},
+                {"link_name", c.link_name},
+                {"other_robot_name", c.other_robot_name},
+                {"other_link_name", c.other_link_name},
+                {"shape_name", c.shape_name},
+                {"shape_path", c.shape_path},
+                {"shape_stable_id", c.shape_stable_id},
+                {"other_shape_name", c.other_shape_name},
+                {"other_shape_path", c.other_shape_path},
+                {"other_shape_stable_id", c.other_shape_stable_id},
+                {"position_m", Array3ToJson(c.position_m)},
+                {"normal", Array3ToJson(c.normal)},
+                {"force_n", Array3ToJson(c.force_n)},
+                {"tangent_force_n", Array3ToJson(c.tangent_force_n)},
+                {"torque_nm", Array3ToJson(c.torque_nm)},
+                {"normal_force_n", c.normal_force_n},
+                {"normal_impulse_ns", c.normal_impulse_ns},
+                {"distance_m", c.distance_m},
+        });
+    }
+
+    Json dynamic_attachments = Json::array();
+    for (const DynamicAttachmentState& att : obs.dynamic_attachments) {
+        dynamic_attachments.push_back(DynamicAttachmentStateToJson(att));
+    }
+
+    Json attachment_pads = Json::array();
+    for (const BundleRuntimeAttachmentPadObservation& pad : obs.attachment_pads) {
+        attachment_pads.push_back(Json{
+                {"robot_name", pad.robot_name},
+                {"pad_name", pad.pad_name},
+                {"host_link_name", pad.host_link_name},
+                {"stable_id", pad.stable_id},
+                {"stable_key", pad.stable_key},
+                {"scene_path", pad.scene_path},
+                {"mechanism", pad.mechanism == AttachmentPadMechanism::Magnetic ? "magnetic" : "vacuum"},
+                {"constraint_type", pad.constraint_type == DynamicAttachmentType::Connect ? "connect" : "weld"},
+                {"enabled", pad.enabled},
+                {"attached", pad.attached},
+                {"active_handle", DynamicAttachmentHandleToJson(pad.active_handle)},
+                {"attached_body", pad.attached ? BodyRefToJson(pad.attached_body) : Json(nullptr)},
+                {"attached_at_time_s", pad.attached_at_time_s},
+                {"wrench", AttachmentPadWrenchToJson(pad.wrench)},
+                {"overload", AttachmentPadOverloadStateToJson(pad.overload)},
+        });
+    }
+
+    return Json{
+            {"loaded", obs.loaded},
+            {"episode", obs.episode},
+            {"tick", obs.tick},
+            {"sim_time_s", obs.sim_time_s},
+            {"fixed_time_step_s", obs.fixed_time_step_s},
+            {"paused", obs.paused},
+            {"faulted", obs.faulted},
+            {"state_valid", obs.state_valid},
+            {"preview_f32", obs.preview_f32},
+            {"bundle_digest", obs.bundle_digest},
+            {"descriptor_sha256", obs.descriptor_sha256},
+            {"compiled_xml_sha256", obs.compiled_xml_sha256},
+            {"robots", std::move(robots)},
+            {"contacts", std::move(contacts)},
+            {"dynamic_attachments", std::move(dynamic_attachments)},
+            {"attachment_pads", std::move(attachment_pads)},
+    };
+}
+
+Json SceneBundleRuntime::ToJson(const PhysicsGeneralizedState& state) {
+    Json dynamic_eq = Json::array();
+    for (std::uint8_t active : state.dynamic_eq_active) {
+        dynamic_eq.push_back(static_cast<int>(active));
+    }
+    Json link_poses = Json::array();
+    for (const PhysicsGeneralizedLinkPose& lp : state.link_world_poses) {
+        link_poses.push_back(Json{
+                {"robot_index", lp.robot_index},
+                {"link_index", lp.link_index},
+                {"position_m", Array3ToJson(lp.position_m)},
+                {"quaternion_wxyz", Array4ToJson(lp.quaternion_wxyz)},
+        });
+    }
+    return Json{
+            {"sim_time_s", state.sim_time_s},
+            {"qpos0", state.qpos0},
+            {"qpos", state.qpos},
+            {"qvel", state.qvel},
+            {"ctrl", state.ctrl},
+            {"act", state.act},
+            {"qacc", state.qacc},
+            {"qacc_warmstart", state.qacc_warmstart},
+            {"qfrc_applied", state.qfrc_applied},
+            {"xfrc_applied", state.xfrc_applied},
+            {"mocap_pos", state.mocap_pos},
+            {"mocap_quat", state.mocap_quat},
+            {"dynamic_eq_active", std::move(dynamic_eq)},
+            {"link_world_poses", std::move(link_poses)},
+    };
+}
+
 } // namespace gobot

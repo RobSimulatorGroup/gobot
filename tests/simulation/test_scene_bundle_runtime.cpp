@@ -13,6 +13,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <regex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -2042,4 +2043,586 @@ TEST(SceneBundleRuntimeTest, hermetic_standalone_no_source_project_and_no_displa
     EXPECT_FALSE(std::filesystem::exists(child_home / "imgui.ini"));
     EXPECT_FALSE(std::filesystem::exists(child_cwd / "imgui.ini"));
 }
+
+#ifdef GOBOT_BUNDLE_RUN_BIN
+namespace {
+
+struct CliSubprocessResult {
+    int exit_code{-1};
+    std::string stdout_text;
+    std::string stderr_text;
+};
+
+CliSubprocessResult RunCliDisplayFree(const std::vector<std::string>& args,
+                                      const std::filesystem::path& home_dir,
+                                      const std::filesystem::path& cwd_dir) {
+    CliSubprocessResult res;
+    const std::filesystem::path out_file = home_dir / "cli_stdout.tmp";
+    const std::filesystem::path err_file = home_dir / "cli_stderr.tmp";
+    std::error_code ec;
+    std::filesystem::remove(out_file, ec);
+    std::filesystem::remove(err_file, ec);
+
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        ::unsetenv("DISPLAY");
+        ::unsetenv("WAYLAND_DISPLAY");
+        ::unsetenv("XDG_SESSION_TYPE");
+        ::setenv("HOME", home_dir.c_str(), 1);
+        if (::chdir(cwd_dir.c_str()) != 0) {
+            ::_exit(97);
+        }
+        FILE* fout = std::freopen(out_file.c_str(), "wb", stdout);
+        FILE* ferr = std::freopen(err_file.c_str(), "wb", stderr);
+        if (!fout || !ferr) {
+            ::_exit(96);
+        }
+        std::vector<std::string> owned_args = args;
+        std::vector<char*> argv;
+        argv.reserve(owned_args.size() + 1);
+        for (std::string& a : owned_args) {
+            argv.push_back(a.data());
+        }
+        argv.push_back(nullptr);
+        ::execv(argv[0], argv.data());
+        ::_exit(98);
+    }
+    int status = 0;
+    if (pid > 0 && ::waitpid(pid, &status, 0) == pid && WIFEXITED(status)) {
+        res.exit_code = WEXITSTATUS(status);
+    }
+    if (std::filesystem::exists(out_file)) {
+        res.stdout_text = ReadWholeFile(out_file);
+    }
+    if (std::filesystem::exists(err_file)) {
+        res.stderr_text = ReadWholeFile(err_file);
+    }
+    return res;
+}
+
+} // namespace
+
+TEST(SceneBundleRuntimeTest, cli_and_cpp_produce_bit_exact_tick_by_tick_parity_and_standalone_hermetic_run) {
+    const std::string cli_bin = GOBOT_BUNDLE_RUN_BIN;
+    ASSERT_TRUE(std::filesystem::is_regular_file(cli_bin)) << cli_bin;
+
+    TempDirGuard root_guard("s47b3_cli_parity");
+    const std::filesystem::path home_dir = root_guard.dir / "home";
+    const std::filesystem::path cwd_dir = root_guard.dir / "cwd";
+    std::filesystem::create_directories(home_dir);
+    std::filesystem::create_directories(cwd_dir);
+
+    // 1. Always verify `info --json` and invalid argument exit code 2 (both MuJoCo ON and OFF).
+    const CliSubprocessResult info_res = RunCliDisplayFree({cli_bin, "info", "--json"}, home_dir, cwd_dir);
+    ASSERT_EQ(info_res.exit_code, 0) << info_res.stderr_text;
+    EXPECT_TRUE(info_res.stderr_text.empty());
+    const Json info_doc = Json::parse(info_res.stdout_text);
+    EXPECT_TRUE(info_doc["ok"].get<bool>());
+    EXPECT_EQ(info_doc["tool"].get<std::string>(), "gobot_bundle_run");
+    EXPECT_EQ(info_doc["schema_version"].get<std::uint32_t>(), 1U);
+    EXPECT_EQ(info_doc["bundle_format_version"].get<std::uint32_t>(), 1U);
+    EXPECT_EQ(info_doc["build_real_precision"].get<std::string>(),
+              std::string(ReadOnlySceneExtractor::GetBuildRealPrecision()));
+    EXPECT_EQ(info_doc["mujoco_enabled"].get<bool>(),
+              PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu));
+
+    const CliSubprocessResult bad_res = RunCliDisplayFree({cli_bin, "bogus"}, home_dir, cwd_dir);
+    EXPECT_EQ(bad_res.exit_code, 2);
+
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        EXPECT_FALSE(info_doc["capabilities"]["run_f64_bundle"].get<bool>());
+        EXPECT_FALSE(std::filesystem::exists(home_dir / "imgui.ini"));
+        EXPECT_FALSE(std::filesystem::exists(cwd_dir / "imgui.ini"));
+        return;
+    }
+
+    // 2. Export the full workcell bundle, relocate to standalone directory, and delete source project!
+    const std::filesystem::path src_proj_dir = root_guard.dir / "authoring_proj";
+    const std::filesystem::path src_bundle_dir = root_guard.dir / "exported_bundle";
+    const std::filesystem::path isolated_bundle_dir = root_guard.dir / "standalone_bundle";
+    std::filesystem::create_directories(src_proj_dir);
+
+    const bool allow_f32 = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    {
+        ProjectSettings ps{false};
+        ProjectSettings::Scope ps_scope(&ps);
+        ASSERT_TRUE(ps.SetProjectPath(src_proj_dir.string()));
+        SceneInitializer::Init();
+
+        Node3D* workcell = CreateRuntimeTestWorkcell();
+        ASSERT_NE(workcell, nullptr);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(workcell));
+        ASSERT_TRUE(ResourceSaver::Save(packed, (src_proj_dir / "workcell.jscn").string()));
+        delete workcell;
+
+        ReadOnlySceneExportOptions exp_opts;
+        exp_opts.require_double_precision = !allow_f32;
+        exp_opts.include_compiled_mujoco_artifact = true;
+        exp_opts.check_initial_self_contacts = false;
+        const ReadOnlySceneExportResult exported =
+                ReadOnlySceneExtractor::LoadAndExtractFromPath("res://workcell.jscn", exp_opts);
+        ASSERT_TRUE(exported.ok) << exported.error;
+        std::string werr;
+        ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(exported, src_bundle_dir.string(), &werr)) << werr;
+
+        SceneInitializer::Destroy();
+    }
+
+    std::filesystem::copy(src_bundle_dir, isolated_bundle_dir, std::filesystem::copy_options::recursive);
+    std::filesystem::remove_all(src_proj_dir);
+    std::filesystem::remove_all(src_bundle_dir);
+    ASSERT_FALSE(std::filesystem::exists(src_proj_dir));
+    ASSERT_FALSE(std::filesystem::exists(src_bundle_dir));
+
+    // 3. Write deterministic active-control + gains + external-force schedule.
+    const Json controls_doc{
+            {"schema_version", 1},
+            {"actions",
+             Json::array({
+                     Json{{"tick", 0},
+                          {"op", "set_joint_gains"},
+                          {"robot", "arm_bot"},
+                          {"joint", "shoulder_joint"},
+                          {"gains", Json{{"position_stiffness", 80.0}, {"velocity_damping", 7.5}}}},
+                     Json{{"tick", 0},
+                          {"op", "set_joint_control"},
+                          {"robot", "arm_bot"},
+                          {"joint", "shoulder_joint"},
+                          {"mode", "position"},
+                          {"target", 0.4}},
+                     Json{{"tick", 5},
+                          {"op", "set_joint_command"},
+                          {"robot", "arm_bot"},
+                          {"joint", "wrist_joint"},
+                          {"command", Json{{"mode", "effort"}, {"target_effort", 1.75}}}},
+                     Json{{"tick", 9},
+                          {"op", "set_link_external_force"},
+                          {"robot", "payload_box"},
+                          {"link", "payload_box"},
+                          {"point_world_m", Json::array({0.9, 0.0, 0.1})},
+                          {"force_world_n", Json::array({1.25, -0.5, 0.0})}},
+                     Json{{"tick", 14}, {"op", "clear_external_forces"}},
+                     Json{{"tick", 16},
+                          {"op", "clear_joint_gains"},
+                          {"robot", "arm_bot"},
+                          {"joint", "shoulder_joint"}},
+             })},
+    };
+    const std::filesystem::path controls_path = root_guard.dir / "controls.json";
+    WriteWholeFile(controls_path, controls_doc.dump(2) + "\n");
+
+    // 4. Execute CLI `verify` and `run` (--steps 20 --pause-at 8 --reset-check --record-trajectory --include-generalized-state).
+    std::vector<std::string> verify_args = {cli_bin, "verify", "--bundle", isolated_bundle_dir.string()};
+    if (allow_f32) verify_args.push_back("--allow-f32");
+    const CliSubprocessResult verify_res = RunCliDisplayFree(verify_args, home_dir, cwd_dir);
+    ASSERT_EQ(verify_res.exit_code, 0) << verify_res.stderr_text;
+    const Json verify_doc = Json::parse(verify_res.stdout_text);
+    EXPECT_TRUE(verify_doc["ok"].get<bool>());
+    EXPECT_TRUE(verify_doc["physics_verified"].get<bool>());
+
+    const std::filesystem::path cli_json_out = root_guard.dir / "cli_run_report.json";
+    std::vector<std::string> run_args = {
+            cli_bin,
+            "run",
+            "--bundle",
+            isolated_bundle_dir.string(),
+            "--steps",
+            "20",
+            "--pause-at",
+            "8",
+            "--reset-check",
+            "--record-trajectory",
+            "--include-generalized-state",
+            "--controls",
+            controls_path.string(),
+            "--json-out",
+            cli_json_out.string(),
+    };
+    if (allow_f32) run_args.push_back("--allow-f32");
+    const CliSubprocessResult run_res = RunCliDisplayFree(run_args, home_dir, cwd_dir);
+    ASSERT_EQ(run_res.exit_code, 0) << run_res.stderr_text;
+    ASSERT_TRUE(std::filesystem::is_regular_file(cli_json_out));
+    const Json cli_report = Json::parse(ReadWholeFile(cli_json_out));
+    EXPECT_TRUE(cli_report["ok"].get<bool>());
+    EXPECT_TRUE(cli_report["pause_check"]["executed"].get<bool>());
+    EXPECT_TRUE(cli_report["pause_check"]["passed"].get<bool>());
+    EXPECT_EQ(cli_report["pause_check"]["paused_advance_ticks_executed"].get<std::uint64_t>(), 0U);
+    EXPECT_TRUE(cli_report["reset_check"]["passed"].get<bool>());
+    EXPECT_TRUE(cli_report["reset_check"]["trajectory_checked"].get<bool>());
+    ASSERT_TRUE(cli_report["reset_check"]["trajectory_exact"].is_boolean());
+    EXPECT_TRUE(cli_report["reset_check"]["trajectory_exact"].get<bool>());
+    EXPECT_TRUE(cli_report["controls"]["provided"].get<bool>());
+    EXPECT_FALSE(cli_report["controls"]["allow_truncated"].get<bool>());
+    EXPECT_EQ(cli_report["controls"]["total_actions"].get<std::uint64_t>(), 6U);
+    EXPECT_EQ(cli_report["controls"]["executed_actions"].get<std::uint64_t>(), 6U);
+    EXPECT_EQ(cli_report["controls"]["unexecuted_actions"].get<std::uint64_t>(), 0U);
+    ASSERT_EQ(cli_report["trajectory"].size(), 21U);
+
+    // 5. Execute C++ SceneBundleRuntime with the exact same continuous schedule and compare every tick 0..20 bit-for-bit!
+    SceneBundleRuntime cpp_rt;
+    SceneBundleRuntimeLoadOptions opts;
+    opts.allow_f32_preview = allow_f32;
+    opts.start_paused = true;
+    const SceneBundleRuntimeLoadResult load_res = cpp_rt.Load(isolated_bundle_dir.string(), opts);
+    ASSERT_TRUE(load_res.ok) << load_res.error;
+
+    auto compare_tick = [&](std::uint64_t tick_idx) {
+        Json cpp_obs = SceneBundleRuntime::ToJson(cpp_rt.GetObservation());
+        PhysicsGeneralizedState cpp_gen;
+        ASSERT_TRUE(cpp_rt.QueryGeneralizedState(&cpp_gen));
+        cpp_obs["generalized_state"] = SceneBundleRuntime::ToJson(cpp_gen);
+        cpp_obs["paused"] = false;
+
+        Json cli_obs = cli_report["trajectory"][static_cast<std::size_t>(tick_idx)];
+        cli_obs["paused"] = false;
+        EXPECT_EQ(cpp_obs, cli_obs) << "Bit-exact C++ vs CLI mismatch at tick " << tick_idx;
+    };
+
+    compare_tick(0);
+    for (std::uint64_t t = 0; t < 20; ++t) {
+        if (t == 0) {
+            JointControllerGains g;
+            g.position_stiffness = static_cast<RealType>(80.0);
+            g.velocity_damping = static_cast<RealType>(7.5);
+            ASSERT_TRUE(cpp_rt.SetJointGains("arm_bot", "shoulder_joint", g));
+            ASSERT_TRUE(cpp_rt.SetJointControl("arm_bot", "shoulder_joint", PhysicsJointControlMode::Position, 0.4));
+        } else if (t == 5) {
+            JointControllerCommand cmd;
+            cmd.mode = PhysicsJointControlMode::Effort;
+            cmd.target_effort = static_cast<RealType>(1.75);
+            ASSERT_TRUE(cpp_rt.SetJointCommand("arm_bot", "wrist_joint", cmd));
+        } else if (t == 9) {
+            ASSERT_TRUE(cpp_rt.SetLinkExternalForce(
+                    "payload_box", "payload_box", {0.9, 0.0, 0.1}, {1.25, -0.5, 0.0}));
+        } else if (t == 14) {
+            cpp_rt.ClearExternalForces();
+        } else if (t == 16) {
+            ASSERT_TRUE(cpp_rt.ClearJointGains("arm_bot", "shoulder_joint"));
+        }
+        const BundleRuntimeStepResult sr = cpp_rt.Step(1);
+        ASSERT_TRUE(sr.ok) << sr.error;
+        compare_tick(t + 1);
+    }
+
+    EXPECT_FALSE(std::filesystem::exists(home_dir / "imgui.ini"));
+    EXPECT_FALSE(std::filesystem::exists(cwd_dir / "imgui.ini"));
+}
+
+TEST(SceneBundleRuntimeTest, cli_rejects_out_of_range_controls_and_distinguishes_unchecked_trajectory) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    const std::string cli_bin = GOBOT_BUNDLE_RUN_BIN;
+    ASSERT_TRUE(std::filesystem::is_regular_file(cli_bin)) << cli_bin;
+
+    TempDirGuard root_guard("s47b3_cli_p2_guards");
+    const std::filesystem::path src_proj_dir = root_guard.dir / "authoring_proj";
+    const std::filesystem::path bundle_dir = root_guard.dir / "standalone_bundle";
+    const std::filesystem::path home_dir = root_guard.dir / "home";
+    const std::filesystem::path cwd_dir = root_guard.dir / "cwd";
+    std::filesystem::create_directories(src_proj_dir);
+    std::filesystem::create_directories(home_dir);
+    std::filesystem::create_directories(cwd_dir);
+
+    const bool allow_f32 = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    {
+        ProjectSettings ps{false};
+        ProjectSettings::Scope ps_scope(&ps);
+        ASSERT_TRUE(ps.SetProjectPath(src_proj_dir.string()));
+        SceneInitializer::Init();
+
+        Node3D* workcell = CreateRuntimeTestWorkcell();
+        ASSERT_NE(workcell, nullptr);
+        auto packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(workcell));
+        ASSERT_TRUE(ResourceSaver::Save(packed, (src_proj_dir / "workcell.jscn").string()));
+        delete workcell;
+
+        ReadOnlySceneExportOptions exp_opts;
+        exp_opts.require_double_precision = !allow_f32;
+        exp_opts.include_compiled_mujoco_artifact = true;
+        exp_opts.check_initial_self_contacts = false;
+        const ReadOnlySceneExportResult exported =
+                ReadOnlySceneExtractor::LoadAndExtractFromPath("res://workcell.jscn", exp_opts);
+        ASSERT_TRUE(exported.ok) << exported.error;
+        std::string werr;
+        ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(exported, bundle_dir.string(), &werr)) << werr;
+
+        SceneInitializer::Destroy();
+    }
+    std::filesystem::remove_all(src_proj_dir);
+
+    auto make_run_args = [&](std::vector<std::string> extra) {
+        std::vector<std::string> args = {cli_bin, "run", "--bundle", bundle_dir.string()};
+        if (allow_f32) args.push_back("--allow-f32");
+        args.insert(args.end(), extra.begin(), extra.end());
+        return args;
+    };
+
+    // P2-1a: Default rejects control action at tick == steps (even if action targets an invalid joint).
+    const std::filesystem::path oob_controls_path = root_guard.dir / "controls_oob.json";
+    const Json oob_controls{
+            {"schema_version", 1},
+            {"actions",
+             Json::array({
+                     Json{{"tick", 0},
+                          {"op", "set_joint_control"},
+                          {"robot", "arm_bot"},
+                          {"joint", "shoulder_joint"},
+                          {"mode", "position"},
+                          {"target", 0.2}},
+                     Json{{"tick", 16},
+                          {"op", "set_joint_control"},
+                          {"robot", "arm_bot"},
+                          {"joint", "nonexistent_joint"},
+                          {"mode", "position"},
+                          {"target", 0.5}},
+                     Json{{"tick", 20}, {"op", "clear_external_forces"}},
+             })},
+    };
+    WriteWholeFile(oob_controls_path, oob_controls.dump(2) + "\n");
+
+    const CliSubprocessResult reject_oob = RunCliDisplayFree(
+            make_run_args({"--steps", "16", "--controls", oob_controls_path.string()}),
+            home_dir,
+            cwd_dir);
+    EXPECT_EQ(reject_oob.exit_code, 2);
+    EXPECT_NE(reject_oob.stderr_text.find("tick >= --steps"), std::string::npos) << reject_oob.stderr_text;
+    EXPECT_NE(reject_oob.stderr_text.find("--allow-truncated-controls"), std::string::npos)
+            << reject_oob.stderr_text;
+
+    // P2-1b: --steps 0 rejects action at tick == 0 by default.
+    const std::filesystem::path tick0_controls_path = root_guard.dir / "controls_tick0.json";
+    const Json tick0_controls{
+            {"schema_version", 1},
+            {"actions",
+             Json::array({
+                     Json{{"tick", 0}, {"op", "clear_external_forces"}},
+             })},
+    };
+    WriteWholeFile(tick0_controls_path, tick0_controls.dump(2) + "\n");
+
+    const CliSubprocessResult reject_steps0 = RunCliDisplayFree(
+            make_run_args({"--steps", "0", "--controls", tick0_controls_path.string()}),
+            home_dir,
+            cwd_dir);
+    EXPECT_EQ(reject_steps0.exit_code, 2);
+
+    // P2-1c: Explicit --allow-truncated-controls executes in-range actions and reports unexecuted count.
+    const CliSubprocessResult allow_oob = RunCliDisplayFree(
+            make_run_args({"--steps",
+                           "16",
+                           "--controls",
+                           oob_controls_path.string(),
+                           "--allow-truncated-controls"}),
+            home_dir,
+            cwd_dir);
+    ASSERT_EQ(allow_oob.exit_code, 0) << allow_oob.stderr_text;
+    const Json allow_oob_doc = Json::parse(allow_oob.stdout_text);
+    EXPECT_TRUE(allow_oob_doc["ok"].get<bool>());
+    EXPECT_TRUE(allow_oob_doc["controls"]["provided"].get<bool>());
+    EXPECT_TRUE(allow_oob_doc["controls"]["allow_truncated"].get<bool>());
+    EXPECT_EQ(allow_oob_doc["controls"]["total_actions"].get<std::uint64_t>(), 3U);
+    EXPECT_EQ(allow_oob_doc["controls"]["executed_actions"].get<std::uint64_t>(), 1U);
+    EXPECT_EQ(allow_oob_doc["controls"]["unexecuted_actions"].get<std::uint64_t>(), 2U);
+    EXPECT_FALSE(allow_oob_doc["reset_check"]["requested"].get<bool>());
+    EXPECT_FALSE(allow_oob_doc["reset_check"]["trajectory_checked"].get<bool>());
+    EXPECT_TRUE(allow_oob_doc["reset_check"]["trajectory_exact"].is_null());
+
+    // P2-1d: Boundary action at tick == steps - 1 (15) still executes and fails on nonexistent joint.
+    const std::filesystem::path bad_t15_path = root_guard.dir / "controls_bad_t15.json";
+    const Json bad_t15_controls{
+            {"schema_version", 1},
+            {"actions",
+             Json::array({
+                     Json{{"tick", 15},
+                          {"op", "set_joint_control"},
+                          {"robot", "arm_bot"},
+                          {"joint", "nonexistent_joint"},
+                          {"mode", "position"},
+                          {"target", 0.5}},
+             })},
+    };
+    WriteWholeFile(bad_t15_path, bad_t15_controls.dump(2) + "\n");
+
+    const CliSubprocessResult bad_t15_res = RunCliDisplayFree(
+            make_run_args({"--steps", "16", "--controls", bad_t15_path.string()}),
+            home_dir,
+            cwd_dir);
+    EXPECT_EQ(bad_t15_res.exit_code, 1);
+    const Json bad_t15_doc = Json::parse(bad_t15_res.stdout_text);
+    EXPECT_FALSE(bad_t15_doc["ok"].get<bool>());
+    EXPECT_EQ(bad_t15_doc["error_code"].get<std::string>(), "runtime_step_error");
+
+    // P2-2a: --reset-check WITHOUT --record-trajectory reports trajectory_checked=false, trajectory_exact=null.
+    const CliSubprocessResult reset_no_traj = RunCliDisplayFree(
+            make_run_args({"--steps", "10", "--reset-check"}),
+            home_dir,
+            cwd_dir);
+    ASSERT_EQ(reset_no_traj.exit_code, 0) << reset_no_traj.stderr_text;
+    const Json reset_no_traj_doc = Json::parse(reset_no_traj.stdout_text);
+    EXPECT_TRUE(reset_no_traj_doc["ok"].get<bool>());
+    EXPECT_TRUE(reset_no_traj_doc["reset_check"]["requested"].get<bool>());
+    EXPECT_TRUE(reset_no_traj_doc["reset_check"]["passed"].get<bool>());
+    EXPECT_TRUE(reset_no_traj_doc["reset_check"]["initial_state_exact"].get<bool>());
+    EXPECT_TRUE(reset_no_traj_doc["reset_check"]["final_state_exact"].get<bool>());
+    EXPECT_FALSE(reset_no_traj_doc["reset_check"]["trajectory_checked"].get<bool>());
+    EXPECT_TRUE(reset_no_traj_doc["reset_check"]["trajectory_exact"].is_null());
+
+    // P2-2b: --reset-check WITH --record-trajectory reports trajectory_checked=true, trajectory_exact=true.
+    const CliSubprocessResult reset_with_traj = RunCliDisplayFree(
+            make_run_args({"--steps", "10", "--reset-check", "--record-trajectory"}),
+            home_dir,
+            cwd_dir);
+    ASSERT_EQ(reset_with_traj.exit_code, 0) << reset_with_traj.stderr_text;
+    const Json reset_with_traj_doc = Json::parse(reset_with_traj.stdout_text);
+    EXPECT_TRUE(reset_with_traj_doc["ok"].get<bool>());
+    EXPECT_TRUE(reset_with_traj_doc["reset_check"]["requested"].get<bool>());
+    EXPECT_TRUE(reset_with_traj_doc["reset_check"]["passed"].get<bool>());
+    EXPECT_TRUE(reset_with_traj_doc["reset_check"]["initial_state_exact"].get<bool>());
+    EXPECT_TRUE(reset_with_traj_doc["reset_check"]["final_state_exact"].get<bool>());
+    EXPECT_TRUE(reset_with_traj_doc["reset_check"]["trajectory_checked"].get<bool>());
+    ASSERT_TRUE(reset_with_traj_doc["reset_check"]["trajectory_exact"].is_boolean());
+    EXPECT_TRUE(reset_with_traj_doc["reset_check"]["trajectory_exact"].get<bool>());
+
+    EXPECT_FALSE(std::filesystem::exists(home_dir / "imgui.ini"));
+    EXPECT_FALSE(std::filesystem::exists(cwd_dir / "imgui.ini"));
+}
+
+TEST(SceneBundleRuntimeTest, cross_precision_f64_bundle_reset_preserves_bit_exact_initial_qacc) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend unavailable";
+    }
+
+    TempProject proj("cross_prec_reset");
+    TempDirGuard tmp("cross_prec_reset_bundle");
+
+    // Use exact dyadic (power-of-two) link coordinates & joint angles so geometry is exact in both
+    // f32 and f64, with a horizontal arm so gravity (-9.80665) produces non-zero initial qacc[0].
+    auto* root = Object::New<Node3D>();
+    root->SetName("CrossPrecScene");
+    root->SetStableId("cross_prec_scene");
+
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetFixedTimeStep(static_cast<RealType>(0.004));
+    ps->SetGravity(Vector3(0.0, 0.0, static_cast<RealType>(-9.80665)));
+    root->AddChild(ps);
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("pendulum_bot");
+    robot->SetStableId("pendulum_bot");
+    root->AddChild(robot);
+
+    auto* base = Object::New<Link3D>();
+    base->SetName("base_link");
+    base->SetStableId("base_link");
+    base->SetPosition(Vector3(0.0, 0.0, static_cast<RealType>(0.5)));
+    base->SetHasInertial(true);
+    base->SetMass(static_cast<RealType>(4.0));
+    base->SetInertiaDiagonal(Vector3(0.0625, 0.0625, 0.0625));
+    auto* base_col = Object::New<CollisionShape3D>();
+    base_col->SetName("base_col");
+    base_col->SetStableId("base_col");
+    base_col->SetShape(MakeBox(0.125, 0.125, 0.125));
+    base->AddChild(base_col);
+    robot->AddChild(base);
+
+    auto* arm = Object::New<Link3D>();
+    arm->SetName("arm_link");
+    arm->SetStableId("arm_link");
+    arm->SetPosition(Vector3(static_cast<RealType>(0.25), 0.0, 0.0));
+    arm->SetHasInertial(true);
+    arm->SetMass(static_cast<RealType>(1.0));
+    arm->SetInertiaDiagonal(Vector3(0.03125, 0.03125, 0.03125));
+    auto* arm_col = Object::New<CollisionShape3D>();
+    arm_col->SetName("arm_col");
+    arm_col->SetStableId("arm_col");
+    arm_col->SetShape(MakeBox(0.25, 0.0625, 0.0625));
+    arm->AddChild(arm_col);
+    base->AddChild(arm);
+
+    auto* hinge = Object::New<Joint3D>();
+    hinge->SetName("hinge");
+    hinge->SetStableId("hinge");
+    hinge->SetParentLink("base_link");
+    hinge->SetChildLink("arm_link");
+    hinge->SetJointType(JointType::Revolute);
+    hinge->SetAxis(Vector3(0.0, 1.0, 0.0));
+    hinge->SetPosition(Vector3(static_cast<RealType>(-0.125), 0.0, 0.0));
+    hinge->SetLowerLimit(static_cast<RealType>(-1.5));
+    hinge->SetUpperLimit(static_cast<RealType>(1.5));
+    hinge->SetDriveMode(JointDriveMode::Position);
+    hinge->SetDriveStiffness(static_cast<RealType>(32.0));
+    hinge->SetDriveDamping(static_cast<RealType>(4.0));
+    hinge->SetInitialPosition(static_cast<RealType>(0.25));
+    arm->AddChild(hinge);
+
+    const std::filesystem::path bundle_dir = tmp.dir / "bundle_f64_strict";
+    std::string export_err;
+    ASSERT_TRUE(ExportWorkcellBundle(root, bundle_dir, /*include_mujoco_artifact=*/true, &export_err))
+            << export_err;
+    Object::Delete(root);
+
+    // Ensure the bundle encodes exact non-float32-representable double gravity (-9.80665) and
+    // timestep (0.004) in both XML and descriptor as a strict f64 bundle so f32 builds exercise
+    // cross-precision Load() vs Reset() mjOption preservation.
+    std::string xml = ReadWholeFile(bundle_dir / "compiled_model.xml");
+    const std::regex gravity_re(R"(gravity="[^"]*")");
+    const std::regex timestep_re(R"(timestep="[^"]*")");
+    ASSERT_TRUE(std::regex_search(xml, gravity_re));
+    ASSERT_TRUE(std::regex_search(xml, timestep_re));
+    xml = std::regex_replace(xml, gravity_re, "gravity=\"0 0 -9.80665\"", std::regex_constants::format_first_only);
+    xml = std::regex_replace(xml, timestep_re, "timestep=\"0.004\"", std::regex_constants::format_first_only);
+    WriteWholeFile(bundle_dir / "compiled_model.xml", xml);
+
+    Json desc = Json::parse(ReadWholeFile(bundle_dir / "scene_descriptor.v1.json"));
+    desc["physics_settings"]["gravity_mps2"] = Json::array({0.0, 0.0, -9.80665});
+    desc["physics_settings"]["fixed_time_step_s"] = 0.004;
+    desc["provenance"]["build_real_precision"] = "f64";
+    desc["provenance"]["allow_f32_preview"] = false;
+    desc["compiled_physics_artifact"]["xml_sha256"] = ReadOnlySceneExtractor::ComputeSha256Hex(xml);
+    WriteWholeFile(bundle_dir / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+
+    Json manifest = Json::parse(ReadWholeFile(bundle_dir / "manifest.json"));
+    manifest["build_real_precision"] = "f64";
+    manifest["allow_f32_preview"] = false;
+    WriteWholeFile(bundle_dir / "manifest.json", manifest.dump(2) + "\n");
+    ReSignBundleDirectory(bundle_dir);
+
+    SceneBundleRuntime rt;
+    SceneBundleRuntimeLoadOptions opts;
+    opts.allow_f32_preview = false; // Strict f64 acceptance on both f32 and f64 builds!
+    opts.start_paused = true;
+    const SceneBundleRuntimeLoadResult load_res = rt.Load(bundle_dir.string(), opts);
+    ASSERT_TRUE(load_res.ok) << load_res.error;
+
+    PhysicsGeneralizedState gen_load_t0;
+    ASSERT_TRUE(rt.QueryGeneralizedState(&gen_load_t0));
+    ASSERT_FALSE(gen_load_t0.qacc.empty());
+    EXPECT_GT(std::abs(gen_load_t0.qacc[0]), 0.1);
+    ASSERT_TRUE(rt.Step(10).ok);
+    PhysicsGeneralizedState gen_ep0_t10;
+    ASSERT_TRUE(rt.QueryGeneralizedState(&gen_ep0_t10));
+
+    ASSERT_TRUE(rt.Reset());
+    PhysicsGeneralizedState gen_reset_t0;
+    ASSERT_TRUE(rt.QueryGeneralizedState(&gen_reset_t0));
+
+    EXPECT_EQ(gen_load_t0.qpos0, gen_reset_t0.qpos0);
+    EXPECT_EQ(gen_load_t0.qpos, gen_reset_t0.qpos);
+    EXPECT_EQ(gen_load_t0.qvel, gen_reset_t0.qvel);
+    EXPECT_EQ(gen_load_t0.ctrl, gen_reset_t0.ctrl);
+    EXPECT_EQ(gen_load_t0.qacc, gen_reset_t0.qacc);
+
+    ASSERT_TRUE(rt.Step(10).ok);
+    PhysicsGeneralizedState gen_ep1_t10;
+    ASSERT_TRUE(rt.QueryGeneralizedState(&gen_ep1_t10));
+    EXPECT_EQ(gen_ep0_t10.qpos, gen_ep1_t10.qpos);
+    EXPECT_EQ(gen_ep0_t10.qvel, gen_ep1_t10.qvel);
+    EXPECT_EQ(gen_ep0_t10.qacc, gen_ep1_t10.qacc);
+}
+#endif
 #endif

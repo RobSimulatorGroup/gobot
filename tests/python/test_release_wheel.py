@@ -143,6 +143,31 @@ class ReleaseWheelTests(unittest.TestCase):
             verify_release_wheel.verify_wheel(non_exec_wheel),
         )
 
+    def test_bundle_run_cli_and_wrapper_are_required_and_executable(self):
+        for missing in ("gobot/gobot_bundle_run", "gobot_cli/bundle_run.py"):
+            wheel = self.make_wheel(omit=(missing,))
+            self.assertIn("missing payload: " + missing, verify_release_wheel.verify_wheel(wheel))
+        wheel_no_cli = self.make_wheel(omit=("gobot/gobot_bundle_run",))
+        with self.assertRaisesRegex(RuntimeError, "gobot_bundle_run"):
+            smoke_installed_wheel.verify_payload(self.installed_payload(wheel_no_cli))
+
+        non_exec_wheel = self.root / "non_exec_bundle_run.whl"
+        base_wheel = self.make_wheel()
+        with ZipFile(base_wheel) as src, ZipFile(non_exec_wheel, "w") as dst:
+            for item in src.infolist():
+                data = src.read(item.filename)
+                info = ZipInfo(item.filename)
+                info.external_attr = (
+                    (stat.S_IFREG | 0o644) << 16
+                    if item.filename == "gobot/gobot_bundle_run"
+                    else item.external_attr
+                )
+                dst.writestr(info, data)
+        self.assertIn(
+            "gobot/gobot_bundle_run is not executable",
+            verify_release_wheel.verify_wheel(non_exec_wheel),
+        )
+
     def test_cmake_installs_current_example_and_excludes_retired_local_policies(self):
         # Exercise the production examples install rule without building native
         # runtimes or copying unrelated large sample assets.

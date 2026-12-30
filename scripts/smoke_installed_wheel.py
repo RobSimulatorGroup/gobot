@@ -14,6 +14,7 @@ import tempfile
 
 
 NATIVE_PAYLOAD = (
+    "gobot_bundle_run",
     "gobot_scene_export",
     "libgobot_libuipc_solver.so",
     "libgobot.so",
@@ -122,6 +123,7 @@ def verify_payload(package_root: Path) -> None:
 def main() -> int:
     import gobot
     from gobot import _coal_native
+    from gobot_cli import bundle_run as bundle_run_launcher
     from gobot_cli import editor as editor_launcher
     from gobot_cli import scene_export as scene_export_launcher
 
@@ -245,6 +247,23 @@ def Xform "World"
     if not info_doc.get("ok") or info_doc.get("build_real_precision") not in {"f32", "f64"}:
         raise RuntimeError(f"unexpected gobot_scene_export info payload: {info_doc!r}")
 
+    bundle_run_bin = bundle_run_launcher._find_bundle_run_executable()
+    if bundle_run_bin.resolve() != (package_root / "gobot_bundle_run").resolve():
+        raise RuntimeError(
+            "gobot-bundle-run launcher did not resolve the installed gobot_bundle_run binary"
+        )
+    bundle_run_env = bundle_run_launcher._with_bundle_run_environment()
+    bundle_run_info = subprocess.run(
+        [str(bundle_run_bin), "info", "--json"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=bundle_run_env,
+    )
+    bundle_info_doc = json.loads(bundle_run_info.stdout)
+    if not bundle_info_doc.get("ok") or bundle_info_doc.get("build_real_precision") not in {"f32", "f64"}:
+        raise RuntimeError(f"unexpected gobot_bundle_run info payload: {bundle_info_doc!r}")
+
     unexpected_missing: dict[str, set[str]] = {}
     for relative_path in ELF_PAYLOAD:
         missing = missing_libraries(package_root / relative_path)
@@ -254,6 +273,9 @@ def Xform "World"
     cli_missing = missing_libraries(scene_export_bin, env=scene_export_env) - ALLOWED_MISSING_LIBRARIES
     if cli_missing:
         unexpected_missing["gobot_scene_export"] = cli_missing
+    bundle_cli_missing = missing_libraries(bundle_run_bin, env=bundle_run_env) - ALLOWED_MISSING_LIBRARIES
+    if bundle_cli_missing:
+        unexpected_missing["gobot_bundle_run"] = bundle_cli_missing
     if unexpected_missing:
         details = "; ".join(
             f"{path}: {', '.join(sorted(libraries))}"

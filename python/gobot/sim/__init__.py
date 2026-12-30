@@ -11,7 +11,9 @@ import importlib
 from typing import Any
 
 from .._core import (
+    BundleRuntimeCheckpoint, BundleRuntimeStepResult,
     JointControllerCommand, JointControllerGains, PhysicsJointControlMode,
+    SceneBundleLoadErrorCode, SceneBundleRuntime, SceneBundleRuntimeLoadResult,
     SimulationCompletion, SimulationEnvironmentClock,
     SimulationEnvironmentProgress, SimulationMicrostepResult, SimulationRuntimeInfo,
     SimulationSnapshot, SimulationStepResult,
@@ -397,12 +399,17 @@ class ProviderPlaySession:
 
 
 __all__ = [
+    "BundleRuntimeCheckpoint",
+    "BundleRuntimeStepResult",
     "JointControllerCommand",
     "JointControllerGains",
     "PhysicsJointControlMode",
     "ProviderCapabilities",
     "ProviderPlaySession",
     "ProviderUnavailableError",
+    "SceneBundleLoadErrorCode",
+    "SceneBundleRuntime",
+    "SceneBundleRuntimeLoadResult",
     "SimulationSession",
     "SimulationStepError",
     "AsyncSimulationSession",
