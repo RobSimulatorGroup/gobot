@@ -186,7 +186,7 @@ public:
         this->linear() = quaternion.normalized().toRotationMatrix();
     }
 
-    void SetQuaternionScaled(const Quaternion<Scalar> &quaternion, const Vector3 &scale) {
+    void SetQuaternionScaled(const Quaternion<Scalar> &quaternion, const Matrix<Scalar, 3, 1> &scale) {
         static_assert(Dim == 3 && Mode == Eigen::Affine, "GetEulerAngleNormalized can only called when Dim is 3");
 
         this->SetQuaternion(quaternion);
@@ -327,7 +327,7 @@ public:
         }
     }
     
-    void SetEulerAngleScaled(const EulerAngle<Scalar> &angles, const Vector3 &scale, EulerOrder euler_order) {
+    void SetEulerAngleScaled(const EulerAngle<Scalar> &angles, const Matrix<Scalar, 3, 1> &scale, EulerOrder euler_order) {
         static_assert(Dim == 3 && Mode == Eigen::Affine, "GetEulerAngleNormalized can only called when Dim is 3");
 
         this->SetEulerAngle(angles, euler_order);

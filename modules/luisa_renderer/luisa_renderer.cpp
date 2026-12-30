@@ -273,10 +273,22 @@ float3x3 ToLuisaMatrix3(const gobot::Matrix3& matrix) {
 
 float4x4 ToLuisaMatrix(const gobot::Matrix4& matrix) {
     return make_float4x4(
-            make_float4(matrix(0, 0), matrix(1, 0), matrix(2, 0), matrix(3, 0)),
-            make_float4(matrix(0, 1), matrix(1, 1), matrix(2, 1), matrix(3, 1)),
-            make_float4(matrix(0, 2), matrix(1, 2), matrix(2, 2), matrix(3, 2)),
-            make_float4(matrix(0, 3), matrix(1, 3), matrix(2, 3), matrix(3, 3)));
+            make_float4(static_cast<float>(matrix(0, 0)),
+                        static_cast<float>(matrix(1, 0)),
+                        static_cast<float>(matrix(2, 0)),
+                        static_cast<float>(matrix(3, 0))),
+            make_float4(static_cast<float>(matrix(0, 1)),
+                        static_cast<float>(matrix(1, 1)),
+                        static_cast<float>(matrix(2, 1)),
+                        static_cast<float>(matrix(3, 1))),
+            make_float4(static_cast<float>(matrix(0, 2)),
+                        static_cast<float>(matrix(1, 2)),
+                        static_cast<float>(matrix(2, 2)),
+                        static_cast<float>(matrix(3, 2))),
+            make_float4(static_cast<float>(matrix(0, 3)),
+                        static_cast<float>(matrix(1, 3)),
+                        static_cast<float>(matrix(2, 3)),
+                        static_cast<float>(matrix(3, 3))));
 }
 
 std::array<float, 16> ToFloatMatrix(const gobot::Matrix4& matrix) {

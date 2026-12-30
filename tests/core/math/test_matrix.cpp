@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <gobot/log.hpp>
 #include <gobot/core/math/matrix.hpp>
 #include <gobot/core/io/variant_serializer.hpp>
@@ -65,4 +66,31 @@ TEST(TestMatrix, test_perspective) {
 //    for (int i = 0; i < 16 ; i++) {
 //        ASSERT_FLOAT_EQ(data[i], perspective.data()[i]);
 //    }
+}
+
+TEST(TestMatrix, perspective_preserves_scalar_precision_for_double_and_float) {
+    using namespace gobot;
+
+    constexpr double fovy_d = 60.0;
+    constexpr double aspect_d = 1.5;
+    constexpr double near_d = 0.1;
+    constexpr double far_d = 100.0;
+    const double expected_c = 1.0 / std::tan(fovy_d * (Math_PI / 360.0));
+    const double expected_recip = 1.0 / (near_d - far_d);
+
+    const Matrix4d proj_rh_d = Matrix4d::Perspective(fovy_d, aspect_d, near_d, far_d, Handedness::Right);
+    EXPECT_NEAR(proj_rh_d(0, 0), expected_c / aspect_d, 1.0e-14);
+    EXPECT_NEAR(proj_rh_d(1, 1), expected_c, 1.0e-14);
+    EXPECT_NEAR(proj_rh_d(2, 2), (near_d + far_d) * expected_recip, 1.0e-14);
+    EXPECT_NEAR(proj_rh_d(2, 3), 2.0 * near_d * far_d * expected_recip, 1.0e-14);
+    EXPECT_DOUBLE_EQ(proj_rh_d(3, 2), -1.0);
+
+    const Matrix4d proj_lh_d = Matrix4d::Perspective(fovy_d, aspect_d, near_d, far_d, Handedness::Left);
+    EXPECT_NEAR(proj_lh_d(2, 2), -(near_d + far_d) * expected_recip, 1.0e-14);
+    EXPECT_DOUBLE_EQ(proj_lh_d(3, 2), 1.0);
+
+    const Matrix4f proj_rh_f = Matrix4f::Perspective(60.0f, 1.5f, 0.1f, 100.0f, Handedness::Right);
+    EXPECT_NEAR(proj_rh_f(0, 0), static_cast<float>(expected_c / aspect_d), 1.0e-6f);
+    EXPECT_NEAR(proj_rh_f(1, 1), static_cast<float>(expected_c), 1.0e-6f);
+    EXPECT_FLOAT_EQ(proj_rh_f(3, 2), -1.0f);
 }
