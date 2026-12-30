@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <type_traits>
 
 namespace gobot {
@@ -17,98 +18,63 @@ namespace gobot {
 namespace {
 
 bool IsLinearOrthogonal(const Matrix3 &linear) {
-    constexpr RealType kEps = std::is_same_v<RealType, double>
+    constexpr RealType kOrthoEps = std::is_same_v<RealType, double>
             ? static_cast<RealType>(1e-12)
             : static_cast<RealType>(1e-5);
-    const RealType n0 = linear.col(0).norm();
-    const RealType n1 = linear.col(1).norm();
-    const RealType n2 = linear.col(2).norm();
-    if (n0 > kEps && n1 > kEps &&
-        std::abs(linear.col(0).dot(linear.col(1))) > kEps * n0 * n1) {
-        return false;
-    }
-    if (n0 > kEps && n2 > kEps &&
-        std::abs(linear.col(0).dot(linear.col(2))) > kEps * n0 * n2) {
-        return false;
-    }
-    if (n1 > kEps && n2 > kEps &&
-        std::abs(linear.col(1).dot(linear.col(2))) > kEps * n1 * n2) {
-        return false;
-    }
-    return true;
-}
-
-void OrthogonalizeLinearPreservingReflection(Matrix3 &linear) {
-    constexpr RealType kNormEps = std::is_same_v<RealType, double>
-            ? static_cast<RealType>(1e-12)
-            : static_cast<RealType>(1e-6);
-
-    const RealType col_norms[3] = {
+    constexpr RealType kMinNorm = std::numeric_limits<RealType>::min();
+    const RealType norms[3] = {
             linear.col(0).norm(),
             linear.col(1).norm(),
             linear.col(2).norm()
     };
+    for (int i = 0; i < 3; ++i) {
+        if (norms[i] <= kMinNorm) {
+            continue;
+        }
+        for (int j = i + 1; j < 3; ++j) {
+            if (norms[j] > kMinNorm &&
+                std::abs(linear.col(i).dot(linear.col(j))) > kOrthoEps * norms[i] * norms[j]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
 
-    // Modified Gram-Schmidt preserves each non-singular column's half-space direction
-    // (so det(basis) keeps the sign of det(linear)), avoiding the sign inversion that
-    // happens when Gram-Schmidt is combined with signed GetScale().
-    Vector3 basis[3] = {Vector3::Zero(), Vector3::Zero(), Vector3::Zero()};
-    bool valid[3] = {false, false, false};
+void OrthogonalizeLinear(Matrix3 &linear) {
+    // Re-orthogonalized Modified Gram-Schmidt projection: keeps each column's
+    // orthogonal residual without fabricating perpendicular axes or inflating
+    // collapsed dimensions. Preserves determinant (including reflection sign)
+    // on non-degenerate sheared matrices and zeroes linearly dependent columns.
+    constexpr RealType kDependentEps = std::is_same_v<RealType, double>
+            ? static_cast<RealType>(1e-12)
+            : static_cast<RealType>(1e-5);
+    constexpr RealType kMinNorm = std::numeric_limits<RealType>::min();
+
+    Vector3 basis[3];
+    bool has_basis[3] = {false, false, false};
 
     for (int i = 0; i < 3; ++i) {
-        if (col_norms[i] <= kNormEps) {
+        const RealType orig_norm = linear.col(i).norm();
+        if (orig_norm <= kMinNorm) {
+            linear.col(i).setZero();
             continue;
         }
         Vector3 v = linear.col(i);
-        for (int j = 0; j < i; ++j) {
-            if (valid[j]) {
-                v -= basis[j] * basis[j].dot(v);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int j = 0; j < i; ++j) {
+                if (has_basis[j]) {
+                    v -= basis[j] * basis[j].dot(v);
+                }
             }
         }
         const RealType v_norm = v.norm();
-        if (v_norm > kNormEps * col_norms[i]) {
+        if (v_norm > kDependentEps * orig_norm && v_norm > kMinNorm) {
             basis[i] = v / v_norm;
-            valid[i] = true;
-        }
-    }
-
-    const auto pick_orthogonal_unit = [](const Vector3 &u) -> Vector3 {
-        const Vector3 ref = std::abs(u.x()) < static_cast<RealType>(0.9)
-                ? Vector3::UnitX()
-                : Vector3::UnitY();
-        return (ref - u * u.dot(ref)).normalized();
-    };
-
-    for (int i = 0; i < 3; ++i) {
-        if (valid[i] || col_norms[i] <= kNormEps) {
-            continue;
-        }
-        int valid_indices[3] = {0, 0, 0};
-        int valid_count = 0;
-        for (int k = 0; k < 3; ++k) {
-            if (valid[k]) {
-                valid_indices[valid_count++] = k;
-            }
-        }
-        if (valid_count == 2) {
-            const Vector3 w = basis[valid_indices[0]].cross(basis[valid_indices[1]]);
-            const RealType w_norm = w.norm();
-            basis[i] = w_norm > kNormEps
-                    ? (w / w_norm)
-                    : pick_orthogonal_unit(basis[valid_indices[0]]);
-        } else if (valid_count == 1) {
-            basis[i] = pick_orthogonal_unit(basis[valid_indices[0]]);
+            has_basis[i] = true;
+            linear.col(i) = v;
         } else {
-            basis[i] = Vector3::Unit(i);
-        }
-        valid[i] = true;
-    }
-
-    for (int i = 0; i < 3; ++i) {
-        if (col_norms[i] <= kNormEps) {
             linear.col(i).setZero();
-        } else {
-            linear.col(i) = basis[i] * col_norms[i];
         }
     }
 }
@@ -243,8 +209,8 @@ void Node3D::SetRotationEditMode(RotationEditMode mode) {
         !(dirty_ & DIRTY_LOCAL_TRANSFORM) &&
         local_transform_has_raw_matrix_) {
         Matrix3 linear = local_transform_.linear();
-        if (!IsLinearOrthogonal(linear)) {
-            OrthogonalizeLinearPreservingReflection(linear);
+        if (linear.allFinite() && !IsLinearOrthogonal(linear)) {
+            OrthogonalizeLinear(linear);
             local_transform_.linear() = linear;
             euler_degrees_cache_.reset();
             dirty_ |= DIRTY_EULER_AND_SCALE;

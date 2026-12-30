@@ -10,6 +10,8 @@
 
 #include <cmath>
 #include <functional>
+#include <limits>
+#include <type_traits>
 #include <vector>
 
 #include <gobot/scene/node_3d.hpp>
@@ -906,21 +908,19 @@ TEST_F(TestNode3D, euler_degree_cache_invalidates_on_all_rotation_and_order_muta
     shear_and_scale(1, 1) = static_cast<RealType>(2.0);
     shear_and_scale(2, 2) = static_cast<RealType>(-3.0);
     sheared_mirrored.linear() = sheared_mirrored.linear() * shear_and_scale;
-    const RealType sheared_c0_norm = sheared_mirrored.linear().col(0).norm();
-    const RealType sheared_c1_norm = sheared_mirrored.linear().col(1).norm();
-    const RealType sheared_c2_norm = sheared_mirrored.linear().col(2).norm();
-    ASSERT_LT(sheared_mirrored.linear().determinant(), static_cast<RealType>(0.0));
+    const RealType sheared_det = sheared_mirrored.linear().determinant();
+    ASSERT_NEAR(sheared_det, -6.0, 1e-4);
 
     node1->SetTransform(sheared_mirrored);
     node1->SetRotationEditMode(Node3D::RotationEditMode::Euler);
     const Matrix3 post_ortho_linear = node1->GetTransform().linear();
-    EXPECT_LT(post_ortho_linear.determinant(), static_cast<RealType>(0.0));
+    EXPECT_NEAR(post_ortho_linear.determinant(), sheared_det, 1e-4);
     EXPECT_NEAR(post_ortho_linear.col(0).dot(post_ortho_linear.col(1)), 0.0, 1e-4);
     EXPECT_NEAR(post_ortho_linear.col(0).dot(post_ortho_linear.col(2)), 0.0, 1e-4);
     EXPECT_NEAR(post_ortho_linear.col(1).dot(post_ortho_linear.col(2)), 0.0, 1e-4);
-    EXPECT_NEAR(post_ortho_linear.col(0).norm(), sheared_c0_norm, 1e-4);
-    EXPECT_NEAR(post_ortho_linear.col(1).norm(), sheared_c1_norm, 1e-4);
-    EXPECT_NEAR(post_ortho_linear.col(2).norm(), sheared_c2_norm, 1e-4);
+    EXPECT_NEAR(post_ortho_linear.col(0).norm(), 1.0, 1e-4);
+    EXPECT_NEAR(post_ortho_linear.col(1).norm(), 2.0, 1e-4);
+    EXPECT_NEAR(post_ortho_linear.col(2).norm(), 3.0, 1e-4);
     const EulerAngle post_ortho_rad = node1->GetEuler();
     EXPECT_EQ(node1->GetEulerDegree(), (EulerAngle{
             RAD_TO_DEG(post_ortho_rad[0]),
@@ -1224,10 +1224,12 @@ TEST_F(TestNode3D, rotation_edit_mode_preserves_mirrored_and_scaled_transforms_a
 
     // 3. Genuinely sheared matrices (positive det, negative mirrored det, and zero-column rank-2):
     //    leaving RotationMatrix mode must produce identical orthogonalized results regardless of
-    //    passive reads, preserve reflection sign and column norms without NaN, and survive Pack/Instantiate.
+    //    passive reads, preserve determinant (including reflection sign) without NaN or inflating
+    //    collapsed axes, and survive Pack/Instantiate in both pack modes.
     struct ShearedCase {
         Matrix3 shear_and_scale;
-        int expected_det_sign; // +1, -1, or 0
+        Vector3 expected_residual_norms;
+        RealType expected_det;
     };
     Matrix3 pos_shear = Matrix3::Identity();
     pos_shear(0, 0) = static_cast<RealType>(1.5);
@@ -1244,9 +1246,9 @@ TEST_F(TestNode3D, rotation_edit_mode_preserves_mirrored_and_scaled_transforms_a
     zero_col_shear(2, 2) = static_cast<RealType>(-2.0);
 
     const std::vector<ShearedCase> sheared_cases{
-            {pos_shear, +1},
-            {neg_shear, -1},
-            {zero_col_shear, 0}};
+            {pos_shear, Vector3{1.5f, 2.0f, 3.0f}, static_cast<RealType>(9.0)},
+            {neg_shear, Vector3{1.5f, 2.0f, 3.0f}, static_cast<RealType>(-9.0)},
+            {zero_col_shear, Vector3{1.0f, 0.0f, 2.0f}, static_cast<RealType>(0.0)}};
 
     for (const ShearedCase& sc : sheared_cases) {
         Affine3 rot = Affine3::Identity();
@@ -1279,15 +1281,9 @@ TEST_F(TestNode3D, rotation_edit_mode_preserves_mirrored_and_scaled_transforms_a
             EXPECT_NEAR(ortho_tf.linear().col(0).dot(ortho_tf.linear().col(2)), 0.0, 1e-4);
             EXPECT_NEAR(ortho_tf.linear().col(1).dot(ortho_tf.linear().col(2)), 0.0, 1e-4);
             for (int c = 0; c < 3; ++c) {
-                EXPECT_NEAR(ortho_tf.linear().col(c).norm(), sheared_tf.linear().col(c).norm(), 1e-4);
+                EXPECT_NEAR(ortho_tf.linear().col(c).norm(), sc.expected_residual_norms[c], 1e-4);
             }
-            if (sc.expected_det_sign > 0) {
-                EXPECT_GT(ortho_tf.linear().determinant(), static_cast<RealType>(0.0));
-            } else if (sc.expected_det_sign < 0) {
-                EXPECT_LT(ortho_tf.linear().determinant(), static_cast<RealType>(0.0));
-            } else {
-                EXPECT_NEAR(ortho_tf.linear().determinant(), 0.0, 1e-5);
-            }
+            EXPECT_NEAR(ortho_tf.linear().determinant(), sc.expected_det, 1e-4);
 
             if (!call_passive_reads) {
                 ref_without_reads = ortho_tf;
@@ -1302,16 +1298,221 @@ TEST_F(TestNode3D, rotation_edit_mode_preserves_mirrored_and_scaled_transforms_a
                 ASSERT_NE(reloaded, nullptr);
                 EXPECT_TRUE(reloaded->GetTransform().matrix().isApprox(
                         ortho_tf.matrix(), static_cast<RealType>(1e-4)));
-                if (sc.expected_det_sign > 0) {
-                    EXPECT_GT(reloaded->GetTransform().linear().determinant(), static_cast<RealType>(0.0));
-                } else if (sc.expected_det_sign < 0) {
-                    EXPECT_LT(reloaded->GetTransform().linear().determinant(), static_cast<RealType>(0.0));
+                EXPECT_NEAR(reloaded->GetTransform().linear().determinant(), sc.expected_det, 1e-4);
+                Node::Delete(reloaded);
+            }
+            Node::Delete(n);
+        }
+    }
+
+    // 4. Parent-axis zero scaling on rotated nodes (rank-2 and rank-1 collapse with non-zero
+    //    linearly dependent columns): leaving RotationMatrix mode must never fabricate a new
+    //    non-zero scale dimension or flip a zero determinant into a non-zero mirrored volume.
+    struct ParentZeroScaleCase {
+        EulerAngle euler_deg;
+        Vector3 parent_scale;
+        int expected_rank;
+    };
+    const std::vector<ParentZeroScaleCase> zero_scale_cases{
+            {{0.0f, 0.0f, 45.0f}, {1.0f, 0.0f, 1.0f}, 2},
+            {{0.0f, 0.0f, 45.0f}, {1.0f, 0.0f, -1.0f}, 2},
+            {{20.0f, 35.0f, 50.0f}, {1.0f, 0.0f, 1.0f}, 2},
+            {{20.0f, 35.0f, 50.0f}, {1.0f, 0.0f, 0.0f}, 1}};
+
+    auto count_nonzero_orthogonal_columns = [](const Matrix3& linear) -> int {
+        constexpr RealType kColEps = std::is_same_v<RealType, double>
+                ? static_cast<RealType>(1e-9)
+                : static_cast<RealType>(1e-4);
+        int rank = 0;
+        for (int c = 0; c < 3; ++c) {
+            if (linear.col(c).norm() > kColEps) {
+                ++rank;
+            }
+        }
+        return rank;
+    };
+
+    for (const ParentZeroScaleCase& zc : zero_scale_cases) {
+        for (const bool call_passive_reads : {false, true}) {
+            auto* obs = LocalTransformObserverNode3D::New<LocalTransformObserverNode3D>();
+            obs->SetName("FlattenedNode");
+            tree->GetRoot()->AddChild(obs);
+            obs->SetNotifyLocalTransform(true);
+
+            obs->SetRotationEditMode(Node3D::RotationEditMode::RotationMatrix);
+            obs->SetEulerDegree(zc.euler_deg);
+            obs->Scale(zc.parent_scale);
+
+            const Affine3 before_switch = obs->GetTransform();
+            ASSERT_NEAR(before_switch.linear().determinant(), 0.0, 1e-5);
+            if (call_passive_reads) {
+                (void)obs->GetEuler();
+                (void)obs->GetScale();
+            }
+
+            const std::size_t before_notifs = obs->snapshots.size();
+            obs->SetRotationEditMode(Node3D::RotationEditMode::Euler);
+            ASSERT_EQ(obs->snapshots.size(), before_notifs + 1);
+
+            const Affine3 after_switch = obs->GetTransform();
+            for (int r = 0; r < 4; ++r) {
+                for (int c = 0; c < 4; ++c) {
+                    ASSERT_TRUE(std::isfinite(after_switch.matrix()(r, c)));
+                }
+            }
+            EXPECT_NEAR(after_switch.linear().determinant(), 0.0, 1e-6);
+            EXPECT_EQ(count_nonzero_orthogonal_columns(after_switch.linear()), zc.expected_rank);
+            EXPECT_NEAR(after_switch.linear().col(0).dot(after_switch.linear().col(1)), 0.0, 1e-5);
+            EXPECT_NEAR(after_switch.linear().col(0).dot(after_switch.linear().col(2)), 0.0, 1e-5);
+            EXPECT_NEAR(after_switch.linear().col(1).dot(after_switch.linear().col(2)), 0.0, 1e-5);
+
+            // Notification snapshot must match the post-orthogonalization state and Euler/Scale pair.
+            const auto& snap = obs->snapshots.back();
+            EXPECT_TRUE(snap.local_transform.matrix().isApprox(after_switch.matrix(), static_cast<RealType>(1e-5)));
+            EXPECT_NEAR(snap.local_transform.linear().determinant(), 0.0, 1e-6);
+            Affine3 rebuilt_snap = Affine3::Identity();
+            rebuilt_snap.translation() = snap.position;
+            rebuilt_snap.SetEulerAngleScaled(snap.euler_rad, snap.scale, obs->GetEulerOrder());
+            EXPECT_TRUE(rebuilt_snap.matrix().isApprox(after_switch.matrix(), static_cast<RealType>(1e-4)));
+
+            // Verify real Node3D Pack/Instantiate round-trip for the identical sequence.
+            auto* serializable = Node3D::New<Node3D>();
+            serializable->SetName("FlattenedNode");
+            serializable->SetRotationEditMode(Node3D::RotationEditMode::RotationMatrix);
+            serializable->SetEulerDegree(zc.euler_deg);
+            serializable->Scale(zc.parent_scale);
+            if (call_passive_reads) {
+                (void)serializable->GetTransform();
+                (void)serializable->GetEuler();
+                (void)serializable->GetScale();
+            }
+            serializable->SetRotationEditMode(Node3D::RotationEditMode::Euler);
+            EXPECT_TRUE(serializable->GetTransform().matrix().isApprox(
+                    after_switch.matrix(), static_cast<RealType>(1e-5)));
+
+            for (const PackedScene::PackMode mode :
+                 {PackedScene::PackMode::Authoring, PackedScene::PackMode::ExpandInstances}) {
+                Node3D* reloaded = pack_and_reinstantiate(serializable, mode);
+                ASSERT_NE(reloaded, nullptr);
+                EXPECT_TRUE(reloaded->GetTransform().matrix().isApprox(
+                        after_switch.matrix(), static_cast<RealType>(1e-4)));
+                EXPECT_NEAR(reloaded->GetTransform().linear().determinant(), 0.0, 1e-6);
+                EXPECT_EQ(count_nonzero_orthogonal_columns(reloaded->GetTransform().linear()), zc.expected_rank);
+                Node::Delete(reloaded);
+            }
+            Node::Delete(serializable);
+
+            tree->GetRoot()->RemoveChild(obs);
+            Node::Delete(obs);
+        }
+    }
+
+    // 5. Collinear and near-collinear columns [[1, 1, 0], [0, eps, 0], [0, 0, 1]] (axis-aligned
+    //    and rotated): must preserve rank / reflection sign without inflating collapsed dimensions
+    //    or flipping sign across f32/f64.
+    struct CollinearCase {
+        double eps;
+        bool expect_zeroed_in_active_precision;
+    };
+    const bool is_f64 = std::is_same_v<RealType, double>;
+    const std::vector<CollinearCase> collinear_cases{
+            {0.0, true},
+            {1e-13, true},
+            {-1e-13, true},
+            {1e-7, !is_f64},
+            {-1e-7, !is_f64},
+            {1e-4, false},
+            {-1e-4, false}};
+
+    Affine3 oblique_rot = Affine3::Identity();
+    oblique_rot.SetEulerAngle(
+            EulerAngle{DEG_TO_RAD(22.0), DEG_TO_RAD(-31.0), DEG_TO_RAD(47.0)}, EulerOrder::SXYZ);
+    const std::vector<Matrix3> prefixes{Matrix3::Identity(), oblique_rot.linear()};
+
+    for (const Matrix3& prefix : prefixes) {
+        for (const CollinearCase& cc : collinear_cases) {
+            Affine3 tf = Affine3::Identity();
+            tf.linear() = Matrix3::Identity();
+            tf.linear()(0, 1) = static_cast<RealType>(1.0);
+            tf.linear()(1, 1) = static_cast<RealType>(cc.eps);
+            tf.linear() = prefix * tf.linear();
+
+            auto* n = Node3D::New<Node3D>();
+            n->SetName("CollinearNode");
+            n->SetRotationEditMode(Node3D::RotationEditMode::RotationMatrix);
+            n->SetTransform(tf);
+            n->SetRotationEditMode(Node3D::RotationEditMode::Euler);
+
+            const Affine3 after = n->GetTransform();
+            for (int r = 0; r < 4; ++r) {
+                for (int c = 0; c < 4; ++c) {
+                    ASSERT_TRUE(std::isfinite(after.matrix()(r, c)));
+                }
+            }
+            const RealType after_det = after.linear().determinant();
+            const RealType expected_det = cc.expect_zeroed_in_active_precision
+                    ? static_cast<RealType>(0.0)
+                    : static_cast<RealType>(cc.eps);
+
+            if (cc.expect_zeroed_in_active_precision) {
+                EXPECT_EQ(after_det, static_cast<RealType>(0.0));
+                EXPECT_EQ(after.linear().col(1).norm(), static_cast<RealType>(0.0));
+            } else {
+                const double tol = std::max(std::abs(cc.eps) * (is_f64 ? 1e-6 : 2e-2), is_f64 ? 1e-14 : 1e-6);
+                EXPECT_NEAR(static_cast<double>(after_det), static_cast<double>(expected_det), tol);
+                EXPECT_EQ(after_det > static_cast<RealType>(0.0), cc.eps > 0.0);
+                EXPECT_EQ(after_det < static_cast<RealType>(0.0), cc.eps < 0.0);
+            }
+
+            // Re-Verify exact orthogonality of all surviving columns.
+            for (int i = 0; i < 3; ++i) {
+                for (int j = i + 1; j < 3; ++j) {
+                    const RealType ni = after.linear().col(i).norm();
+                    const RealType nj = after.linear().col(j).norm();
+                    if (ni > static_cast<RealType>(0.0) && nj > static_cast<RealType>(0.0)) {
+                        EXPECT_NEAR(after.linear().col(i).dot(after.linear().col(j)) / (ni * nj),
+                                    0.0,
+                                    is_f64 ? 1e-12 : 1e-5);
+                    }
+                }
+            }
+
+            for (const PackedScene::PackMode mode :
+                 {PackedScene::PackMode::Authoring, PackedScene::PackMode::ExpandInstances}) {
+                Node3D* reloaded = pack_and_reinstantiate(n, mode);
+                ASSERT_NE(reloaded, nullptr);
+                const RealType reloaded_det = reloaded->GetTransform().linear().determinant();
+                if (cc.expect_zeroed_in_active_precision) {
+                    EXPECT_NEAR(static_cast<double>(reloaded_det), 0.0, is_f64 ? 1e-12 : 1e-6);
                 } else {
-                    EXPECT_NEAR(reloaded->GetTransform().linear().determinant(), 0.0, 1e-5);
+                    const double tol = std::max(std::abs(cc.eps) * (is_f64 ? 1e-5 : 5e-2), is_f64 ? 1e-14 : 1e-6);
+                    EXPECT_NEAR(static_cast<double>(reloaded_det), static_cast<double>(expected_det), tol);
+                    EXPECT_EQ(reloaded_det > static_cast<RealType>(0.0), cc.eps > 0.0);
+                    EXPECT_EQ(reloaded_det < static_cast<RealType>(0.0), cc.eps < 0.0);
                 }
                 Node::Delete(reloaded);
             }
             Node::Delete(n);
         }
+    }
+
+    // 6. Non-finite transform matrix must not crash or trigger spurious orthogonalization notifications.
+    {
+        auto* obs = LocalTransformObserverNode3D::New<LocalTransformObserverNode3D>();
+        obs->SetName("NonFiniteNode");
+        tree->GetRoot()->AddChild(obs);
+        obs->SetNotifyLocalTransform(true);
+        obs->SetRotationEditMode(Node3D::RotationEditMode::RotationMatrix);
+
+        Affine3 nan_tf = Affine3::Identity();
+        nan_tf.linear()(0, 1) = std::numeric_limits<RealType>::quiet_NaN();
+        obs->SetTransform(nan_tf);
+        const std::size_t before_switch_notifs = obs->snapshots.size();
+        obs->SetRotationEditMode(Node3D::RotationEditMode::Euler);
+        EXPECT_EQ(obs->snapshots.size(), before_switch_notifs);
+        EXPECT_TRUE(std::isnan(obs->GetTransform().linear()(0, 1)));
+
+        tree->GetRoot()->RemoveChild(obs);
+        Node::Delete(obs);
     }
 }
