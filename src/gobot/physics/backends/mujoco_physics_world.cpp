@@ -289,6 +289,13 @@ MuJoCoJointActuatorIds FindActuatorsForJoint(const mjModel* model, int joint_id,
 
 } // namespace
 
+#ifdef GOBOT_HAS_MUJOCO
+struct MuJoCoPhysicsWorld::PendingArtifactState {
+    std::unique_ptr<mjSpec, mujoco_detail::SpecDeleter> spec;
+    mujoco_detail::InitialStateKeyframeData keyframe;
+};
+#endif
+
 MuJoCoPhysicsWorld::MuJoCoPhysicsWorld()
     : available_(IsBackendAvailable()) {
     if (!available_) {
@@ -342,7 +349,27 @@ PhysicsBackendCapabilities MuJoCoPhysicsWorld::GetCapabilities() const {
 }
 
 const PhysicsSceneArtifact* MuJoCoPhysicsWorld::GetSceneArtifact() const {
+#ifdef GOBOT_HAS_MUJOCO
+    std::scoped_lock lock(artifact_mutex_);
+    if (!artifact_xml_ready_ && pending_artifact_ && pending_artifact_->spec) {
+        std::string serialize_error;
+        if (mujoco_detail::SerializeCompiledSpec(
+                    pending_artifact_->spec.get(),
+                    pending_artifact_->keyframe,
+                    &scene_artifact_.content,
+                    &scene_artifact_.content_digest,
+                    &serialize_error)) {
+            artifact_xml_ready_ = true;
+            pending_artifact_.reset();
+        } else {
+            LOG_ERROR("Failed to lazily serialize compiled MuJoCo scene artifact: {}", serialize_error);
+            return nullptr;
+        }
+    }
     return scene_artifact_.content.empty() ? nullptr : &scene_artifact_;
+#else
+    return scene_artifact_.content.empty() ? nullptr : &scene_artifact_;
+#endif
 }
 
 void MuJoCoPhysicsWorld::SetSettings(const PhysicsWorldSettings& settings) {
@@ -385,11 +412,26 @@ bool MuJoCoPhysicsWorld::Build(PhysicsSceneSnapshot scene_snapshot) {
 #ifdef GOBOT_HAS_MUJOCO
     FreeModel();
     mujoco_detail::CompiledModel compiled;
-    if (!mujoco_detail::CompileModel(scene_snapshot_, settings_, &compiled, &last_error_)) {
+    mujoco_detail::CompileModelOptions compile_options;
+    compile_options.serialize_xml = false;
+    if (!mujoco_detail::CompileModel(scene_snapshot_, settings_, compile_options, &compiled, &last_error_)) {
         return false;
     }
     model_ = compiled.model.release();
-    scene_artifact_ = std::move(compiled.artifact);
+    {
+        std::scoped_lock lock(artifact_mutex_);
+        scene_artifact_ = std::move(compiled.artifact);
+        if (compiled.spec) {
+            auto pending = std::make_unique<PendingArtifactState>();
+            pending->spec = std::move(compiled.spec);
+            pending->keyframe = std::move(compiled.initial_state_keyframe);
+            pending_artifact_ = std::move(pending);
+            artifact_xml_ready_ = false;
+        } else {
+            pending_artifact_.reset();
+            artifact_xml_ready_ = !scene_artifact_.content.empty();
+        }
+    }
     dynamic_attachment_capacity_ = {
             compiled.dynamic_weld_eq_ids.size(),
             compiled.dynamic_connect_eq_ids.size()};
@@ -510,6 +552,11 @@ bool MuJoCoPhysicsWorld::BuildFromCompiledBundle(
         scene_artifact_.robot_names.push_back(contract.robots[index].name);
         scene_artifact_.robot_prefixes.push_back(contract.robots[index].runtime_prefix);
         robot_bindings_.push_back({index, contract.robots[index].runtime_prefix});
+    }
+    {
+        std::scoped_lock lock(artifact_mutex_);
+        pending_artifact_.reset();
+        artifact_xml_ready_ = !scene_artifact_.content.empty();
     }
 
     dynamic_attachment_capacity_ = {
@@ -2181,7 +2228,12 @@ PhysicsStepResult MuJoCoPhysicsWorld::StepEnvironmentTick(std::size_t environmen
 void MuJoCoPhysicsWorld::FreeModel() {
     robot_batch_layout_.reset();
     robot_bindings_.clear();
-    scene_artifact_ = {};
+    {
+        std::scoped_lock lock(artifact_mutex_);
+        pending_artifact_.reset();
+        artifact_xml_ready_ = false;
+        scene_artifact_ = {};
+    }
 
     sensor_bindings_.clear();
     link_bindings_.clear();

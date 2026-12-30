@@ -762,27 +762,200 @@ bool RewriteMuJoCoXmlHighPrecision(const mjSpec* spec,
     return true;
 }
 
-bool SerializeMuJoCoSpec(const mjSpec* spec, std::string* xml, std::string* error_message) {
-    std::array<char, kMuJoCoErrorBufferSize> error{};
-    std::array<char, 1> probe{};
-    const int required_size =
-            mj_saveXMLString(spec, probe.data(), static_cast<int>(probe.size()), error.data(), error.size());
-    if (required_size <= 0) {
+std::size_t EstimateMuJoCoSpecXmlBytes(const mjSpec* spec) {
+    constexpr std::size_t kMinBufferBytes = 64u * 1024u;
+    constexpr std::size_t kMaxInitialBufferBytes = 256u * 1024u * 1024u;
+    if (spec == nullptr) {
+        return kMinBufferBytes;
+    }
+
+    std::size_t estimated = kMinBufferBytes;
+    const auto add_clamped = [&](std::size_t bytes) {
+        if (estimated >= kMaxInitialBufferBytes) {
+            return;
+        }
+        const std::size_t headroom = kMaxInitialBufferBytes - estimated;
+        estimated += std::min(bytes, headroom);
+    };
+
+    for (mjsElement* elem = mjs_firstElement(spec, mjOBJ_MESH);
+         elem != nullptr;
+         elem = mjs_nextElement(spec, elem)) {
+        add_clamped(512u);
+        if (const mjsMesh* mesh = mjs_asMesh(elem)) {
+            if (mesh->uservert != nullptr) add_clamped(mesh->uservert->size() * 14u);
+            if (mesh->usernormal != nullptr) add_clamped(mesh->usernormal->size() * 14u);
+            if (mesh->usertexcoord != nullptr) add_clamped(mesh->usertexcoord->size() * 14u);
+            if (mesh->userface != nullptr) add_clamped(mesh->userface->size() * 8u);
+        }
+    }
+    for (mjsElement* elem = mjs_firstElement(spec, mjOBJ_HFIELD);
+         elem != nullptr;
+         elem = mjs_nextElement(spec, elem)) {
+        add_clamped(512u);
+        if (const mjsHField* hfield = mjs_asHField(elem)) {
+            if (hfield->nrow > 0 && hfield->ncol > 0) {
+                const std::size_t nrow = static_cast<std::size_t>(hfield->nrow);
+                const std::size_t ncol = static_cast<std::size_t>(hfield->ncol);
+                add_clamped(nrow * ncol * 14u + nrow * 16u);
+            }
+        }
+    }
+
+    constexpr std::array<mjtObj, 8> kCountedTypes{
+            mjOBJ_BODY, mjOBJ_JOINT, mjOBJ_GEOM, mjOBJ_SITE,
+            mjOBJ_ACTUATOR, mjOBJ_EQUALITY, mjOBJ_SENSOR, mjOBJ_EXCLUDE};
+    for (const mjtObj type : kCountedTypes) {
+        for (mjsElement* elem = mjs_firstElement(spec, type);
+             elem != nullptr;
+             elem = mjs_nextElement(spec, elem)) {
+            add_clamped(512u);
+        }
+    }
+
+    // Add 25% safety headroom so mj_saveXMLString succeeds on the first call for nearly all scenes.
+    add_clamped(estimated / 4u);
+    const std::size_t max_int_bytes = static_cast<std::size_t>(std::numeric_limits<int>::max() - 1);
+    return std::min(std::max(estimated, kMinBufferBytes), std::min(kMaxInitialBufferBytes, max_int_bytes));
+}
+
+bool InjectInitialStateKeyframeXml(const InitialStateKeyframeData& keyframe,
+                                   std::string* xml,
+                                   std::string* error_message) {
+    if (!keyframe.valid || xml == nullptr) {
         if (error_message != nullptr) {
-            *error_message = error.data()[0] != '\0'
-                                     ? error.data()
-                                     : "MuJoCo failed to determine serialized MJCF size.";
+            *error_message = "Cannot inject invalid initial_state keyframe into serialized MJCF.";
+        }
+        return false;
+    }
+    if (xml->find("<keyframe>") != std::string::npos) {
+        if (error_message != nullptr) {
+            *error_message = "Serialized MJCF unexpectedly already contains a <keyframe> section.";
+        }
+        return false;
+    }
+    if (xml->rfind("</mujoco>") == std::string::npos) {
+        if (error_message != nullptr) {
+            *error_message = "Serialized MJCF is missing a closing </mujoco> tag.";
         }
         return false;
     }
 
-    std::vector<char> buffer(static_cast<std::size_t>(required_size) + 1, '\0');
-    error.fill('\0');
-    if (mj_saveXMLString(spec,
-                        buffer.data(),
-                        static_cast<int>(buffer.size()),
-                        error.data(),
-                        error.size()) != 0) {
+    // Preserve MuJoCo's canonical <size ... nkey="1"/> header declaration so single-compile
+    // serialized MJCF stays byte-identical to double-compile mj_saveXMLString output.
+    const std::size_t asset_pos = xml->find("\n  <asset>");
+    const std::size_t worldbody_pos = xml->find("\n  <worldbody>");
+    const std::size_t header_limit = std::min(asset_pos, worldbody_pos);
+    const std::string_view header_view(
+            xml->data(), header_limit == std::string::npos ? xml->size() : header_limit);
+    const std::size_t size_pos = header_view.find("\n  <size ");
+    if (size_pos != std::string_view::npos) {
+        const std::size_t size_close = header_view.find("/>", size_pos);
+        if (size_close == std::string_view::npos) {
+            if (error_message != nullptr) {
+                *error_message = "Serialized MJCF contains a malformed <size> element.";
+            }
+            return false;
+        }
+        const std::string_view size_tag = header_view.substr(size_pos, size_close - size_pos);
+        if (size_tag.find("nkey=") == std::string_view::npos) {
+            xml->insert(size_close, " nkey=\"1\"");
+        }
+    } else {
+        std::size_t insert_pos = std::string::npos;
+        if (const std::size_t option_end = header_view.find("\n  </option>");
+            option_end != std::string_view::npos) {
+            insert_pos = option_end + std::string_view("\n  </option>").size();
+        } else if (const std::size_t option_pos = header_view.find("\n  <option ");
+                   option_pos != std::string_view::npos) {
+            const std::size_t option_close = header_view.find("/>", option_pos);
+            if (option_close != std::string_view::npos) {
+                insert_pos = option_close + 2u;
+            }
+        } else if (const std::size_t compiler_pos = header_view.find("\n  <compiler ");
+                   compiler_pos != std::string_view::npos) {
+            const std::size_t compiler_close = header_view.find("/>", compiler_pos);
+            if (compiler_close != std::string_view::npos) {
+                insert_pos = compiler_close + 2u;
+            }
+        } else if (const std::size_t mujoco_end = header_view.find('>');
+                   mujoco_end != std::string_view::npos) {
+            insert_pos = mujoco_end + 1u;
+        }
+        if (insert_pos != std::string::npos) {
+            xml->insert(insert_pos, "\n\n  <size nkey=\"1\"/>");
+        }
+    }
+
+    const std::size_t closing_pos = xml->rfind("</mujoco>");
+    if (closing_pos == std::string::npos) {
+        if (error_message != nullptr) {
+            *error_message = "Serialized MJCF is missing a closing </mujoco> tag.";
+        }
+        return false;
+    }
+
+    std::string key_block;
+    key_block.reserve(128u +
+                      (keyframe.emit_qpos ? keyframe.qpos.size() * 20u : 0u) +
+                      (keyframe.emit_qvel ? keyframe.qvel.size() * 20u : 0u) +
+                      (keyframe.emit_ctrl ? keyframe.ctrl.size() * 20u : 0u));
+    key_block.append("\n  <keyframe>\n    <key name=\"initial_state\"");
+
+    std::string formatted;
+    if (keyframe.emit_qpos && !keyframe.qpos.empty()) {
+        if (!FormatScalarSlice(keyframe.qpos.data(), keyframe.qpos.size(), &formatted, error_message)) {
+            return false;
+        }
+        key_block.append(" qpos=\"");
+        key_block.append(formatted);
+        key_block.push_back('"');
+    }
+    if (keyframe.emit_qvel && !keyframe.qvel.empty()) {
+        if (!FormatScalarSlice(keyframe.qvel.data(), keyframe.qvel.size(), &formatted, error_message)) {
+            return false;
+        }
+        key_block.append(" qvel=\"");
+        key_block.append(formatted);
+        key_block.push_back('"');
+    }
+    if (keyframe.emit_ctrl && !keyframe.ctrl.empty()) {
+        if (!FormatScalarSlice(keyframe.ctrl.data(), keyframe.ctrl.size(), &formatted, error_message)) {
+            return false;
+        }
+        key_block.append(" ctrl=\"");
+        key_block.append(formatted);
+        key_block.push_back('"');
+    }
+    key_block.append("/>\n  </keyframe>\n");
+
+    xml->insert(closing_pos, key_block);
+    return true;
+}
+
+bool SerializeMuJoCoSpec(const mjSpec* spec,
+                         const InitialStateKeyframeData& keyframe,
+                         std::string* xml,
+                         std::string* error_message) {
+    if (spec == nullptr || xml == nullptr) {
+        if (error_message != nullptr) {
+            *error_message = "MuJoCo spec serializer requires a non-null spec and output string.";
+        }
+        return false;
+    }
+
+    std::array<char, kMuJoCoErrorBufferSize> error{};
+    std::vector<char> buffer(EstimateMuJoCoSpecXmlBytes(spec) + 1u, '\0');
+    int save_status = mj_saveXMLString(
+            spec, buffer.data(), static_cast<int>(buffer.size()), error.data(), error.size());
+    if (save_status > 0) {
+        // Initial estimate was smaller than MuJoCo's canonical XML; resize to exact required length.
+        buffer.assign(static_cast<std::size_t>(save_status) + 1u, '\0');
+        error.fill('\0');
+        save_status = mj_saveXMLString(
+                spec, buffer.data(), static_cast<int>(buffer.size()), error.data(), error.size());
+    }
+    if (save_status != 0) {
         if (error_message != nullptr) {
             *error_message = error.data()[0] != '\0'
                                      ? error.data()
@@ -790,7 +963,11 @@ bool SerializeMuJoCoSpec(const mjSpec* spec, std::string* xml, std::string* erro
         }
         return false;
     }
-    return RewriteMuJoCoXmlHighPrecision(spec, std::string_view(buffer.data()), xml, error_message);
+
+    if (!RewriteMuJoCoXmlHighPrecision(spec, std::string_view(buffer.data()), xml, error_message)) {
+        return false;
+    }
+    return InjectInitialStateKeyframeXml(keyframe, xml, error_message);
 }
 
 std::vector<const PhysicsJointSnapshot*> FindParentJointsForLink(
@@ -1509,19 +1686,24 @@ void AddJointActuators(mjSpec* spec, const PhysicsJointSnapshot& joint, const st
 class ModelBuilder {
 public:
     ModelBuilder(const PhysicsSceneSnapshot& snapshot, const PhysicsWorldSettings& settings,
-                 CompiledModel& result, std::string* error)
-        : scene_snapshot_(snapshot), settings_(settings), result_(result), error_(error) {}
+                 const CompileModelOptions& options, CompiledModel& result, std::string* error)
+        : scene_snapshot_(snapshot),
+          settings_(settings),
+          options_(options),
+          result_(result),
+          error_(error) {}
     bool Compile();
 private:
     bool AddAuthoredRobotToSpec(void* spec, const PhysicsRobotSnapshot& robot,
                                std::size_t robot_index, const std::string& prefix);
-    bool AddInitialStateKeyframeToSpec(void* spec, const void* model_ptr);
+    bool ComputeInitialStateKeyframe(const void* model_ptr, InitialStateKeyframeData* out_keyframe);
     void AddLooseSceneGeomsToSpec(void* spec);
     void AddTerrainGeomsToSpec(void* spec);
     void SetLastError(std::string error) { if (error_) *error_ = std::move(error); }
     struct MuJoCoRobotBinding { std::size_t robot_index; std::string prefix; };
     const PhysicsSceneSnapshot& scene_snapshot_;
     const PhysicsWorldSettings& settings_;
+    CompileModelOptions options_;
     CompiledModel& result_;
     std::string* error_;
     PhysicsSceneArtifact scene_artifact_;
@@ -1741,51 +1923,34 @@ bool ModelBuilder::Compile() {
         }
     }
 
-    // Compile an isolated spec copy to resolve MuJoCo's exact nq/nv/nu/qpos0/joint/actuator layout
-    // so parent_spec is compiled strictly ONCE after attaching the initial_state keyframe (avoiding
+    // Compile parent_spec strictly ONCE (avoiding both mj_copySpec + probe mj_compile and
     // MuJoCo's double-compile mutation of authored spec attributes such as equality solimp).
-    std::unique_ptr<mjSpec, decltype(&mj_deleteSpec)> probe_spec(
-            mj_copySpec(parent_spec),
-            mj_deleteSpec);
-    if (!probe_spec) {
-        SetLastError("MuJoCo failed to copy spec for initial_state keyframe layout resolution.");
-        return false;
-    }
-    std::unique_ptr<mjModel, decltype(&mj_deleteModel)> probe_model(
-            mj_compile(probe_spec.get(), nullptr),
-            mj_deleteModel);
-    if (!probe_model) {
-        const std::string compile_error =
-                mjs_getError(probe_spec.get()) ? mjs_getError(probe_spec.get()) : "unknown error";
-        SetLastError(fmt::format("MuJoCo failed to compile authored scene model: {}", compile_error));
-        return false;
-    }
-
-    // Emit standard named MJCF keyframe "initial_state" derived from the exact authored initial state
-    // (qpos/qvel/ctrl) without ever mutating model qpos0 or joint ref attributes. External MuJoCo
-    // consumers must still explicitly invoke mj_resetDataKeyframe() to apply it.
-    if (!AddInitialStateKeyframeToSpec(parent_spec, probe_model.get())) {
-        return false;
-    }
-    probe_model.reset();
-    probe_spec.reset();
-
+    // The named "initial_state" keyframe is derived directly from the compiled model's exact
+    // nq/nv/nu/qpos0/joint/actuator layout and injected lossless-precision into serialized MJCF.
     std::unique_ptr<mjModel, decltype(&mj_deleteModel)> compiled_model(
             mj_compile(parent_spec, nullptr),
             mj_deleteModel);
     if (!compiled_model) {
         const std::string compile_error =
                 mjs_getError(parent_spec) ? mjs_getError(parent_spec) : "unknown error";
-        SetLastError(fmt::format("MuJoCo failed to compile authored scene model with initial_state keyframe: {}",
-                                 compile_error));
+        SetLastError(fmt::format("MuJoCo failed to compile authored scene model: {}", compile_error));
+        return false;
+    }
+
+    InitialStateKeyframeData initial_state_keyframe;
+    if (!ComputeInitialStateKeyframe(compiled_model.get(), &initial_state_keyframe)) {
         return false;
     }
 
     std::string serialized_mjcf;
-    std::string serialization_error;
-    if (!SerializeMuJoCoSpec(parent_spec, &serialized_mjcf, &serialization_error)) {
-        SetLastError("MuJoCo failed to serialize the authored scene: " + serialization_error);
-        return false;
+    std::string content_digest;
+    if (options_.serialize_xml) {
+        std::string serialization_error;
+        if (!SerializeCompiledSpec(
+                    parent_spec, initial_state_keyframe, &serialized_mjcf, &content_digest, &serialization_error)) {
+            SetLastError("MuJoCo failed to serialize the authored scene: " + serialization_error);
+            return false;
+        }
     }
 
     auto* model = compiled_model.get();
@@ -1794,7 +1959,7 @@ bool ModelBuilder::Compile() {
     scene_artifact_.producer = "mujoco";
     scene_artifact_.format = "mjcf";
     scene_artifact_.content = std::move(serialized_mjcf);
-    scene_artifact_.content_digest = ArtifactDigest(scene_artifact_.content);
+    scene_artifact_.content_digest = std::move(content_digest);
     scene_artifact_.producer_version = mj_versionString();
     scene_artifact_.backend_version = scene_artifact_.producer_version;
     scene_artifact_.nq = static_cast<std::size_t>(model->nq);
@@ -1920,6 +2085,10 @@ bool ModelBuilder::Compile() {
              model->nv,
              model->njnt);
     result_.model.reset(compiled_model.release());
+    if (!options_.serialize_xml) {
+        result_.spec.reset(parent_spec_guard.release());
+        result_.initial_state_keyframe = std::move(initial_state_keyframe);
+    }
     result_.artifact = std::move(scene_artifact_);
     for (const auto& binding : robot_bindings_) result_.robot_prefixes.push_back(binding.prefix);
     return true;
@@ -2198,13 +2367,14 @@ bool ModelBuilder::AddAuthoredRobotToSpec(void* parent_spec_ptr,
     return true;
 }
 
-bool ModelBuilder::AddInitialStateKeyframeToSpec(void* spec_ptr, const void* model_ptr) {
-    auto* spec = static_cast<mjSpec*>(spec_ptr);
+bool ModelBuilder::ComputeInitialStateKeyframe(const void* model_ptr,
+                                               InitialStateKeyframeData* out_keyframe) {
     const auto* model = static_cast<const mjModel*>(model_ptr);
-    if (spec == nullptr || model == nullptr) {
-        SetLastError("Cannot add initial_state keyframe to null MuJoCo spec or model.");
+    if (model == nullptr || out_keyframe == nullptr) {
+        SetLastError("Cannot compute initial_state keyframe from null MuJoCo model.");
         return false;
     }
+    *out_keyframe = {};
 
     const auto canonicalize_quat = [](const Matrix3& linear) -> Quaterniond {
         const Matrix3d linear_d = linear.cast<double>();
@@ -2359,22 +2529,23 @@ bool ModelBuilder::AddInitialStateKeyframeToSpec(void* spec_ptr, const void* mod
         return false;
     }
 
-    mjsKey* key = mjs_addKey(spec);
-    if (key == nullptr) {
-        SetLastError("MuJoCo failed to allocate initial_state keyframe.");
-        return false;
+    bool emit_qpos = false;
+    for (int i = 0; i < model->nq; ++i) {
+        if (key_qpos[static_cast<std::size_t>(i)] != model->qpos0[i]) {
+            emit_qpos = true;
+            break;
+        }
     }
-    mjs_setName(key->element, "initial_state");
-    key->time = 0.0;
-    if (model->nq > 0) {
-        mjs_setDouble(key->qpos, key_qpos.data(), model->nq);
-    }
-    if (model->nv > 0) {
-        mjs_setDouble(key->qvel, key_qvel.data(), model->nv);
-    }
-    if (model->nu > 0) {
-        mjs_setDouble(key->ctrl, key_ctrl.data(), model->nu);
-    }
+    const bool emit_qvel = std::any_of(key_qvel.begin(), key_qvel.end(), [](double v) { return v != 0.0; });
+    const bool emit_ctrl = std::any_of(key_ctrl.begin(), key_ctrl.end(), [](double v) { return v != 0.0; });
+
+    out_keyframe->valid = true;
+    out_keyframe->emit_qpos = emit_qpos;
+    out_keyframe->emit_qvel = emit_qvel;
+    out_keyframe->emit_ctrl = emit_ctrl;
+    out_keyframe->qpos = std::move(key_qpos);
+    out_keyframe->qvel = std::move(key_qvel);
+    out_keyframe->ctrl = std::move(key_ctrl);
     return true;
 }
 
@@ -2595,18 +2766,49 @@ void ModelBuilder::AddTerrainGeomsToSpec(void* spec_ptr) {
 
 } // namespace
 
-bool CompileModel(const PhysicsSceneSnapshot& snapshot, const PhysicsWorldSettings& settings,
-                  CompiledModel* result, std::string* error) {
+bool SerializeCompiledSpec(const mjSpec* spec,
+                           const InitialStateKeyframeData& keyframe,
+                           std::string* out_xml,
+                           std::string* out_digest,
+                           std::string* error) {
+    if (out_xml == nullptr || out_digest == nullptr) {
+        if (error != nullptr) {
+            *error = "MuJoCo spec serializer requires non-null output XML and digest targets.";
+        }
+        return false;
+    }
+    std::string xml;
+    if (!SerializeMuJoCoSpec(spec, keyframe, &xml, error)) {
+        return false;
+    }
+    *out_digest = ArtifactDigest(xml);
+    *out_xml = std::move(xml);
+    if (error != nullptr) {
+        error->clear();
+    }
+    return true;
+}
+
+bool CompileModel(const PhysicsSceneSnapshot& snapshot,
+                  const PhysicsWorldSettings& settings,
+                  const CompileModelOptions& options,
+                  CompiledModel* result,
+                  std::string* error) {
     if (!result) {
         if (error) *error = "MuJoCo compiler requires an output model.";
         return false;
     }
     CompiledModel compiled;
-    ModelBuilder builder(snapshot, settings, compiled, error);
+    ModelBuilder builder(snapshot, settings, options, compiled, error);
     if (!builder.Compile()) return false;
     *result = std::move(compiled);
     if (error) error->clear();
     return true;
+}
+
+bool CompileModel(const PhysicsSceneSnapshot& snapshot, const PhysicsWorldSettings& settings,
+                  CompiledModel* result, std::string* error) {
+    return CompileModel(snapshot, settings, CompileModelOptions{}, result, error);
 }
 } // namespace mujoco_detail
 #endif
