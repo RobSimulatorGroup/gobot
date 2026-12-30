@@ -331,6 +331,7 @@ private:
     mutable Vector3 scale_ = Vector3{1, 1, 1};
     mutable RotationEditMode rotation_edit_mode_ = RotationEditMode::Euler;
     mutable int dirty_ = DIRTY_NONE;
+    bool local_transform_has_raw_matrix_ = false;
 
     NodePath visibility_parent_path_;
 
