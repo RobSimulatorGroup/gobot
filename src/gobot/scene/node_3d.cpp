@@ -9,8 +9,77 @@
 #include "gobot/core/registration.hpp"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
+#include <type_traits>
 
 namespace gobot {
+
+namespace {
+
+bool IsLinearOrthogonal(const Matrix3 &linear) {
+    constexpr RealType kOrthoEps = std::is_same_v<RealType, double>
+            ? static_cast<RealType>(1e-12)
+            : static_cast<RealType>(1e-5);
+    constexpr RealType kMinNorm = std::numeric_limits<RealType>::min();
+    const RealType norms[3] = {
+            linear.col(0).norm(),
+            linear.col(1).norm(),
+            linear.col(2).norm()
+    };
+    for (int i = 0; i < 3; ++i) {
+        if (norms[i] <= kMinNorm) {
+            continue;
+        }
+        for (int j = i + 1; j < 3; ++j) {
+            if (norms[j] > kMinNorm &&
+                std::abs(linear.col(i).dot(linear.col(j))) > kOrthoEps * norms[i] * norms[j]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void OrthogonalizeLinear(Matrix3 &linear) {
+    // Re-orthogonalized Modified Gram-Schmidt projection: keeps each column's
+    // orthogonal residual without fabricating perpendicular axes or inflating
+    // collapsed dimensions. Preserves determinant (including reflection sign)
+    // on non-degenerate sheared matrices and zeroes linearly dependent columns.
+    constexpr RealType kDependentEps = std::is_same_v<RealType, double>
+            ? static_cast<RealType>(1e-12)
+            : static_cast<RealType>(1e-5);
+    constexpr RealType kMinNorm = std::numeric_limits<RealType>::min();
+
+    Vector3 basis[3];
+    bool has_basis[3] = {false, false, false};
+
+    for (int i = 0; i < 3; ++i) {
+        const RealType orig_norm = linear.col(i).norm();
+        if (orig_norm <= kMinNorm) {
+            linear.col(i).setZero();
+            continue;
+        }
+        Vector3 v = linear.col(i);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (int j = 0; j < i; ++j) {
+                if (has_basis[j]) {
+                    v -= basis[j] * basis[j].dot(v);
+                }
+            }
+        }
+        const RealType v_norm = v.norm();
+        if (v_norm > kDependentEps * orig_norm && v_norm > kMinNorm) {
+            basis[i] = v / v_norm;
+            has_basis[i] = true;
+            linear.col(i) = v;
+        } else {
+            linear.col(i).setZero();
+        }
+    }
+}
+
+} // namespace
 
 void Node3D::NotifyDirty() {
     // todo: add to transform change list
@@ -31,6 +100,7 @@ void Node3D::UpdateEulerAndScale() const {
 
     scale_ = local_transform_.GetScale();
     euler_ = local_transform_.GetEulerAngle(euler_order_);
+    euler_degrees_cache_.reset();
 
     dirty_ &= ~DIRTY_EULER_AND_SCALE;
 }
@@ -135,9 +205,18 @@ void Node3D::SetRotationEditMode(RotationEditMode mode) {
     }
 
     bool transform_changed = false;
-    if (rotation_edit_mode_ == RotationEditMode::RotationMatrix && !(dirty_ & DIRTY_LOCAL_TRANSFORM)) {
-        local_transform_.Orthogonalize();
-        transform_changed = true;
+    if (rotation_edit_mode_ == RotationEditMode::RotationMatrix &&
+        !(dirty_ & DIRTY_LOCAL_TRANSFORM) &&
+        local_transform_has_raw_matrix_) {
+        Matrix3 linear = local_transform_.linear();
+        if (linear.allFinite() && !IsLinearOrthogonal(linear)) {
+            OrthogonalizeLinear(linear);
+            local_transform_.linear() = linear;
+            euler_degrees_cache_.reset();
+            dirty_ |= DIRTY_EULER_AND_SCALE;
+            transform_changed = true;
+        }
+        local_transform_has_raw_matrix_ = false;
     }
 
     rotation_edit_mode_ = mode;
@@ -179,6 +258,7 @@ void Node3D::SetEulerOrder(EulerOrder order) {
         rotation_transform.SetEulerAngle(euler_, euler_order_);
         euler_order_ = order;
         euler_ = rotation_transform.GetEulerAngle(euler_order_);
+        euler_degrees_cache_.reset();
     }
 
     // todo: notify property list changed
@@ -188,7 +268,8 @@ EulerOrder Node3D::GetEulerOrder() const {
     return euler_order_;
 }
 
-void Node3D::SetEuler(const EulerAngle &euler_rad) {
+void Node3D::SetEulerInternal(const EulerAngle &euler_rad,
+                              const std::optional<EulerAngle> &authored_euler_deg) {
     if (dirty_ & DIRTY_EULER_AND_SCALE) {
         // Update scale only if rotation and scale are dirty, as rotation will be overridden.
         scale_ = local_transform_.GetScale();
@@ -196,11 +277,17 @@ void Node3D::SetEuler(const EulerAngle &euler_rad) {
     }
 
     euler_ = euler_rad;
+    euler_degrees_cache_ = authored_euler_deg;
+    local_transform_has_raw_matrix_ = false;
     dirty_ = DIRTY_LOCAL_TRANSFORM;
     PropagateTransformChanged(this);
     if (notify_local_transform_) {
         Notification(NotificationType::LocalTransformChanged);
     }
+}
+
+void Node3D::SetEuler(const EulerAngle &euler_rad) {
+    SetEulerInternal(euler_rad, std::nullopt);
 }
 
 EulerAngle Node3D::GetEuler() const {
@@ -213,22 +300,30 @@ EulerAngle Node3D::GetEuler() const {
 
 void Node3D::SetEulerDegree(const EulerAngle &euler_deg) {
     EulerAngle radians{DEG_TO_RAD(euler_deg[0]), DEG_TO_RAD(euler_deg[1]), DEG_TO_RAD(euler_deg[2])};
-    SetEuler(radians);
+    SetEulerInternal(radians, euler_deg);
 }
 
 EulerAngle Node3D::GetEulerDegree() const {
-    EulerAngle radians = GetEuler();
-    return {RAD_TO_DEG(radians[0]), RAD_TO_DEG(radians[1]), RAD_TO_DEG(radians[2])};
+    if (dirty_ & DIRTY_EULER_AND_SCALE) {
+        UpdateEulerAndScale();
+    }
+    if (euler_degrees_cache_.has_value()) {
+        return *euler_degrees_cache_;
+    }
+
+    return {RAD_TO_DEG(euler_[0]), RAD_TO_DEG(euler_[1]), RAD_TO_DEG(euler_[2])};
 }
 
 void Node3D::SetScale(const Vector3 &scale) {
     if (dirty_ & DIRTY_EULER_AND_SCALE) {
         // Update rotation only if rotation and scale are dirty, as scale will be overridden.
         euler_ = local_transform_.GetEulerAngle(euler_order_);
+        euler_degrees_cache_.reset();
         dirty_ &= ~DIRTY_EULER_AND_SCALE;
     }
 
     scale_ = scale;
+    local_transform_has_raw_matrix_ = false;
     dirty_ = DIRTY_LOCAL_TRANSFORM;
     PropagateTransformChanged(this);
     if (notify_local_transform_) {
@@ -257,6 +352,8 @@ void Node3D::SetQuaternion(const Quaternion &quaternion) {
     // Rotate/scale should not be marked dirty because that would cause precision loss issues with the scale.
     // Instead, extract Euler angles directly from the pure rotation so they stay paired with signed scale_.
     euler_ = rotation_transform.GetEulerAngle(euler_order_);
+    euler_degrees_cache_.reset();
+    local_transform_has_raw_matrix_ = false;
 
     dirty_ = DIRTY_NONE;
 
@@ -278,6 +375,8 @@ Quaternion Node3D::GetQuaternion() const {
 
 void Node3D::SetTransform(const Affine3 &transform) {
     local_transform_ = transform;
+    euler_degrees_cache_.reset();
+    local_transform_has_raw_matrix_ = true;
     dirty_ = DIRTY_EULER_AND_SCALE;
 
     PropagateTransformChanged(this);
@@ -327,9 +426,11 @@ Affine3 Node3D::GetGlobalTransform() const {
 }
 
 void Node3D::SetGlobalPosition(const Vector3 &position) {
-    Affine3 transform = GetGlobalTransform();
-    transform.translation() = position;
-    SetGlobalTransform(transform);
+    ERR_FAIL_COND(!IsInsideTree());
+    const Vector3 local_position = parent_
+            ? parent_->GetGlobalTransform().inverse() * position
+            : position;
+    SetPosition(local_position);
 }
 
 Vector3 Node3D::GetGlobalPosition() const {
@@ -420,15 +521,12 @@ void Node3D::RotateZ(RealType angle) {
 }
 
 void Node3D::Translate(const Vector3 &offset) {
-    Affine3 t = GetTransform();
-    t.translation() += t.linear() * offset;
-    SetTransform(t);
+    const Affine3 t = GetTransform();
+    SetPosition(t.translation() + t.linear() * offset);
 }
 
 void Node3D::TranslateLocal(const Vector3 &offset) {
-    Affine3 t = GetTransform();
-    t.translation() += offset;
-    SetTransform(t);
+    SetPosition(local_transform_.translation() + offset);
 }
 
 void Node3D::Scale(const Vector3 &ratio) {
@@ -438,6 +536,10 @@ void Node3D::Scale(const Vector3 &ratio) {
 }
 
 void Node3D::ScaleLocal(const Vector3 &ratio) {
+    if (euler_degrees_cache_.has_value()) {
+        SetScale(scale_.cwiseProduct(ratio));
+        return;
+    }
     Affine3 t = GetTransform();
     t.scale(ratio);
     SetTransform(t);

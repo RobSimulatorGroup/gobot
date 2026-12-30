@@ -11,6 +11,8 @@
 
 #include "gobot/core/math/geometry.hpp"
 
+#include <optional>
+
 namespace gobot {
 
 class ViewPort;
@@ -316,6 +318,8 @@ private:
 
     void NotifyDirty();
     void PropagateTransformChanged(Node3D *node);
+    void SetEulerInternal(const EulerAngle &euler_rad,
+                          const std::optional<EulerAngle> &authored_euler_deg);
 
 //    void UpdateVisibilityParent(bool update_root);
 
@@ -323,9 +327,11 @@ private:
     mutable Affine3 local_transform_ = Affine3::Identity();
     mutable EulerOrder euler_order_ = EulerOrder::SXYZ;
     mutable EulerAngle euler_ = EulerAngle::Zero();
+    mutable std::optional<EulerAngle> euler_degrees_cache_;
     mutable Vector3 scale_ = Vector3{1, 1, 1};
     mutable RotationEditMode rotation_edit_mode_ = RotationEditMode::Euler;
     mutable int dirty_ = DIRTY_NONE;
+    bool local_transform_has_raw_matrix_ = false;
 
     NodePath visibility_parent_path_;
 
