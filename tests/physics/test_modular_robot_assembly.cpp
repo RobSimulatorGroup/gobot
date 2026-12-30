@@ -1697,9 +1697,9 @@ TEST(ModularRobotAssemblyRegression, Pillar5_SerializationStability_MultiRoundSa
         for (int round = 1; round <= rounds; ++round) {
             const std::string disk_json = normalize_jscn_resource_ids(project.ReadTextFile(file_name));
             ASSERT_FALSE(disk_json.empty()) << "round=" << round;
-            if (round == 2) {
+            if (round == 1) {
                 canonical_json = disk_json;
-            } else if (round > 2) {
+            } else {
                 EXPECT_EQ(disk_json, canonical_json)
                         << "Serialized .jscn drifted on round " << round;
             }
@@ -1778,6 +1778,168 @@ TEST(ModularRobotAssemblyRegression, Pillar5_SerializationStability_MultiRoundSa
 
     verify_rounds(PackedScene::PackMode::Authoring, "stable_authoring.jscn", 4);
     verify_rounds(PackedScene::PackMode::ExpandInstances, "stable_expanded.jscn", 3);
+}
+
+TEST(ModularRobotAssemblyRegression, Pillar5b_ExactAuthoredEulerDegreesAndNegativeScale_ZeroDriftFromRound1) {
+    ScopedTempSceneProject project("stability_exact_euler");
+
+    {
+        Ref<PackedScene> tool_packed = PackGripperAsset();
+        ASSERT_TRUE(ResourceSaver::Save(tool_packed, "res://tools/gripper.jscn"));
+    }
+    Ref<PackedScene> tool_disk = dynamic_pointer_cast<PackedScene>(
+            ResourceLoader::Load("res://tools/gripper.jscn", "", ResourceFormatLoader::CacheMode::Replace));
+    ASSERT_TRUE(tool_disk.IsValid());
+
+    DualArmBaseHandles initial = BuildDualArmCarrier("ExactEulerWorkstation", true);
+    Joint3D* l_mount = nullptr;
+    Joint3D* r_mount = nullptr;
+    Robot3D* l_tool = MountToolOnFlange(initial.left_flange, "left_tool", tool_disk, &l_mount);
+    Robot3D* r_tool = MountToolOnFlange(initial.right_flange, "right_tool", tool_disk, &r_mount);
+    ASSERT_NE(l_mount, nullptr);
+    ASSERT_NE(r_mount, nullptr);
+    ASSERT_NE(l_tool, nullptr);
+    ASSERT_NE(r_tool, nullptr);
+
+    // Combine both the f32 (-127.99079895019531) and f64 (-10.886198107485644) round-trip
+    // drift counterexamples on live physics mounts and a mirrored non-physics marker node.
+    const EulerAngle left_deg{
+            static_cast<RealType>(-127.99079895019531),
+            static_cast<RealType>(-10.886198107485644),
+            static_cast<RealType>(15.458927154541016)};
+    const EulerAngle right_deg{
+            static_cast<RealType>(-10.886198107485644),
+            static_cast<RealType>(-127.99079895019531),
+            static_cast<RealType>(-21.1994384765625)};
+    const Vector3 mirrored_scale{
+            static_cast<RealType>(1.0),
+            static_cast<RealType>(2.0),
+            static_cast<RealType>(-3.0)};
+
+    ASSERT_TRUE(
+            (RAD_TO_DEG(DEG_TO_RAD(left_deg[0])) != left_deg[0]) ||
+            (RAD_TO_DEG(DEG_TO_RAD(left_deg[1])) != left_deg[1]));
+
+    l_mount->SetEulerDegree(left_deg);
+    r_mount->SetEulerDegree(right_deg);
+
+    auto* marker = Object::New<Node3D>();
+    marker->SetName("mirrored_marker");
+    marker->SetPosition({static_cast<RealType>(0.25), static_cast<RealType>(-0.5), static_cast<RealType>(0.75)});
+    marker->SetEulerDegree(left_deg);
+    marker->SetScale(mirrored_scale);
+    initial.root->AddChild(marker);
+
+    const NodePath l_mount_path(
+            "dual_arm_bot/torso/left_shoulder/left_upper_arm/left_elbow/left_forearm/left_flange_joint/left_flange/left_tool");
+    const NodePath r_mount_path(
+            "dual_arm_bot/torso/right_shoulder/right_upper_arm/right_elbow/right_forearm/right_flange_joint/right_flange/right_tool");
+    const NodePath marker_path("mirrored_marker");
+    ASSERT_EQ(initial.root->GetNode(l_mount_path), l_mount);
+    ASSERT_EQ(initial.root->GetNode(r_mount_path), r_mount);
+    ASSERT_EQ(initial.root->GetNode(marker_path), marker);
+
+    const auto normalize_jscn_resource_ids = [](const std::string& raw_json) {
+        std::unordered_map<std::string, std::string> id_map;
+        const auto canonical_token = [&](const std::string& raw_id) {
+            auto [it, inserted] = id_map.emplace(raw_id, "");
+            if (inserted) {
+                it->second = "RES_" + std::to_string(id_map.size() - 1);
+            }
+            return it->second;
+        };
+        std::string out = raw_json;
+        const std::regex id_decl_re(R"re("__ID__": "([^"]+)")re");
+        for (std::sregex_iterator it(raw_json.begin(), raw_json.end(), id_decl_re), end; it != end; ++it) {
+            (void)canonical_token((*it)[1].str());
+        }
+        const std::regex ref_re(R"re((ExtResource|SubResource)\(([^)]+)\))re");
+        for (std::sregex_iterator it(raw_json.begin(), raw_json.end(), ref_re), end; it != end; ++it) {
+            (void)canonical_token((*it)[2].str());
+        }
+        std::vector<std::pair<std::string, std::string>> replacements(id_map.begin(), id_map.end());
+        std::sort(replacements.begin(), replacements.end(), [](const auto& a, const auto& b) {
+            return a.first.size() > b.first.size();
+        });
+        for (const auto& [raw_id, canon] : replacements) {
+            std::size_t pos = 0;
+            while ((pos = out.find(raw_id, pos)) != std::string::npos) {
+                out.replace(pos, raw_id.size(), canon);
+                pos += canon.size();
+            }
+        }
+        return out;
+    };
+
+    auto verify_rounds = [&](PackedScene::PackMode mode, const std::string& file_name, int rounds) {
+        const std::string res_path = "res://" + file_name;
+        {
+            Ref<PackedScene> first_pack = MakeRef<PackedScene>();
+            ASSERT_TRUE(first_pack->Pack(initial.root.get(), mode));
+            ASSERT_TRUE(ResourceSaver::Save(first_pack, res_path));
+        }
+
+        std::string canonical_json;
+#if defined(GOBOT_HAS_MUJOCO)
+        std::string baseline_digest;
+#endif
+
+        for (int round = 1; round <= rounds; ++round) {
+            const std::string disk_json = normalize_jscn_resource_ids(project.ReadTextFile(file_name));
+            ASSERT_FALSE(disk_json.empty()) << "round=" << round;
+            if (round == 1) {
+                canonical_json = disk_json;
+            } else {
+                EXPECT_EQ(disk_json, canonical_json)
+                        << "Serialized .jscn drifted on round " << round;
+            }
+
+            Ref<PackedScene> loaded = dynamic_pointer_cast<PackedScene>(
+                    ResourceLoader::Load(res_path, "", ResourceFormatLoader::CacheMode::Ignore));
+            ASSERT_TRUE(loaded.IsValid()) << "round=" << round;
+            ScopedNode inst(loaded->Instantiate());
+            ASSERT_NE(inst, nullptr) << "round=" << round;
+
+            auto* inst_l_mount = Object::PointerCastTo<Node3D>(inst->GetNode(l_mount_path));
+            auto* inst_r_mount = Object::PointerCastTo<Node3D>(inst->GetNode(r_mount_path));
+            auto* inst_marker = Object::PointerCastTo<Node3D>(inst->GetNode(marker_path));
+            ASSERT_NE(inst_l_mount, nullptr) << "round=" << round;
+            ASSERT_NE(inst_r_mount, nullptr) << "round=" << round;
+            ASSERT_NE(inst_marker, nullptr) << "round=" << round;
+
+            EXPECT_EQ(inst_l_mount->GetEulerDegree(), left_deg) << "round=" << round;
+            EXPECT_EQ(inst_r_mount->GetEulerDegree(), right_deg) << "round=" << round;
+            EXPECT_EQ(inst_marker->GetEulerDegree(), left_deg) << "round=" << round;
+            EXPECT_EQ(inst_marker->GetScale(), mirrored_scale) << "round=" << round;
+
+            CompiledPhysicsScene compiled;
+            std::string err;
+            ASSERT_TRUE(PhysicsSceneCompiler::Compile(inst.get(), &compiled, &err))
+                    << "round=" << round << " err=" << err;
+
+#if defined(GOBOT_HAS_MUJOCO)
+            PhysicsSceneArtifact art;
+            ASSERT_TRUE(PhysicsServer::CompileSceneArtifact(
+                    PhysicsBackendType::MuJoCoCpu, compiled.snapshot, {}, &art, &err))
+                    << "round=" << round << " err=" << err;
+            if (round == 1) {
+                baseline_digest = art.content_digest;
+            } else {
+                EXPECT_EQ(art.content_digest, baseline_digest)
+                        << "MuJoCo artifact digest drifted on round " << round;
+            }
+#endif
+
+            if (round < rounds) {
+                Ref<PackedScene> repacked = MakeRef<PackedScene>();
+                ASSERT_TRUE(repacked->Pack(inst.get(), mode)) << "round=" << round;
+                ASSERT_TRUE(ResourceSaver::Save(repacked, res_path)) << "round=" << round;
+            }
+        }
+    };
+
+    verify_rounds(PackedScene::PackMode::Authoring, "exact_euler_authoring.jscn", 4);
+    verify_rounds(PackedScene::PackMode::ExpandInstances, "exact_euler_expanded.jscn", 3);
 }
 
 // ============================================================================

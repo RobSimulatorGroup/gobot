@@ -31,6 +31,7 @@ void Node3D::UpdateEulerAndScale() const {
 
     scale_ = local_transform_.GetScale();
     euler_ = local_transform_.GetEulerAngle(euler_order_);
+    euler_degrees_cache_.reset();
 
     dirty_ &= ~DIRTY_EULER_AND_SCALE;
 }
@@ -137,6 +138,8 @@ void Node3D::SetRotationEditMode(RotationEditMode mode) {
     bool transform_changed = false;
     if (rotation_edit_mode_ == RotationEditMode::RotationMatrix && !(dirty_ & DIRTY_LOCAL_TRANSFORM)) {
         local_transform_.Orthogonalize();
+        euler_degrees_cache_.reset();
+        dirty_ |= DIRTY_EULER_AND_SCALE;
         transform_changed = true;
     }
 
@@ -179,6 +182,7 @@ void Node3D::SetEulerOrder(EulerOrder order) {
         rotation_transform.SetEulerAngle(euler_, euler_order_);
         euler_order_ = order;
         euler_ = rotation_transform.GetEulerAngle(euler_order_);
+        euler_degrees_cache_.reset();
     }
 
     // todo: notify property list changed
@@ -188,7 +192,8 @@ EulerOrder Node3D::GetEulerOrder() const {
     return euler_order_;
 }
 
-void Node3D::SetEuler(const EulerAngle &euler_rad) {
+void Node3D::SetEulerInternal(const EulerAngle &euler_rad,
+                              const std::optional<EulerAngle> &authored_euler_deg) {
     if (dirty_ & DIRTY_EULER_AND_SCALE) {
         // Update scale only if rotation and scale are dirty, as rotation will be overridden.
         scale_ = local_transform_.GetScale();
@@ -196,11 +201,16 @@ void Node3D::SetEuler(const EulerAngle &euler_rad) {
     }
 
     euler_ = euler_rad;
+    euler_degrees_cache_ = authored_euler_deg;
     dirty_ = DIRTY_LOCAL_TRANSFORM;
     PropagateTransformChanged(this);
     if (notify_local_transform_) {
         Notification(NotificationType::LocalTransformChanged);
     }
+}
+
+void Node3D::SetEuler(const EulerAngle &euler_rad) {
+    SetEulerInternal(euler_rad, std::nullopt);
 }
 
 EulerAngle Node3D::GetEuler() const {
@@ -213,18 +223,25 @@ EulerAngle Node3D::GetEuler() const {
 
 void Node3D::SetEulerDegree(const EulerAngle &euler_deg) {
     EulerAngle radians{DEG_TO_RAD(euler_deg[0]), DEG_TO_RAD(euler_deg[1]), DEG_TO_RAD(euler_deg[2])};
-    SetEuler(radians);
+    SetEulerInternal(radians, euler_deg);
 }
 
 EulerAngle Node3D::GetEulerDegree() const {
-    EulerAngle radians = GetEuler();
-    return {RAD_TO_DEG(radians[0]), RAD_TO_DEG(radians[1]), RAD_TO_DEG(radians[2])};
+    if (dirty_ & DIRTY_EULER_AND_SCALE) {
+        UpdateEulerAndScale();
+    }
+    if (euler_degrees_cache_.has_value()) {
+        return *euler_degrees_cache_;
+    }
+
+    return {RAD_TO_DEG(euler_[0]), RAD_TO_DEG(euler_[1]), RAD_TO_DEG(euler_[2])};
 }
 
 void Node3D::SetScale(const Vector3 &scale) {
     if (dirty_ & DIRTY_EULER_AND_SCALE) {
         // Update rotation only if rotation and scale are dirty, as scale will be overridden.
         euler_ = local_transform_.GetEulerAngle(euler_order_);
+        euler_degrees_cache_.reset();
         dirty_ &= ~DIRTY_EULER_AND_SCALE;
     }
 
@@ -257,6 +274,7 @@ void Node3D::SetQuaternion(const Quaternion &quaternion) {
     // Rotate/scale should not be marked dirty because that would cause precision loss issues with the scale.
     // Instead, extract Euler angles directly from the pure rotation so they stay paired with signed scale_.
     euler_ = rotation_transform.GetEulerAngle(euler_order_);
+    euler_degrees_cache_.reset();
 
     dirty_ = DIRTY_NONE;
 
@@ -278,6 +296,7 @@ Quaternion Node3D::GetQuaternion() const {
 
 void Node3D::SetTransform(const Affine3 &transform) {
     local_transform_ = transform;
+    euler_degrees_cache_.reset();
     dirty_ = DIRTY_EULER_AND_SCALE;
 
     PropagateTransformChanged(this);
@@ -327,9 +346,11 @@ Affine3 Node3D::GetGlobalTransform() const {
 }
 
 void Node3D::SetGlobalPosition(const Vector3 &position) {
-    Affine3 transform = GetGlobalTransform();
-    transform.translation() = position;
-    SetGlobalTransform(transform);
+    ERR_FAIL_COND(!IsInsideTree());
+    const Vector3 local_position = parent_
+            ? parent_->GetGlobalTransform().inverse() * position
+            : position;
+    SetPosition(local_position);
 }
 
 Vector3 Node3D::GetGlobalPosition() const {
@@ -420,15 +441,12 @@ void Node3D::RotateZ(RealType angle) {
 }
 
 void Node3D::Translate(const Vector3 &offset) {
-    Affine3 t = GetTransform();
-    t.translation() += t.linear() * offset;
-    SetTransform(t);
+    const Affine3 t = GetTransform();
+    SetPosition(t.translation() + t.linear() * offset);
 }
 
 void Node3D::TranslateLocal(const Vector3 &offset) {
-    Affine3 t = GetTransform();
-    t.translation() += offset;
-    SetTransform(t);
+    SetPosition(local_transform_.translation() + offset);
 }
 
 void Node3D::Scale(const Vector3 &ratio) {
@@ -438,6 +456,10 @@ void Node3D::Scale(const Vector3 &ratio) {
 }
 
 void Node3D::ScaleLocal(const Vector3 &ratio) {
+    if (euler_degrees_cache_.has_value()) {
+        SetScale(scale_.cwiseProduct(ratio));
+        return;
+    }
     Affine3 t = GetTransform();
     t.scale(ratio);
     SetTransform(t);

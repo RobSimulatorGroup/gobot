@@ -8,9 +8,61 @@
 #include <gtest/gtest.h>
 #include <magic_enum.hpp>
 
+#include <functional>
+#include <vector>
+
 #include <gobot/scene/node_3d.hpp>
 #include <gobot/scene/scene_tree.hpp>
 #include <gobot/rendering/render_server.hpp>
+
+namespace gobot {
+
+class LocalTransformObserverNode3D : public Node3D {
+    GOBCLASS(LocalTransformObserverNode3D, Node3D)
+
+public:
+    struct Snapshot {
+        EulerAngle euler_deg;
+        EulerAngle euler_rad;
+        Vector3 position;
+        Vector3 scale;
+        Affine3 local_transform;
+        Affine3 global_transform;
+        bool inside_tree{false};
+    };
+
+    void NotificationCallBack(NotificationType notification) {
+        if (notification != NotificationType::LocalTransformChanged) {
+            return;
+        }
+        Snapshot snap;
+        snap.euler_deg = GetEulerDegree();
+        snap.euler_rad = GetEuler();
+        snap.position = GetPosition();
+        snap.scale = GetScale();
+        snap.local_transform = GetTransform();
+        snap.inside_tree = IsInsideTree();
+        if (snap.inside_tree) {
+            snap.global_transform = GetGlobalTransform();
+        }
+        snapshots.push_back(snap);
+
+        if (reentrant_action && !in_reentrant_action_) {
+            in_reentrant_action_ = true;
+            auto action = std::move(reentrant_action);
+            action(*this);
+            in_reentrant_action_ = false;
+        }
+    }
+
+    std::vector<Snapshot> snapshots;
+    std::function<void(LocalTransformObserverNode3D&)> reentrant_action;
+
+private:
+    bool in_reentrant_action_{false};
+};
+
+} // namespace gobot
 
 class TestNode3D : public testing::Test {
 protected:
@@ -577,4 +629,422 @@ TEST_F(TestNode3D, set_euler_order_is_unaffected_by_prior_reads_and_preserves_si
     node1->SetScale(node1->GetScale());
     EXPECT_TRUE(node1->GetTransform().matrix().isApprox(before_order_change.matrix(), 1.0e-5));
     EXPECT_TRUE(node1->GetScale().isApprox(mirrored_scale, 1.0e-5));
+}
+
+TEST_F(TestNode3D, set_euler_degree_preserves_non_bijective_angles_across_reads_position_and_scale) {
+    using namespace gobot;
+
+    // Concrete round-trip drift counterexamples for both f32 (-127.99079895019531 -> -127.99080657958984)
+    // and f64 (-10.886198107485644 -> -10.886198107485646), plus an angle outside [-180, 180].
+    const EulerAngle authored_deg{
+            static_cast<RealType>(-127.99079895019531),
+            static_cast<RealType>(-10.886198107485644),
+            static_cast<RealType>(405.125)};
+
+    // Confirm the test vector genuinely exercises a non-bijective degree->rad->deg conversion
+    // under the active RealType precision so this regression cannot pass vacuously.
+    const bool has_native_roundtrip_drift =
+            (RAD_TO_DEG(DEG_TO_RAD(authored_deg[0])) != authored_deg[0]) ||
+            (RAD_TO_DEG(DEG_TO_RAD(authored_deg[1])) != authored_deg[1]) ||
+            (RAD_TO_DEG(DEG_TO_RAD(authored_deg[2])) != authored_deg[2]);
+    ASSERT_TRUE(has_native_roundtrip_drift);
+
+    tree->GetRoot()->AddChild(node1);
+    node1->AddChild(node1_1);
+    node1->SetPosition({3.0f, -2.0f, 1.5f});
+    node1->SetEulerDegree({15.0f, -25.0f, 40.0f});
+    node1->SetScale({2.0f, 1.5f, 0.5f});
+
+    node1_1->SetEulerDegree(authored_deg);
+    EXPECT_EQ(node1_1->GetEulerDegree(), authored_deg);
+
+    // Passive reads must never drop the cached authored degrees.
+    (void)node1_1->GetEuler();
+    (void)node1_1->GetTransform();
+    (void)node1_1->GetGlobalTransform();
+    (void)node1_1->GetQuaternion();
+    (void)node1_1->GetRotationMatrix();
+    (void)node1_1->GetScale();
+    EXPECT_EQ(node1_1->GetEulerDegree(), authored_deg);
+
+    // No-op EulerOrder and non-orthogonalizing edit mode switches must preserve cached degrees.
+    node1_1->SetEulerOrder(node1_1->GetEulerOrder());
+    EXPECT_EQ(node1_1->GetEulerDegree(), authored_deg);
+    node1_1->SetRotationEditMode(Node3D::RotationEditMode::Quaternion);
+    node1_1->SetRotationEditMode(Node3D::RotationEditMode::Euler);
+    EXPECT_EQ(node1_1->GetEulerDegree(), authored_deg);
+
+    // Pure translation updates (local, global, incremental) must preserve exact authored degrees.
+    node1_1->SetPosition({1.25f, -0.5f, 2.75f});
+    EXPECT_EQ(node1_1->GetEulerDegree(), authored_deg);
+
+    const Vector3 target_global_pos{5.5f, -3.25f, 4.0f};
+    node1_1->SetGlobalPosition(target_global_pos);
+    EXPECT_EQ(node1_1->GetEulerDegree(), authored_deg);
+    EXPECT_TRUE(node1_1->GetGlobalPosition().isApprox(target_global_pos, static_cast<RealType>(1e-4)));
+
+    node1_1->Translate({0.5f, -0.25f, 1.0f});
+    EXPECT_EQ(node1_1->GetEulerDegree(), authored_deg);
+
+    node1_1->TranslateLocal({-0.5f, 0.75f, -0.25f});
+    EXPECT_EQ(node1_1->GetEulerDegree(), authored_deg);
+
+    // Pure scale updates—including negative, mixed-sign, and zero scales—must preserve exact authored degrees.
+    const std::vector<Vector3> scales{
+            {1.0f, 1.0f, 1.0f},
+            {2.0f, 3.0f, 0.5f},
+            {1.0f, 2.0f, -3.0f},
+            {-2.0f, 3.0f, -4.0f},
+            {-1.0f, -2.0f, -3.0f},
+            {0.0f, 2.0f, 3.0f}};
+    for (const Vector3& s : scales) {
+        node1_1->SetScale(s);
+        EXPECT_EQ(node1_1->GetEulerDegree(), authored_deg);
+        EXPECT_EQ(node1_1->GetScale(), s);
+
+        Affine3 expected = Affine3::Identity();
+        expected.translation() = node1_1->GetPosition();
+        expected.SetEulerAngleScaled(
+                EulerAngle{DEG_TO_RAD(authored_deg[0]), DEG_TO_RAD(authored_deg[1]), DEG_TO_RAD(authored_deg[2])},
+                s,
+                node1_1->GetEulerOrder());
+        EXPECT_TRUE(node1_1->GetTransform().matrix().isApprox(expected.matrix(), static_cast<RealType>(1e-5)));
+        // GetTransform() syncs local_transform_ and must keep the cached degrees intact.
+        EXPECT_EQ(node1_1->GetEulerDegree(), authored_deg);
+    }
+
+    // Object-local scaling must preserve cached degrees and signed scale components.
+    node1_1->SetScale({2.0f, -3.0f, 4.0f});
+    node1_1->ScaleLocal({0.5f, -1.0f, -0.25f});
+    EXPECT_EQ(node1_1->GetEulerDegree(), authored_deg);
+    EXPECT_TRUE(node1_1->GetScale().isApprox(Vector3{1.0f, 3.0f, -1.0f}, static_cast<RealType>(1e-6)));
+    Affine3 expected_after_scale_local = Affine3::Identity();
+    expected_after_scale_local.translation() = node1_1->GetPosition();
+    expected_after_scale_local.SetEulerAngleScaled(
+            EulerAngle{DEG_TO_RAD(authored_deg[0]), DEG_TO_RAD(authored_deg[1]), DEG_TO_RAD(authored_deg[2])},
+            Vector3{1.0f, 3.0f, -1.0f},
+            node1_1->GetEulerOrder());
+    EXPECT_TRUE(node1_1->GetTransform().matrix().isApprox(
+            expected_after_scale_local.matrix(), static_cast<RealType>(1e-5)));
+}
+
+TEST_F(TestNode3D, euler_degree_cache_invalidates_on_all_rotation_and_order_mutations) {
+    using namespace gobot;
+
+    const EulerAngle drift_deg{
+            static_cast<RealType>(-127.99079895019531),
+            static_cast<RealType>(-10.886198107485644),
+            static_cast<RealType>(25.0)};
+    const EulerAngle drift_rad{
+            DEG_TO_RAD(drift_deg[0]),
+            DEG_TO_RAD(drift_deg[1]),
+            DEG_TO_RAD(drift_deg[2])};
+    const EulerAngle recomputed_from_rad{
+            RAD_TO_DEG(drift_rad[0]),
+            RAD_TO_DEG(drift_rad[1]),
+            RAD_TO_DEG(drift_rad[2])};
+    ASSERT_NE(recomputed_from_rad, drift_deg);
+
+    tree->GetRoot()->AddChild(node1);
+
+    // 1. SetEuler() must invalidate cached degrees even when passing the same radians.
+    node1->SetEulerDegree(drift_deg);
+    ASSERT_EQ(node1->GetEulerDegree(), drift_deg);
+    node1->SetEuler(drift_rad);
+    EXPECT_EQ(node1->GetEulerDegree(), recomputed_from_rad);
+    EXPECT_NE(node1->GetEulerDegree(), drift_deg);
+
+    // 2. SetQuaternion() must invalidate cached degrees and stay paired with signed scale.
+    node1->SetScale({1.0f, 2.0f, -3.0f});
+    node1->SetEulerDegree(drift_deg);
+    ASSERT_EQ(node1->GetEulerDegree(), drift_deg);
+    Affine3 other_rot = Affine3::Identity();
+    other_rot.SetEulerAngle(
+            EulerAngle{DEG_TO_RAD(12.0), DEG_TO_RAD(-34.0), DEG_TO_RAD(56.0)}, EulerOrder::SXYZ);
+    node1->SetQuaternion(other_rot.GetQuaternion());
+    EXPECT_NE(node1->GetEulerDegree(), drift_deg);
+    EXPECT_TRUE(node1->GetEulerDegree().isApprox(
+            EulerAngle{12.0f, -34.0f, 56.0f}, static_cast<RealType>(1e-4)));
+    EXPECT_EQ(node1->GetScale(), (Vector3{1.0f, 2.0f, -3.0f}));
+
+    // 3. SetTransform() (including mirrored negative-scale affine) must invalidate cached degrees.
+    node1->SetEulerDegree(drift_deg);
+    ASSERT_EQ(node1->GetEulerDegree(), drift_deg);
+    Affine3 mirrored_tf = Affine3::Identity();
+    mirrored_tf.translation() = Vector3{0.5f, -1.0f, 2.0f};
+    mirrored_tf.SetEulerAngleScaled(
+            EulerAngle{DEG_TO_RAD(20.0), DEG_TO_RAD(15.0), DEG_TO_RAD(-10.0)},
+            Vector3{1.0f, 2.0f, -3.0f},
+            EulerOrder::SXYZ);
+    node1->SetTransform(mirrored_tf);
+    EXPECT_NE(node1->GetEulerDegree(), drift_deg);
+    Affine3 rebuilt_mirrored = Affine3::Identity();
+    rebuilt_mirrored.translation() = node1->GetPosition();
+    const EulerAngle deg_from_tf = node1->GetEulerDegree();
+    rebuilt_mirrored.SetEulerAngleScaled(
+            EulerAngle{DEG_TO_RAD(deg_from_tf[0]), DEG_TO_RAD(deg_from_tf[1]), DEG_TO_RAD(deg_from_tf[2])},
+            node1->GetScale(),
+            node1->GetEulerOrder());
+    EXPECT_TRUE(rebuilt_mirrored.matrix().isApprox(mirrored_tf.matrix(), static_cast<RealType>(1e-4)));
+
+    // 4. SetGlobalTransform(), SetGlobalRotation(), SetGlobalRotationDegree() must invalidate cached degrees.
+    node1->SetEulerDegree(drift_deg);
+    Affine3 global_tf = Affine3::Identity();
+    global_tf.SetEulerAngle(
+            EulerAngle{DEG_TO_RAD(-15.0), DEG_TO_RAD(25.0), DEG_TO_RAD(-35.0)}, EulerOrder::SXYZ);
+    node1->SetGlobalTransform(global_tf);
+    const EulerAngle global_tf_rad = global_tf.GetEulerAngle(EulerOrder::SXYZ);
+    const EulerAngle expected_global_tf_deg{
+            RAD_TO_DEG(global_tf_rad[0]), RAD_TO_DEG(global_tf_rad[1]), RAD_TO_DEG(global_tf_rad[2])};
+    EXPECT_NE(node1->GetEulerDegree(), drift_deg);
+    EXPECT_TRUE(node1->GetEulerDegree().isApprox(expected_global_tf_deg, static_cast<RealType>(1e-4)));
+    Affine3 rebuilt_global_tf = Affine3::Identity();
+    rebuilt_global_tf.SetEulerAngle(
+            EulerAngle{DEG_TO_RAD(node1->GetEulerDegree()[0]),
+                       DEG_TO_RAD(node1->GetEulerDegree()[1]),
+                       DEG_TO_RAD(node1->GetEulerDegree()[2])},
+            EulerOrder::SXYZ);
+    EXPECT_TRUE(rebuilt_global_tf.linear().isApprox(global_tf.linear(), static_cast<RealType>(1e-4)));
+
+    node1->SetEulerDegree(drift_deg);
+    node1->SetGlobalRotation(EulerAngle{DEG_TO_RAD(10.0), DEG_TO_RAD(20.0), DEG_TO_RAD(30.0)});
+    EXPECT_TRUE(node1->GetEulerDegree().isApprox(
+            EulerAngle{10.0f, 20.0f, 30.0f}, static_cast<RealType>(1e-4)));
+
+    node1->SetEulerDegree(drift_deg);
+    node1->SetGlobalRotationDegree(Vector3{40.0f, -15.0f, 5.0f});
+    EXPECT_TRUE(node1->GetEulerDegree().isApprox(
+            EulerAngle{40.0f, -15.0f, 5.0f}, static_cast<RealType>(1e-4)));
+
+    // 5. SetEulerOrder() to a different order must invalidate cached degrees while keeping transform and signed scale.
+    const std::vector<Vector3> order_scales{
+            {1.0f, 1.0f, 1.0f},
+            {1.0f, 2.0f, -3.0f}};
+    for (const Vector3& scale : order_scales) {
+        for (const bool sync_before_order_change : {false, true}) {
+            for (const EulerOrder target_order : magic_enum::enum_values<EulerOrder>()) {
+                if (target_order == EulerOrder::SXYZ) {
+                    continue;
+                }
+                SCOPED_TRACE(magic_enum::enum_name(target_order));
+                node1->SetEulerOrder(EulerOrder::SXYZ);
+                node1->SetScale(scale);
+                node1->SetEulerDegree(drift_deg);
+                if (sync_before_order_change) {
+                    (void)node1->GetTransform();
+                }
+                const Affine3 before = node1->GetTransform();
+                node1->SetEulerOrder(target_order);
+
+                const EulerAngle after_rad = node1->GetEuler();
+                const EulerAngle after_deg = node1->GetEulerDegree();
+                EXPECT_EQ(after_deg, (EulerAngle{
+                        RAD_TO_DEG(after_rad[0]), RAD_TO_DEG(after_rad[1]), RAD_TO_DEG(after_rad[2])}));
+                EXPECT_NE(after_deg, drift_deg);
+                EXPECT_EQ(node1->GetScale(), scale);
+                EXPECT_TRUE(node1->GetTransform().matrix().isApprox(before.matrix(), static_cast<RealType>(1e-4)));
+
+                Affine3 rebuilt = Affine3::Identity();
+                rebuilt.translation() = node1->GetPosition();
+                rebuilt.SetEulerAngleScaled(
+                        EulerAngle{DEG_TO_RAD(after_deg[0]), DEG_TO_RAD(after_deg[1]), DEG_TO_RAD(after_deg[2])},
+                        node1->GetScale(),
+                        target_order);
+                EXPECT_TRUE(rebuilt.matrix().isApprox(before.matrix(), static_cast<RealType>(1e-4)));
+            }
+        }
+    }
+
+    // 6. Incremental rotations, parent-local Scale(), and SetIdentity() must invalidate cached degrees.
+    node1->SetEulerOrder(EulerOrder::SXYZ);
+    node1->SetScale(Vector3::Ones());
+
+    node1->SetEulerDegree(drift_deg);
+    node1->Rotate(Vector3::UnitZ(), static_cast<RealType>(DEG_TO_RAD(15.0)));
+    EXPECT_NE(node1->GetEulerDegree(), drift_deg);
+
+    node1->SetEulerDegree(drift_deg);
+    node1->RotateLocal(Vector3::UnitX(), static_cast<RealType>(DEG_TO_RAD(15.0)));
+    EXPECT_NE(node1->GetEulerDegree(), drift_deg);
+
+    node1->SetEulerDegree(drift_deg);
+    node1->RotateX(static_cast<RealType>(DEG_TO_RAD(15.0)));
+    EXPECT_NE(node1->GetEulerDegree(), drift_deg);
+
+    node1->SetEulerDegree(drift_deg);
+    node1->RotateY(static_cast<RealType>(DEG_TO_RAD(15.0)));
+    EXPECT_NE(node1->GetEulerDegree(), drift_deg);
+
+    node1->SetEulerDegree(drift_deg);
+    node1->RotateZ(static_cast<RealType>(DEG_TO_RAD(15.0)));
+    EXPECT_NE(node1->GetEulerDegree(), drift_deg);
+
+    node1->SetEulerDegree(drift_deg);
+    node1->Scale({2.0f, 1.0f, 1.0f});
+    EXPECT_NE(node1->GetEulerDegree(), drift_deg);
+
+    node1->SetEulerDegree(drift_deg);
+    node1->SetIdentity();
+    EXPECT_EQ(node1->GetEulerDegree(), EulerAngle::Zero());
+
+    // 7. Leaving RotationMatrix edit mode after syncing local_transform_ runs Orthogonalize() and invalidates cache.
+    node1->SetScale({1.0f, 2.0f, -3.0f});
+    node1->SetEulerDegree(drift_deg);
+    (void)node1->GetTransform();
+    node1->SetRotationEditMode(Node3D::RotationEditMode::RotationMatrix);
+    node1->SetRotationEditMode(Node3D::RotationEditMode::Euler);
+    const EulerAngle post_ortho_rad = node1->GetEuler();
+    EXPECT_EQ(node1->GetEulerDegree(), (EulerAngle{
+            RAD_TO_DEG(post_ortho_rad[0]),
+            RAD_TO_DEG(post_ortho_rad[1]),
+            RAD_TO_DEG(post_ortho_rad[2])}));
+    EXPECT_NE(node1->GetEulerDegree(), drift_deg);
+}
+
+TEST_F(TestNode3D, local_transform_notification_sees_consistent_euler_degrees_and_allows_reentrant_writes) {
+    using namespace gobot;
+
+    auto* observer = LocalTransformObserverNode3D::New<LocalTransformObserverNode3D>();
+    tree->GetRoot()->AddChild(node1);
+    node1->SetPosition({2.0f, -1.0f, 0.5f});
+    node1->SetEulerDegree({0.0f, 0.0f, 90.0f});
+    node1->AddChild(observer);
+    observer->SetNotifyLocalTransform(true);
+
+    const EulerAngle drift_deg{
+            static_cast<RealType>(-127.99079895019531),
+            static_cast<RealType>(-10.886198107485644),
+            static_cast<RealType>(30.0)};
+    const EulerAngle drift_rad{
+            DEG_TO_RAD(drift_deg[0]),
+            DEG_TO_RAD(drift_deg[1]),
+            DEG_TO_RAD(drift_deg[2])};
+
+    auto expect_last_snapshot_consistent = [&](const EulerAngle& expected_deg, const Vector3& expected_scale) {
+        ASSERT_FALSE(observer->snapshots.empty());
+        const auto& snap = observer->snapshots.back();
+        EXPECT_EQ(snap.euler_deg, expected_deg);
+        EXPECT_EQ(snap.scale, expected_scale);
+        Affine3 expected_local = Affine3::Identity();
+        expected_local.translation() = snap.position;
+        expected_local.SetEulerAngleScaled(snap.euler_rad, snap.scale, observer->GetEulerOrder());
+        EXPECT_TRUE(snap.local_transform.matrix().isApprox(expected_local.matrix(), static_cast<RealType>(1e-5)));
+        ASSERT_TRUE(snap.inside_tree);
+        EXPECT_TRUE(snap.global_transform.matrix().isApprox(
+                (node1->GetGlobalTransform() * snap.local_transform).matrix(), static_cast<RealType>(1e-4)));
+    };
+
+    // SetEulerDegree notification must observe exact cached degrees immediately.
+    observer->SetEulerDegree(drift_deg);
+    expect_last_snapshot_consistent(drift_deg, Vector3::Ones());
+
+    // Position and scale notifications must preserve cached degrees and expose updated transforms.
+    observer->SetPosition({1.0f, 2.0f, 3.0f});
+    expect_last_snapshot_consistent(drift_deg, Vector3::Ones());
+    EXPECT_EQ(observer->snapshots.back().position, (Vector3{1.0f, 2.0f, 3.0f}));
+
+    observer->SetGlobalPosition({4.0f, 5.0f, 6.0f});
+    expect_last_snapshot_consistent(drift_deg, Vector3::Ones());
+    EXPECT_TRUE(observer->snapshots.back().global_transform.translation().isApprox(
+            Vector3{4.0f, 5.0f, 6.0f}, static_cast<RealType>(1e-4)));
+
+    observer->Translate({0.5f, 0.0f, -0.5f});
+    expect_last_snapshot_consistent(drift_deg, Vector3::Ones());
+
+    observer->TranslateLocal({-0.25f, 0.75f, 0.0f});
+    expect_last_snapshot_consistent(drift_deg, Vector3::Ones());
+
+    observer->SetScale({1.0f, 2.0f, -3.0f});
+    expect_last_snapshot_consistent(drift_deg, Vector3{1.0f, 2.0f, -3.0f});
+
+    observer->ScaleLocal({-1.0f, 0.5f, 2.0f});
+    expect_last_snapshot_consistent(drift_deg, Vector3{-1.0f, 1.0f, -6.0f});
+
+    // SetEuler notification must observe invalidated cache (recomputed radians->degrees).
+    observer->SetEuler(drift_rad);
+    const EulerAngle expected_from_rad{
+            RAD_TO_DEG(drift_rad[0]), RAD_TO_DEG(drift_rad[1]), RAD_TO_DEG(drift_rad[2])};
+    ASSERT_NE(expected_from_rad, drift_deg);
+    expect_last_snapshot_consistent(expected_from_rad, Vector3{-1.0f, 1.0f, -6.0f});
+
+    // SetQuaternion notification must observe updated rotation degrees, not stale cache.
+    observer->SetScale(Vector3::Ones());
+    observer->SetEulerDegree(drift_deg);
+    Affine3 quat_rot = Affine3::Identity();
+    quat_rot.SetEulerAngle(
+            EulerAngle{DEG_TO_RAD(18.0), DEG_TO_RAD(-22.0), DEG_TO_RAD(44.0)}, EulerOrder::SXYZ);
+    observer->SetQuaternion(quat_rot.GetQuaternion());
+    EXPECT_NE(observer->snapshots.back().euler_deg, drift_deg);
+    EXPECT_TRUE(observer->snapshots.back().euler_deg.isApprox(
+            EulerAngle{18.0f, -22.0f, 44.0f}, static_cast<RealType>(1e-4)));
+
+    // SetTransform notification must observe updated rotation degrees matching the new matrix.
+    observer->SetEulerDegree(drift_deg);
+    Affine3 tf = Affine3::Identity();
+    tf.translation() = Vector3{-1.0f, 0.5f, 2.0f};
+    tf.SetEulerAngle(
+            EulerAngle{DEG_TO_RAD(-12.0), DEG_TO_RAD(24.0), DEG_TO_RAD(-36.0)}, EulerOrder::SXYZ);
+    observer->SetTransform(tf);
+    const EulerAngle tf_rad = tf.GetEulerAngle(EulerOrder::SXYZ);
+    const EulerAngle expected_tf_deg{
+            RAD_TO_DEG(tf_rad[0]), RAD_TO_DEG(tf_rad[1]), RAD_TO_DEG(tf_rad[2])};
+    EXPECT_NE(observer->snapshots.back().euler_deg, drift_deg);
+    EXPECT_TRUE(observer->snapshots.back().euler_deg.isApprox(expected_tf_deg, static_cast<RealType>(1e-4)));
+    Affine3 rebuilt_tf = Affine3::Identity();
+    rebuilt_tf.translation() = observer->snapshots.back().position;
+    rebuilt_tf.SetEulerAngle(
+            EulerAngle{DEG_TO_RAD(observer->snapshots.back().euler_deg[0]),
+                       DEG_TO_RAD(observer->snapshots.back().euler_deg[1]),
+                       DEG_TO_RAD(observer->snapshots.back().euler_deg[2])},
+            EulerOrder::SXYZ);
+    EXPECT_TRUE(rebuilt_tf.matrix().isApprox(tf.matrix(), static_cast<RealType>(1e-4)));
+
+    // Leaving RotationMatrix mode after sync must observe post-orthogonalization degrees in notification.
+    observer->SetScale({1.0f, 2.0f, -3.0f});
+    observer->SetEulerDegree(drift_deg);
+    (void)observer->GetTransform();
+    observer->SetRotationEditMode(Node3D::RotationEditMode::RotationMatrix);
+    const std::size_t before_ortho_count = observer->snapshots.size();
+    observer->SetRotationEditMode(Node3D::RotationEditMode::Euler);
+    ASSERT_EQ(observer->snapshots.size(), before_ortho_count + 1);
+    EXPECT_NE(observer->snapshots.back().euler_deg, drift_deg);
+    const auto& ortho_snap = observer->snapshots.back();
+    Affine3 rebuilt_ortho = Affine3::Identity();
+    rebuilt_ortho.translation() = ortho_snap.position;
+    rebuilt_ortho.SetEulerAngleScaled(
+            EulerAngle{DEG_TO_RAD(ortho_snap.euler_deg[0]),
+                       DEG_TO_RAD(ortho_snap.euler_deg[1]),
+                       DEG_TO_RAD(ortho_snap.euler_deg[2])},
+            ortho_snap.scale,
+            observer->GetEulerOrder());
+    EXPECT_TRUE(rebuilt_ortho.matrix().isApprox(ortho_snap.local_transform.matrix(), static_cast<RealType>(1e-4)));
+
+    // Re-entrant writes inside LocalTransformChanged must not be clobbered by outer SetEulerDegree().
+    observer->SetScale(Vector3::Ones());
+    const EulerAngle override_deg{
+            static_cast<RealType>(5.0),
+            static_cast<RealType>(-127.99079895019531),
+            static_cast<RealType>(-10.886198107485644)};
+    observer->reentrant_action = [&](LocalTransformObserverNode3D& self) {
+        self.SetEulerDegree(override_deg);
+    };
+    observer->SetEulerDegree(drift_deg);
+    EXPECT_EQ(observer->GetEulerDegree(), override_deg);
+
+    const EulerAngle override_rad{DEG_TO_RAD(11.0), DEG_TO_RAD(-22.0), DEG_TO_RAD(33.0)};
+    observer->reentrant_action = [&](LocalTransformObserverNode3D& self) {
+        self.SetEuler(override_rad);
+    };
+    observer->SetEulerDegree(drift_deg);
+    EXPECT_EQ(observer->GetEulerDegree(), (EulerAngle{
+            RAD_TO_DEG(override_rad[0]), RAD_TO_DEG(override_rad[1]), RAD_TO_DEG(override_rad[2])}));
+    EXPECT_NE(observer->GetEulerDegree(), drift_deg);
+
+    observer->reentrant_action = [&](LocalTransformObserverNode3D& self) {
+        self.SetQuaternion(quat_rot.GetQuaternion());
+    };
+    observer->SetEulerDegree(drift_deg);
+    EXPECT_NE(observer->GetEulerDegree(), drift_deg);
+    EXPECT_TRUE(observer->GetEulerDegree().isApprox(
+            EulerAngle{18.0f, -22.0f, 44.0f}, static_cast<RealType>(1e-4)));
 }
