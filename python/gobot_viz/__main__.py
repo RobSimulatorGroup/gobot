@@ -35,6 +35,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Comma-separated ticks to record (0 is always captured)",
     )
     exp.add_argument("--controls", default=None, help="Optional JSON file with {'actions': [...]}")
+    exp.add_argument(
+        "--allow-truncated-controls",
+        action="store_true",
+        help="Allow control actions with tick >= steps to be skipped during truncated replay",
+    )
     exp.add_argument("--allow-f32", action="store_true", help="Allow loading f32 preview bundles")
     exp.add_argument("--sample-id", default=None, help="Sample identifier")
     exp.add_argument("--title", default=None, help="Human-readable sample title")
@@ -53,6 +58,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             steps=args.steps,
             capture_ticks=_parse_ticks(args.capture_ticks),
             actions=actions,
+            allow_truncated_controls=args.allow_truncated_controls,
             sample_id=args.sample_id,
             title=args.title,
             description=args.description,

@@ -34,14 +34,18 @@ def _has_mujoco_cpu() -> bool:
 
 
 def _find_cli_binary(name: str) -> Path | None:
-    env_key = f"GOBOT_{name.upper()}_BIN"
+    env_key_map = {
+        "gobot_bundle_run": "GOBOT_BUNDLE_RUN_BIN",
+        "gobot_scene_export": "GOBOT_SCENE_EXPORT_BIN",
+    }
+    env_key = env_key_map.get(name, f"GOBOT_{name.upper()}_BIN")
     if env_key in os.environ and Path(os.environ[env_key]).is_file():
         return Path(os.environ[env_key])
     core_path = Path(gobot._core.__file__).resolve()
     for parent in [core_path.parent, *core_path.parents[:4]]:
-        cand = parent / name
-        if cand.is_file():
-            return cand
+        for cand in (parent / name, parent / "bin" / name):
+            if cand.is_file():
+                return cand
     return None
 
 
@@ -152,6 +156,14 @@ def _assert_frame_matches_cli_observation(
         testcase.assertEqual(vjoint["stable_id"], str(cjoint["stable_id"]))
         testcase.assertAlmostEqual(vjoint["position"], cjoint["position"], delta=tol)
         testcase.assertAlmostEqual(vjoint["velocity"], cjoint["velocity"], delta=tol)
+        testcase.assertAlmostEqual(vjoint["effort"], cjoint["effort"], delta=tol)
+        testcase.assertAlmostEqual(vjoint["applied_effort"], cjoint["applied_effort"], delta=tol)
+        testcase.assertEqual(vjoint["control_mode"], cjoint["control_mode"])
+        testcase.assertAlmostEqual(vjoint["target_position"], cjoint["target_position"], delta=tol)
+        testcase.assertAlmostEqual(vjoint["target_velocity"], cjoint["target_velocity"], delta=tol)
+        testcase.assertAlmostEqual(vjoint["target_effort"], cjoint["target_effort"], delta=tol)
+        testcase.assertAlmostEqual(vjoint["tracking_error"], cjoint["tracking_error"], delta=tol)
+        testcase.assertEqual(vjoint["effort_saturated"], cjoint["effort_saturated"])
 
     testcase.assertEqual(len(viz_frame["contacts"]), len(cli_obs["contacts"]))
     for vc, cc in zip(viz_frame["contacts"], cli_obs["contacts"]):
@@ -410,7 +422,7 @@ class GobotVizOfflineTest(unittest.TestCase):
                 viz_dir,
                 allow_f32_preview=allow_f32,
                 steps=40,
-                capture_ticks=[0, 20, 40],
+                capture_ticks=[0, 1, 20, 40],
                 actions=controls["actions"],
                 sample_id="panda_trajopt",
             )
@@ -418,7 +430,7 @@ class GobotVizOfflineTest(unittest.TestCase):
             self.assertEqual(sample["summary"]["joint_count"], 9)
             self.assertEqual(sample["summary"]["collision_shape_count"], 24)
             self.assertEqual(sample["summary"]["unique_mesh_count"], 14)
-            self.assertEqual(sample["ticks"], ["0", "20", "40"])
+            self.assertEqual(sample["ticks"], ["0", "1", "20", "40"])
 
             scene = json.loads((viz_dir / "viz_scene.v1.json").read_text(encoding="utf-8"))
             frames_doc = json.loads((viz_dir / "viz_frames.v1.json").read_text(encoding="utf-8"))
@@ -431,12 +443,19 @@ class GobotVizOfflineTest(unittest.TestCase):
                 mesh_bytes = (viz_dir / asset["relpath"]).read_bytes()
                 self.assertEqual(hashlib.sha256(mesh_bytes).hexdigest(), asset["sha256"])
 
-            # Verify real joint motion on panda_joint1
+            # Verify tick=0 captures pre-control passive state, while tick=1 reflects the tick=0 control action.
             j1_t0 = next(j for j in frames_doc["frames"][0]["joints"] if j["name"] == "panda_joint1")
+            j1_t1 = next(j for j in frames_doc["frames"][1]["joints"] if j["name"] == "panda_joint1")
             j1_t40 = next(j for j in frames_doc["frames"][-1]["joints"] if j["name"] == "panda_joint1")
+            self.assertEqual(j1_t0["control_mode"], "passive")
+            self.assertAlmostEqual(j1_t0["target_position"], 0.0, delta=1e-12)
+            self.assertEqual(j1_t1["control_mode"], "position")
+            self.assertAlmostEqual(
+                j1_t1["target_position"], 0.45, delta=1e-6 if allow_f32 else 1e-12
+            )
             self.assertGreater(abs(j1_t40["position"] - j1_t0["position"]), 0.05)
 
-            # Cross-check tick=0, tick=20, tick=40 against independent gobot_bundle_run CLI baseline.
+            # Cross-check tick=0, tick=1, tick=20, tick=40 against independent gobot_bundle_run CLI baseline.
             cli_report = _run_cli_bundle_run(
                 bundle_dir,
                 steps=40,
@@ -447,6 +466,45 @@ class GobotVizOfflineTest(unittest.TestCase):
             cli_by_tick = {obs["tick"]: obs for obs in cli_report["trajectory"]}
             for vframe in frames_doc["frames"]:
                 _assert_frame_matches_cli_observation(self, vframe, cli_by_tick[int(vframe["tick"])])
+
+            # Trailing action at tick == steps must be rejected by default (matching gobot_bundle_run),
+            # and skipped cleanly only when allow_truncated_controls=True.
+            trailing_action = [
+                {
+                    "tick": 5,
+                    "op": "set_joint_control",
+                    "robot": "panda",
+                    "joint": "panda_joint1",
+                    "mode": "position",
+                    "target": 0.45,
+                }
+            ]
+            with self.assertRaises(ValueError):
+                gobot_viz.export_offline_viz_sample(
+                    bundle_dir,
+                    tmp_root / "panda_viz_bad_trailing",
+                    allow_f32_preview=allow_f32,
+                    steps=5,
+                    actions=trailing_action,
+                )
+            with self.assertRaises(ValueError):
+                gobot_viz.export_offline_viz_sample(
+                    bundle_dir,
+                    tmp_root / "panda_viz_bad_bool",
+                    allow_f32_preview=allow_f32,
+                    steps=5,
+                    actions=[{**trailing_action[0], "tick": True}],
+                )
+            truncated_sample = gobot_viz.export_offline_viz_sample(
+                bundle_dir,
+                tmp_root / "panda_viz_truncated_ok",
+                allow_f32_preview=allow_f32,
+                steps=5,
+                capture_ticks=[0, 5],
+                actions=trailing_action,
+                allow_truncated_controls=True,
+            )
+            self.assertEqual(truncated_sample["ticks"], ["0", "5"])
 
     @unittest.skipUnless(_has_mujoco_cpu(), "MuJoCo CPU backend required")
     def test_go1_public_contact_scene_and_cli_parity(self) -> None:

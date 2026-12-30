@@ -95,6 +95,7 @@ def export_offline_viz_sample(
     steps: int = 0,
     capture_ticks: Sequence[int] | None = None,
     actions: Sequence[dict[str, Any]] | None = None,
+    allow_truncated_controls: bool = False,
     sample_id: str | None = None,
     title: str | None = None,
     description: str | None = None,
@@ -104,13 +105,17 @@ def export_offline_viz_sample(
 
     All mesh assets are written strictly from runtime verified in-memory bytes (zero source project access,
     zero post-verify disk re-reads). All display frames—including `tick=0`—come from `runtime.get_observation()`.
+    Scheduled actions follow the same timing contract as `gobot_bundle_run`: tick `0` is captured before
+    applying actions at `tick=0`, each action at `tick=t` (`0 <= t < steps`) is applied immediately before
+    stepping `t -> t + 1`, and trailing actions with `tick >= steps` are rejected unless
+    `allow_truncated_controls=True`.
     """
     import gobot
 
     bundle_path = Path(bundle_dir).resolve()
     out_path = Path(out_dir).resolve()
-    if steps < 0:
-        raise ValueError(f"steps must be >= 0, got {steps}")
+    if isinstance(steps, bool) or not isinstance(steps, int) or steps < 0:
+        raise ValueError(f"steps must be a non-negative integer, got {steps!r}")
 
     target_ticks: set[int] = {0}
     if capture_ticks is None:
@@ -118,16 +123,25 @@ def export_offline_viz_sample(
             target_ticks.add(steps)
     else:
         for t in capture_ticks:
-            if t < 0 or t > steps:
-                raise ValueError(f"capture_tick {t} out of range [0, {steps}]")
-            target_ticks.add(int(t))
+            if isinstance(t, bool) or not isinstance(t, int) or t < 0 or t > steps:
+                raise ValueError(f"capture_tick {t!r} out of range [0, {steps}]")
+            target_ticks.add(t)
 
     actions_by_tick: dict[int, list[dict[str, Any]]] = {}
-    for action in actions or ():
-        t = int(action.get("tick", 0))
-        if t < 0 or t > steps:
-            raise ValueError(f"action tick {t} out of range [0, {steps}]")
-        actions_by_tick.setdefault(t, []).append(dict(action))
+    for idx, action in enumerate(actions or ()):
+        raw_tick = action.get("tick", 0)
+        if isinstance(raw_tick, bool) or not isinstance(raw_tick, int):
+            raise ValueError(f"actions[{idx}].tick must be an integer, got {raw_tick!r}")
+        if raw_tick < 0:
+            raise ValueError(f"actions[{idx}].tick must be >= 0, got {raw_tick}")
+        if raw_tick >= steps:
+            if not allow_truncated_controls:
+                raise ValueError(
+                    f"actions[{idx}].tick={raw_tick} will never execute before steps={steps} "
+                    f"(valid range: [0, {steps - 1}]; set allow_truncated_controls=True to skip trailing actions)"
+                )
+            continue
+        actions_by_tick.setdefault(raw_tick, []).append(dict(action))
 
     runtime = gobot.SceneBundleRuntime()
     try:
@@ -147,10 +161,8 @@ def export_offline_viz_sample(
         frame_seq = 0
         state_epoch = 1
 
-        # Always capture authoritative tick=0 runtime observation before stepping.
-        for act in actions_by_tick.get(0, ()):
-            _apply_scheduled_action(runtime, act)
-
+        # Capture authoritative tick=0 runtime observation BEFORE applying tick=0 control actions,
+        # matching gobot_bundle_run CLI trajectory semantics exactly.
         obs0 = runtime.get_observation(as_numpy=False)
         frame0 = build_viz_frame(
             obs0,
@@ -165,13 +177,16 @@ def export_offline_viz_sample(
         frames.append(frame0)
         frame_seq += 1
 
-        for tick_idx in range(1, steps + 1):
-            step_res = runtime.step(1)
-            if not step_res.ok:
-                raise RuntimeError(f"SceneBundleRuntime.step(1) failed at tick {tick_idx}: {step_res.error}")
-            for act in actions_by_tick.get(tick_idx, ()):
+        for t in range(steps):
+            for act in actions_by_tick.get(t, ()):
                 _apply_scheduled_action(runtime, act)
-            if tick_idx in target_ticks:
+            step_res = runtime.step(1)
+            next_tick = t + 1
+            if not step_res.ok:
+                raise RuntimeError(
+                    f"SceneBundleRuntime.step(1) failed at tick {t} -> {next_tick}: {step_res.error}"
+                )
+            if next_tick in target_ticks:
                 obs = runtime.get_observation(as_numpy=False)
                 frame = build_viz_frame(
                     obs,
@@ -238,7 +253,7 @@ def export_offline_viz_sample(
 
 
 def write_viz_catalog(catalog_path: str | Path, entries: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """Write an offline sample catalog JSON consumed by the browser bundle viewer."""
+    """Write an offline sample catalog JSON consumed by visualization clients."""
     doc = {
         "protocol_version": VIZ_PROTOCOL_VERSION,
         "samples": list(entries),

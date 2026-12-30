@@ -706,6 +706,17 @@ set_tests_properties(test_python_scene_bundle_runtime
 )
 
 add_test(
+        NAME test_python_gobot_viz_offline
+        COMMAND ${Python3_EXECUTABLE} -S
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_gobot_viz_offline.py
+)
+set_tests_properties(test_python_gobot_viz_offline
+        PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV};GOBOT_SCENE_EXPORT_BIN=$<TARGET_FILE:gobot_scene_export>;GOBOT_BUNDLE_RUN_BIN=$<TARGET_FILE:gobot_bundle_run>"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
+
+add_test(
         NAME test_python_build_backend
         COMMAND ${Python3_EXECUTABLE} -S
                 ${CMAKE_CURRENT_SOURCE_DIR}/python/test_build_backend.py

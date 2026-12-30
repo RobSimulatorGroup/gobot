@@ -116,8 +116,3 @@ tests/fixtures/newton_g1/assets/*
 /tests/control/external_rust_consumer/target/
 /tests/control/external_rust_consumer/Cargo.lock
 /tests/control/clarabel_cross_check/target/
-
-# Standalone Web Bundle Viewer build & local demo outputs.
-/web/bundle_viewer/node_modules/
-/web/bundle_viewer/dist/
-/web/bundle_viewer/public/samples/
