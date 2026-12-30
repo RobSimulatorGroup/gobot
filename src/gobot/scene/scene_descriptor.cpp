@@ -31,6 +31,8 @@
 #include <unistd.h>
 #endif
 
+#include <Eigen/SVD>
+
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/io/resource_loader.hpp"
 #include "gobot/core/sha256.hpp"
@@ -48,8 +50,9 @@
 namespace gobot {
 namespace {
 
-constexpr double kRotationOrthoTolerance = 1e-3;
-constexpr double kQuaternionNormTolerance = 1e-4;
+constexpr double kExactRigidOrthoTolerance = 1.0e-14;
+constexpr double kRotationOrthoTolerance = 1.0e-5;
+constexpr double kQuaternionNormTolerance = 1.0e-4;
 
 bool Sha256FileHex(const std::filesystem::path& path,
                    std::string* out_hex,
@@ -111,6 +114,57 @@ bool ValidateMatrix3SO3(const Matrix3d& r, std::string* out_reason = nullptr) {
     return true;
 }
 
+Matrix3d PolarProjectSO3IfNeeded(const Matrix3d& rot) {
+    const double ortho_err = (rot.transpose() * rot - Matrix3d::Identity()).cwiseAbs().maxCoeff();
+    const double det_err = std::abs(rot.determinant() - 1.0);
+    if (ortho_err <= kExactRigidOrthoTolerance && det_err <= kExactRigidOrthoTolerance) {
+        return rot;
+    }
+    Eigen::JacobiSVD<Matrix3d> svd(rot, Eigen::ComputeFullU | Eigen::ComputeFullV);
+    Matrix3d projected = svd.matrixU() * svd.matrixV().transpose();
+    if (projected.determinant() < 0.0) {
+        Matrix3d u = svd.matrixU();
+        u.col(2) *= -1.0;
+        projected = u * svd.matrixV().transpose();
+    }
+    return projected;
+}
+
+Affine3 CanonicalizeNearUnitRigidTransform(const Affine3& transform) {
+    // Keep camera chain traversal consistent with PhysicsSceneCompiler: in float32 builds,
+    // leave clean Matrix3f chains untouched; AffineToPoseDescriptor() still enforces
+    // ValidateMatrix3SO3() (<= 1e-5) and double-precision polar projection for exported poses.
+    if constexpr (sizeof(RealType) < sizeof(double)) {
+        return transform;
+    }
+    const Matrix3d linear = transform.linear().cast<double>();
+    if (!linear.allFinite()) {
+        return transform;
+    }
+    const double det = linear.determinant();
+    if (!std::isfinite(det) || det <= 0.0) {
+        return transform;
+    }
+    const double ortho_err = (linear.transpose() * linear - Matrix3d::Identity()).cwiseAbs().maxCoeff();
+    const double det_err = std::abs(det - 1.0);
+    if (!std::isfinite(ortho_err) || !std::isfinite(det_err)) {
+        return transform;
+    }
+    if (ortho_err <= kExactRigidOrthoTolerance && det_err <= kExactRigidOrthoTolerance) {
+        return transform;
+    }
+    if (ortho_err > kRotationOrthoTolerance || det_err > kRotationOrthoTolerance) {
+        return transform;
+    }
+    const Matrix3d projected = PolarProjectSO3IfNeeded(linear);
+    if (!projected.allFinite()) {
+        return transform;
+    }
+    Affine3 canonical = transform;
+    canonical.linear() = projected.cast<RealType>();
+    return canonical;
+}
+
 bool AffineToPoseDescriptor(const Affine3& transform,
                             PoseDescriptor* out_pose,
                             std::string* out_reason = nullptr) {
@@ -123,7 +177,8 @@ bool AffineToPoseDescriptor(const Affine3& transform,
     if (!ValidateMatrix3SO3(rot, out_reason)) {
         return false;
     }
-    Quaterniond q(rot);
+    const Matrix3d pure_rot = PolarProjectSO3IfNeeded(rot);
+    Quaterniond q(pure_rot);
     const double n = q.norm();
     if (!std::isfinite(n) || std::abs(n - 1.0) > kQuaternionNormTolerance) {
         if (out_reason) *out_reason = "quaternion norm is not unit length";
@@ -1322,9 +1377,10 @@ void CollectCamerasRecursive(const Node* node,
     }
 
     const Node3D* node_3d = Object::PointerCastTo<Node3D>(node);
-    const Affine3 local_transform = ResolveAssemblyLocalTransform(node_3d);
-    const Affine3 global_transform =
+    const Affine3 local_transform = CanonicalizeNearUnitRigidTransform(ResolveAssemblyLocalTransform(node_3d));
+    const Affine3 raw_global_transform =
             node_3d != nullptr ? parent_global_transform * local_transform : parent_global_transform;
+    const Affine3 global_transform = CanonicalizeNearUnitRigidTransform(raw_global_transform);
 
     std::string robot_name = current_robot_name;
     std::string link_name = current_link_name;

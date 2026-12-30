@@ -2433,4 +2433,257 @@ TEST(TestSceneBundleReader, descriptor_inventory_and_topology_strict_validation_
     }
 }
 
+TEST(TestSceneBundleReader, rigid_pose_canonicalization_handles_f32_scale_noise_and_rejects_genuine_scale) {
+    TempProject project("rigid_pose_canonicalization");
+    ProjectSettings::Scope scope(&project.settings);
+
+    // Helper building a 3-link articulated arm + wrist camera with configurable scales on joint2 and link2.
+    auto build_arm_scene = [](const Vector3& joint2_scale, const Vector3& link2_scale) -> Node3D* {
+        auto* root = Object::New<Node3D>();
+        root->SetName("ArmRoot");
+
+        auto* ps = Object::New<PhysicsSettings>();
+        ps->SetName("PhysicsSettings");
+        ps->SetFixedTimeStep(static_cast<RealType>(0.002));
+        root->AddChild(ps);
+
+        auto* robot = Object::New<Robot3D>();
+        robot->SetName("test_arm");
+        robot->SetStableId("test_arm");
+        robot->SetPosition(Vector3(0.25, -0.40, 0.10));
+        robot->SetEulerDegree(Vector3(0.0, 0.0, 35.0));
+        root->AddChild(robot);
+
+        auto* link0 = Object::New<Link3D>();
+        link0->SetName("link0");
+        link0->SetStableId("link0");
+        link0->SetHasInertial(true);
+        link0->SetMass(static_cast<RealType>(4.0));
+        link0->SetInertiaDiagonal(Vector3(0.04, 0.04, 0.04));
+        robot->AddChild(link0);
+
+        auto* joint1 = Object::New<Joint3D>();
+        joint1->SetName("joint1");
+        joint1->SetStableId("joint1");
+        joint1->SetJointType(JointType::Revolute);
+        joint1->SetParentLink("link0");
+        joint1->SetChildLink("link1");
+        joint1->SetPosition(Vector3(0.0, 0.0, 0.333));
+        joint1->SetAxis(Vector3(0.0, 0.0, 1.0));
+        joint1->SetLowerLimit(static_cast<RealType>(-2.8));
+        joint1->SetUpperLimit(static_cast<RealType>(2.8));
+        joint1->SetDriveMode(JointDriveMode::Position);
+        joint1->SetDriveStiffness(static_cast<RealType>(120.0));
+        joint1->SetDriveDamping(static_cast<RealType>(8.0));
+        link0->AddChild(joint1);
+
+        auto* link1 = Object::New<Link3D>();
+        link1->SetName("link1");
+        link1->SetStableId("link1");
+        link1->SetHasInertial(true);
+        link1->SetMass(static_cast<RealType>(2.5));
+        link1->SetInertiaDiagonal(Vector3(0.02, 0.02, 0.02));
+        link1->SetEulerDegree(Vector3(180.0, 180.0, 158.78099060058594));
+        joint1->AddChild(link1);
+
+        // Mirrors dual_arm_rope_twist.jscn fr3_joint2/fr3_joint3 (1 + FLT_EPSILON on Y/Z)
+        // and conveyor_packages.jscn openarm_left_link2 (1 - 0.5*FLT_EPSILON on Y).
+        auto* joint2 = Object::New<Joint3D>();
+        joint2->SetName("joint2");
+        joint2->SetStableId("joint2");
+        joint2->SetJointType(JointType::Revolute);
+        joint2->SetParentLink("link1");
+        joint2->SetChildLink("link2");
+        joint2->SetPosition(Vector3(0.0, -0.3160000145435333, 0.0));
+        joint2->SetEulerDegree(Vector3(90.0, 0.0, 0.0));
+        joint2->SetScale(joint2_scale);
+        joint2->SetAxis(Vector3(0.0, 0.0, 1.0));
+        joint2->SetLowerLimit(static_cast<RealType>(-2.8));
+        joint2->SetUpperLimit(static_cast<RealType>(2.8));
+        joint2->SetDriveMode(JointDriveMode::Position);
+        joint2->SetDriveStiffness(static_cast<RealType>(120.0));
+        joint2->SetDriveDamping(static_cast<RealType>(8.0));
+        link1->AddChild(joint2);
+
+        auto* link2 = Object::New<Link3D>();
+        link2->SetName("link2");
+        link2->SetStableId("link2");
+        link2->SetHasInertial(true);
+        link2->SetMass(static_cast<RealType>(1.8));
+        link2->SetInertiaDiagonal(Vector3(0.015, 0.015, 0.015));
+        link2->SetEulerDegree(Vector3(20.875, 0.0, 0.0));
+        link2->SetScale(link2_scale);
+        joint2->AddChild(link2);
+
+        auto* joint3 = Object::New<Joint3D>();
+        joint3->SetName("joint3");
+        joint3->SetStableId("joint3");
+        joint3->SetJointType(JointType::Revolute);
+        joint3->SetParentLink("link2");
+        joint3->SetChildLink("link3");
+        joint3->SetPosition(Vector3(0.0825, -0.384, 0.0));
+        joint3->SetEulerDegree(Vector3(-90.0, 15.0, 25.0));
+        joint3->SetAxis(Vector3(0.0, 0.0, 1.0));
+        joint3->SetLowerLimit(static_cast<RealType>(-2.8));
+        joint3->SetUpperLimit(static_cast<RealType>(2.8));
+        joint3->SetDriveMode(JointDriveMode::Position);
+        joint3->SetDriveStiffness(static_cast<RealType>(120.0));
+        joint3->SetDriveDamping(static_cast<RealType>(8.0));
+        link2->AddChild(joint3);
+
+        auto* link3 = Object::New<Link3D>();
+        link3->SetName("link3");
+        link3->SetStableId("link3");
+        link3->SetHasInertial(true);
+        link3->SetMass(static_cast<RealType>(1.2));
+        link3->SetInertiaDiagonal(Vector3(0.01, 0.01, 0.01));
+        joint3->AddChild(link3);
+
+        auto* cam = Object::New<Camera3D>();
+        cam->SetName("wrist_cam");
+        cam->SetStableId("wrist_cam");
+        cam->SetPosition(Vector3(0.05, 0.0, 0.08));
+        cam->SetEulerDegree(Vector3(10.0, -5.0, 0.0));
+        link3->AddChild(cam);
+
+        return root;
+    };
+
+    ReadOnlySceneExportOptions exp_opts;
+    exp_opts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+#ifdef GOBOT_HAS_MUJOCO
+    exp_opts.include_compiled_mujoco_artifact = true;
+#else
+    exp_opts.include_compiled_mujoco_artifact = false;
+#endif
+    exp_opts.check_initial_self_contacts = false;
+
+    // 1. Exact unit-scale reference vs float32 1-2 ULP scale noise (exact patterns seen in real .jscn assets).
+    Node3D* clean_root = build_arm_scene(Vector3(1.0, 1.0, 1.0), Vector3(1.0, 1.0, 1.0));
+    Node3D* noisy_root = build_arm_scene(
+            Vector3(1.0, 1.0000001192092896, 1.0000001192092896),
+            Vector3(1.0, 0.9999999403953552, 1.0));
+
+    // Clean unit-scale rotated chains must remain bit-for-bit unperturbed by PhysicsSceneCompiler
+    // in both f32 (no spurious double-SVD -> float32 re-quantization) and f64 (<= 1e-14 fast path).
+    {
+        CompiledPhysicsScene clean_compiled;
+        std::string compile_err;
+        ASSERT_TRUE(PhysicsSceneCompiler::Compile(clean_root, &clean_compiled, &compile_err)) << compile_err;
+        ASSERT_EQ(clean_compiled.snapshot.robots.size(), 1u);
+        const Node* cursor = clean_root;
+        const std::vector<std::string> chain = {
+                "test_arm", "link0", "joint1", "link1", "joint2", "link2", "joint3", "link3"};
+        Affine3 expected_link3_global = clean_root->GetTransform();
+        for (const std::string& child_name : chain) {
+            const Node* next = nullptr;
+            for (std::size_t idx = 0; idx < cursor->GetChildCount(); ++idx) {
+                const Node* child = cursor->GetChild(static_cast<int>(idx));
+                if (child != nullptr && child->GetName() == child_name) {
+                    next = child;
+                    break;
+                }
+            }
+            ASSERT_NE(next, nullptr) << "Missing node in test chain: " << child_name;
+            const auto* next_3d = Object::PointerCastTo<Node3D>(next);
+            ASSERT_NE(next_3d, nullptr);
+            expected_link3_global = expected_link3_global * next_3d->GetTransform();
+            cursor = next;
+        }
+        bool found_link3 = false;
+        for (const auto& link : clean_compiled.snapshot.robots[0].links) {
+            if (link.name == "link3") {
+                found_link3 = true;
+                EXPECT_EQ(link.global_transform.matrix(), expected_link3_global.matrix());
+                break;
+            }
+        }
+        EXPECT_TRUE(found_link3);
+    }
+
+    const auto clean_res = ReadOnlySceneExtractor::Extract(clean_root, "res://clean_arm.jscn", exp_opts);
+    const auto noisy_res = ReadOnlySceneExtractor::Extract(noisy_root, "res://noisy_arm.jscn", exp_opts);
+    ASSERT_TRUE(clean_res.ok) << clean_res.error;
+    ASSERT_TRUE(noisy_res.ok) << noisy_res.error;
+
+    // Exact polar projection must recover the unscaled SE(3) link and camera world poses.
+    ASSERT_EQ(clean_res.descriptor.robots.size(), 1u);
+    ASSERT_EQ(noisy_res.descriptor.robots.size(), 1u);
+    ASSERT_EQ(clean_res.descriptor.robots[0].links.size(), noisy_res.descriptor.robots[0].links.size());
+    const double pose_tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 1.0e-13 : 1.0e-5;
+    for (std::size_t i = 0; i < clean_res.descriptor.robots[0].links.size(); ++i) {
+        const auto& cl = clean_res.descriptor.robots[0].links[i].world_pose;
+        const auto& nl = noisy_res.descriptor.robots[0].links[i].world_pose;
+        for (int k = 0; k < 3; ++k) {
+            EXPECT_NEAR(nl.position_m[static_cast<std::size_t>(k)],
+                        cl.position_m[static_cast<std::size_t>(k)], pose_tol);
+        }
+        double dot = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            dot += nl.quaternion_wxyz[static_cast<std::size_t>(k)] *
+                   cl.quaternion_wxyz[static_cast<std::size_t>(k)];
+        }
+        EXPECT_NEAR(std::abs(dot), 1.0, pose_tol);
+    }
+    ASSERT_EQ(clean_res.descriptor.cameras.size(), 1u);
+    ASSERT_EQ(noisy_res.descriptor.cameras.size(), 1u);
+    for (int k = 0; k < 3; ++k) {
+        EXPECT_NEAR(noisy_res.descriptor.cameras[0].world_pose.position_m[static_cast<std::size_t>(k)],
+                    clean_res.descriptor.cameras[0].world_pose.position_m[static_cast<std::size_t>(k)],
+                    pose_tol);
+    }
+
+#ifdef GOBOT_HAS_MUJOCO
+    const std::filesystem::path bundle_dir = project.dir / "noisy_arm_bundle";
+    std::string write_err;
+    ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(noisy_res, bundle_dir.string(), &write_err)) << write_err;
+
+    SceneBundleLoadOptions load_opts;
+    load_opts.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    const auto loaded = SceneBundleReader::LoadVerified(bundle_dir.string(), load_opts);
+    ASSERT_TRUE(loaded.ok) << loaded.error;
+
+    // Tampering body pos in XML by 1e-8 m must STILL fail closed under strict f64 (tolerance not relaxed).
+    if (ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
+        const std::filesystem::path tampered_dir = project.dir / "noisy_arm_tampered_pos";
+        std::filesystem::copy(bundle_dir, tampered_dir, std::filesystem::copy_options::recursive);
+        std::string xml = ReadWholeFile(tampered_dir / "compiled_model.xml");
+        const std::size_t link2_pos = xml.find("name=\"test_arm_link2\"");
+        ASSERT_NE(link2_pos, std::string::npos);
+        const std::size_t pos_attr = xml.find("pos=\"", link2_pos);
+        ASSERT_NE(pos_attr, std::string::npos);
+        const std::size_t pos_end = xml.find('"', pos_attr + 5);
+        ASSERT_NE(pos_end, std::string::npos);
+        xml.replace(pos_attr + 5, pos_end - (pos_attr + 5), "1.0e-8 -0.3160000145435333 0");
+        WriteWholeFile(tampered_dir / "compiled_model.xml", xml);
+        ReSignBundleDirectory(tampered_dir);
+
+        const auto tampered_res = SceneBundleReader::LoadVerified(tampered_dir.string(), load_opts);
+        EXPECT_FALSE(tampered_res.ok);
+        EXPECT_EQ(tampered_res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch)
+                << tampered_res.error;
+    }
+#endif
+
+    Object::Delete(clean_root);
+    Object::Delete(noisy_root);
+
+    // 2. Genuine non-unit scales and reflections (> 1e-5 ortho/det error) must NEVER be silently snapped;
+    //    export must fail closed with NonFiniteOrInvalidGeometry.
+    const std::vector<Vector3> invalid_scales = {
+            Vector3(1.0, 1.0001, 1.0),
+            Vector3(1.0, 1.01, 1.0),
+            Vector3(2.0, 2.0, 2.0),
+            Vector3(1.0, 1.0, -1.0),
+    };
+    for (const Vector3& bad_scale : invalid_scales) {
+        Node3D* bad_root = build_arm_scene(bad_scale, Vector3(1.0, 1.0, 1.0));
+        const auto bad_res = ReadOnlySceneExtractor::Extract(bad_root, "res://bad_scale_arm.jscn", exp_opts);
+        EXPECT_FALSE(bad_res.ok) << "Expected genuine scale [" << bad_scale.transpose() << "] to fail closed";
+        EXPECT_EQ(bad_res.error_code, ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry)
+                << bad_res.error;
+        Object::Delete(bad_root);
+    }
+}
+
 } // namespace
