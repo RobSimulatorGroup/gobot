@@ -484,6 +484,31 @@ void RegisterSceneBundleRuntimeBindings(py::module_& module) {
                      }
                      return py::module_::import("json").attr("loads")(bundle->descriptor_json_bytes);
                  })
+            .def("list_verified_assets",
+                 [](const SceneBundleRuntime& self) {
+                     py::list relpaths;
+                     const VerifiedSceneBundle* bundle = self.GetBundle();
+                     if (bundle == nullptr) {
+                         return relpaths;
+                     }
+                     for (const auto& [relpath, _] : bundle->verified_asset_payloads) {
+                         relpaths.append(relpath);
+                     }
+                     return relpaths;
+                 })
+            .def("get_verified_asset_bytes",
+                 [](const SceneBundleRuntime& self, const std::string& relpath) -> py::object {
+                     const VerifiedSceneBundle* bundle = self.GetBundle();
+                     if (bundle == nullptr) {
+                         return py::none();
+                     }
+                     const auto it = bundle->verified_asset_payloads.find(relpath);
+                     if (it == bundle->verified_asset_payloads.end()) {
+                         return py::none();
+                     }
+                     return py::bytes(it->second.data(), it->second.size());
+                 },
+                 py::arg("relpath"))
             .def("set_paused", &SceneBundleRuntime::SetPaused, py::arg("paused"))
             .def("play", &SceneBundleRuntime::Play)
             .def("pause", &SceneBundleRuntime::Pause)

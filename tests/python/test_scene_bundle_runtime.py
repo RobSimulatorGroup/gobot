@@ -1031,6 +1031,54 @@ out_path.write_text(json.dumps({"trajectory": traj, "trajectory_ep1": traj_ep1})
             self.assertFalse((iso_home / "imgui.ini").exists())
             self.assertFalse((iso_cwd / "imgui.ini").exists())
 
+    @unittest.skipUnless(_has_mujoco_cpu(), "MuJoCo CPU backend required")
+    def test_verified_asset_payload_readonly_accessors_no_disk_reread(self) -> None:
+        allow_f32 = gobot.get_build_real_precision() != "f64"
+        with tempfile.TemporaryDirectory(prefix="gobot_verified_assets_") as tmp:
+            tmp_root = Path(tmp)
+            bundle_dir = tmp_root / "panda_bundle"
+            panda_dir = ROOT / "examples" / "panda_trajopt"
+            gobot.set_project_path(str(panda_dir))
+            export_report = gobot.export_readonly_scene_bundle(
+                "res://world.jscn",
+                str(bundle_dir),
+                require_double_precision=not allow_f32,
+                include_compiled_mujoco_artifact=True,
+            )
+            self.assertTrue(export_report.get("ok"), export_report)
+
+            runtime = gobot.SceneBundleRuntime()
+            self.assertEqual(runtime.list_verified_assets(), [])
+            self.assertIsNone(runtime.get_verified_asset_bytes("assets/meshes/missing.json"))
+
+            load_res = runtime.load(str(bundle_dir), allow_f32_preview=allow_f32)
+            self.assertTrue(load_res.ok, load_res.error)
+
+            assets = runtime.list_verified_assets()
+            self.assertEqual(len(assets), 14)
+            disk_snapshot: dict[str, tuple[bytes, str]] = {}
+            for relpath in assets:
+                self.assertTrue(relpath.startswith("assets/meshes/") and relpath.endswith(".json"))
+                raw = (bundle_dir / relpath).read_bytes()
+                disk_snapshot[relpath] = (raw, hashlib.sha256(raw).hexdigest())
+
+            # Remove entire bundle directory from disk to prove zero post-verify disk re-read.
+            shutil.rmtree(bundle_dir)
+
+            for relpath, (expected_bytes, expected_sha256) in disk_snapshot.items():
+                mem_bytes = runtime.get_verified_asset_bytes(relpath)
+                self.assertIsInstance(mem_bytes, bytes)
+                self.assertEqual(mem_bytes, expected_bytes)
+                self.assertEqual(hashlib.sha256(mem_bytes).hexdigest(), expected_sha256)
+
+            # Reject path traversal, unknown keys, and non-asset files.
+            for bad_key in ("", "../manifest.json", "../../etc/passwd", "scene_descriptor.v1.json"):
+                self.assertIsNone(runtime.get_verified_asset_bytes(bad_key))
+
+            runtime.unload()
+            self.assertEqual(runtime.list_verified_assets(), [])
+            self.assertIsNone(runtime.get_verified_asset_bytes(assets[0]))
+
 
 if __name__ == "__main__":
     unittest.main()
