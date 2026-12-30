@@ -2564,6 +2564,43 @@ TEST(TestSceneBundleReader, rigid_pose_canonicalization_handles_f32_scale_noise_
             Vector3(1.0, 1.0000001192092896, 1.0000001192092896),
             Vector3(1.0, 0.9999999403953552, 1.0));
 
+    // Clean unit-scale rotated chains must remain bit-for-bit unperturbed by PhysicsSceneCompiler
+    // in both f32 (no spurious double-SVD -> float32 re-quantization) and f64 (<= 1e-14 fast path).
+    {
+        CompiledPhysicsScene clean_compiled;
+        std::string compile_err;
+        ASSERT_TRUE(PhysicsSceneCompiler::Compile(clean_root, &clean_compiled, &compile_err)) << compile_err;
+        ASSERT_EQ(clean_compiled.snapshot.robots.size(), 1u);
+        const Node* cursor = clean_root;
+        const std::vector<std::string> chain = {
+                "test_arm", "link0", "joint1", "link1", "joint2", "link2", "joint3", "link3"};
+        Affine3 expected_link3_global = clean_root->GetTransform();
+        for (const std::string& child_name : chain) {
+            const Node* next = nullptr;
+            for (std::size_t idx = 0; idx < cursor->GetChildCount(); ++idx) {
+                const Node* child = cursor->GetChild(static_cast<int>(idx));
+                if (child != nullptr && child->GetName() == child_name) {
+                    next = child;
+                    break;
+                }
+            }
+            ASSERT_NE(next, nullptr) << "Missing node in test chain: " << child_name;
+            const auto* next_3d = Object::PointerCastTo<Node3D>(next);
+            ASSERT_NE(next_3d, nullptr);
+            expected_link3_global = expected_link3_global * next_3d->GetTransform();
+            cursor = next;
+        }
+        bool found_link3 = false;
+        for (const auto& link : clean_compiled.snapshot.robots[0].links) {
+            if (link.name == "link3") {
+                found_link3 = true;
+                EXPECT_EQ(link.global_transform.matrix(), expected_link3_global.matrix());
+                break;
+            }
+        }
+        EXPECT_TRUE(found_link3);
+    }
+
     const auto clean_res = ReadOnlySceneExtractor::Extract(clean_root, "res://clean_arm.jscn", exp_opts);
     const auto noisy_res = ReadOnlySceneExtractor::Extract(noisy_root, "res://noisy_arm.jscn", exp_opts);
     ASSERT_TRUE(clean_res.ok) << clean_res.error;

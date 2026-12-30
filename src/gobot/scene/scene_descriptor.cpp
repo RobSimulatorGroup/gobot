@@ -131,6 +131,12 @@ Matrix3d PolarProjectSO3IfNeeded(const Matrix3d& rot) {
 }
 
 Affine3 CanonicalizeNearUnitRigidTransform(const Affine3& transform) {
+    // Keep camera chain traversal consistent with PhysicsSceneCompiler: in float32 builds,
+    // leave clean Matrix3f chains untouched; AffineToPoseDescriptor() still enforces
+    // ValidateMatrix3SO3() (<= 1e-5) and double-precision polar projection for exported poses.
+    if constexpr (sizeof(RealType) < sizeof(double)) {
+        return transform;
+    }
     const Matrix3d linear = transform.linear().cast<double>();
     if (!linear.allFinite()) {
         return transform;

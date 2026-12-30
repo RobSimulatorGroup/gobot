@@ -136,6 +136,13 @@ bool PreserveArbitraryScaleForCompile(const Node* node) {
 }
 
 Affine3 CanonicalizeNearUnitRigidTransform(const Affine3& transform) {
+    // Only canonicalize in double-precision builds: a float32 Matrix3f cannot represent SO(3)
+    // tighter than ~FLT_EPSILON (1.19e-7), so clean unit-scale rotated chains naturally have
+    // |M^T M - I| ~ 1e-7..1e-6 >> 1e-14, and casting a double polar projection back to float32
+    // cannot eliminate float32 quantization—it only perturbs clean f32 kinematic chains by 1-3 ULP.
+    if constexpr (sizeof(RealType) < sizeof(double)) {
+        return transform;
+    }
     const Eigen::Matrix3d linear = transform.linear().cast<double>();
     if (!linear.allFinite()) {
         return transform;
