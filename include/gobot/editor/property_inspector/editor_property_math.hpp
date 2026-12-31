@@ -100,6 +100,38 @@ private:
 
 //////////////////////////////////////////////////////////////////////
 
+struct MathCellEditState {
+    struct MixedInputSession {
+        int cell{-1};
+        int frame{0};
+        char buf[128]{};
+
+        void Reset() {
+            cell = -1;
+            frame = 0;
+            buf[0] = '\0';
+        }
+    };
+
+    std::uint64_t active_gesture_id{0};
+    int active_gesture_cell{-1};
+    MixedInputSession active_mixed{};
+    MixedInputSession deactivating_mixed{};
+
+    void Reset() {
+        active_gesture_id = 0;
+        active_gesture_cell = -1;
+        active_mixed.Reset();
+        deactivating_mixed.Reset();
+    }
+
+    void PruneStaleDeactivating(int current_frame) {
+        if (deactivating_mixed.cell != -1 && current_frame > deactivating_mixed.frame + 1) {
+            deactivating_mixed.Reset();
+        }
+    }
+};
+
 class EditorPropertyMatrix2 : public EditorBuiltInProperty {
     GOBCLASS(EditorPropertyMatrix2, EditorBuiltInProperty)
 public:
@@ -109,8 +141,7 @@ public:
 
 private:
     std::variant<Matrix2i, Matrix2f, Matrix2d> data_;
-    std::uint64_t active_gesture_id_{0};
-    int active_gesture_cell_{-1};
+    MathCellEditState cell_edit_state_{};
 };
 
 //////////////////////////////////////////////////////////////////////
@@ -124,8 +155,7 @@ public:
 
 private:
     std::variant<Matrix3i, Matrix3f, Matrix3d> data_;
-    std::uint64_t active_gesture_id_{0};
-    int active_gesture_cell_{-1};
+    MathCellEditState cell_edit_state_{};
 };
 
 //////////////////////////////////////////////////////////////////////
@@ -140,8 +170,7 @@ public:
 private:
     std::variant<VectorXi, VectorXf, VectorXd> data_;
     int rows_{0};
-    std::uint64_t active_gesture_id_{0};
-    int active_gesture_cell_{-1};
+    MathCellEditState cell_edit_state_{};
 };
 
 
@@ -158,8 +187,7 @@ private:
     std::variant<MatrixXi, MatrixXf, MatrixXd> data_;
     int rows_{0};
     int columns_{0};
-    std::uint64_t active_gesture_id_{0};
-    int active_gesture_cell_{-1};
+    MathCellEditState cell_edit_state_{};
 };
 
 
@@ -174,8 +202,7 @@ public:
 
 private:
     std::variant<Isometry2f, Isometry2d, Affine2f, Affine2d, Projective2f, Projective2d> data_;
-    std::uint64_t active_gesture_id_{0};
-    int active_gesture_cell_{-1};
+    MathCellEditState cell_edit_state_{};
 };
 
 //////////////////////////////////////////////////////////////////////
@@ -189,8 +216,7 @@ public:
 
 private:
     std::variant<Isometry3f, Isometry3d, Affine3f, Affine3d, Projective3f, Projective3d> data_;
-    std::uint64_t active_gesture_id_{0};
-    int active_gesture_cell_{-1};
+    MathCellEditState cell_edit_state_{};
 };
 
 }

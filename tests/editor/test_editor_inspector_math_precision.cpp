@@ -270,8 +270,97 @@ void CtrlClickAndTypeValue(ImVec2 pos, const char* text, RenderFrameFn&& render_
     io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
     io.AddKeyEvent(ImGuiMod_Ctrl, false);
     render_frame();
-    io.AddInputCharactersUTF8(text);
+    if (text != nullptr && text[0] != '\0') {
+        io.AddInputCharactersUTF8(text);
+        render_frame();
+    }
+    io.AddKeyEvent(ImGuiKey_Enter, true);
     render_frame();
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    render_frame();
+}
+
+template <typename RenderFrameFn>
+void CtrlClickTypeAndBlur(ImVec2 pos, const char* text, ImVec2 blur_pos, RenderFrameFn&& render_frame) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(pos.x, pos.y);
+    render_frame();
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    render_frame();
+    if (text != nullptr && text[0] != '\0') {
+        io.AddInputCharactersUTF8(text);
+        render_frame();
+    }
+    io.AddMousePosEvent(blur_pos.x, blur_pos.y);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_frame();
+}
+
+template <typename RenderFrameFn>
+void CtrlClickTypeAndEscape(ImVec2 pos, const char* text, RenderFrameFn&& render_frame) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(pos.x, pos.y);
+    render_frame();
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    render_frame();
+    if (text != nullptr && text[0] != '\0') {
+        io.AddInputCharactersUTF8(text);
+        render_frame();
+    }
+    io.AddKeyEvent(ImGuiKey_Escape, true);
+    render_frame();
+    io.AddKeyEvent(ImGuiKey_Escape, false);
+    render_frame();
+}
+
+template <typename RenderFrameFn>
+void AdvancePastDoubleClickWindow(RenderFrameFn&& render_frame) {
+    for (int i = 0; i < 25; ++i) {
+        render_frame();
+    }
+}
+
+template <typename RenderFrameFn>
+void ClickWithoutDrag(ImVec2 pos, RenderFrameFn&& render_frame) {
+    AdvancePastDoubleClickWindow(render_frame);
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(pos.x, pos.y);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_frame();
+}
+
+template <typename RenderFrameFn>
+void DoubleClickAndTypeValue(ImVec2 pos, const char* text, RenderFrameFn&& render_frame) {
+    AdvancePastDoubleClickWindow(render_frame);
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(pos.x, pos.y);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_frame();
+    if (text != nullptr && text[0] != '\0') {
+        io.AddInputCharactersUTF8(text);
+        render_frame();
+    }
     io.AddKeyEvent(ImGuiKey_Enter, true);
     render_frame();
     io.AddKeyEvent(ImGuiKey_Enter, false);
@@ -1785,6 +1874,538 @@ TEST(TestEditorInteractions, S47d2cMultiTargetPerCellEditDynamicMismatchUndoDrag
         EXPECT_TRUE(rc->GetMatXd().isApprox(node_locked->GetMatXd(), 1e-12));
 
         Object::Delete(inst_root);
+    }
+
+    Object::Delete(editor);
+    Object::Delete(tree);
+}
+
+TEST(TestEditorInteractions, S47d2cMixedMathCellCommitMatchingFirstTargetAndNoOpControls) {
+    using namespace gobot;
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_s47d2c_mixed_math_commit_test";
+    std::error_code ec;
+    std::filesystem::remove_all(project_dir, ec);
+    std::filesystem::create_directories(project_dir, ec);
+    ASSERT_FALSE(ec);
+    struct DirCleanup {
+        std::filesystem::path dir;
+        ~DirCleanup() {
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{project_dir};
+
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>();
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    InitHeadlessImGuiOnCurrentContext();
+    auto* context = editor->GetEngineContext();
+    Node* world = editor->GetEditedSceneRoot();
+    ASSERT_NE(context, nullptr);
+    ASSERT_NE(world, nullptr);
+
+    auto* node_a = Object::New<S47d2cMathPrecisionProbeNode>();
+    node_a->SetName("MixedA");
+    world->AddChild(node_a);
+
+    auto* node_b = Object::New<S47d2cMathPrecisionProbeNode>();
+    node_b->SetName("MixedB");
+    world->AddChild(node_b);
+
+    auto* node_locked = Object::New<S47d2cMathPrecisionProbeNode>();
+    node_locked->SetName("MixedLocked");
+    node_locked->SetLocked(true);
+    world->AddChild(node_locked);
+
+    Variant va(node_a);
+    Variant vb(node_b);
+    Variant vc(node_locked);
+    VariantCache ca(va);
+    VariantCache cb(vb);
+    VariantCache cc(vc);
+
+    auto make_multi_model = [&](const std::vector<VariantCache*>& targets, const char* prop_name) {
+        const Property prop = ca.type.get_property(prop_name);
+        EXPECT_TRUE(prop.is_valid()) << prop_name;
+        return std::make_unique<PropertyDataModel>(targets, prop);
+    };
+
+    const ImVec2 outside_click_pos(10.0f, 300.0f);
+
+    // 1. Matrix2d (exact Codex R2 P2 counterexample): A(0,0)=1, B(0,0)=3.5.
+    //    - No-input Enter, no-input blur, Escape after typing, invalid input, and click-without-drag
+    //      must all be strict no-ops (no overwrite, no Undo entry, no dirty flag).
+    //    - Explicitly typing "1" (matching target 0!) + Enter or blur must unify BOTH targets to 1,
+    //      preserve unedited cells, and Undo back to distinct A=1, B=3.5.
+    //    - Continuous horizontal drag on the mixed cell still works and merges into 1 Undo step.
+    {
+        Matrix2d m2_a;
+        m2_a << 1.0, 1.25,
+                0.25, 1.5;
+        Matrix2d m2_b;
+        m2_b << 3.5, 4.25,
+                2.75, 5.5;
+        Matrix2d m2_locked;
+        m2_locked << 9.0, 8.0,
+                     7.0, 6.0;
+        node_a->SetMat2d(m2_a);
+        node_b->SetMat2d(m2_b);
+        node_locked->SetMat2d(m2_locked);
+
+        auto* ed = Object::New<EditorPropertyMatrix2>(
+                TypeCategory::Matrix2d,
+                make_multi_model({&ca, &cb}, "mat2d"));
+        PropertyDataModel* model = ed->GetPropertyDataModel();
+        ASSERT_TRUE(model->HasMixedMatrixCell(0, 0));
+
+        GridGeometry geom;
+        auto render = [&]() {
+            geom = RenderWindowFrame("MixedCommitMat2dWin", 420.0f, [&]() { ed->OnImGuiContent(); });
+        };
+        render();
+        render();
+
+        const ImVec2 cell_00 = ComputeMatrixCellCenter(geom, 2, 0, 0);
+        const ImVec2 cell_10 = ComputeMatrixCellCenter(geom, 2, 1, 0);
+
+        context->MarkSceneClean();
+        const std::size_t ver_clean = context->GetSceneCommandVersion();
+
+        // Negative controls: no-input Enter, no-input blur, Escape after typing, invalid text, click without drag.
+        CtrlClickAndTypeValue(cell_00, "", render);
+        CtrlClickTypeAndBlur(cell_00, "", outside_click_pos, render);
+        CtrlClickTypeAndEscape(cell_00, "1", render);
+        CtrlClickAndTypeValue(cell_00, "nan", render);
+        CtrlClickAndTypeValue(cell_00, "abc", render);
+        ClickWithoutDrag(cell_00, render);
+
+        EXPECT_TRUE(node_a->GetMat2d().isApprox(m2_a, 1e-12));
+        EXPECT_TRUE(node_b->GetMat2d().isApprox(m2_b, 1e-12));
+        EXPECT_TRUE(model->HasMixedMatrixCell(0, 0));
+        EXPECT_EQ(context->GetSceneCommandVersion(), ver_clean);
+        EXPECT_FALSE(editor->IsSceneDirty());
+
+        // Positive #1: Ctrl+Click -> explicitly type "1" (equal to A's baseline!) -> Enter.
+        CtrlClickAndTypeValue(cell_00, "1", render);
+        EXPECT_DOUBLE_EQ(node_a->GetMat2d()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMat2d()(0, 0), 1.0)
+                << "Explicitly typing target-0 value on a mixed cell must unify other writable targets.";
+        EXPECT_DOUBLE_EQ(node_a->GetMat2d()(0, 1), 1.25);
+        EXPECT_DOUBLE_EQ(node_a->GetMat2d()(1, 0), 0.25);
+        EXPECT_DOUBLE_EQ(node_a->GetMat2d()(1, 1), 1.5);
+        EXPECT_DOUBLE_EQ(node_b->GetMat2d()(0, 1), 4.25);
+        EXPECT_DOUBLE_EQ(node_b->GetMat2d()(1, 0), 2.75);
+        EXPECT_DOUBLE_EQ(node_b->GetMat2d()(1, 1), 5.5);
+        EXPECT_FALSE(model->HasMixedMatrixCell(0, 0));
+        EXPECT_TRUE(editor->IsSceneDirty());
+
+        // Undo restores distinct initial values A=1.0 and B=3.5 and clean state!
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetMat2d()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMat2d()(0, 0), 3.5);
+        EXPECT_TRUE(model->HasMixedMatrixCell(0, 0));
+        EXPECT_FALSE(editor->IsSceneDirty());
+
+        // Redo re-unifies both to 1.0; Undo restores distinct values again.
+        ASSERT_TRUE(context->RedoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetMat2d()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMat2d()(0, 0), 1.0);
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetMat2d()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMat2d()(0, 0), 3.5);
+        EXPECT_FALSE(editor->IsSceneDirty());
+
+        // Positive #2: Ctrl+Click -> explicitly type "1" -> click outside (blur commit without Enter).
+        CtrlClickTypeAndBlur(cell_00, "1", outside_click_pos, render);
+        EXPECT_DOUBLE_EQ(node_a->GetMat2d()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMat2d()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMat2d()(1, 1), 5.5);
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetMat2d()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMat2d()(0, 0), 3.5);
+        EXPECT_FALSE(editor->IsSceneDirty());
+
+        // Positive #3: Direct cell-to-cell reverse-order blur commit (edit (1,0) with "0.25",
+        // then Ctrl+Click earlier cell (0,0) and type "1" + Enter).
+        {
+            ImGuiIO& io = ImGui::GetIO();
+            io.AddMousePosEvent(cell_10.x, cell_10.y);
+            render();
+            io.AddKeyEvent(ImGuiMod_Ctrl, true);
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+            render();
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+            io.AddKeyEvent(ImGuiMod_Ctrl, false);
+            render();
+            io.AddInputCharactersUTF8("0.25");
+            render();
+            // Directly Ctrl+Click earlier cell (0,0) without pressing Enter on (1,0).
+            io.AddMousePosEvent(cell_00.x, cell_00.y);
+            render();
+            io.AddKeyEvent(ImGuiMod_Ctrl, true);
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+            render();
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+            io.AddKeyEvent(ImGuiMod_Ctrl, false);
+            render();
+            io.AddInputCharactersUTF8("1");
+            render();
+            io.AddKeyEvent(ImGuiKey_Enter, true);
+            render();
+            io.AddKeyEvent(ImGuiKey_Enter, false);
+            render();
+        }
+        EXPECT_DOUBLE_EQ(node_a->GetMat2d()(1, 0), 0.25);
+        EXPECT_DOUBLE_EQ(node_b->GetMat2d()(1, 0), 0.25);
+        EXPECT_DOUBLE_EQ(node_a->GetMat2d()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMat2d()(0, 0), 1.0);
+        ASSERT_TRUE(context->UndoSceneCommand());
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_TRUE(node_a->GetMat2d().isApprox(m2_a, 1e-12));
+        EXPECT_TRUE(node_b->GetMat2d().isApprox(m2_b, 1e-12));
+        EXPECT_FALSE(editor->IsSceneDirty());
+
+        // Positive #4: Double-Click on mixed (0,0) -> explicitly type "1" -> Enter unifies both & Undo restores.
+        DoubleClickAndTypeValue(cell_00, "1", render);
+        EXPECT_DOUBLE_EQ(node_a->GetMat2d()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMat2d()(0, 0), 1.0);
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetMat2d()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMat2d()(0, 0), 3.5);
+        EXPECT_FALSE(editor->IsSceneDirty());
+
+        // Positive #5: Continuous horizontal drag on mixed (0,0) still works & merges into 1 Undo step.
+        AdvancePastDoubleClickWindow(render);
+        DragHorizontally(cell_00, 10.0f, 20.0f, render);
+        const double dragged_val = node_a->GetMat2d()(0, 0);
+        EXPECT_GT(dragged_val, 2.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMat2d()(0, 0), dragged_val);
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetMat2d()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMat2d()(0, 0), 3.5);
+        EXPECT_FALSE(editor->IsSceneDirty());
+        Object::Delete(ed);
+
+        // Partial read-only selection {locked=9, A=1, B=3.5}: typing "1" unifies A & B, leaves locked untouched.
+        auto* ro_ed = Object::New<EditorPropertyMatrix2>(
+                TypeCategory::Matrix2d,
+                make_multi_model({&cc, &ca, &cb}, "mat2d"));
+        auto render_ro = [&]() {
+            geom = RenderWindowFrame("MixedCommitMat2dRoWin", 420.0f, [&]() { ro_ed->OnImGuiContent(); });
+        };
+        render_ro();
+        render_ro();
+        const ImVec2 ro_cell_00 = ComputeMatrixCellCenter(geom, 2, 0, 0);
+        context->MarkSceneClean();
+        const std::size_t ver_ro = context->GetSceneCommandVersion();
+        CtrlClickAndTypeValue(ro_cell_00, "", render_ro);
+        EXPECT_EQ(context->GetSceneCommandVersion(), ver_ro);
+        EXPECT_FALSE(editor->IsSceneDirty());
+        CtrlClickAndTypeValue(ro_cell_00, "1", render_ro);
+        EXPECT_DOUBLE_EQ(node_a->GetMat2d()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMat2d()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_locked->GetMat2d()(0, 0), 9.0);
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetMat2d()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMat2d()(0, 0), 3.5);
+        EXPECT_DOUBLE_EQ(node_locked->GetMat2d()(0, 0), 9.0);
+        Object::Delete(ro_ed);
+    }
+
+    // 2. Matrix2i (integer): A(0,0)=1, B(0,0)=10 -> overflow rejected, no-op Enter clean, typing "1" unifies + Undo.
+    {
+        Matrix2i m2i_a;
+        m2i_a << 1, 2, 3, 4;
+        Matrix2i m2i_b;
+        m2i_b << 10, 20, 30, 40;
+        node_a->SetMat2i(m2i_a);
+        node_b->SetMat2i(m2i_b);
+
+        auto* ed = Object::New<EditorPropertyMatrix2>(
+                TypeCategory::Matrix2i,
+                make_multi_model({&ca, &cb}, "mat2i"));
+        GridGeometry geom;
+        auto render = [&]() {
+            geom = RenderWindowFrame("MixedCommitMat2iWin", 420.0f, [&]() { ed->OnImGuiContent(); });
+        };
+        render();
+        render();
+
+        const ImVec2 cell_00 = ComputeMatrixCellCenter(geom, 2, 0, 0);
+        context->MarkSceneClean();
+        const std::size_t ver_clean = context->GetSceneCommandVersion();
+        CtrlClickAndTypeValue(cell_00, "", render);
+        CtrlClickAndTypeValue(cell_00, "1e30", render);
+        EXPECT_EQ(node_a->GetMat2i(), m2i_a);
+        EXPECT_EQ(node_b->GetMat2i(), m2i_b);
+        EXPECT_EQ(context->GetSceneCommandVersion(), ver_clean);
+        EXPECT_FALSE(editor->IsSceneDirty());
+
+        CtrlClickAndTypeValue(cell_00, "1", render);
+        EXPECT_EQ(node_a->GetMat2i()(0, 0), 1);
+        EXPECT_EQ(node_b->GetMat2i()(0, 0), 1);
+        EXPECT_EQ(node_b->GetMat2i()(0, 1), 20);
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_EQ(node_a->GetMat2i(), m2i_a);
+        EXPECT_EQ(node_b->GetMat2i(), m2i_b);
+        EXPECT_FALSE(editor->IsSceneDirty());
+        Object::Delete(ed);
+    }
+
+    // 3. Matrix3d: A(0,0)=1.0, B(0,0)=11.0 -> no-op Enter/blur clean; typing "1" unifies + Undo restores distinct.
+    {
+        Matrix3d m3_a;
+        m3_a << 1.0, 2.0, 3.0,
+                4.0, 5.0, 6.0,
+                7.0, 8.0, 9.0;
+        Matrix3d m3_b;
+        m3_b << 11.0, 12.0, 13.0,
+                14.0, 15.0, 16.0,
+                17.0, 18.0, 19.0;
+        node_a->SetMat3d(m3_a);
+        node_b->SetMat3d(m3_b);
+
+        auto* ed = Object::New<EditorPropertyMatrix3>(
+                TypeCategory::Matrix3d,
+                make_multi_model({&ca, &cb}, "mat3d"));
+        GridGeometry geom;
+        auto render = [&]() {
+            geom = RenderWindowFrame("MixedCommitMat3dWin", 540.0f, [&]() { ed->OnImGuiContent(); });
+        };
+        render();
+        render();
+
+        const ImVec2 cell_00 = ComputeMatrixCellCenter(geom, 3, 0, 0);
+        context->MarkSceneClean();
+        const std::size_t ver_clean = context->GetSceneCommandVersion();
+        CtrlClickAndTypeValue(cell_00, "", render);
+        CtrlClickTypeAndBlur(cell_00, "", outside_click_pos, render);
+        EXPECT_EQ(context->GetSceneCommandVersion(), ver_clean);
+        EXPECT_FALSE(editor->IsSceneDirty());
+
+        CtrlClickAndTypeValue(cell_00, "1", render);
+        EXPECT_DOUBLE_EQ(node_a->GetMat3d()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMat3d()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMat3d()(2, 2), 19.0);
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_TRUE(node_a->GetMat3d().isApprox(m3_a, 1e-12));
+        EXPECT_TRUE(node_b->GetMat3d().isApprox(m3_b, 1e-12));
+        EXPECT_FALSE(editor->IsSceneDirty());
+        Object::Delete(ed);
+    }
+
+    // 4. Transform2 (Affine2d) & Transform3 (Affine3d + Isometry3d clamp):
+    //    explicitly typing target-0's linear value unifies B while preserving independent translations.
+    {
+        Affine2d a2_a = Affine2d::Identity();
+        a2_a.linear() << 1.5, 0.25,
+                         -0.35, 2.25;
+        a2_a.translation() << 10.5, -20.25;
+        Affine2d a2_b = Affine2d::Identity();
+        a2_b.linear() << 3.25, -0.75,
+                         0.45, 4.75;
+        a2_b.translation() << -100.125, 250.625;
+        node_a->SetAff2d(a2_a);
+        node_b->SetAff2d(a2_b);
+
+        auto* ed2 = Object::New<EditorPropertyTransform2>(
+                TypeCategory::Affine2d,
+                make_multi_model({&ca, &cb}, "aff2d"));
+        GridGeometry geom2;
+        auto render2 = [&]() {
+            geom2 = RenderWindowFrame("MixedCommitAff2dWin", 420.0f, [&]() { ed2->OnImGuiContent(); });
+        };
+        render2();
+        render2();
+
+        const ImVec2 cell_00 = ComputeMatrixCellCenter(geom2, 2, 0, 0);
+        context->MarkSceneClean();
+        const std::size_t ver_clean = context->GetSceneCommandVersion();
+        CtrlClickAndTypeValue(cell_00, "", render2);
+        CtrlClickTypeAndBlur(cell_00, "", outside_click_pos, render2);
+        EXPECT_EQ(context->GetSceneCommandVersion(), ver_clean);
+        EXPECT_FALSE(editor->IsSceneDirty());
+
+        CtrlClickAndTypeValue(cell_00, "1.5", render2);
+        EXPECT_DOUBLE_EQ(node_a->GetAff2d()(0, 0), 1.5);
+        EXPECT_DOUBLE_EQ(node_b->GetAff2d()(0, 0), 1.5);
+        EXPECT_TRUE(node_a->GetAff2d().translation().isApprox(Vector2d(10.5, -20.25), 1e-12));
+        EXPECT_TRUE(node_b->GetAff2d().translation().isApprox(Vector2d(-100.125, 250.625), 1e-12));
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetAff2d()(0, 0), 1.5);
+        EXPECT_DOUBLE_EQ(node_b->GetAff2d()(0, 0), 3.25);
+        EXPECT_FALSE(editor->IsSceneDirty());
+        Object::Delete(ed2);
+
+        Affine3d a3_a = Affine3d::Identity();
+        a3_a.linear()(0, 0) = 1.25;
+        a3_a.translation() << 11.125, -22.25, 33.5;
+        Affine3d a3_b = Affine3d::Identity();
+        a3_b.linear()(0, 0) = 3.5;
+        a3_b.translation() << -44.75, 55.875, -66.125;
+        node_a->SetAff3d(a3_a);
+        node_b->SetAff3d(a3_b);
+
+        auto* ed3 = Object::New<EditorPropertyTransform3>(
+                TypeCategory::Affine3d,
+                make_multi_model({&ca, &cb}, "aff3d"));
+        GridGeometry geom3;
+        auto render3 = [&]() {
+            geom3 = RenderWindowFrame("MixedCommitAff3dWin", 540.0f, [&]() { ed3->OnImGuiContent(); });
+        };
+        render3();
+        render3();
+
+        const ImVec2 cell3_00 = ComputeMatrixCellCenter(geom3, 3, 0, 0);
+        context->MarkSceneClean();
+        const std::size_t ver3_clean = context->GetSceneCommandVersion();
+        CtrlClickAndTypeValue(cell3_00, "", render3);
+        CtrlClickTypeAndBlur(cell3_00, "", outside_click_pos, render3);
+        EXPECT_EQ(context->GetSceneCommandVersion(), ver3_clean);
+        EXPECT_FALSE(editor->IsSceneDirty());
+
+        CtrlClickAndTypeValue(cell3_00, "1.25", render3);
+        EXPECT_DOUBLE_EQ(node_a->GetAff3d()(0, 0), 1.25);
+        EXPECT_DOUBLE_EQ(node_b->GetAff3d()(0, 0), 1.25);
+        EXPECT_TRUE(node_a->GetAff3d().translation().isApprox(Vector3d(11.125, -22.25, 33.5), 1e-12));
+        EXPECT_TRUE(node_b->GetAff3d().translation().isApprox(Vector3d(-44.75, 55.875, -66.125), 1e-12));
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetAff3d()(0, 0), 1.25);
+        EXPECT_DOUBLE_EQ(node_b->GetAff3d()(0, 0), 3.5);
+        EXPECT_FALSE(editor->IsSceneDirty());
+        Object::Delete(ed3);
+
+        // Isometry3d mixed cell clamp: A(0,0)=1.0, B(0,0)=0.5 -> typing "2.5" clamps to 1.0 and unifies B!
+        Isometry3d iso_a = Isometry3d::Identity();
+        iso_a.translation() << 1.0, 2.0, 3.0;
+        Isometry3d iso_b = Isometry3d::Identity();
+        iso_b(0, 0) = 0.5;
+        iso_b.translation() << -7.0, -8.0, -9.0;
+        node_a->SetIso3d(iso_a);
+        node_b->SetIso3d(iso_b);
+
+        auto* ed_iso = Object::New<EditorPropertyTransform3>(
+                TypeCategory::Isometry3d,
+                make_multi_model({&ca, &cb}, "iso3d"));
+        GridGeometry geom_iso;
+        auto render_iso = [&]() {
+            geom_iso = RenderWindowFrame("MixedCommitIso3dWin", 540.0f, [&]() { ed_iso->OnImGuiContent(); });
+        };
+        render_iso();
+        render_iso();
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom_iso, 3, 0, 0), "2.5", render_iso);
+        EXPECT_DOUBLE_EQ(node_a->GetIso3d()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetIso3d()(0, 0), 1.0);
+        EXPECT_TRUE(node_a->GetIso3d().translation().isApprox(Vector3d(1.0, 2.0, 3.0), 1e-12));
+        EXPECT_TRUE(node_b->GetIso3d().translation().isApprox(Vector3d(-7.0, -8.0, -9.0), 1e-12));
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetIso3d()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetIso3d()(0, 0), 0.5);
+        Object::Delete(ed_iso);
+    }
+
+    // 5. VectorXd: A[0]=1.0, B[0]=3.5 -> no-op Enter/blur clean; typing "1" unifies + Undo restores distinct.
+    {
+        VectorXd va_vec(3);
+        va_vec << 1.0, 2.2, 3.3;
+        VectorXd vb_vec(3);
+        vb_vec << 3.5, 20.2, 30.3;
+        node_a->SetVecXd(va_vec);
+        node_b->SetVecXd(vb_vec);
+
+        auto* ed = Object::New<EditorPropertyVectorX>(
+                TypeCategory::VectorXd,
+                make_multi_model({&ca, &cb}, "vecxd"));
+        GridGeometry geom;
+        auto render = [&]() {
+            geom = RenderWindowFrame("MixedCommitVecXdWin", 420.0f, [&]() { ed->OnImGuiContent(); });
+        };
+        render();
+        render();
+
+        const float btn_w = geom.frame_h + 3.0f;
+        const ImVec2 row0_center(
+                geom.content_start.x + btn_w + (geom.avail_x - btn_w) * 0.5f,
+                geom.content_start.y + geom.frame_h * 0.5f);
+
+        context->MarkSceneClean();
+        const std::size_t ver_clean = context->GetSceneCommandVersion();
+        CtrlClickAndTypeValue(row0_center, "", render);
+        CtrlClickTypeAndBlur(row0_center, "", outside_click_pos, render);
+        CtrlClickTypeAndEscape(row0_center, "1", render);
+        EXPECT_EQ(context->GetSceneCommandVersion(), ver_clean);
+        EXPECT_FALSE(editor->IsSceneDirty());
+
+        CtrlClickAndTypeValue(row0_center, "1", render);
+        EXPECT_DOUBLE_EQ(node_a->GetVecXd()[0], 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetVecXd()[0], 1.0);
+        EXPECT_DOUBLE_EQ(node_a->GetVecXd()[1], 2.2);
+        EXPECT_DOUBLE_EQ(node_b->GetVecXd()[1], 20.2);
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_TRUE(node_a->GetVecXd().isApprox(va_vec, 1e-12));
+        EXPECT_TRUE(node_b->GetVecXd().isApprox(vb_vec, 1e-12));
+        EXPECT_FALSE(editor->IsSceneDirty());
+        Object::Delete(ed);
+    }
+
+    // 6. MatrixXd: A(0,0)=1.0, B(0,0)=3.5 -> no-op Enter/blur clean; typing "1" unifies + Undo restores distinct.
+    {
+        MatrixXd mx_a(2, 3);
+        mx_a << 1.0, 2.0, 3.0,
+                4.0, 5.0, 6.0;
+        MatrixXd mx_b(2, 3);
+        mx_b << 3.5, 20.0, 30.0,
+                40.0, 50.0, 60.0;
+        node_a->SetMatXd(mx_a);
+        node_b->SetMatXd(mx_b);
+
+        auto* ed = Object::New<EditorPropertyMatrixX>(
+                TypeCategory::MatrixXd,
+                make_multi_model({&ca, &cb}, "matxd"));
+        ImVec2 cell_0_0_center{0.0f, 0.0f};
+        auto render = [&]() {
+            RenderWindowFrame("MixedCommitMatXdWin", 540.0f, [&]() {
+                const ImVec2 table_start = ImGui::GetCursorScreenPos();
+                const float avail_x = ImGui::GetContentRegionAvail().x;
+                ed->OnImGuiContent();
+                const ImVec2 table_end = ImGui::GetCursorScreenPos();
+                const float row_h = (table_end.y - table_start.y) / 3.0f;
+                const float data_col_w = (avail_x - 40.0f) / 3.0f;
+                cell_0_0_center = ImVec2(
+                        table_start.x + 40.0f + data_col_w * 0.5f,
+                        table_start.y + row_h * 1.5f);
+            });
+        };
+        render();
+        render();
+
+        context->MarkSceneClean();
+        const std::size_t ver_clean = context->GetSceneCommandVersion();
+        CtrlClickAndTypeValue(cell_0_0_center, "", render);
+        CtrlClickTypeAndBlur(cell_0_0_center, "", outside_click_pos, render);
+        CtrlClickTypeAndEscape(cell_0_0_center, "1", render);
+        EXPECT_EQ(context->GetSceneCommandVersion(), ver_clean);
+        EXPECT_FALSE(editor->IsSceneDirty());
+
+        CtrlClickAndTypeValue(cell_0_0_center, "1", render);
+        EXPECT_DOUBLE_EQ(node_a->GetMatXd()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMatXd()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMatXd()(0, 1), 20.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMatXd()(1, 2), 60.0);
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_TRUE(node_a->GetMatXd().isApprox(mx_a, 1e-12));
+        EXPECT_TRUE(node_b->GetMatXd().isApprox(mx_b, 1e-12));
+        EXPECT_FALSE(editor->IsSceneDirty());
+        Object::Delete(ed);
     }
 
     Object::Delete(editor);

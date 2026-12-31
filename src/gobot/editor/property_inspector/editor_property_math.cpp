@@ -6,12 +6,14 @@
  */
 
 #include "gobot/editor/property_inspector/editor_property_math.hpp"
+#include "imgui_internal.h"
 #include "imgui_stdlib.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <type_traits>
@@ -94,6 +96,147 @@ void NormalizeQuaternionSafely(QuatT& q) {
     }
 }
 
+bool ParseMixedComponentDouble(const std::string& text, double* out_val) {
+    const char* begin = text.c_str();
+    while (*begin == ' ' || *begin == '\t') {
+        ++begin;
+    }
+    if (*begin == '\0') {
+        return false;
+    }
+    char* end = nullptr;
+    const double parsed = std::strtod(begin, &end);
+    if (end == begin || !std::isfinite(parsed)) {
+        return false;
+    }
+    while (*end == ' ' || *end == '\t') {
+        ++end;
+    }
+    if (*end != '\0') {
+        return false;
+    }
+    if (out_val != nullptr) {
+        *out_val = parsed;
+    }
+    return true;
+}
+
+template <typename Scalar>
+bool ParseMixedCellScalar(const std::string& text,
+                          const void* p_clamp_min,
+                          const void* p_clamp_max,
+                          Scalar* out_scalar) {
+    double parsed = 0.0;
+    if (!ParseMixedComponentDouble(text, &parsed)) {
+        return false;
+    }
+    if (p_clamp_min != nullptr) {
+        parsed = std::max(parsed, static_cast<double>(*static_cast<const Scalar*>(p_clamp_min)));
+    }
+    if (p_clamp_max != nullptr) {
+        parsed = std::min(parsed, static_cast<double>(*static_cast<const Scalar*>(p_clamp_max)));
+    }
+    if (!std::isfinite(parsed)) {
+        return false;
+    }
+    if constexpr (std::is_same_v<Scalar, int>) {
+        const double rounded = std::round(parsed);
+        if (rounded < static_cast<double>(std::numeric_limits<int>::min()) ||
+            rounded > static_cast<double>(std::numeric_limits<int>::max())) {
+            return false;
+        }
+        if (out_scalar != nullptr) {
+            *out_scalar = static_cast<int>(rounded);
+        }
+        return true;
+    } else if constexpr (std::is_same_v<Scalar, float>) {
+        if (parsed < static_cast<double>(std::numeric_limits<float>::lowest()) ||
+            parsed > static_cast<double>(std::numeric_limits<float>::max())) {
+            return false;
+        }
+        const float narrowed = static_cast<float>(parsed);
+        if (!std::isfinite(narrowed)) {
+            return false;
+        }
+        if (out_scalar != nullptr) {
+            *out_scalar = narrowed;
+        }
+        return true;
+    } else {
+        if (out_scalar != nullptr) {
+            *out_scalar = static_cast<Scalar>(parsed);
+        }
+        return true;
+    }
+}
+
+bool TempInputTextWithHint(const ImRect& bb,
+                           ImGuiID id,
+                           const char* label,
+                           const char* hint,
+                           char* buf,
+                           std::size_t buf_size,
+                           ImGuiInputTextFlags flags) {
+    ImGuiContext& g = *GImGui;
+    ImGuiWindow* window = g.CurrentWindow;
+
+    const bool init = (g.TempInputId != id);
+    if (init) {
+        ImGui::ClearActiveID();
+    }
+
+    const ImVec2 backup_pos = window->DC.CursorPos;
+    window->DC.CursorPos = bb.Min;
+    g.LastItemData.ItemFlags |= ImGuiItemFlags_AllowDuplicateId;
+    const bool result = ImGui::InputTextEx(
+            label,
+            hint,
+            buf,
+            static_cast<int>(buf_size),
+            bb.GetSize(),
+            flags | static_cast<ImGuiInputTextFlags>(ImGuiInputTextFlags_TempInput) | ImGuiInputTextFlags_AutoSelectAll);
+    ImGui::KeepAliveID(id);
+    if (init && g.ActiveId == id) {
+        g.TempInputId = g.ActiveId;
+    }
+    if (g.ActiveId != id) {
+        g.TempInputId = 0;
+    }
+    window->DC.CursorPos = backup_pos;
+    return result;
+}
+
+std::uint64_t TrackCellEditGesture(int cell_index,
+                                   bool changed,
+                                   std::uint64_t* active_gesture_id,
+                                   int* active_gesture_cell) {
+    const bool activated = ImGui::IsItemActivated();
+    const bool active = ImGui::IsItemActive();
+    if (activated) {
+        *active_gesture_id = PropertyDataModel::AllocateEditGestureId();
+        *active_gesture_cell = cell_index;
+    }
+
+    std::uint64_t gesture_id = 0;
+    if (changed) {
+        if (*active_gesture_cell == cell_index && *active_gesture_id != 0) {
+            gesture_id = *active_gesture_id;
+        } else {
+            gesture_id = PropertyDataModel::AllocateEditGestureId();
+            if (active) {
+                *active_gesture_id = gesture_id;
+                *active_gesture_cell = cell_index;
+            }
+        }
+    }
+
+    if (!active && *active_gesture_cell == cell_index) {
+        *active_gesture_id = 0;
+        *active_gesture_cell = -1;
+    }
+    return gesture_id;
+}
+
 template <typename Scalar>
 bool DrawMathCellScalar(const char* drag_id,
                         Scalar* value,
@@ -162,66 +305,329 @@ bool DrawMathCellScalar(const char* drag_id,
 }
 
 template <typename Scalar>
+bool DrawMathCellScalarWithMixed(const char* drag_id,
+                                 int cell_index,
+                                 Scalar* value,
+                                 float default_speed,
+                                 const PropertyInfo& info,
+                                 bool clamp_unit_interval,
+                                 bool is_mixed,
+                                 MathCellEditState* state,
+                                 std::uint64_t* out_gesture_id,
+                                 bool* out_allow_merge) {
+    const bool owns_mixed_session =
+            state != nullptr &&
+            (state->active_mixed.cell == cell_index || state->deactivating_mixed.cell == cell_index);
+    if (!is_mixed && !owns_mixed_session) {
+        const bool changed = DrawMathCellScalar(drag_id, value, default_speed, info, clamp_unit_interval);
+        const std::uint64_t gesture_id =
+                TrackCellEditGesture(cell_index, changed, &state->active_gesture_id, &state->active_gesture_cell);
+        if (changed) {
+            if (out_gesture_id != nullptr) {
+                *out_gesture_id = gesture_id;
+            }
+            if (out_allow_merge != nullptr) {
+                *out_allow_merge = true;
+            }
+        }
+        return changed;
+    }
+
+    ImGuiWindow* window = ImGui::GetCurrentWindow();
+    if (window->SkipItems) {
+        return false;
+    }
+
+    ImGuiDataType data_type = ImGuiDataType_Float;
+    const char* format = "%.3f";
+    if constexpr (std::is_same_v<Scalar, int>) {
+        data_type = ImGuiDataType_S32;
+        format = "%d";
+    } else if constexpr (std::is_same_v<Scalar, float>) {
+        data_type = ImGuiDataType_Float;
+        format = "%.3f";
+    } else if constexpr (std::is_same_v<Scalar, double>) {
+        data_type = ImGuiDataType_Double;
+        format = "%.3f";
+    }
+
+    float speed = default_speed;
+    Scalar min_v = std::numeric_limits<Scalar>::lowest();
+    Scalar max_v = std::numeric_limits<Scalar>::max();
+    const void* p_min = nullptr;
+    const void* p_max = nullptr;
+    ImGuiSliderFlags flags = std::is_floating_point_v<Scalar>
+            ? ImGuiSliderFlags_NoRoundToFormat
+            : ImGuiSliderFlags_None;
+
+    if (clamp_unit_interval) {
+        min_v = static_cast<Scalar>(-1);
+        max_v = static_cast<Scalar>(1);
+        p_min = &min_v;
+        p_max = &max_v;
+        flags |= ImGuiSliderFlags_AlwaysClamp;
+    }
+
+    if (info.range.has_value()) {
+        const PropertyRange& range = *info.range;
+        if (range.step > 0.0) {
+            speed = static_cast<float>(range.step);
+        }
+        if (range.min.has_value() && std::isfinite(*range.min)) {
+            min_v = static_cast<Scalar>(*range.min);
+            p_min = &min_v;
+        }
+        if (range.max.has_value() && std::isfinite(*range.max)) {
+            max_v = static_cast<Scalar>(*range.max);
+            p_max = &max_v;
+        }
+        if (range.clamp_input) {
+            flags |= ImGuiSliderFlags_AlwaysClamp;
+        }
+    }
+
+    const bool clamp_on_input = (flags & ImGuiSliderFlags_AlwaysClamp) != 0;
+
+    ImGuiContext& g = *GImGui;
+    const ImGuiStyle& style = g.Style;
+    const ImGuiID id = window->GetID(drag_id);
+    const float w = ImGui::CalcItemWidth();
+
+    const char* label_end = ImGui::FindRenderedTextEnd(drag_id);
+    const ImVec2 label_size = ImGui::CalcTextSize(drag_id, label_end, false);
+    const ImRect frame_bb(
+            window->DC.CursorPos,
+            ImVec2(window->DC.CursorPos.x + w,
+                   window->DC.CursorPos.y + label_size.y + style.FramePadding.y * 2.0f));
+    const ImRect total_bb(
+            frame_bb.Min,
+            ImVec2(frame_bb.Max.x + (label_size.x > 0.0f ? style.ItemInnerSpacing.x + label_size.x : 0.0f),
+                   frame_bb.Max.y));
+
+    const bool temp_input_allowed = (flags & ImGuiSliderFlags_NoInput) == 0;
+    ImGui::ItemSize(total_bb, style.FramePadding.y);
+    if (!ImGui::ItemAdd(total_bb, id, &frame_bb, temp_input_allowed ? ImGuiItemFlags_Inputable : 0)) {
+        return false;
+    }
+
+    const bool is_read_only =
+            (g.LastItemData.ItemFlags & ImGuiItemFlags_ReadOnly) != 0 ||
+            (g.CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
+    const bool temp_input_was_active = temp_input_allowed && !is_read_only && ImGui::TempInputIsActive(id);
+
+    Scalar edited = *value;
+    bool committed_from_blur = false;
+    Scalar blur_committed_value{};
+    auto consume_deactivated_session = [&](MathCellEditState::MixedInputSession* session) {
+        if (session->cell != cell_index) {
+            return;
+        }
+        const bool deactivated_after_edit = ImGui::IsItemDeactivatedAfterEdit();
+        std::string text;
+        if (g.InputTextDeactivatedState.ID == id) {
+            if (g.InputTextDeactivatedState.TextA.Size > 0 &&
+                g.InputTextDeactivatedState.TextA.Data != nullptr) {
+                text = g.InputTextDeactivatedState.TextA.Data;
+            }
+            g.InputTextDeactivatedState.ID = 0;
+        } else {
+            text = session->buf;
+        }
+        session->Reset();
+        if (deactivated_after_edit && !is_read_only && !text.empty()) {
+            Scalar parsed_scalar{};
+            if (ParseMixedCellScalar<Scalar>(
+                        text,
+                        clamp_on_input ? p_min : nullptr,
+                        clamp_on_input ? p_max : nullptr,
+                        &parsed_scalar)) {
+                committed_from_blur = true;
+                blur_committed_value = parsed_scalar;
+                edited = parsed_scalar;
+            }
+        }
+    };
+
+    if (!temp_input_was_active) {
+        consume_deactivated_session(&state->deactivating_mixed);
+        if (state->active_mixed.cell == cell_index && g.ActiveId != id) {
+            consume_deactivated_session(&state->active_mixed);
+        }
+    }
+
+    const bool hovered = ImGui::ItemHoverable(frame_bb, id, g.LastItemData.ItemFlags);
+    bool temp_input_is_active = temp_input_was_active;
+    bool starting_temp_input = false;
+    if (!temp_input_is_active && !is_read_only) {
+        const bool clicked = hovered && ImGui::IsMouseClicked(0, ImGuiInputFlags_None, id);
+        const bool double_clicked =
+                hovered && g.IO.MouseClickedCount[0] == 2 && ImGui::TestKeyOwner(ImGuiKey_MouseLeft, id);
+        const bool make_active = clicked || double_clicked || g.NavActivateId == id;
+        if (make_active && (clicked || double_clicked)) {
+            ImGui::SetKeyOwner(ImGuiKey_MouseLeft, id);
+        }
+        if (make_active && temp_input_allowed) {
+            if ((clicked && g.IO.KeyCtrl) || double_clicked ||
+                (g.NavActivateId == id && (g.NavActivateFlags & ImGuiActivateFlags_PreferInput) != 0)) {
+                temp_input_is_active = true;
+                starting_temp_input = true;
+            }
+        }
+        if (g.IO.ConfigDragClickToInputText && temp_input_allowed && !temp_input_is_active) {
+            if (g.ActiveId == id && hovered && g.IO.MouseReleased[0] &&
+                !ImGui::IsMouseDragPastThreshold(0, g.IO.MouseDragThreshold * 0.50f)) {
+                g.NavActivateId = id;
+                g.NavActivateFlags = ImGuiActivateFlags_PreferInput;
+                temp_input_is_active = true;
+                starting_temp_input = true;
+            }
+        }
+        if (make_active) {
+            std::memcpy(&g.ActiveIdValueOnActivation, &edited, ImGui::DataTypeGetInfo(data_type)->Size);
+        }
+        if (make_active && !temp_input_is_active) {
+            ImGui::SetActiveID(id, window);
+            ImGui::SetFocusID(id, window);
+            ImGui::FocusWindow(window);
+            g.ActiveIdUsingNavDirMask = (1 << ImGuiDir_Left) | (1 << ImGuiDir_Right);
+        }
+    }
+
+    if (temp_input_is_active) {
+        if (starting_temp_input) {
+            if (state->active_mixed.cell != -1 && state->active_mixed.cell != cell_index) {
+                state->deactivating_mixed = state->active_mixed;
+                state->deactivating_mixed.frame = ImGui::GetFrameCount();
+            }
+            state->active_mixed.cell = cell_index;
+            state->active_mixed.buf[0] = '\0';
+            state->active_mixed.frame = ImGui::GetFrameCount();
+            if (state->active_gesture_cell == cell_index) {
+                state->active_gesture_id = 0;
+                state->active_gesture_cell = -1;
+            }
+        } else if (state->active_mixed.cell != cell_index) {
+            state->active_mixed.cell = cell_index;
+            state->active_mixed.buf[0] = '\0';
+            state->active_mixed.frame = ImGui::GetFrameCount();
+        }
+
+        const ImGuiInputTextFlags input_flags =
+                ImGuiInputTextFlags_EnterReturnsTrue |
+                static_cast<ImGuiInputTextFlags>(ImGuiInputTextFlags_LocalizeDecimalPoint);
+        const bool enter_pressed = TempInputTextWithHint(
+                frame_bb,
+                id,
+                drag_id,
+                "—",
+                state->active_mixed.buf,
+                sizeof(state->active_mixed.buf),
+                input_flags);
+        const bool deactivated_after_edit = ImGui::IsItemDeactivatedAfterEdit();
+        const bool still_active = (g.ActiveId == id);
+
+        bool committed = false;
+        if ((enter_pressed || deactivated_after_edit) && state->active_mixed.buf[0] != '\0') {
+            Scalar parsed_scalar{};
+            if (ParseMixedCellScalar<Scalar>(
+                        state->active_mixed.buf,
+                        clamp_on_input ? p_min : nullptr,
+                        clamp_on_input ? p_max : nullptr,
+                        &parsed_scalar)) {
+                *value = parsed_scalar;
+                if (out_gesture_id != nullptr) {
+                    *out_gesture_id = 0;
+                }
+                if (out_allow_merge != nullptr) {
+                    *out_allow_merge = false;
+                }
+                committed = true;
+            }
+        }
+        if (!still_active || enter_pressed) {
+            state->active_mixed.Reset();
+        }
+        return committed;
+    }
+
+    const ImU32 frame_col = ImGui::GetColorU32(
+            g.ActiveId == id ? ImGuiCol_FrameBgActive
+                             : (hovered ? ImGuiCol_FrameBgHovered : ImGuiCol_FrameBg));
+    ImGui::RenderNavCursor(frame_bb, id);
+    ImGui::RenderFrame(frame_bb.Min, frame_bb.Max, frame_col, false, style.FrameRounding);
+    ImGui::RenderFrameBorder(frame_bb.Min, frame_bb.Max, style.FrameRounding);
+
+    const bool drag_changed = ImGui::DragBehavior(id, data_type, &edited, speed, p_min, p_max, format, flags);
+    if (drag_changed) {
+        ImGui::MarkItemEdited(id);
+    }
+
+    const bool show_mixed_dash = is_mixed && !committed_from_blur && g.ActiveId != id;
+    if (show_mixed_dash) {
+        constexpr const char* kMixedDash = "—";
+        if (g.LogEnabled) {
+            ImGui::LogSetNextTextDecoration("{", "}");
+        }
+        ImGui::RenderTextClipped(
+                frame_bb.Min,
+                frame_bb.Max,
+                kMixedDash,
+                kMixedDash + std::strlen(kMixedDash),
+                nullptr,
+                ImVec2(0.5f, 0.5f));
+    } else {
+        char value_buf[64];
+        const char* value_buf_end =
+                value_buf + ImGui::DataTypeFormatString(value_buf, IM_COUNTOF(value_buf), data_type, &edited, format);
+        if (g.LogEnabled) {
+            ImGui::LogSetNextTextDecoration("{", "}");
+        }
+        ImGui::RenderTextClipped(frame_bb.Min, frame_bb.Max, value_buf, value_buf_end, nullptr, ImVec2(0.5f, 0.5f));
+    }
+
+    if (label_size.x > 0.0f) {
+        ImGui::RenderText(
+                ImVec2(frame_bb.Max.x + style.ItemInnerSpacing.x, frame_bb.Min.y + style.FramePadding.y),
+                drag_id,
+                label_end,
+                false);
+    }
+
+    const std::uint64_t drag_gesture_id =
+            TrackCellEditGesture(cell_index, drag_changed, &state->active_gesture_id, &state->active_gesture_cell);
+    if (drag_changed) {
+        if constexpr (std::is_floating_point_v<Scalar>) {
+            if (!std::isfinite(edited)) {
+                return false;
+            }
+        }
+        *value = edited;
+        if (out_gesture_id != nullptr) {
+            *out_gesture_id = drag_gesture_id;
+        }
+        if (out_allow_merge != nullptr) {
+            *out_allow_merge = true;
+        }
+        return true;
+    }
+    if (committed_from_blur) {
+        *value = blur_committed_value;
+        if (out_gesture_id != nullptr) {
+            *out_gesture_id = 0;
+        }
+        if (out_allow_merge != nullptr) {
+            *out_allow_merge = false;
+        }
+        return true;
+    }
+    return false;
+}
+
+template <typename Scalar>
 bool DrawVectorComponentScalar(const char* drag_id,
                                Scalar* value,
                                const PropertyInfo& info) {
     return DrawMathCellScalar(drag_id, value, 0.1f, info, false);
-}
-
-std::uint64_t TrackCellEditGesture(int cell_index,
-                                   bool changed,
-                                   std::uint64_t* active_gesture_id,
-                                   int* active_gesture_cell) {
-    const bool activated = ImGui::IsItemActivated();
-    const bool active = ImGui::IsItemActive();
-    if (activated) {
-        *active_gesture_id = PropertyDataModel::AllocateEditGestureId();
-        *active_gesture_cell = cell_index;
-    }
-
-    std::uint64_t gesture_id = 0;
-    if (changed) {
-        if (*active_gesture_cell == cell_index && *active_gesture_id != 0) {
-            gesture_id = *active_gesture_id;
-        } else {
-            gesture_id = PropertyDataModel::AllocateEditGestureId();
-            if (active) {
-                *active_gesture_id = gesture_id;
-                *active_gesture_cell = cell_index;
-            }
-        }
-    }
-
-    if (!active && *active_gesture_cell == cell_index) {
-        *active_gesture_id = 0;
-        *active_gesture_cell = -1;
-    }
-    return gesture_id;
-}
-
-bool ParseMixedComponentDouble(const std::string& text, double* out_val) {
-    const char* begin = text.c_str();
-    while (*begin == ' ' || *begin == '\t') {
-        ++begin;
-    }
-    if (*begin == '\0') {
-        return false;
-    }
-    char* end = nullptr;
-    const double parsed = std::strtod(begin, &end);
-    if (end == begin || !std::isfinite(parsed)) {
-        return false;
-    }
-    while (*end == ' ' || *end == '\t') {
-        ++end;
-    }
-    if (*end != '\0') {
-        return false;
-    }
-    if (out_val != nullptr) {
-        *out_val = parsed;
-    }
-    return true;
 }
 
 template <typename VectorT, int Dim>
@@ -340,9 +746,9 @@ void DrawFixedMatrixGridEditor(PropertyDataModel* model,
                                MatrixLikeT& matrix,
                                float default_speed,
                                bool clamp_unit_interval,
-                               std::uint64_t* active_gesture_id,
-                               int* active_gesture_cell) {
+                               MathCellEditState* state) {
     static_assert(Dim == 2 || Dim == 3, "DrawFixedMatrixGridEditor supports 2x2 and 3x3 grids.");
+    state->PruneStaleDeactivating(ImGui::GetFrameCount());
     const PropertyInfo& info = model->GetPropertyInfo();
     const ImVec2 inner_spacing = ImGui::GetStyle().ItemInnerSpacing;
     const float avail_x = std::max(1.0f, ImGui::GetContentRegionAvail().x);
@@ -379,12 +785,23 @@ void DrawFixedMatrixGridEditor(PropertyDataModel* model,
 
         using Scalar = typename MatrixLikeT::Scalar;
         Scalar cell = matrix(spec.row, spec.col);
-        const bool changed = DrawMathCellScalar(spec.drag_id, &cell, default_speed, info, clamp_unit_interval);
-        const std::uint64_t gesture_id =
-                TrackCellEditGesture(cell_idx, changed, active_gesture_id, active_gesture_cell);
+        const bool cell_is_mixed = model->IsMultiTarget() && model->HasMixedMatrixCell(spec.row, spec.col);
+        std::uint64_t gesture_id = 0;
+        bool allow_merge = true;
+        const bool changed = DrawMathCellScalarWithMixed(
+                spec.drag_id,
+                cell_idx,
+                &cell,
+                default_speed,
+                info,
+                clamp_unit_interval,
+                cell_is_mixed,
+                state,
+                &gesture_id,
+                &allow_merge);
         if (changed) {
             matrix(spec.row, spec.col) = cell;
-            model->SetMatrixCell(spec.row, spec.col, static_cast<double>(cell), true, gesture_id);
+            model->SetMatrixCell(spec.row, spec.col, static_cast<double>(cell), allow_merge, gesture_id);
         }
         ImGui::PopStyleVar();
     }
@@ -618,6 +1035,7 @@ void EditorPropertyQuaternion::OnImGuiContent() {
 void EditorPropertyMatrix2::OnImGuiContent() {
     const Variant baseline = property_data_model_->GetEditableBaselineValue();
     if (!baseline.is_valid()) {
+        cell_edit_state_.Reset();
         return;
     }
     if (type_category_ == TypeCategory::Matrix2i) {
@@ -631,7 +1049,7 @@ void EditorPropertyMatrix2::OnImGuiContent() {
     ImGui::PushID(GetImGuiID().c_str());
     std::visit([this](auto&& arg) {
         DrawFixedMatrixGridEditor<2>(
-                property_data_model_, arg, 0.1f, false, &active_gesture_id_, &active_gesture_cell_);
+                property_data_model_, arg, 0.1f, false, &cell_edit_state_);
     }, data_);
     ImGui::PopID();
 }
@@ -641,6 +1059,7 @@ void EditorPropertyMatrix2::OnImGuiContent() {
 void EditorPropertyMatrix3::OnImGuiContent() {
     const Variant baseline = property_data_model_->GetEditableBaselineValue();
     if (!baseline.is_valid()) {
+        cell_edit_state_.Reset();
         return;
     }
     if (type_category_ == TypeCategory::Matrix3i) {
@@ -654,7 +1073,7 @@ void EditorPropertyMatrix3::OnImGuiContent() {
     ImGui::PushID(GetImGuiID().c_str());
     std::visit([this](auto&& arg) {
         DrawFixedMatrixGridEditor<3>(
-                property_data_model_, arg, 0.1f, false, &active_gesture_id_, &active_gesture_cell_);
+                property_data_model_, arg, 0.1f, false, &cell_edit_state_);
     }, data_);
     ImGui::PopID();
 }
@@ -664,6 +1083,7 @@ void EditorPropertyMatrix3::OnImGuiContent() {
 void EditorPropertyTransform2::OnImGuiContent() {
     const Variant baseline = property_data_model_->GetEditableBaselineValue();
     if (!baseline.is_valid()) {
+        cell_edit_state_.Reset();
         return;
     }
     if (type_category_ == TypeCategory::Isometry2f) {
@@ -685,7 +1105,7 @@ void EditorPropertyTransform2::OnImGuiContent() {
         using T = std::decay_t<decltype(arg)>;
         constexpr bool kIsIsometry = std::is_same_v<T, Isometry2f> || std::is_same_v<T, Isometry2d>;
         DrawFixedMatrixGridEditor<2>(
-                property_data_model_, arg, 0.01f, kIsIsometry, &active_gesture_id_, &active_gesture_cell_);
+                property_data_model_, arg, 0.01f, kIsIsometry, &cell_edit_state_);
     }, data_);
     ImGui::PopID();
 }
@@ -695,14 +1115,14 @@ void EditorPropertyTransform2::OnImGuiContent() {
 void EditorPropertyVectorX::OnImGuiContent() {
     ImGui::PushID(GetImGuiID().c_str());
     if (property_data_model_->HasIncompatibleDynamicMathDimensions()) {
-        active_gesture_id_ = 0;
-        active_gesture_cell_ = -1;
+        cell_edit_state_.Reset();
         ImGui::TextDisabled("Mixed vector sizes (batch edit unavailable)");
         ImGui::PopID();
         return;
     }
     const Variant baseline = property_data_model_->GetEditableBaselineValue();
     if (!baseline.is_valid()) {
+        cell_edit_state_.Reset();
         ImGui::PopID();
         return;
     }
@@ -721,13 +1141,13 @@ void EditorPropertyVectorX::OnImGuiContent() {
     }
 
     if (rows_ <= 0) {
-        active_gesture_id_ = 0;
-        active_gesture_cell_ = -1;
+        cell_edit_state_.Reset();
         ImGui::TextDisabled("Empty (0)");
         ImGui::PopID();
         return;
     }
 
+    cell_edit_state_.PruneStaleDeactivating(ImGui::GetFrameCount());
     const PropertyInfo& info = property_data_model_->GetPropertyInfo();
     const float avail_x = std::max(1.0f, ImGui::GetContentRegionAvail().x);
     const float frame_height = ImGui::GetFrameHeight();
@@ -752,12 +1172,24 @@ void EditorPropertyVectorX::OnImGuiContent() {
             using Scalar = typename T::Scalar;
             Scalar cell = arg[i];
             const std::string drag_id = fmt::format("##{}", i);
-            const bool changed = DrawMathCellScalar(drag_id.c_str(), &cell, 0.01f, info, false);
-            const std::uint64_t gesture_id =
-                    TrackCellEditGesture(i, changed, &active_gesture_id_, &active_gesture_cell_);
+            const bool cell_is_mixed =
+                    property_data_model_->IsMultiTarget() && property_data_model_->HasMixedVectorComponent(i);
+            std::uint64_t gesture_id = 0;
+            bool allow_merge = true;
+            const bool changed = DrawMathCellScalarWithMixed(
+                    drag_id.c_str(),
+                    i,
+                    &cell,
+                    0.01f,
+                    info,
+                    false,
+                    cell_is_mixed,
+                    &cell_edit_state_,
+                    &gesture_id,
+                    &allow_merge);
             if (changed) {
                 arg[i] = cell;
-                property_data_model_->SetVectorComponent(i, static_cast<double>(cell), true, gesture_id);
+                property_data_model_->SetVectorComponent(i, static_cast<double>(cell), allow_merge, gesture_id);
             }
         }, data_);
         ImGui::PopStyleVar();
@@ -771,14 +1203,14 @@ void EditorPropertyVectorX::OnImGuiContent() {
 void EditorPropertyMatrixX::OnImGuiContent() {
     ImGui::PushID(GetImGuiID().c_str());
     if (property_data_model_->HasIncompatibleDynamicMathDimensions()) {
-        active_gesture_id_ = 0;
-        active_gesture_cell_ = -1;
+        cell_edit_state_.Reset();
         ImGui::TextDisabled("Mixed matrix dimensions (batch edit unavailable)");
         ImGui::PopID();
         return;
     }
     const Variant baseline = property_data_model_->GetEditableBaselineValue();
     if (!baseline.is_valid()) {
+        cell_edit_state_.Reset();
         ImGui::PopID();
         return;
     }
@@ -800,13 +1232,13 @@ void EditorPropertyMatrixX::OnImGuiContent() {
     }
 
     if (rows_ <= 0 || columns_ <= 0) {
-        active_gesture_id_ = 0;
-        active_gesture_cell_ = -1;
+        cell_edit_state_.Reset();
         ImGui::TextDisabled("Empty (%dx%d)", rows_, columns_);
         ImGui::PopID();
         return;
     }
 
+    cell_edit_state_.PruneStaleDeactivating(ImGui::GetFrameCount());
     const PropertyInfo& info = property_data_model_->GetPropertyInfo();
     const float column_0_width = 40.0f;
     const float table_width = std::max(
@@ -848,13 +1280,26 @@ void EditorPropertyMatrixX::OnImGuiContent() {
                         using Scalar = typename T::Scalar;
                         Scalar cell = arg(i, col);
                         const std::string drag_id = fmt::format("##{},{}", i, col);
-                        const bool changed = DrawMathCellScalar(drag_id.c_str(), &cell, 0.01f, info, false);
-                        const std::uint64_t gesture_id =
-                                TrackCellEditGesture(cell_idx, changed, &active_gesture_id_, &active_gesture_cell_);
+                        const bool cell_is_mixed =
+                                property_data_model_->IsMultiTarget() &&
+                                property_data_model_->HasMixedMatrixCell(i, col);
+                        std::uint64_t gesture_id = 0;
+                        bool allow_merge = true;
+                        const bool changed = DrawMathCellScalarWithMixed(
+                                drag_id.c_str(),
+                                cell_idx,
+                                &cell,
+                                0.01f,
+                                info,
+                                false,
+                                cell_is_mixed,
+                                &cell_edit_state_,
+                                &gesture_id,
+                                &allow_merge);
                         if (changed) {
                             arg(i, col) = cell;
                             property_data_model_->SetMatrixCell(
-                                    i, col, static_cast<double>(cell), true, gesture_id);
+                                    i, col, static_cast<double>(cell), allow_merge, gesture_id);
                         }
                     }, data_);
                 }
@@ -872,6 +1317,7 @@ void EditorPropertyMatrixX::OnImGuiContent() {
 void EditorPropertyTransform3::OnImGuiContent() {
     const Variant baseline = property_data_model_->GetEditableBaselineValue();
     if (!baseline.is_valid()) {
+        cell_edit_state_.Reset();
         return;
     }
     if (type_category_ == TypeCategory::Isometry3f) {
@@ -893,7 +1339,7 @@ void EditorPropertyTransform3::OnImGuiContent() {
         using T = std::decay_t<decltype(arg)>;
         constexpr bool kIsIsometry = std::is_same_v<T, Isometry3f> || std::is_same_v<T, Isometry3d>;
         DrawFixedMatrixGridEditor<3>(
-                property_data_model_, arg, 0.01f, kIsIsometry, &active_gesture_id_, &active_gesture_cell_);
+                property_data_model_, arg, 0.01f, kIsIsometry, &cell_edit_state_);
     }, data_);
     ImGui::PopID();
 }
