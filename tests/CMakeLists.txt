@@ -1236,6 +1236,7 @@ if(GOB_BUILD_MUJOCO)
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_mjlab_training_statistics.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_natural_locomotion.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_supermimic.py
+                    ${CMAKE_CURRENT_SOURCE_DIR}/python/test_supermimic_model_audit.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_supermimic_reference_data.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_tracking_distributed.py
                     ${CMAKE_CURRENT_SOURCE_DIR}/python/test_tracking_playback.py

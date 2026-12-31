@@ -17,6 +17,7 @@ from tensordict import TensorDict
 
 from .config import Config
 from .env import TrackingEnv
+from .model_audit import verify_checkpoint_scene_compatibility
 from .models import MultiEncoderAE
 from .motion import digest, FIELDS, inspect_library
 from .state import GenCoordRepresentation
@@ -69,7 +70,7 @@ def control_profile(path):
 
 
 def shared_sources():
-    from . import env, motion, models, state, normalization, tasks
+    from . import env, model_audit, motion, models, state, normalization, tasks
     from . import rewards, physics_rewards
     from gobot.rl import articulation, kinematics, runtime
     from gobot.rl.common import (
@@ -82,6 +83,7 @@ def shared_sources():
 
     modules = (
         env,
+        model_audit,
         motion,
         models,
         state,
@@ -436,16 +438,22 @@ def evaluate(
     env = EvaluationEnv(cfg)
     try:
         adapter = FrozenPolicy(ck, env)
-        if (
-            ck["identity"]["profile"] != env.profile_digest
-            or ck["identity"]["scene"] != env.batch.artifact.content_digest
-        ):
-            raise ValueError("evaluation scene differs from checkpoint")
+        verify_checkpoint_scene_compatibility(
+            ck.get("identity"), env, context="evaluation"
+        )
         del ck
         common = {
             "data_manifest_sha256": env.motion.identity,
             "scene_content_digest": env.batch.artifact.content_digest,
+            "scene_bundle_digest": env.scene_bundle_digest,
             "profile_sha256": env.profile_digest,
+            "audited_artifact_digest": env.audited_artifact_digest,
+            "audit_schema_version": env.audit_verification["schema_version"],
+            "audit_checks_version": env.audit_verification["audit_checks_version"],
+            "reference_world_xml_sha256": env.audit_verification[
+                "reference_world_xml_sha256"
+            ],
+            "reference_file_count": env.audit_verification["reference_file_count"],
             "control_profile": controls,
             "sources": shared_sources(),
             "software": {

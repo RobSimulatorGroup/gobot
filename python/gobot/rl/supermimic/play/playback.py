@@ -11,6 +11,7 @@ from gobot.rl.kinematics import SceneKinematics
 from gobot.rl.supermimic.config import Config
 from gobot.rl.supermimic.env import SceneKinematicsAdapter, TrackingEnv
 from gobot.rl.supermimic.evaluate import FrozenPolicy
+from gobot.rl.supermimic.model_audit import verify_checkpoint_scene_compatibility
 
 
 def resolve_device_and_backend(device: str = "auto", backend: str | None = None) -> tuple[str, str]:
@@ -61,11 +62,9 @@ class SuperMimicPolicy:
         try:
             ck = torch.load(self.checkpoint_path, map_location="cpu", weights_only=True)
             self.policy = FrozenPolicy(ck, self.env)
-            if (
-                ck["identity"]["profile"] != self.env.profile_digest
-                or ck["identity"]["scene"] != self.env.batch.artifact.content_digest
-            ):
-                raise ValueError("SuperMimic policy checkpoint does not match the scene/profile")
+            verify_checkpoint_scene_compatibility(
+                ck.get("identity"), self.env, context="SuperMimic policy checkpoint"
+            )
             del ck
 
             self.fixed_time_step = self.env.step_dt
