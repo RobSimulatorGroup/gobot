@@ -674,6 +674,89 @@ std::string TruncatePreview(std::string text, std::size_t max_chars) {
     return text;
 }
 
+template <typename Scalar>
+bool ConvertScalarFromDouble(double value, Scalar* out_scalar) {
+    if (!std::isfinite(value)) {
+        return false;
+    }
+    if constexpr (std::is_same_v<Scalar, int>) {
+        if (value < static_cast<double>(std::numeric_limits<int>::min()) ||
+            value > static_cast<double>(std::numeric_limits<int>::max())) {
+            return false;
+        }
+        if (out_scalar != nullptr) {
+            *out_scalar = static_cast<int>(value);
+        }
+        return true;
+    } else if constexpr (std::is_same_v<Scalar, float>) {
+        if (value < static_cast<double>(std::numeric_limits<float>::lowest()) ||
+            value > static_cast<double>(std::numeric_limits<float>::max())) {
+            return false;
+        }
+        const float narrowed = static_cast<float>(value);
+        if (!std::isfinite(narrowed)) {
+            return false;
+        }
+        if (out_scalar != nullptr) {
+            *out_scalar = narrowed;
+        }
+        return true;
+    } else {
+        if (out_scalar != nullptr) {
+            *out_scalar = static_cast<Scalar>(value);
+        }
+        return true;
+    }
+}
+
+bool IsDynamicMathType(const Type& t) {
+    return t == Type::get<VectorXi>() || t == Type::get<VectorXf>() || t == Type::get<VectorXd>() ||
+           t == Type::get<MatrixXi>() || t == Type::get<MatrixXf>() || t == Type::get<MatrixXd>();
+}
+
+bool ExtractDynamicMathDimensions(const Variant& value, int* out_rows, int* out_cols) {
+    if (!value.is_valid()) {
+        return false;
+    }
+    const Type t = value.get_type();
+    auto read_vec = [&](const auto& v) -> bool {
+        const Eigen::Index sz = v.size();
+        if (sz < 0 || sz > static_cast<Eigen::Index>(std::numeric_limits<int>::max())) {
+            return false;
+        }
+        if (out_rows != nullptr) {
+            *out_rows = static_cast<int>(sz);
+        }
+        if (out_cols != nullptr) {
+            *out_cols = 1;
+        }
+        return true;
+    };
+    auto read_mat = [&](const auto& m) -> bool {
+        const Eigen::Index r = m.rows();
+        const Eigen::Index c = m.cols();
+        if (r < 0 || c < 0 ||
+            r > static_cast<Eigen::Index>(std::numeric_limits<int>::max()) ||
+            c > static_cast<Eigen::Index>(std::numeric_limits<int>::max())) {
+            return false;
+        }
+        if (out_rows != nullptr) {
+            *out_rows = static_cast<int>(r);
+        }
+        if (out_cols != nullptr) {
+            *out_cols = static_cast<int>(c);
+        }
+        return true;
+    };
+    if (t == Type::get<VectorXi>()) return read_vec(value.get_value<VectorXi>());
+    if (t == Type::get<VectorXf>()) return read_vec(value.get_value<VectorXf>());
+    if (t == Type::get<VectorXd>()) return read_vec(value.get_value<VectorXd>());
+    if (t == Type::get<MatrixXi>()) return read_mat(value.get_value<MatrixXi>());
+    if (t == Type::get<MatrixXf>()) return read_mat(value.get_value<MatrixXf>());
+    if (t == Type::get<MatrixXd>()) return read_mat(value.get_value<MatrixXd>());
+    return false;
+}
+
 bool ExtractVectorComponentDouble(const Variant& vec_val, int axis, double* out_component) {
     if (!vec_val.is_valid() || axis < 0) {
         return false;
@@ -681,6 +764,15 @@ bool ExtractVectorComponentDouble(const Variant& vec_val, int axis, double* out_
     const Type t = vec_val.get_type();
     auto read = [&](auto&& v, int dim) -> bool {
         if (axis >= dim) {
+            return false;
+        }
+        if (out_component != nullptr) {
+            *out_component = static_cast<double>(v[axis]);
+        }
+        return true;
+    };
+    auto read_dynamic = [&](auto&& v) -> bool {
+        if (static_cast<Eigen::Index>(axis) >= v.size()) {
             return false;
         }
         if (out_component != nullptr) {
@@ -697,6 +789,9 @@ bool ExtractVectorComponentDouble(const Variant& vec_val, int axis, double* out_
     if (t == Type::get<Vector4i>()) return read(vec_val.get_value<Vector4i>(), 4);
     if (t == Type::get<Vector4f>()) return read(vec_val.get_value<Vector4f>(), 4);
     if (t == Type::get<Vector4d>()) return read(vec_val.get_value<Vector4d>(), 4);
+    if (t == Type::get<VectorXi>()) return read_dynamic(vec_val.get_value<VectorXi>());
+    if (t == Type::get<VectorXf>()) return read_dynamic(vec_val.get_value<VectorXf>());
+    if (t == Type::get<VectorXd>()) return read_dynamic(vec_val.get_value<VectorXd>());
     return false;
 }
 
@@ -710,9 +805,28 @@ bool ReplaceVectorComponentDouble(const Variant& vec_val, int axis, double compo
             return false;
         }
         using Scalar = std::decay_t<decltype(v[0])>;
-        v[axis] = static_cast<Scalar>(component);
+        Scalar converted{};
+        if (!ConvertScalarFromDouble(component, &converted)) {
+            return false;
+        }
+        v[axis] = converted;
         if (out_vec != nullptr) {
             *out_vec = Variant(v);
+        }
+        return true;
+    };
+    auto replace_dynamic = [&](auto v) -> bool {
+        if (static_cast<Eigen::Index>(axis) >= v.size()) {
+            return false;
+        }
+        using Scalar = std::decay_t<decltype(v[0])>;
+        Scalar converted{};
+        if (!ConvertScalarFromDouble(component, &converted)) {
+            return false;
+        }
+        v[axis] = converted;
+        if (out_vec != nullptr) {
+            *out_vec = Variant(std::move(v));
         }
         return true;
     };
@@ -725,6 +839,140 @@ bool ReplaceVectorComponentDouble(const Variant& vec_val, int axis, double compo
     if (t == Type::get<Vector4i>()) return replace(vec_val.get_value<Vector4i>(), 4);
     if (t == Type::get<Vector4f>()) return replace(vec_val.get_value<Vector4f>(), 4);
     if (t == Type::get<Vector4d>()) return replace(vec_val.get_value<Vector4d>(), 4);
+    if (t == Type::get<VectorXi>()) return replace_dynamic(vec_val.get_value<VectorXi>());
+    if (t == Type::get<VectorXf>()) return replace_dynamic(vec_val.get_value<VectorXf>());
+    if (t == Type::get<VectorXd>()) return replace_dynamic(vec_val.get_value<VectorXd>());
+    return false;
+}
+
+bool ExtractMatrixCellDouble(const Variant& value,
+                             int row,
+                             int col,
+                             double* out_cell,
+                             bool* out_is_int = nullptr,
+                             bool* out_is_double = nullptr) {
+    if (!value.is_valid() || row < 0 || col < 0) {
+        return false;
+    }
+    const Type t = value.get_type();
+    auto read_matrix = [&](const auto& m) -> bool {
+        if (static_cast<Eigen::Index>(row) >= m.rows() ||
+            static_cast<Eigen::Index>(col) >= m.cols()) {
+            return false;
+        }
+        using Scalar = typename std::decay_t<decltype(m)>::Scalar;
+        if (out_cell != nullptr) {
+            *out_cell = static_cast<double>(m(row, col));
+        }
+        if (out_is_int != nullptr) {
+            *out_is_int = std::is_same_v<Scalar, int>;
+        }
+        if (out_is_double != nullptr) {
+            *out_is_double = std::is_same_v<Scalar, double>;
+        }
+        return true;
+    };
+    auto read_transform = [&](const auto& tf, int linear_dim) -> bool {
+        if (row >= linear_dim || col >= linear_dim) {
+            return false;
+        }
+        using Scalar = typename std::decay_t<decltype(tf)>::Scalar;
+        if (out_cell != nullptr) {
+            *out_cell = static_cast<double>(tf(row, col));
+        }
+        if (out_is_int != nullptr) {
+            *out_is_int = false;
+        }
+        if (out_is_double != nullptr) {
+            *out_is_double = std::is_same_v<Scalar, double>;
+        }
+        return true;
+    };
+    if (t == Type::get<Matrix2i>()) return read_matrix(value.get_value<Matrix2i>());
+    if (t == Type::get<Matrix2f>()) return read_matrix(value.get_value<Matrix2f>());
+    if (t == Type::get<Matrix2d>()) return read_matrix(value.get_value<Matrix2d>());
+    if (t == Type::get<Matrix3i>()) return read_matrix(value.get_value<Matrix3i>());
+    if (t == Type::get<Matrix3f>()) return read_matrix(value.get_value<Matrix3f>());
+    if (t == Type::get<Matrix3d>()) return read_matrix(value.get_value<Matrix3d>());
+    if (t == Type::get<MatrixXi>()) return read_matrix(value.get_value<MatrixXi>());
+    if (t == Type::get<MatrixXf>()) return read_matrix(value.get_value<MatrixXf>());
+    if (t == Type::get<MatrixXd>()) return read_matrix(value.get_value<MatrixXd>());
+    if (t == Type::get<Isometry2f>()) return read_transform(value.get_value<Isometry2f>(), 2);
+    if (t == Type::get<Isometry2d>()) return read_transform(value.get_value<Isometry2d>(), 2);
+    if (t == Type::get<Affine2f>()) return read_transform(value.get_value<Affine2f>(), 2);
+    if (t == Type::get<Affine2d>()) return read_transform(value.get_value<Affine2d>(), 2);
+    if (t == Type::get<Projective2f>()) return read_transform(value.get_value<Projective2f>(), 2);
+    if (t == Type::get<Projective2d>()) return read_transform(value.get_value<Projective2d>(), 2);
+    if (t == Type::get<Isometry3f>()) return read_transform(value.get_value<Isometry3f>(), 3);
+    if (t == Type::get<Isometry3d>()) return read_transform(value.get_value<Isometry3d>(), 3);
+    if (t == Type::get<Affine3f>()) return read_transform(value.get_value<Affine3f>(), 3);
+    if (t == Type::get<Affine3d>()) return read_transform(value.get_value<Affine3d>(), 3);
+    if (t == Type::get<Projective3f>()) return read_transform(value.get_value<Projective3f>(), 3);
+    if (t == Type::get<Projective3d>()) return read_transform(value.get_value<Projective3d>(), 3);
+    return false;
+}
+
+bool ReplaceMatrixCellDouble(const Variant& value,
+                             int row,
+                             int col,
+                             double cell_value,
+                             Variant* out_value) {
+    if (!value.is_valid() || row < 0 || col < 0 || !std::isfinite(cell_value)) {
+        return false;
+    }
+    const Type t = value.get_type();
+    auto replace_matrix = [&](auto m) -> bool {
+        if (static_cast<Eigen::Index>(row) >= m.rows() ||
+            static_cast<Eigen::Index>(col) >= m.cols()) {
+            return false;
+        }
+        using Scalar = typename std::decay_t<decltype(m)>::Scalar;
+        Scalar converted{};
+        if (!ConvertScalarFromDouble(cell_value, &converted)) {
+            return false;
+        }
+        m(row, col) = converted;
+        if (out_value != nullptr) {
+            *out_value = Variant(std::move(m));
+        }
+        return true;
+    };
+    auto replace_transform = [&](auto tf, int linear_dim) -> bool {
+        if (row >= linear_dim || col >= linear_dim) {
+            return false;
+        }
+        using Scalar = typename std::decay_t<decltype(tf)>::Scalar;
+        Scalar converted{};
+        if (!ConvertScalarFromDouble(cell_value, &converted)) {
+            return false;
+        }
+        tf(row, col) = converted;
+        if (out_value != nullptr) {
+            *out_value = Variant(std::move(tf));
+        }
+        return true;
+    };
+    if (t == Type::get<Matrix2i>()) return replace_matrix(value.get_value<Matrix2i>());
+    if (t == Type::get<Matrix2f>()) return replace_matrix(value.get_value<Matrix2f>());
+    if (t == Type::get<Matrix2d>()) return replace_matrix(value.get_value<Matrix2d>());
+    if (t == Type::get<Matrix3i>()) return replace_matrix(value.get_value<Matrix3i>());
+    if (t == Type::get<Matrix3f>()) return replace_matrix(value.get_value<Matrix3f>());
+    if (t == Type::get<Matrix3d>()) return replace_matrix(value.get_value<Matrix3d>());
+    if (t == Type::get<MatrixXi>()) return replace_matrix(value.get_value<MatrixXi>());
+    if (t == Type::get<MatrixXf>()) return replace_matrix(value.get_value<MatrixXf>());
+    if (t == Type::get<MatrixXd>()) return replace_matrix(value.get_value<MatrixXd>());
+    if (t == Type::get<Isometry2f>()) return replace_transform(value.get_value<Isometry2f>(), 2);
+    if (t == Type::get<Isometry2d>()) return replace_transform(value.get_value<Isometry2d>(), 2);
+    if (t == Type::get<Affine2f>()) return replace_transform(value.get_value<Affine2f>(), 2);
+    if (t == Type::get<Affine2d>()) return replace_transform(value.get_value<Affine2d>(), 2);
+    if (t == Type::get<Projective2f>()) return replace_transform(value.get_value<Projective2f>(), 2);
+    if (t == Type::get<Projective2d>()) return replace_transform(value.get_value<Projective2d>(), 2);
+    if (t == Type::get<Isometry3f>()) return replace_transform(value.get_value<Isometry3f>(), 3);
+    if (t == Type::get<Isometry3d>()) return replace_transform(value.get_value<Isometry3d>(), 3);
+    if (t == Type::get<Affine3f>()) return replace_transform(value.get_value<Affine3f>(), 3);
+    if (t == Type::get<Affine3d>()) return replace_transform(value.get_value<Affine3d>(), 3);
+    if (t == Type::get<Projective3f>()) return replace_transform(value.get_value<Projective3f>(), 3);
+    if (t == Type::get<Projective3d>()) return replace_transform(value.get_value<Projective3d>(), 3);
     return false;
 }
 
@@ -977,17 +1225,31 @@ bool PropertyDataModel::HasMixedVectorComponent(int axis) const {
         return false;
     }
     const Variant first_val = GetValueForTarget(0);
+    int first_rows = 0;
+    int first_cols = 0;
+    const bool first_is_dynamic = ExtractDynamicMathDimensions(first_val, &first_rows, &first_cols);
     double first_comp = 0.0;
     if (!ExtractVectorComponentDouble(first_val, axis, &first_comp)) {
         return HasMixedValues();
     }
     const Type t = first_val.get_type();
-    const bool is_int = (t == Type::get<Vector2i>() || t == Type::get<Vector3i>() || t == Type::get<Vector4i>());
-    const bool is_double = (t == Type::get<Vector2d>() || t == Type::get<Vector3d>() || t == Type::get<Vector4d>());
+    const bool is_int = (t == Type::get<Vector2i>() || t == Type::get<Vector3i>() ||
+                         t == Type::get<Vector4i>() || t == Type::get<VectorXi>());
+    const bool is_double = (t == Type::get<Vector2d>() || t == Type::get<Vector3d>() ||
+                            t == Type::get<Vector4d>() || t == Type::get<VectorXd>());
     const double tol = is_int ? 0.0 : (is_double ? 1.0e-9 : 1.0e-5);
     for (std::size_t i = 1; i < targets_.size(); ++i) {
+        const Variant other_val = GetValueForTarget(i);
+        if (first_is_dynamic) {
+            int other_rows = 0;
+            int other_cols = 0;
+            if (!ExtractDynamicMathDimensions(other_val, &other_rows, &other_cols) ||
+                other_rows != first_rows || other_cols != first_cols) {
+                return true;
+            }
+        }
         double other_comp = 0.0;
-        if (!ExtractVectorComponentDouble(GetValueForTarget(i), axis, &other_comp)) {
+        if (!ExtractVectorComponentDouble(other_val, axis, &other_comp)) {
             return true;
         }
         if (is_int) {
@@ -995,6 +1257,74 @@ bool PropertyDataModel::HasMixedVectorComponent(int axis) const {
                 return true;
             }
         } else if (!detail::FloatingPointEquivalent(first_comp, other_comp, tol)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PropertyDataModel::HasMixedMatrixCell(int row, int col) const {
+    if (targets_.size() <= 1) {
+        return false;
+    }
+    const Variant first_val = GetValueForTarget(0);
+    int first_rows = 0;
+    int first_cols = 0;
+    const bool first_is_dynamic = ExtractDynamicMathDimensions(first_val, &first_rows, &first_cols);
+    double first_cell = 0.0;
+    bool is_int = false;
+    bool is_double = false;
+    if (!ExtractMatrixCellDouble(first_val, row, col, &first_cell, &is_int, &is_double)) {
+        return HasMixedValues();
+    }
+    const double tol = is_int ? 0.0 : (is_double ? 1.0e-9 : 1.0e-5);
+    for (std::size_t i = 1; i < targets_.size(); ++i) {
+        const Variant other_val = GetValueForTarget(i);
+        if (first_is_dynamic) {
+            int other_rows = 0;
+            int other_cols = 0;
+            if (!ExtractDynamicMathDimensions(other_val, &other_rows, &other_cols) ||
+                other_rows != first_rows || other_cols != first_cols) {
+                return true;
+            }
+        }
+        double other_cell = 0.0;
+        if (!ExtractMatrixCellDouble(other_val, row, col, &other_cell)) {
+            return true;
+        }
+        if (is_int) {
+            if (first_cell != other_cell) {
+                return true;
+            }
+        } else if (!detail::FloatingPointEquivalent(first_cell, other_cell, tol)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PropertyDataModel::HasIncompatibleDynamicMathDimensions() const {
+    if (targets_.size() <= 1 || !IsDynamicMathType(property_cache_.property_type)) {
+        return false;
+    }
+    bool has_baseline = false;
+    int expected_rows = 0;
+    int expected_cols = 0;
+    for (std::size_t i = 0; i < targets_.size(); ++i) {
+        if (IsTargetReadOnly(i)) {
+            continue;
+        }
+        const Variant val = GetValueForTarget(i);
+        int rows = 0;
+        int cols = 0;
+        if (!ExtractDynamicMathDimensions(val, &rows, &cols)) {
+            return true;
+        }
+        if (!has_baseline) {
+            expected_rows = rows;
+            expected_cols = cols;
+            has_baseline = true;
+        } else if (rows != expected_rows || cols != expected_cols) {
             return true;
         }
     }
@@ -2178,17 +2508,95 @@ bool PropertyDataModel::SetVectorComponent(int axis,
                                            double component_value,
                                            bool allow_merge,
                                            std::uint64_t merge_group_id) {
-    if (!std::isfinite(component_value)) {
+    if (axis < 0 || !std::isfinite(component_value)) {
         return false;
     }
+    if (!IsMultiTarget()) {
+        if (IsTargetReadOnly(0)) {
+            return false;
+        }
+        Variant updated;
+        if (!ReplaceVectorComponentDouble(GetValue(), axis, component_value, &updated)) {
+            return false;
+        }
+        return SetValue(std::move(updated), allow_merge, merge_group_id);
+    }
+    if (HasIncompatibleDynamicMathDimensions()) {
+        return false;
+    }
+    bool has_dynamic_shape = false;
+    int expected_rows = 0;
+    int expected_cols = 0;
     return ApplyPerTargetValues(
             [&](std::size_t target_index, Variant* out_value) -> PropertyTargetApplyDecision {
                 const Variant current = GetValueForTarget(target_index);
+                int rows = 0;
+                int cols = 0;
+                if (ExtractDynamicMathDimensions(current, &rows, &cols)) {
+                    if (!has_dynamic_shape) {
+                        expected_rows = rows;
+                        expected_cols = cols;
+                        has_dynamic_shape = true;
+                    } else if (rows != expected_rows || cols != expected_cols) {
+                        return PropertyTargetApplyDecision::Abort;
+                    }
+                }
                 return ReplaceVectorComponentDouble(current, axis, component_value, out_value)
                         ? PropertyTargetApplyDecision::Write
                         : PropertyTargetApplyDecision::Abort;
             },
             fmt::format("Set {}.{} ({} nodes)", property_cache_.property_name, axis, targets_.size()),
+            allow_merge,
+            merge_group_id);
+}
+
+bool PropertyDataModel::SetMatrixCell(int row,
+                                      int col,
+                                      double cell_value,
+                                      bool allow_merge,
+                                      std::uint64_t merge_group_id) {
+    if (row < 0 || col < 0 || !std::isfinite(cell_value)) {
+        return false;
+    }
+    if (!IsMultiTarget()) {
+        if (IsTargetReadOnly(0)) {
+            return false;
+        }
+        Variant updated;
+        if (!ReplaceMatrixCellDouble(GetValue(), row, col, cell_value, &updated)) {
+            return false;
+        }
+        return SetValue(std::move(updated), allow_merge, merge_group_id);
+    }
+    if (HasIncompatibleDynamicMathDimensions()) {
+        return false;
+    }
+    bool has_dynamic_shape = false;
+    int expected_rows = 0;
+    int expected_cols = 0;
+    return ApplyPerTargetValues(
+            [&](std::size_t target_index, Variant* out_value) -> PropertyTargetApplyDecision {
+                const Variant current = GetValueForTarget(target_index);
+                int rows = 0;
+                int cols = 0;
+                if (ExtractDynamicMathDimensions(current, &rows, &cols)) {
+                    if (!has_dynamic_shape) {
+                        expected_rows = rows;
+                        expected_cols = cols;
+                        has_dynamic_shape = true;
+                    } else if (rows != expected_rows || cols != expected_cols) {
+                        return PropertyTargetApplyDecision::Abort;
+                    }
+                }
+                return ReplaceMatrixCellDouble(current, row, col, cell_value, out_value)
+                        ? PropertyTargetApplyDecision::Write
+                        : PropertyTargetApplyDecision::Abort;
+            },
+            fmt::format("Set {}({},{}) ({} nodes)",
+                        property_cache_.property_name,
+                        row,
+                        col,
+                        targets_.size()),
             allow_merge,
             merge_group_id);
 }

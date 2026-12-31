@@ -384,7 +384,7 @@ void DrawFixedMatrixGridEditor(PropertyDataModel* model,
                 TrackCellEditGesture(cell_idx, changed, active_gesture_id, active_gesture_cell);
         if (changed) {
             matrix(spec.row, spec.col) = cell;
-            model->SetValue(matrix, true, gesture_id);
+            model->SetMatrixCell(spec.row, spec.col, static_cast<double>(cell), true, gesture_id);
         }
         ImGui::PopStyleVar();
     }
@@ -693,8 +693,17 @@ void EditorPropertyTransform2::OnImGuiContent() {
 //////////////////////////////////////////////////////////////
 
 void EditorPropertyVectorX::OnImGuiContent() {
+    ImGui::PushID(GetImGuiID().c_str());
+    if (property_data_model_->HasIncompatibleDynamicMathDimensions()) {
+        active_gesture_id_ = 0;
+        active_gesture_cell_ = -1;
+        ImGui::TextDisabled("Mixed vector sizes (batch edit unavailable)");
+        ImGui::PopID();
+        return;
+    }
     const Variant baseline = property_data_model_->GetEditableBaselineValue();
     if (!baseline.is_valid()) {
+        ImGui::PopID();
         return;
     }
     if (type_category_ == TypeCategory::VectorXi) {
@@ -711,8 +720,9 @@ void EditorPropertyVectorX::OnImGuiContent() {
         data_ = std::move(vec);
     }
 
-    ImGui::PushID(GetImGuiID().c_str());
     if (rows_ <= 0) {
+        active_gesture_id_ = 0;
+        active_gesture_cell_ = -1;
         ImGui::TextDisabled("Empty (0)");
         ImGui::PopID();
         return;
@@ -747,7 +757,7 @@ void EditorPropertyVectorX::OnImGuiContent() {
                     TrackCellEditGesture(i, changed, &active_gesture_id_, &active_gesture_cell_);
             if (changed) {
                 arg[i] = cell;
-                property_data_model_->SetValue(arg, true, gesture_id);
+                property_data_model_->SetVectorComponent(i, static_cast<double>(cell), true, gesture_id);
             }
         }, data_);
         ImGui::PopStyleVar();
@@ -759,8 +769,17 @@ void EditorPropertyVectorX::OnImGuiContent() {
 //////////////////////////////////////////////////////////////
 
 void EditorPropertyMatrixX::OnImGuiContent() {
+    ImGui::PushID(GetImGuiID().c_str());
+    if (property_data_model_->HasIncompatibleDynamicMathDimensions()) {
+        active_gesture_id_ = 0;
+        active_gesture_cell_ = -1;
+        ImGui::TextDisabled("Mixed matrix dimensions (batch edit unavailable)");
+        ImGui::PopID();
+        return;
+    }
     const Variant baseline = property_data_model_->GetEditableBaselineValue();
     if (!baseline.is_valid()) {
+        ImGui::PopID();
         return;
     }
     if (type_category_ == TypeCategory::MatrixXi) {
@@ -780,8 +799,9 @@ void EditorPropertyMatrixX::OnImGuiContent() {
         data_ = std::move(matrix);
     }
 
-    ImGui::PushID(GetImGuiID().c_str());
     if (rows_ <= 0 || columns_ <= 0) {
+        active_gesture_id_ = 0;
+        active_gesture_cell_ = -1;
         ImGui::TextDisabled("Empty (%dx%d)", rows_, columns_);
         ImGui::PopID();
         return;
@@ -833,7 +853,8 @@ void EditorPropertyMatrixX::OnImGuiContent() {
                                 TrackCellEditGesture(cell_idx, changed, &active_gesture_id_, &active_gesture_cell_);
                         if (changed) {
                             arg(i, col) = cell;
-                            property_data_model_->SetValue(arg, true, gesture_id);
+                            property_data_model_->SetMatrixCell(
+                                    i, col, static_cast<double>(cell), true, gesture_id);
                         }
                     }, data_);
                 }

@@ -23,6 +23,9 @@ public:
                   4.0, 5.0, 6.123456789012;
     }
 
+    void SetMat2i(const Matrix2i& m) { mat2i_ = m; }
+    [[nodiscard]] const Matrix2i& GetMat2i() const { return mat2i_; }
+
     void SetMat2d(const Matrix2d& m) { mat2d_ = m; }
     [[nodiscard]] const Matrix2d& GetMat2d() const { return mat2d_; }
 
@@ -107,6 +110,7 @@ public:
     }
 
 private:
+    Matrix2i mat2i_{Matrix2i::Identity()};
     Matrix2d mat2d_{Matrix2d::Identity()};
     Matrix3d mat3d_{Matrix3d::Identity()};
     VectorXd vecxd_;
@@ -138,6 +142,8 @@ private:
 GOBOT_REGISTRATION {
     gobot::Class_<gobot::S47d2cMathPrecisionProbeNode>("S47d2cMathPrecisionProbeNode")
             .constructor()(gobot::CtorAsRawPtr)
+            .property("mat2i", &gobot::S47d2cMathPrecisionProbeNode::GetMat2i,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetMat2i)
             .property("mat2d", &gobot::S47d2cMathPrecisionProbeNode::GetMat2d,
                       &gobot::S47d2cMathPrecisionProbeNode::SetMat2d)
             .property("mat3d", &gobot::S47d2cMathPrecisionProbeNode::GetMat3d,
@@ -1109,6 +1115,674 @@ TEST(TestEditorInteractions, S47d2cEditPersistenceUndoRedoGestureMergingProvenan
         EXPECT_DOUBLE_EQ(reloaded_a->GetScalarD(), node_a->GetScalarD());
         EXPECT_DOUBLE_EQ(reloaded_a->GetVecDoubles()[0], 1.0 + 1.0e-8);
         EXPECT_DOUBLE_EQ(reloaded_a->GetMapDoubles().at("k"), 1.0 + 2.0e-8);
+
+        Object::Delete(inst_root);
+    }
+
+    Object::Delete(editor);
+    Object::Delete(tree);
+}
+
+TEST(TestEditorInteractions, S47d2cMultiTargetPerCellEditDynamicMismatchUndoDragAndSaveReload) {
+    using namespace gobot;
+
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    ResourceLoader::AddResourceFormatLoader(scene_loader, true);
+    ResourceSaver::AddResourceFormatSaver(scene_saver, true);
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_s47d2c_multiselect_per_cell_test";
+    std::error_code ec;
+    std::filesystem::remove_all(project_dir, ec);
+    std::filesystem::create_directories(project_dir, ec);
+    ASSERT_FALSE(ec);
+
+    struct ScopedCleanup {
+        std::filesystem::path dir;
+        Ref<ResourceFormatSaverScene> saver;
+        Ref<ResourceFormatLoaderScene> loader;
+        ~ScopedCleanup() {
+            if (loader.IsValid()) ResourceLoader::RemoveResourceFormatLoader(loader);
+            if (saver.IsValid()) ResourceSaver::RemoveResourceFormatSaver(saver);
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{project_dir, scene_saver, scene_loader};
+
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>();
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    InitHeadlessImGuiOnCurrentContext();
+    auto* context = editor->GetEngineContext();
+    Node* world = editor->GetEditedSceneRoot();
+    ASSERT_NE(context, nullptr);
+    ASSERT_NE(world, nullptr);
+
+    auto* node_a = Object::New<S47d2cMathPrecisionProbeNode>();
+    node_a->SetName("MultiA");
+    world->AddChild(node_a);
+
+    auto* node_b = Object::New<S47d2cMathPrecisionProbeNode>();
+    node_b->SetName("MultiB");
+    world->AddChild(node_b);
+
+    auto* node_locked = Object::New<S47d2cMathPrecisionProbeNode>();
+    node_locked->SetName("MultiLocked");
+    node_locked->SetLocked(true);
+    world->AddChild(node_locked);
+
+    Variant va(node_a);
+    Variant vb(node_b);
+    Variant vc(node_locked);
+    VariantCache ca(va);
+    VariantCache cb(vb);
+    VariantCache cc(vc);
+
+    auto make_multi_model = [&](const std::vector<VariantCache*>& targets, const char* prop_name) {
+        const Property prop = ca.type.get_property(prop_name);
+        EXPECT_TRUE(prop.is_valid()) << prop_name;
+        return std::make_unique<PropertyDataModel>(targets, prop);
+    };
+
+    // 1. Matrix2d: two writable targets with distinct initial values (exact R1 P1 counterexample)
+    //    + continuous drag merging + separate cell Undo/Redo + partial read-only preservation.
+    {
+        Matrix2d m2_a;
+        m2_a << 1.0, 1.25,
+                0.0, 1.5;
+        Matrix2d m2_b;
+        m2_b << 3.5, 4.25,
+                0.0, 5.5;
+        Matrix2d m2_locked;
+        m2_locked << 9.0, 8.0,
+                     7.0, 6.0;
+        node_a->SetMat2d(m2_a);
+        node_b->SetMat2d(m2_b);
+        node_locked->SetMat2d(m2_locked);
+
+        context->MarkSceneClean();
+        auto* ed = Object::New<EditorPropertyMatrix2>(
+                TypeCategory::Matrix2d,
+                make_multi_model({&cc, &ca, &cb}, "mat2d"));
+        PropertyDataModel* model = ed->GetPropertyDataModel();
+        EXPECT_TRUE(model->HasMixedMatrixCell(0, 0));
+        EXPECT_TRUE(model->HasMixedMatrixCell(1, 0));
+        auto ab_only_model = make_multi_model({&ca, &cb}, "mat2d");
+        EXPECT_TRUE(ab_only_model->HasMixedMatrixCell(0, 0));
+        EXPECT_FALSE(ab_only_model->HasMixedMatrixCell(1, 0));
+
+        GridGeometry geom;
+        auto render = [&]() {
+            geom = RenderWindowFrame("MultiMat2dWin", 420.0f, [&]() { ed->OnImGuiContent(); });
+        };
+        render();
+        render();
+
+        // Ctrl+Click edit on (1,0): both writable targets update (1,0), while every unedited cell stays distinct
+        // and the read-only target stays completely untouched.
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 2, 1, 0), "-0.444444444444", render);
+        EXPECT_NEAR(node_a->GetMat2d()(0, 0), 1.0, 1e-12);
+        EXPECT_NEAR(node_a->GetMat2d()(0, 1), 1.25, 1e-12);
+        EXPECT_NEAR(node_a->GetMat2d()(1, 0), -0.444444444444, 1e-11);
+        EXPECT_NEAR(node_a->GetMat2d()(1, 1), 1.5, 1e-12);
+        EXPECT_NEAR(node_b->GetMat2d()(0, 0), 3.5, 1e-12) << "Unedited B(0,0) must not be overwritten by A(0,0).";
+        EXPECT_NEAR(node_b->GetMat2d()(0, 1), 4.25, 1e-12);
+        EXPECT_NEAR(node_b->GetMat2d()(1, 0), -0.444444444444, 1e-11);
+        EXPECT_NEAR(node_b->GetMat2d()(1, 1), 5.5, 1e-12);
+        EXPECT_TRUE(node_locked->GetMat2d().isApprox(m2_locked, 1e-12));
+
+        // Continuous multi-frame drag on (0,0) must merge into ONE Undo step across both writable nodes.
+        DragHorizontally(ComputeMatrixCellCenter(geom, 2, 0, 0), 10.0f, 20.0f, render);
+        const double dragged_00 = node_a->GetMat2d()(0, 0);
+        EXPECT_GT(dragged_00, 2.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMat2d()(0, 0), dragged_00);
+        EXPECT_NEAR(node_b->GetMat2d()(0, 1), 4.25, 1e-12);
+        EXPECT_NEAR(node_b->GetMat2d()(1, 1), 5.5, 1e-12);
+        EXPECT_TRUE(node_locked->GetMat2d().isApprox(m2_locked, 1e-12));
+
+        // Undo #1 reverts the entire multi-frame drag on (0,0) back to distinct A=1.0 and B=3.5!
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_NEAR(node_a->GetMat2d()(0, 0), 1.0, 1e-12);
+        EXPECT_NEAR(node_b->GetMat2d()(0, 0), 3.5, 1e-12);
+        EXPECT_NEAR(node_a->GetMat2d()(1, 0), -0.444444444444, 1e-11);
+        EXPECT_NEAR(node_b->GetMat2d()(1, 0), -0.444444444444, 1e-11);
+        EXPECT_TRUE(editor->IsSceneDirty());
+
+        // Undo #2 reverts the (1,0) edit back to clean state!
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_TRUE(node_a->GetMat2d().isApprox(m2_a, 1e-12));
+        EXPECT_TRUE(node_b->GetMat2d().isApprox(m2_b, 1e-12));
+        EXPECT_FALSE(editor->IsSceneDirty());
+
+        // Redo x2 restores both edits accurately.
+        ASSERT_TRUE(context->RedoSceneCommand());
+        ASSERT_TRUE(context->RedoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetMat2d()(0, 0), dragged_00);
+        EXPECT_DOUBLE_EQ(node_b->GetMat2d()(0, 0), dragged_00);
+        EXPECT_NEAR(node_a->GetMat2d()(1, 0), -0.444444444444, 1e-11);
+        EXPECT_NEAR(node_b->GetMat2d()(1, 0), -0.444444444444, 1e-11);
+        EXPECT_NEAR(node_a->GetMat2d()(1, 1), 1.5, 1e-12);
+        EXPECT_NEAR(node_b->GetMat2d()(1, 1), 5.5, 1e-12);
+        EXPECT_TRUE(node_locked->GetMat2d().isApprox(m2_locked, 1e-12));
+
+        // Integer Matrix2i per-cell update & overflow guard.
+        Matrix2i m2i_a;
+        m2i_a << 1, 2, 3, 4;
+        Matrix2i m2i_b;
+        m2i_b << 10, 20, 30, 40;
+        node_a->SetMat2i(m2i_a);
+        node_b->SetMat2i(m2i_b);
+        auto m2i_model = make_multi_model({&ca, &cb}, "mat2i");
+        EXPECT_FALSE(m2i_model->SetMatrixCell(0, 1, 1.0e30, false, 0));
+        EXPECT_EQ(node_a->GetMat2i(), m2i_a);
+        EXPECT_EQ(node_b->GetMat2i(), m2i_b);
+        ASSERT_TRUE(m2i_model->SetMatrixCell(0, 1, -7.0, false, 0));
+        EXPECT_EQ(node_a->GetMat2i()(0, 0), 1);
+        EXPECT_EQ(node_a->GetMat2i()(0, 1), -7);
+        EXPECT_EQ(node_b->GetMat2i()(0, 0), 10);
+        EXPECT_EQ(node_b->GetMat2i()(0, 1), -7);
+        EXPECT_EQ(node_b->GetMat2i()(1, 1), 40);
+
+        Object::Delete(ed);
+    }
+
+    // 2. Matrix3d: two writable targets with distinct 3x3 values.
+    {
+        Matrix3d m3_a;
+        m3_a << 1.0, 2.0, 3.0,
+                4.0, 5.0, 6.0,
+                7.0, 8.0, 9.0;
+        Matrix3d m3_b;
+        m3_b << 11.0, 12.0, 13.0,
+                14.0, 15.0, 16.0,
+                17.0, 18.0, 19.0;
+        node_a->SetMat3d(m3_a);
+        node_b->SetMat3d(m3_b);
+
+        auto* ed = Object::New<EditorPropertyMatrix3>(
+                TypeCategory::Matrix3d,
+                make_multi_model({&ca, &cb}, "mat3d"));
+        PropertyDataModel* model = ed->GetPropertyDataModel();
+        EXPECT_TRUE(model->HasMixedMatrixCell(0, 2));
+
+        GridGeometry geom;
+        auto render = [&]() {
+            geom = RenderWindowFrame("MultiMat3dWin", 540.0f, [&]() { ed->OnImGuiContent(); });
+        };
+        render();
+        render();
+
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 3, 0, 2), "0.123456789012", render);
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 3, 2, 0), "-0.987654321098", render);
+        EXPECT_FALSE(model->HasMixedMatrixCell(0, 2));
+        EXPECT_TRUE(model->HasMixedMatrixCell(0, 0));
+
+        Matrix3d expected_a = m3_a;
+        expected_a(0, 2) = 0.123456789012;
+        expected_a(2, 0) = -0.987654321098;
+        Matrix3d expected_b = m3_b;
+        expected_b(0, 2) = 0.123456789012;
+        expected_b(2, 0) = -0.987654321098;
+        EXPECT_TRUE(node_a->GetMat3d().isApprox(expected_a, 1e-11));
+        EXPECT_TRUE(node_b->GetMat3d().isApprox(expected_b, 1e-11));
+
+        ASSERT_TRUE(context->UndoSceneCommand());
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_TRUE(node_a->GetMat3d().isApprox(m3_a, 1e-12));
+        EXPECT_TRUE(node_b->GetMat3d().isApprox(m3_b, 1e-12));
+        ASSERT_TRUE(context->RedoSceneCommand());
+        ASSERT_TRUE(context->RedoSceneCommand());
+        EXPECT_TRUE(node_a->GetMat3d().isApprox(expected_a, 1e-11));
+        EXPECT_TRUE(node_b->GetMat3d().isApprox(expected_b, 1e-11));
+
+        Object::Delete(ed);
+    }
+
+    // 3. Transform2 (Affine2d) & Transform3 (Affine3d, Isometry3d, Projective3d, Affine3f):
+    //    editing a linear cell MUST preserve each target's independent translation and unedited components!
+    {
+        Affine2d a2_a = Affine2d::Identity();
+        a2_a.linear() << 1.5, 0.25,
+                         -0.35, 2.25;
+        a2_a.translation() << 10.5, -20.25;
+        Affine2d a2_b = Affine2d::Identity();
+        a2_b.linear() << 3.25, -0.75,
+                         0.45, 4.75;
+        a2_b.translation() << -100.125, 250.625;
+        node_a->SetAff2d(a2_a);
+        node_b->SetAff2d(a2_b);
+
+        auto* ed2 = Object::New<EditorPropertyTransform2>(
+                TypeCategory::Affine2d,
+                make_multi_model({&ca, &cb}, "aff2d"));
+        GridGeometry geom2;
+        auto render2 = [&]() {
+            geom2 = RenderWindowFrame("MultiAff2dWin", 420.0f, [&]() { ed2->OnImGuiContent(); });
+        };
+        render2();
+        render2();
+
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom2, 2, 1, 0), "-0.654321098765", render2);
+        EXPECT_NEAR(node_a->GetAff2d()(0, 0), 1.5, 1e-12);
+        EXPECT_NEAR(node_a->GetAff2d()(0, 1), 0.25, 1e-12);
+        EXPECT_NEAR(node_a->GetAff2d()(1, 0), -0.654321098765, 1e-11);
+        EXPECT_NEAR(node_a->GetAff2d()(1, 1), 2.25, 1e-12);
+        EXPECT_TRUE(node_a->GetAff2d().translation().isApprox(Vector2d(10.5, -20.25), 1e-12));
+
+        EXPECT_NEAR(node_b->GetAff2d()(0, 0), 3.25, 1e-12);
+        EXPECT_NEAR(node_b->GetAff2d()(0, 1), -0.75, 1e-12);
+        EXPECT_NEAR(node_b->GetAff2d()(1, 0), -0.654321098765, 1e-11);
+        EXPECT_NEAR(node_b->GetAff2d()(1, 1), 4.75, 1e-12);
+        EXPECT_TRUE(node_b->GetAff2d().translation().isApprox(Vector2d(-100.125, 250.625), 1e-12))
+                << "Transform2 multi-edit must preserve each target's independent translation.";
+
+        // Out-of-linear-block indices must be rejected cleanly.
+        EXPECT_FALSE(ed2->GetPropertyDataModel()->SetMatrixCell(0, 2, 999.0, false, 0));
+        EXPECT_FALSE(ed2->GetPropertyDataModel()->SetMatrixCell(2, 0, 999.0, false, 0));
+        EXPECT_TRUE(node_a->GetAff2d().translation().isApprox(Vector2d(10.5, -20.25), 1e-12));
+        EXPECT_TRUE(node_b->GetAff2d().translation().isApprox(Vector2d(-100.125, 250.625), 1e-12));
+        Object::Delete(ed2);
+
+        Affine3d a3_a = Affine3d::Identity();
+        a3_a.linear() << 1.25, 0.1, 0.2,
+                         -0.3, 1.75, 0.4,
+                         0.5, -0.6, 2.25;
+        a3_a.translation() << 11.125, -22.25, 33.5;
+
+        Affine3d a3_b = Affine3d::Identity();
+        a3_b.linear() << 3.5, -0.8, 0.9,
+                         0.7, 4.25, -0.5,
+                         -0.4, 0.3, 5.75;
+        a3_b.translation() << -44.75, 55.875, -66.125;
+
+        Affine3d a3_locked = Affine3d::Identity();
+        a3_locked.translation() << 777.0, 888.0, 999.0;
+        node_a->SetAff3d(a3_a);
+        node_b->SetAff3d(a3_b);
+        node_locked->SetAff3d(a3_locked);
+
+        context->MarkSceneClean();
+        auto* ed3 = Object::New<EditorPropertyTransform3>(
+                TypeCategory::Affine3d,
+                make_multi_model({&cc, &ca, &cb}, "aff3d"));
+        GridGeometry geom3;
+        auto render3 = [&]() {
+            geom3 = RenderWindowFrame("MultiAff3dWin", 540.0f, [&]() { ed3->OnImGuiContent(); });
+        };
+        render3();
+        render3();
+
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom3, 3, 1, 1), "2.718281828459", render3);
+        EXPECT_NEAR(node_a->GetAff3d()(1, 1), 2.718281828459, 1e-11);
+        EXPECT_NEAR(node_a->GetAff3d()(0, 0), 1.25, 1e-12);
+        EXPECT_NEAR(node_a->GetAff3d()(2, 2), 2.25, 1e-12);
+        EXPECT_TRUE(node_a->GetAff3d().translation().isApprox(Vector3d(11.125, -22.25, 33.5), 1e-12));
+
+        EXPECT_NEAR(node_b->GetAff3d()(1, 1), 2.718281828459, 1e-11);
+        EXPECT_NEAR(node_b->GetAff3d()(0, 0), 3.5, 1e-12);
+        EXPECT_NEAR(node_b->GetAff3d()(2, 2), 5.75, 1e-12);
+        EXPECT_TRUE(node_b->GetAff3d().translation().isApprox(Vector3d(-44.75, 55.875, -66.125), 1e-12))
+                << "Transform3 multi-edit must preserve each target's independent translation.";
+        EXPECT_TRUE(node_locked->GetAff3d().matrix().isApprox(a3_locked.matrix(), 1e-12));
+
+        // Continuous drag on (0,0) merges into 1 Undo step while keeping translations untouched.
+        DragHorizontally(ComputeMatrixCellCenter(geom3, 3, 0, 0), 10.0f, 20.0f, render3);
+        const double dragged_aff00 = node_a->GetAff3d()(0, 0);
+        EXPECT_DOUBLE_EQ(node_b->GetAff3d()(0, 0), dragged_aff00);
+        EXPECT_TRUE(node_a->GetAff3d().translation().isApprox(Vector3d(11.125, -22.25, 33.5), 1e-12));
+        EXPECT_TRUE(node_b->GetAff3d().translation().isApprox(Vector3d(-44.75, 55.875, -66.125), 1e-12));
+
+        // Undo #1 restores distinct A(0,0)=1.25 and B(0,0)=3.5 in one step.
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_NEAR(node_a->GetAff3d()(0, 0), 1.25, 1e-12);
+        EXPECT_NEAR(node_b->GetAff3d()(0, 0), 3.5, 1e-12);
+        EXPECT_NEAR(node_a->GetAff3d()(1, 1), 2.718281828459, 1e-11);
+        EXPECT_NEAR(node_b->GetAff3d()(1, 1), 2.718281828459, 1e-11);
+        ASSERT_TRUE(context->RedoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetAff3d()(0, 0), dragged_aff00);
+        EXPECT_DOUBLE_EQ(node_b->GetAff3d()(0, 0), dragged_aff00);
+
+        // Out-of-linear-block indices rejected cleanly.
+        EXPECT_FALSE(ed3->GetPropertyDataModel()->SetMatrixCell(0, 3, 999.0, false, 0));
+        EXPECT_FALSE(ed3->GetPropertyDataModel()->SetMatrixCell(3, 0, 999.0, false, 0));
+        Object::Delete(ed3);
+
+        // Projective3d preserves independent translation AND projective bottom row across targets.
+        Projective3d p3_a = Projective3d::Identity();
+        p3_a.matrix()(0, 1) = 0.11;
+        p3_a.matrix()(0, 3) = 5.25;
+        p3_a.matrix()(3, 0) = 0.01;
+        Projective3d p3_b = Projective3d::Identity();
+        p3_b.matrix()(0, 1) = 0.99;
+        p3_b.matrix()(0, 3) = -15.75;
+        p3_b.matrix()(3, 0) = -0.02;
+        node_a->SetProj3d(p3_a);
+        node_b->SetProj3d(p3_b);
+
+        auto* ed_p3 = Object::New<EditorPropertyTransform3>(
+                TypeCategory::Projective3d,
+                make_multi_model({&ca, &cb}, "proj3d"));
+        GridGeometry geom_p3;
+        auto render_p3 = [&]() {
+            geom_p3 = RenderWindowFrame("MultiProj3dWin", 540.0f, [&]() { ed_p3->OnImGuiContent(); });
+        };
+        render_p3();
+        render_p3();
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom_p3, 3, 0, 2), "0.314159265358", render_p3);
+        EXPECT_NEAR(node_a->GetProj3d().matrix()(0, 1), 0.11, 1e-12);
+        EXPECT_NEAR(node_a->GetProj3d().matrix()(0, 2), 0.314159265358, 1e-11);
+        EXPECT_NEAR(node_a->GetProj3d().matrix()(0, 3), 5.25, 1e-12);
+        EXPECT_NEAR(node_a->GetProj3d().matrix()(3, 0), 0.01, 1e-12);
+        EXPECT_NEAR(node_b->GetProj3d().matrix()(0, 1), 0.99, 1e-12);
+        EXPECT_NEAR(node_b->GetProj3d().matrix()(0, 2), 0.314159265358, 1e-11);
+        EXPECT_NEAR(node_b->GetProj3d().matrix()(0, 3), -15.75, 1e-12);
+        EXPECT_NEAR(node_b->GetProj3d().matrix()(3, 0), -0.02, 1e-12);
+        Object::Delete(ed_p3);
+
+        // Isometry3d clamps linear entry to [-1,1] while keeping each target's independent translation.
+        Isometry3d iso_a = Isometry3d::Identity();
+        iso_a.translation() << 1.0, 2.0, 3.0;
+        Isometry3d iso_b = Isometry3d::Identity();
+        iso_b.translation() << -7.0, -8.0, -9.0;
+        iso_b(1, 0) = -0.25;
+        node_a->SetIso3d(iso_a);
+        node_b->SetIso3d(iso_b);
+        auto* ed_iso = Object::New<EditorPropertyTransform3>(
+                TypeCategory::Isometry3d,
+                make_multi_model({&ca, &cb}, "iso3d"));
+        GridGeometry geom_iso;
+        auto render_iso = [&]() {
+            geom_iso = RenderWindowFrame("MultiIso3dWin", 540.0f, [&]() { ed_iso->OnImGuiContent(); });
+        };
+        render_iso();
+        render_iso();
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom_iso, 3, 1, 1), "0.875", render_iso);
+        EXPECT_NEAR(node_a->GetIso3d()(1, 0), 0.0, 1e-12);
+        EXPECT_NEAR(node_a->GetIso3d()(1, 1), 0.875, 1e-12);
+        EXPECT_TRUE(node_a->GetIso3d().translation().isApprox(Vector3d(1.0, 2.0, 3.0), 1e-12));
+        EXPECT_NEAR(node_b->GetIso3d()(1, 0), -0.25, 1e-12);
+        EXPECT_NEAR(node_b->GetIso3d()(1, 1), 0.875, 1e-12);
+        EXPECT_TRUE(node_b->GetIso3d().translation().isApprox(Vector3d(-7.0, -8.0, -9.0), 1e-12));
+        Object::Delete(ed_iso);
+
+        // Affine3f (float): preserves independent translations & rejects float overflow cleanly.
+        Affine3f a3f_a = Affine3f::Identity();
+        a3f_a.linear()(0, 0) = 1.5f;
+        a3f_a.translation() << 2.5f, -3.5f, 4.5f;
+        Affine3f a3f_b = Affine3f::Identity();
+        a3f_b.linear()(0, 0) = 3.5f;
+        a3f_b.translation() << -12.5f, 13.5f, -14.5f;
+        node_a->SetAff3f(a3f_a);
+        node_b->SetAff3f(a3f_b);
+        auto aff3f_model = make_multi_model({&ca, &cb}, "aff3f");
+        EXPECT_FALSE(aff3f_model->SetMatrixCell(1, 1, 1.0e40, false, 0));
+        EXPECT_TRUE(node_a->GetAff3f().matrix().isApprox(a3f_a.matrix(), 1e-6f));
+        EXPECT_TRUE(node_b->GetAff3f().matrix().isApprox(a3f_b.matrix(), 1e-6f));
+        ASSERT_TRUE(aff3f_model->SetMatrixCell(1, 1, 2.25, false, 0));
+        EXPECT_NEAR(node_a->GetAff3f()(0, 0), 1.5f, 1e-6f);
+        EXPECT_NEAR(node_a->GetAff3f()(1, 1), 2.25f, 1e-6f);
+        EXPECT_TRUE(node_a->GetAff3f().translation().isApprox(Vector3f(2.5f, -3.5f, 4.5f), 1e-6f));
+        EXPECT_NEAR(node_b->GetAff3f()(0, 0), 3.5f, 1e-6f);
+        EXPECT_NEAR(node_b->GetAff3f()(1, 1), 2.25f, 1e-6f);
+        EXPECT_TRUE(node_b->GetAff3f().translation().isApprox(Vector3f(-12.5f, 13.5f, -14.5f), 1e-6f));
+    }
+
+    // 4. VectorXd: compatible per-element multi-edit + partial read-only different-size target
+    //    + incompatible writable size rejection (zero partial writes).
+    {
+        VectorXd va_vec(3);
+        va_vec << 1.1, 2.2, 3.3;
+        VectorXd vb_vec(3);
+        vb_vec << 10.1, 20.2, 30.3;
+        VectorXd vc_vec(5);
+        vc_vec << 100.0, 200.0, 300.0, 400.0, 500.0;
+        node_a->SetVecXd(va_vec);
+        node_b->SetVecXd(vb_vec);
+        node_locked->SetVecXd(vc_vec);
+
+        context->MarkSceneClean();
+        auto* ed = Object::New<EditorPropertyVectorX>(
+                TypeCategory::VectorXd,
+                make_multi_model({&cc, &ca, &cb}, "vecxd"));
+        // Read-only target has different size (5), writable targets match (3) -> allowed!
+        EXPECT_FALSE(ed->GetPropertyDataModel()->HasIncompatibleDynamicMathDimensions());
+
+        GridGeometry geom;
+        auto render = [&]() {
+            geom = RenderWindowFrame("MultiVecXdWin", 420.0f, [&]() { ed->OnImGuiContent(); });
+        };
+        render();
+        render();
+
+        const float btn_w = geom.frame_h + 3.0f;
+        const ImVec2 row0_center(
+                geom.content_start.x + btn_w + (geom.avail_x - btn_w) * 0.5f,
+                geom.content_start.y + geom.frame_h * 0.5f);
+        const ImVec2 row1_center(
+                row0_center.x,
+                geom.content_start.y + (geom.frame_h + geom.inner_spacing.y) + geom.frame_h * 0.5f);
+
+        CtrlClickAndTypeValue(row1_center, "-0.555555555555", render);
+        EXPECT_NEAR(node_a->GetVecXd()[0], 1.1, 1e-12);
+        EXPECT_NEAR(node_a->GetVecXd()[1], -0.555555555555, 1e-11);
+        EXPECT_NEAR(node_a->GetVecXd()[2], 3.3, 1e-12);
+        EXPECT_NEAR(node_b->GetVecXd()[0], 10.1, 1e-12);
+        EXPECT_NEAR(node_b->GetVecXd()[1], -0.555555555555, 1e-11);
+        EXPECT_NEAR(node_b->GetVecXd()[2], 30.3, 1e-12);
+        EXPECT_TRUE(node_locked->GetVecXd().isApprox(vc_vec, 1e-12));
+
+        DragHorizontally(row0_center, 8.0f, 16.0f, render);
+        const double dragged_v0 = node_a->GetVecXd()[0];
+        EXPECT_DOUBLE_EQ(node_b->GetVecXd()[0], dragged_v0);
+        EXPECT_NEAR(node_b->GetVecXd()[2], 30.3, 1e-12);
+
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_NEAR(node_a->GetVecXd()[0], 1.1, 1e-12);
+        EXPECT_NEAR(node_b->GetVecXd()[0], 10.1, 1e-12);
+        ASSERT_TRUE(context->RedoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetVecXd()[0], dragged_v0);
+        EXPECT_DOUBLE_EQ(node_b->GetVecXd()[0], dragged_v0);
+        Object::Delete(ed);
+
+        // Incompatible writable VectorXd sizes (3 vs 2, and 0 vs 3): atomic reject, zero partial writes.
+        VectorXd va_keep = node_a->GetVecXd();
+        VectorXd vb_short(2);
+        vb_short << 77.0, 88.0;
+        node_b->SetVecXd(vb_short);
+        context->MarkSceneClean();
+        const std::size_t ver_before_vec_reject = context->GetSceneCommandVersion();
+
+        auto* bad_ed = Object::New<EditorPropertyVectorX>(
+                TypeCategory::VectorXd,
+                make_multi_model({&ca, &cb}, "vecxd"));
+        PropertyDataModel* bad_model = bad_ed->GetPropertyDataModel();
+        EXPECT_TRUE(bad_model->HasIncompatibleDynamicMathDimensions());
+        EXPECT_TRUE(bad_model->HasMixedVectorComponent(0));
+        EXPECT_FALSE(bad_model->SetVectorComponent(0, 99.0, false, 0));
+        EXPECT_FALSE(bad_model->SetVectorComponent(2, 99.0, false, 0));
+        // Rendering & clicking UI under incompatible sizes must stay safe and make zero edits.
+        RenderWindowFrame("MultiVecXdBadWin", 420.0f, [&]() { bad_ed->OnImGuiContent(); });
+        EXPECT_TRUE(node_a->GetVecXd().isApprox(va_keep, 1e-12));
+        EXPECT_TRUE(node_b->GetVecXd().isApprox(vb_short, 1e-12));
+        EXPECT_EQ(context->GetSceneCommandVersion(), ver_before_vec_reject);
+        EXPECT_FALSE(editor->IsSceneDirty());
+
+        // Empty (0) vs non-empty (3) must also be rejected cleanly.
+        node_b->SetVecXd(VectorXd());
+        EXPECT_TRUE(bad_model->HasIncompatibleDynamicMathDimensions());
+        EXPECT_FALSE(bad_model->SetVectorComponent(0, 1.0, false, 0));
+        EXPECT_TRUE(node_a->GetVecXd().isApprox(va_keep, 1e-12));
+        EXPECT_EQ(node_b->GetVecXd().size(), 0);
+        Object::Delete(bad_ed);
+
+        // Restore compatible size for save/reload check below.
+        VectorXd vb_restored(3);
+        vb_restored << dragged_v0, -0.555555555555, 30.3;
+        node_b->SetVecXd(vb_restored);
+    }
+
+    // 5. MatrixXd: compatible per-cell multi-edit + partial read-only different-shape target
+    //    + continuous drag merging + incompatible writable shape rejection (zero partial writes).
+    {
+        MatrixXd mx_a(2, 3);
+        mx_a << 1.0, 2.0, 3.0,
+                4.0, 5.0, 6.0;
+        MatrixXd mx_b(2, 3);
+        mx_b << 10.0, 20.0, 30.0,
+                40.0, 50.0, 60.0;
+        MatrixXd mx_locked = MatrixXd::Constant(4, 4, 99.0);
+        node_a->SetMatXd(mx_a);
+        node_b->SetMatXd(mx_b);
+        node_locked->SetMatXd(mx_locked);
+
+        context->MarkSceneClean();
+        auto* ed = Object::New<EditorPropertyMatrixX>(
+                TypeCategory::MatrixXd,
+                make_multi_model({&cc, &ca, &cb}, "matxd"));
+        EXPECT_FALSE(ed->GetPropertyDataModel()->HasIncompatibleDynamicMathDimensions());
+
+        ImVec2 cell_1_2_center{0.0f, 0.0f};
+        ImVec2 cell_0_1_center{0.0f, 0.0f};
+        auto render = [&]() {
+            RenderWindowFrame("MultiMatXdWin", 540.0f, [&]() {
+                const ImVec2 table_start = ImGui::GetCursorScreenPos();
+                const float avail_x = ImGui::GetContentRegionAvail().x;
+                ed->OnImGuiContent();
+                const ImVec2 table_end = ImGui::GetCursorScreenPos();
+                const float row_h = (table_end.y - table_start.y) / 3.0f;
+                const float data_col_w = (avail_x - 40.0f) / 3.0f;
+                cell_0_1_center = ImVec2(
+                        table_start.x + 40.0f + data_col_w * 1.5f,
+                        table_start.y + row_h * 1.5f);
+                cell_1_2_center = ImVec2(
+                        table_start.x + 40.0f + data_col_w * 2.5f,
+                        table_start.y + row_h * 2.5f);
+            });
+        };
+        render();
+        render();
+
+        CtrlClickAndTypeValue(cell_1_2_center, "0.876543210987", render);
+        EXPECT_NEAR(node_a->GetMatXd()(0, 0), 1.0, 1e-12);
+        EXPECT_NEAR(node_a->GetMatXd()(1, 2), 0.876543210987, 1e-11);
+        EXPECT_NEAR(node_b->GetMatXd()(0, 0), 10.0, 1e-12);
+        EXPECT_NEAR(node_b->GetMatXd()(1, 1), 50.0, 1e-12);
+        EXPECT_NEAR(node_b->GetMatXd()(1, 2), 0.876543210987, 1e-11);
+        EXPECT_TRUE(node_locked->GetMatXd().isApprox(mx_locked, 1e-12));
+
+        DragHorizontally(cell_0_1_center, 8.0f, 16.0f, render);
+        const double dragged_mx01 = node_a->GetMatXd()(0, 1);
+        EXPECT_DOUBLE_EQ(node_b->GetMatXd()(0, 1), dragged_mx01);
+        EXPECT_NEAR(node_b->GetMatXd()(0, 0), 10.0, 1e-12);
+        EXPECT_NEAR(node_b->GetMatXd()(1, 2), 0.876543210987, 1e-11);
+
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_NEAR(node_a->GetMatXd()(0, 1), 2.0, 1e-12);
+        EXPECT_NEAR(node_b->GetMatXd()(0, 1), 20.0, 1e-12);
+        ASSERT_TRUE(context->RedoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetMatXd()(0, 1), dragged_mx01);
+        EXPECT_DOUBLE_EQ(node_b->GetMatXd()(0, 1), dragged_mx01);
+        Object::Delete(ed);
+
+        // Incompatible writable MatrixXd dimensions: 2x3 vs 3x2, 2x3 vs 0x0, and 1 read-only + 2 mismatched writables.
+        MatrixXd mx_a_saved = node_a->GetMatXd();
+        MatrixXd mx_b_saved = node_b->GetMatXd();
+
+        MatrixXd mx_b_3x2(3, 2);
+        mx_b_3x2 << 1.0, 2.0,
+                    3.0, 4.0,
+                    5.0, 6.0;
+        node_b->SetMatXd(mx_b_3x2);
+        context->MarkSceneClean();
+        const std::size_t ver_before_mat_reject = context->GetSceneCommandVersion();
+
+        auto* bad_ed = Object::New<EditorPropertyMatrixX>(
+                TypeCategory::MatrixXd,
+                make_multi_model({&cc, &ca, &cb}, "matxd"));
+        PropertyDataModel* bad_model = bad_ed->GetPropertyDataModel();
+        EXPECT_TRUE(bad_model->HasIncompatibleDynamicMathDimensions());
+        EXPECT_TRUE(bad_model->HasMixedMatrixCell(0, 0));
+        // Even (0,0) which is in-bounds on both 2x3 and 3x2 must be rejected when shapes differ!
+        EXPECT_FALSE(bad_model->SetMatrixCell(0, 0, 123.0, false, 0));
+        EXPECT_FALSE(bad_model->SetMatrixCell(0, 2, 123.0, false, 0));
+        EXPECT_FALSE(bad_model->SetMatrixCell(2, 0, 123.0, false, 0));
+        RenderWindowFrame("MultiMatXdBadWin", 540.0f, [&]() { bad_ed->OnImGuiContent(); });
+        EXPECT_TRUE(node_a->GetMatXd().isApprox(mx_a_saved, 1e-12));
+        EXPECT_TRUE(node_b->GetMatXd().isApprox(mx_b_3x2, 1e-12));
+        EXPECT_TRUE(node_locked->GetMatXd().isApprox(mx_locked, 1e-12));
+        EXPECT_EQ(context->GetSceneCommandVersion(), ver_before_mat_reject);
+        EXPECT_FALSE(editor->IsSceneDirty());
+
+        // 2x3 vs 0x0 empty matrix must also be rejected cleanly.
+        node_b->SetMatXd(MatrixXd());
+        EXPECT_TRUE(bad_model->HasIncompatibleDynamicMathDimensions());
+        EXPECT_FALSE(bad_model->SetMatrixCell(0, 0, 5.0, false, 0));
+        EXPECT_TRUE(node_a->GetMatXd().isApprox(mx_a_saved, 1e-12));
+        EXPECT_EQ(node_b->GetMatXd().rows(), 0);
+        EXPECT_EQ(node_b->GetMatXd().cols(), 0);
+        Object::Delete(bad_ed);
+
+        // Restore compatible MatrixXd values for Save -> Reload round-trip verification.
+        node_b->SetMatXd(mx_b_saved);
+    }
+
+    // 6. Full .jscn Save -> Reload verifies all multi-selected edits & preserved unedited fields survive round-trip.
+    {
+        Ref<PackedScene> packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(world));
+        ASSERT_TRUE(ResourceSaver::Save(packed, "res://s47d2c_multiselect_roundtrip.jscn"));
+
+        Ref<PackedScene> reloaded = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load("res://s47d2c_multiselect_roundtrip.jscn",
+                                     "",
+                                     ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(reloaded.IsValid());
+        Node* inst_root = reloaded->Instantiate();
+        ASSERT_NE(inst_root, nullptr);
+        auto* ra = Object::PointerCastTo<S47d2cMathPrecisionProbeNode>(
+                inst_root->GetNodeOrNull(NodePath("MultiA")));
+        auto* rb = Object::PointerCastTo<S47d2cMathPrecisionProbeNode>(
+                inst_root->GetNodeOrNull(NodePath("MultiB")));
+        auto* rc = Object::PointerCastTo<S47d2cMathPrecisionProbeNode>(
+                inst_root->GetNodeOrNull(NodePath("MultiLocked")));
+        ASSERT_NE(ra, nullptr);
+        ASSERT_NE(rb, nullptr);
+        ASSERT_NE(rc, nullptr);
+
+        EXPECT_TRUE(ra->GetMat2d().isApprox(node_a->GetMat2d(), 1e-12));
+        EXPECT_TRUE(rb->GetMat2d().isApprox(node_b->GetMat2d(), 1e-12));
+        EXPECT_TRUE(rc->GetMat2d().isApprox(node_locked->GetMat2d(), 1e-12));
+        EXPECT_EQ(ra->GetMat2i(), node_a->GetMat2i());
+        EXPECT_EQ(rb->GetMat2i(), node_b->GetMat2i());
+
+        EXPECT_TRUE(ra->GetMat3d().isApprox(node_a->GetMat3d(), 1e-12));
+        EXPECT_TRUE(rb->GetMat3d().isApprox(node_b->GetMat3d(), 1e-12));
+
+        EXPECT_TRUE(ra->GetAff2d().matrix().isApprox(node_a->GetAff2d().matrix(), 1e-12));
+        EXPECT_TRUE(rb->GetAff2d().matrix().isApprox(node_b->GetAff2d().matrix(), 1e-12));
+        EXPECT_TRUE(ra->GetAff3d().matrix().isApprox(node_a->GetAff3d().matrix(), 1e-12));
+        EXPECT_TRUE(rb->GetAff3d().matrix().isApprox(node_b->GetAff3d().matrix(), 1e-12));
+        EXPECT_TRUE(rc->GetAff3d().matrix().isApprox(node_locked->GetAff3d().matrix(), 1e-12));
+        EXPECT_TRUE(ra->GetProj3d().matrix().isApprox(node_a->GetProj3d().matrix(), 1e-12));
+        EXPECT_TRUE(rb->GetProj3d().matrix().isApprox(node_b->GetProj3d().matrix(), 1e-12));
+        EXPECT_TRUE(ra->GetIso3d().matrix().isApprox(node_a->GetIso3d().matrix(), 1e-12));
+        EXPECT_TRUE(rb->GetIso3d().matrix().isApprox(node_b->GetIso3d().matrix(), 1e-12));
+
+        EXPECT_TRUE(ra->GetVecXd().isApprox(node_a->GetVecXd(), 1e-12));
+        EXPECT_TRUE(rb->GetVecXd().isApprox(node_b->GetVecXd(), 1e-12));
+        EXPECT_TRUE(rc->GetVecXd().isApprox(node_locked->GetVecXd(), 1e-12));
+
+        EXPECT_TRUE(ra->GetMatXd().isApprox(node_a->GetMatXd(), 1e-12));
+        EXPECT_TRUE(rb->GetMatXd().isApprox(node_b->GetMatXd(), 1e-12));
+        EXPECT_TRUE(rc->GetMatXd().isApprox(node_locked->GetMatXd(), 1e-12));
 
         Object::Delete(inst_root);
     }
