@@ -36,7 +36,7 @@ bool InputScalarCommit(const char* id,
                        const char* format = nullptr) {
     const bool enter_pressed = ImGui::InputScalar(
             id, data_type, value, nullptr, nullptr, format, ImGuiInputTextFlags_EnterReturnsTrue);
-    return enter_pressed || ImGui::IsItemDeactivatedAfterEdit();
+    return (enter_pressed || ImGui::IsItemDeactivatedAfterEdit()) && ImGui::IsItemEdited();
 }
 
 bool IsUnsignedIntegerCategory(TypeCategory category) {
@@ -255,7 +255,10 @@ bool DrawInlineDragScalarN(const char* label,
             ImGui::SameLine(0.0f, spacing);
         }
         ImGui::SetNextItemWidth(item_w);
-        if (ImGui::DragScalar("", data_type, &values[c], speed, nullptr, nullptr, format)) {
+        const ImGuiSliderFlags drag_flags = std::is_floating_point_v<Scalar>
+                ? ImGuiSliderFlags_NoRoundToFormat
+                : ImGuiSliderFlags_None;
+        if (ImGui::DragScalar("", data_type, &values[c], speed, nullptr, nullptr, format, drag_flags)) {
             if constexpr (std::is_floating_point_v<Scalar>) {
                 if (std::isfinite(values[c])) {
                     any_changed = true;
@@ -356,7 +359,7 @@ bool DrawInlineVariantEditor(const char* id_suffix,
         }
         case TypeCategory::Double: {
             double v = current_value.to_double();
-            if (InputScalarCommit(id.c_str(), ImGuiDataType_Double, &v, "%.6g") && std::isfinite(v)) {
+            if (InputScalarCommit(id.c_str(), ImGuiDataType_Double, &v, "%.12g") && std::isfinite(v)) {
                 *out_new_value = Variant(v);
                 return true;
             }

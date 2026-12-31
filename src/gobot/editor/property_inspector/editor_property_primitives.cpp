@@ -29,7 +29,7 @@ bool InputScalarCommit(const char* id,
                        const char* format = nullptr,
                        ImGuiInputTextFlags flags = ImGuiInputTextFlags_EnterReturnsTrue) {
     const bool enter_pressed = ImGui::InputScalar(id, data_type, value, nullptr, nullptr, format, flags);
-    return enter_pressed || ImGui::IsItemDeactivatedAfterEdit();
+    return (enter_pressed || ImGui::IsItemDeactivatedAfterEdit()) && ImGui::IsItemEdited();
 }
 
 void DrawUnitSuffix(const std::string& unit) {
@@ -234,6 +234,8 @@ void DrawFloatingScalarEditor(PropertyDataModel* model,
 
     T display_value = static_cast<T>(model->ToDisplayScalar(static_cast<double>(stored_value)));
 
+    constexpr const char* kFormat = std::is_same_v<T, double> ? "%.12g" : "%.6g";
+
     bool committed = false;
     bool continuous_edit = false;
     if (info.range.has_value()) {
@@ -242,11 +244,13 @@ void DrawFloatingScalarEditor(PropertyDataModel* model,
         const bool has_max = range.max.has_value() && std::isfinite(*range.max);
         T min_v = has_min ? static_cast<T>(model->ToDisplayScalar(*range.min)) : std::numeric_limits<T>::lowest();
         T max_v = has_max ? static_cast<T>(model->ToDisplayScalar(*range.max)) : std::numeric_limits<T>::max();
-        const ImGuiSliderFlags slider_flags = range.clamp_input ? ImGuiSliderFlags_AlwaysClamp : ImGuiSliderFlags_None;
+        const ImGuiSliderFlags slider_flags =
+                (range.clamp_input ? ImGuiSliderFlags_AlwaysClamp : ImGuiSliderFlags_None) |
+                ImGuiSliderFlags_NoRoundToFormat;
 
         if (range.use_slider && has_min && has_max) {
             committed = ImGui::SliderScalar(
-                    widget_id.c_str(), data_type, &display_value, &min_v, &max_v, "%.6g", slider_flags);
+                    widget_id.c_str(), data_type, &display_value, &min_v, &max_v, kFormat, slider_flags);
             continuous_edit = true;
         } else if (range.step > 0.0) {
             const double display_step = display_unit.radians_as_degrees
@@ -256,10 +260,10 @@ void DrawFloatingScalarEditor(PropertyDataModel* model,
             const void* p_min = has_min ? static_cast<const void*>(&min_v) : nullptr;
             const void* p_max = has_max ? static_cast<const void*>(&max_v) : nullptr;
             committed = ImGui::DragScalar(
-                    widget_id.c_str(), data_type, &display_value, speed, p_min, p_max, "%.6g", slider_flags);
+                    widget_id.c_str(), data_type, &display_value, speed, p_min, p_max, kFormat, slider_flags);
             continuous_edit = true;
         } else {
-            committed = InputScalarCommit(widget_id.c_str(), data_type, &display_value, "%.6g");
+            committed = InputScalarCommit(widget_id.c_str(), data_type, &display_value, kFormat);
             if (committed && range.clamp_input) {
                 if (has_min && display_value < min_v) {
                     display_value = min_v;
@@ -270,7 +274,7 @@ void DrawFloatingScalarEditor(PropertyDataModel* model,
             }
         }
     } else {
-        committed = InputScalarCommit(widget_id.c_str(), data_type, &display_value, "%.6g");
+        committed = InputScalarCommit(widget_id.c_str(), data_type, &display_value, kFormat);
     }
 
     std::uint64_t gesture_id = 0;

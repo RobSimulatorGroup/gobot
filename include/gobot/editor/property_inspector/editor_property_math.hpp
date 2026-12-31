@@ -109,6 +109,8 @@ public:
 
 private:
     std::variant<Matrix2i, Matrix2f, Matrix2d> data_;
+    std::uint64_t active_gesture_id_{0};
+    int active_gesture_cell_{-1};
 };
 
 //////////////////////////////////////////////////////////////////////
@@ -122,6 +124,8 @@ public:
 
 private:
     std::variant<Matrix3i, Matrix3f, Matrix3d> data_;
+    std::uint64_t active_gesture_id_{0};
+    int active_gesture_cell_{-1};
 };
 
 //////////////////////////////////////////////////////////////////////
@@ -136,6 +140,8 @@ public:
 private:
     std::variant<VectorXi, VectorXf, VectorXd> data_;
     int rows_{0};
+    std::uint64_t active_gesture_id_{0};
+    int active_gesture_cell_{-1};
 };
 
 
@@ -152,6 +158,8 @@ private:
     std::variant<MatrixXi, MatrixXf, MatrixXd> data_;
     int rows_{0};
     int columns_{0};
+    std::uint64_t active_gesture_id_{0};
+    int active_gesture_cell_{-1};
 };
 
 
@@ -166,6 +174,8 @@ public:
 
 private:
     std::variant<Isometry2f, Isometry2d, Affine2f, Affine2d, Projective2f, Projective2d> data_;
+    std::uint64_t active_gesture_id_{0};
+    int active_gesture_cell_{-1};
 };
 
 //////////////////////////////////////////////////////////////////////
@@ -179,6 +189,8 @@ public:
 
 private:
     std::variant<Isometry3f, Isometry3d, Affine3f, Affine3d, Projective3f, Projective3d> data_;
+    std::uint64_t active_gesture_id_{0};
+    int active_gesture_cell_{-1};
 };
 
 }

@@ -94,7 +94,158 @@ bool ConvertVariantForTargetType(const Variant& input, const Type& target_type, 
     return true;
 }
 
-bool PropertyValuesEquivalent(const Variant& left, const Variant& right);
+bool FloatingPointEquivalent(double lhs, double rhs, double tolerance) {
+    if (std::isnan(lhs) || std::isnan(rhs)) {
+        return false;
+    }
+    if (lhs == rhs) {
+        return true;
+    }
+    if (!std::isfinite(lhs) || !std::isfinite(rhs)) {
+        return false;
+    }
+    const double scale = std::max<double>(1.0, std::max(std::abs(lhs), std::abs(rhs)));
+    return std::abs(lhs - rhs) <= tolerance * scale;
+}
+
+namespace {
+
+template <typename MatrixT>
+bool EigenMatrixExactEqual(const MatrixT& lhs, const MatrixT& rhs) {
+    return lhs.rows() == rhs.rows() && lhs.cols() == rhs.cols() && lhs == rhs;
+}
+
+template <typename MatrixT>
+bool EigenMatrixEquivalent(const MatrixT& lhs, const MatrixT& rhs) {
+    if (lhs.rows() != rhs.rows() || lhs.cols() != rhs.cols()) {
+        return false;
+    }
+    using Scalar = typename MatrixT::Scalar;
+    if constexpr (std::is_floating_point_v<Scalar>) {
+        const double tolerance = std::is_same_v<Scalar, float> ? 1.0e-5 : 1.0e-9;
+        for (Eigen::Index r = 0; r < lhs.rows(); ++r) {
+            for (Eigen::Index c = 0; c < lhs.cols(); ++c) {
+                if (!FloatingPointEquivalent(
+                            static_cast<double>(lhs(r, c)),
+                            static_cast<double>(rhs(r, c)),
+                            tolerance)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    } else {
+        return lhs == rhs;
+    }
+}
+
+template <typename QuatT>
+bool QuaternionEquivalent(const QuatT& lhs, const QuatT& rhs) {
+    return EigenMatrixEquivalent(lhs.coeffs(), rhs.coeffs()) ||
+           EigenMatrixEquivalent(lhs.coeffs(), (-rhs.coeffs()).eval());
+}
+
+template <typename CompareFn>
+bool CompareSequentialContainers(const Variant& left, const Variant& right, CompareFn&& cmp) {
+    auto left_view = left.create_sequential_view();
+    auto right_view = right.create_sequential_view();
+    if (!left_view.is_valid() || !right_view.is_valid() || left_view.get_size() != right_view.get_size()) {
+        return false;
+    }
+    const Type elem_type = left_view.get_value_type();
+    const std::size_t count = left_view.get_size();
+    for (std::size_t i = 0; i < count; ++i) {
+        const Variant a = UnwrapContainerItem(left_view.get_value(i), elem_type);
+        const Variant b = UnwrapContainerItem(right_view.get_value(i), elem_type);
+        if (!cmp(a, b)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <typename CompareFn>
+bool CompareAssociativeContainers(const Variant& left, const Variant& right, CompareFn&& cmp) {
+    auto left_view = left.create_associative_view();
+    auto right_view = right.create_associative_view();
+    if (!left_view.is_valid() || !right_view.is_valid() || left_view.get_size() != right_view.get_size()) {
+        return false;
+    }
+    const Type key_type = left_view.get_key_type();
+    const Type value_type = left_view.get_value_type();
+    const bool key_only = left_view.is_key_only_type();
+    for (auto it = left_view.begin(); it != left_view.end(); ++it) {
+        const Variant key = UnwrapContainerItem(it.get_key(), key_type);
+        auto left_range = left_view.equal_range(key);
+        if (left_range.first == left_range.second) {
+            return false;
+        }
+        // Verify each equivalent-key group once when visiting its first iterator.
+        if (it != left_range.first) {
+            continue;
+        }
+        auto right_range = right_view.equal_range(key);
+        if (right_range.first == right_range.second) {
+            return false;
+        }
+        auto left_next = left_range.first;
+        ++left_next;
+        auto right_next = right_range.first;
+        ++right_next;
+        if (left_next == left_range.second && right_next == right_range.second) {
+            if (!key_only) {
+                const Variant left_val = UnwrapContainerItem(left_range.first.get_value(), value_type);
+                const Variant right_val = UnwrapContainerItem(right_range.first.get_value(), value_type);
+                if (!cmp(left_val, right_val)) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if (key_only) {
+            std::size_t left_count = 0;
+            for (auto lit = left_range.first; lit != left_range.second; ++lit) {
+                ++left_count;
+            }
+            std::size_t right_count = 0;
+            for (auto rit = right_range.first; rit != right_range.second; ++rit) {
+                ++right_count;
+            }
+            if (left_count != right_count) {
+                return false;
+            }
+            continue;
+        }
+        std::vector<Variant> left_vals;
+        for (auto lit = left_range.first; lit != left_range.second; ++lit) {
+            left_vals.push_back(UnwrapContainerItem(lit.get_value(), value_type));
+        }
+        std::vector<Variant> right_vals;
+        for (auto rit = right_range.first; rit != right_range.second; ++rit) {
+            right_vals.push_back(UnwrapContainerItem(rit.get_value(), value_type));
+        }
+        if (left_vals.size() != right_vals.size()) {
+            return false;
+        }
+        std::vector<bool> matched(right_vals.size(), false);
+        for (const auto& lv : left_vals) {
+            bool found_match = false;
+            for (std::size_t r = 0; r < right_vals.size(); ++r) {
+                if (!matched[r] && cmp(lv, right_vals[r])) {
+                    matched[r] = true;
+                    found_match = true;
+                    break;
+                }
+            }
+            if (!found_match) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
 
 bool VariantValuesEqual(const Variant& left, const Variant& right) {
     if (!left.is_valid() || !right.is_valid()) {
@@ -106,8 +257,142 @@ bool VariantValuesEqual(const Variant& left, const Variant& right) {
         return false;
     }
 
-    if (left.is_sequential_container() || left.is_associative_container()) {
-        return PropertyValuesEquivalent(left, converted_right);
+    const Type type = left.get_type();
+    if (type == Type::get<Vector2i>()) {
+        return EigenMatrixExactEqual(left.get_value<Vector2i>(), converted_right.get_value<Vector2i>());
+    }
+    if (type == Type::get<Vector2f>()) {
+        return EigenMatrixExactEqual(left.get_value<Vector2f>(), converted_right.get_value<Vector2f>());
+    }
+    if (type == Type::get<Vector2d>()) {
+        return EigenMatrixExactEqual(left.get_value<Vector2d>(), converted_right.get_value<Vector2d>());
+    }
+    if (type == Type::get<Vector3i>()) {
+        return EigenMatrixExactEqual(left.get_value<Vector3i>(), converted_right.get_value<Vector3i>());
+    }
+    if (type == Type::get<Vector3f>()) {
+        return EigenMatrixExactEqual(left.get_value<Vector3f>(), converted_right.get_value<Vector3f>());
+    }
+    if (type == Type::get<Vector3d>()) {
+        return EigenMatrixExactEqual(left.get_value<Vector3d>(), converted_right.get_value<Vector3d>());
+    }
+    if (type == Type::get<Vector4i>()) {
+        return EigenMatrixExactEqual(left.get_value<Vector4i>(), converted_right.get_value<Vector4i>());
+    }
+    if (type == Type::get<Vector4f>()) {
+        return EigenMatrixExactEqual(left.get_value<Vector4f>(), converted_right.get_value<Vector4f>());
+    }
+    if (type == Type::get<Vector4d>()) {
+        return EigenMatrixExactEqual(left.get_value<Vector4d>(), converted_right.get_value<Vector4d>());
+    }
+    if (type == Type::get<VectorXi>()) {
+        return EigenMatrixExactEqual(left.get_value<VectorXi>(), converted_right.get_value<VectorXi>());
+    }
+    if (type == Type::get<VectorXf>()) {
+        return EigenMatrixExactEqual(left.get_value<VectorXf>(), converted_right.get_value<VectorXf>());
+    }
+    if (type == Type::get<VectorXd>()) {
+        return EigenMatrixExactEqual(left.get_value<VectorXd>(), converted_right.get_value<VectorXd>());
+    }
+    if (type == Type::get<Matrix2i>()) {
+        return EigenMatrixExactEqual(left.get_value<Matrix2i>(), converted_right.get_value<Matrix2i>());
+    }
+    if (type == Type::get<Matrix2f>()) {
+        return EigenMatrixExactEqual(left.get_value<Matrix2f>(), converted_right.get_value<Matrix2f>());
+    }
+    if (type == Type::get<Matrix2d>()) {
+        return EigenMatrixExactEqual(left.get_value<Matrix2d>(), converted_right.get_value<Matrix2d>());
+    }
+    if (type == Type::get<Matrix3i>()) {
+        return EigenMatrixExactEqual(left.get_value<Matrix3i>(), converted_right.get_value<Matrix3i>());
+    }
+    if (type == Type::get<Matrix3f>()) {
+        return EigenMatrixExactEqual(left.get_value<Matrix3f>(), converted_right.get_value<Matrix3f>());
+    }
+    if (type == Type::get<Matrix3d>()) {
+        return EigenMatrixExactEqual(left.get_value<Matrix3d>(), converted_right.get_value<Matrix3d>());
+    }
+    if (type == Type::get<MatrixXi>()) {
+        return EigenMatrixExactEqual(left.get_value<MatrixXi>(), converted_right.get_value<MatrixXi>());
+    }
+    if (type == Type::get<MatrixXf>()) {
+        return EigenMatrixExactEqual(left.get_value<MatrixXf>(), converted_right.get_value<MatrixXf>());
+    }
+    if (type == Type::get<MatrixXd>()) {
+        return EigenMatrixExactEqual(left.get_value<MatrixXd>(), converted_right.get_value<MatrixXd>());
+    }
+    if (type == Type::get<Quaternionf>()) {
+        return EigenMatrixExactEqual(
+                left.get_value<Quaternionf>().coeffs(), converted_right.get_value<Quaternionf>().coeffs());
+    }
+    if (type == Type::get<Quaterniond>()) {
+        return EigenMatrixExactEqual(
+                left.get_value<Quaterniond>().coeffs(), converted_right.get_value<Quaterniond>().coeffs());
+    }
+    if (type == Type::get<Isometry2f>()) {
+        return EigenMatrixExactEqual(
+                left.get_value<Isometry2f>().matrix(), converted_right.get_value<Isometry2f>().matrix());
+    }
+    if (type == Type::get<Isometry2d>()) {
+        return EigenMatrixExactEqual(
+                left.get_value<Isometry2d>().matrix(), converted_right.get_value<Isometry2d>().matrix());
+    }
+    if (type == Type::get<Isometry3f>()) {
+        return EigenMatrixExactEqual(
+                left.get_value<Isometry3f>().matrix(), converted_right.get_value<Isometry3f>().matrix());
+    }
+    if (type == Type::get<Isometry3d>()) {
+        return EigenMatrixExactEqual(
+                left.get_value<Isometry3d>().matrix(), converted_right.get_value<Isometry3d>().matrix());
+    }
+    if (type == Type::get<Affine2f>()) {
+        return EigenMatrixExactEqual(
+                left.get_value<Affine2f>().matrix(), converted_right.get_value<Affine2f>().matrix());
+    }
+    if (type == Type::get<Affine2d>()) {
+        return EigenMatrixExactEqual(
+                left.get_value<Affine2d>().matrix(), converted_right.get_value<Affine2d>().matrix());
+    }
+    if (type == Type::get<Affine3f>()) {
+        return EigenMatrixExactEqual(
+                left.get_value<Affine3f>().matrix(), converted_right.get_value<Affine3f>().matrix());
+    }
+    if (type == Type::get<Affine3d>()) {
+        return EigenMatrixExactEqual(
+                left.get_value<Affine3d>().matrix(), converted_right.get_value<Affine3d>().matrix());
+    }
+    if (type == Type::get<Projective2f>()) {
+        return EigenMatrixExactEqual(
+                left.get_value<Projective2f>().matrix(), converted_right.get_value<Projective2f>().matrix());
+    }
+    if (type == Type::get<Projective2d>()) {
+        return EigenMatrixExactEqual(
+                left.get_value<Projective2d>().matrix(), converted_right.get_value<Projective2d>().matrix());
+    }
+    if (type == Type::get<Projective3f>()) {
+        return EigenMatrixExactEqual(
+                left.get_value<Projective3f>().matrix(), converted_right.get_value<Projective3f>().matrix());
+    }
+    if (type == Type::get<Projective3d>()) {
+        return EigenMatrixExactEqual(
+                left.get_value<Projective3d>().matrix(), converted_right.get_value<Projective3d>().matrix());
+    }
+    if (type == Type::get<Color>()) {
+        const Color a = left.get_value<Color>();
+        const Color b = converted_right.get_value<Color>();
+        return a.red() == b.red() && a.green() == b.green() &&
+               a.blue() == b.blue() && a.alpha() == b.alpha();
+    }
+    if (type.get_wrapper_holder_type() == WrapperHolderType::Ref && left.can_convert<Ref<Resource>>()) {
+        const Ref<Resource> a = left.convert<Ref<Resource>>();
+        const Ref<Resource> b = converted_right.convert<Ref<Resource>>();
+        return a.Get() == b.Get();
+    }
+    if (left.is_sequential_container()) {
+        return CompareSequentialContainers(left, converted_right, VariantValuesEqual);
+    }
+    if (left.is_associative_container()) {
+        return CompareAssociativeContainers(left, converted_right, VariantValuesEqual);
     }
 
     return left == converted_right;
@@ -125,41 +410,139 @@ bool PropertyValuesEquivalent(const Variant& left, const Variant& right) {
 
     const Type type = left.get_type();
     if (type == Type::get<double>()) {
-        return std::abs(left.get_value<double>() - converted_right.get_value<double>()) <= 1.0e-6;
+        return FloatingPointEquivalent(
+                left.get_value<double>(), converted_right.get_value<double>(), 1.0e-9);
     }
     if (type == Type::get<float>()) {
-        return std::abs(left.get_value<float>() - converted_right.get_value<float>()) <= 1.0e-5f;
+        return FloatingPointEquivalent(
+                static_cast<double>(left.get_value<float>()),
+                static_cast<double>(converted_right.get_value<float>()),
+                1.0e-5);
     }
-    if (type == Type::get<Vector2>()) {
-        return left.get_value<Vector2>().isApprox(converted_right.get_value<Vector2>(), 1.0e-5);
-    }
-    if (type == Type::get<Vector3>()) {
-        return left.get_value<Vector3>().isApprox(converted_right.get_value<Vector3>(), 1.0e-5);
-    }
-    if (type == Type::get<Vector4>()) {
-        return left.get_value<Vector4>().isApprox(converted_right.get_value<Vector4>(), 1.0e-5);
+    if (type == Type::get<Vector2i>()) {
+        return EigenMatrixEquivalent(left.get_value<Vector2i>(), converted_right.get_value<Vector2i>());
     }
     if (type == Type::get<Vector2f>()) {
-        return left.get_value<Vector2f>().isApprox(converted_right.get_value<Vector2f>(), 1.0e-5f);
+        return EigenMatrixEquivalent(left.get_value<Vector2f>(), converted_right.get_value<Vector2f>());
+    }
+    if (type == Type::get<Vector2d>()) {
+        return EigenMatrixEquivalent(left.get_value<Vector2d>(), converted_right.get_value<Vector2d>());
+    }
+    if (type == Type::get<Vector3i>()) {
+        return EigenMatrixEquivalent(left.get_value<Vector3i>(), converted_right.get_value<Vector3i>());
     }
     if (type == Type::get<Vector3f>()) {
-        return left.get_value<Vector3f>().isApprox(converted_right.get_value<Vector3f>(), 1.0e-5f);
+        return EigenMatrixEquivalent(left.get_value<Vector3f>(), converted_right.get_value<Vector3f>());
+    }
+    if (type == Type::get<Vector3d>()) {
+        return EigenMatrixEquivalent(left.get_value<Vector3d>(), converted_right.get_value<Vector3d>());
+    }
+    if (type == Type::get<Vector4i>()) {
+        return EigenMatrixEquivalent(left.get_value<Vector4i>(), converted_right.get_value<Vector4i>());
     }
     if (type == Type::get<Vector4f>()) {
-        return left.get_value<Vector4f>().isApprox(converted_right.get_value<Vector4f>(), 1.0e-5f);
+        return EigenMatrixEquivalent(left.get_value<Vector4f>(), converted_right.get_value<Vector4f>());
+    }
+    if (type == Type::get<Vector4d>()) {
+        return EigenMatrixEquivalent(left.get_value<Vector4d>(), converted_right.get_value<Vector4d>());
+    }
+    if (type == Type::get<VectorXi>()) {
+        return EigenMatrixEquivalent(left.get_value<VectorXi>(), converted_right.get_value<VectorXi>());
+    }
+    if (type == Type::get<VectorXf>()) {
+        return EigenMatrixEquivalent(left.get_value<VectorXf>(), converted_right.get_value<VectorXf>());
+    }
+    if (type == Type::get<VectorXd>()) {
+        return EigenMatrixEquivalent(left.get_value<VectorXd>(), converted_right.get_value<VectorXd>());
+    }
+    if (type == Type::get<Matrix2i>()) {
+        return EigenMatrixEquivalent(left.get_value<Matrix2i>(), converted_right.get_value<Matrix2i>());
+    }
+    if (type == Type::get<Matrix2f>()) {
+        return EigenMatrixEquivalent(left.get_value<Matrix2f>(), converted_right.get_value<Matrix2f>());
+    }
+    if (type == Type::get<Matrix2d>()) {
+        return EigenMatrixEquivalent(left.get_value<Matrix2d>(), converted_right.get_value<Matrix2d>());
+    }
+    if (type == Type::get<Matrix3i>()) {
+        return EigenMatrixEquivalent(left.get_value<Matrix3i>(), converted_right.get_value<Matrix3i>());
+    }
+    if (type == Type::get<Matrix3f>()) {
+        return EigenMatrixEquivalent(left.get_value<Matrix3f>(), converted_right.get_value<Matrix3f>());
+    }
+    if (type == Type::get<Matrix3d>()) {
+        return EigenMatrixEquivalent(left.get_value<Matrix3d>(), converted_right.get_value<Matrix3d>());
+    }
+    if (type == Type::get<MatrixXi>()) {
+        return EigenMatrixEquivalent(left.get_value<MatrixXi>(), converted_right.get_value<MatrixXi>());
+    }
+    if (type == Type::get<MatrixXf>()) {
+        return EigenMatrixEquivalent(left.get_value<MatrixXf>(), converted_right.get_value<MatrixXf>());
+    }
+    if (type == Type::get<MatrixXd>()) {
+        return EigenMatrixEquivalent(left.get_value<MatrixXd>(), converted_right.get_value<MatrixXd>());
     }
     if (type == Type::get<Color>()) {
         const Color a = left.get_value<Color>();
         const Color b = converted_right.get_value<Color>();
-        return std::abs(a.red() - b.red()) <= 1.0e-5f &&
-               std::abs(a.green() - b.green()) <= 1.0e-5f &&
-               std::abs(a.blue() - b.blue()) <= 1.0e-5f &&
-               std::abs(a.alpha() - b.alpha()) <= 1.0e-5f;
+        return FloatingPointEquivalent(a.red(), b.red(), 1.0e-5) &&
+               FloatingPointEquivalent(a.green(), b.green(), 1.0e-5) &&
+               FloatingPointEquivalent(a.blue(), b.blue(), 1.0e-5) &&
+               FloatingPointEquivalent(a.alpha(), b.alpha(), 1.0e-5);
     }
-    if (type == Type::get<Quaternion>()) {
-        const Quaternion a = left.get_value<Quaternion>().normalized();
-        const Quaternion b = converted_right.get_value<Quaternion>().normalized();
-        return std::abs(a.dot(b)) >= 1.0 - 1.0e-6;
+    if (type == Type::get<Quaternionf>()) {
+        return QuaternionEquivalent(left.get_value<Quaternionf>(), converted_right.get_value<Quaternionf>());
+    }
+    if (type == Type::get<Quaterniond>()) {
+        return QuaternionEquivalent(left.get_value<Quaterniond>(), converted_right.get_value<Quaterniond>());
+    }
+    if (type == Type::get<Isometry2f>()) {
+        return EigenMatrixEquivalent(
+                left.get_value<Isometry2f>().matrix(), converted_right.get_value<Isometry2f>().matrix());
+    }
+    if (type == Type::get<Isometry2d>()) {
+        return EigenMatrixEquivalent(
+                left.get_value<Isometry2d>().matrix(), converted_right.get_value<Isometry2d>().matrix());
+    }
+    if (type == Type::get<Isometry3f>()) {
+        return EigenMatrixEquivalent(
+                left.get_value<Isometry3f>().matrix(), converted_right.get_value<Isometry3f>().matrix());
+    }
+    if (type == Type::get<Isometry3d>()) {
+        return EigenMatrixEquivalent(
+                left.get_value<Isometry3d>().matrix(), converted_right.get_value<Isometry3d>().matrix());
+    }
+    if (type == Type::get<Affine2f>()) {
+        return EigenMatrixEquivalent(
+                left.get_value<Affine2f>().matrix(), converted_right.get_value<Affine2f>().matrix());
+    }
+    if (type == Type::get<Affine2d>()) {
+        return EigenMatrixEquivalent(
+                left.get_value<Affine2d>().matrix(), converted_right.get_value<Affine2d>().matrix());
+    }
+    if (type == Type::get<Affine3f>()) {
+        return EigenMatrixEquivalent(
+                left.get_value<Affine3f>().matrix(), converted_right.get_value<Affine3f>().matrix());
+    }
+    if (type == Type::get<Affine3d>()) {
+        return EigenMatrixEquivalent(
+                left.get_value<Affine3d>().matrix(), converted_right.get_value<Affine3d>().matrix());
+    }
+    if (type == Type::get<Projective2f>()) {
+        return EigenMatrixEquivalent(
+                left.get_value<Projective2f>().matrix(), converted_right.get_value<Projective2f>().matrix());
+    }
+    if (type == Type::get<Projective2d>()) {
+        return EigenMatrixEquivalent(
+                left.get_value<Projective2d>().matrix(), converted_right.get_value<Projective2d>().matrix());
+    }
+    if (type == Type::get<Projective3f>()) {
+        return EigenMatrixEquivalent(
+                left.get_value<Projective3f>().matrix(), converted_right.get_value<Projective3f>().matrix());
+    }
+    if (type == Type::get<Projective3d>()) {
+        return EigenMatrixEquivalent(
+                left.get_value<Projective3d>().matrix(), converted_right.get_value<Projective3d>().matrix());
     }
     if (type.get_wrapper_holder_type() == WrapperHolderType::Ref && left.can_convert<Ref<Resource>>()) {
         const Ref<Resource> a = left.convert<Ref<Resource>>();
@@ -167,100 +550,10 @@ bool PropertyValuesEquivalent(const Variant& left, const Variant& right) {
         return a.Get() == b.Get();
     }
     if (left.is_sequential_container()) {
-        auto left_view = left.create_sequential_view();
-        auto right_view = converted_right.create_sequential_view();
-        if (!left_view.is_valid() || !right_view.is_valid() || left_view.get_size() != right_view.get_size()) {
-            return false;
-        }
-        const Type elem_type = left_view.get_value_type();
-        const std::size_t count = left_view.get_size();
-        for (std::size_t i = 0; i < count; ++i) {
-            const Variant a = UnwrapContainerItem(left_view.get_value(i), elem_type);
-            const Variant b = UnwrapContainerItem(right_view.get_value(i), elem_type);
-            if (!PropertyValuesEquivalent(a, b)) {
-                return false;
-            }
-        }
-        return true;
+        return CompareSequentialContainers(left, converted_right, PropertyValuesEquivalent);
     }
     if (left.is_associative_container()) {
-        auto left_view = left.create_associative_view();
-        auto right_view = converted_right.create_associative_view();
-        if (!left_view.is_valid() || !right_view.is_valid() || left_view.get_size() != right_view.get_size()) {
-            return false;
-        }
-        const Type key_type = left_view.get_key_type();
-        const Type value_type = left_view.get_value_type();
-        const bool key_only = left_view.is_key_only_type();
-        for (auto it = left_view.begin(); it != left_view.end(); ++it) {
-            const Variant key = UnwrapContainerItem(it.get_key(), key_type);
-            auto left_range = left_view.equal_range(key);
-            if (left_range.first == left_range.second) {
-                return false;
-            }
-            // Verify each equivalent-key group once when visiting its first iterator.
-            if (it != left_range.first) {
-                continue;
-            }
-            auto right_range = right_view.equal_range(key);
-            if (right_range.first == right_range.second) {
-                return false;
-            }
-            auto left_next = left_range.first;
-            ++left_next;
-            auto right_next = right_range.first;
-            ++right_next;
-            if (left_next == left_range.second && right_next == right_range.second) {
-                if (!key_only) {
-                    const Variant left_val = UnwrapContainerItem(left_range.first.get_value(), value_type);
-                    const Variant right_val = UnwrapContainerItem(right_range.first.get_value(), value_type);
-                    if (!PropertyValuesEquivalent(left_val, right_val)) {
-                        return false;
-                    }
-                }
-                continue;
-            }
-            if (key_only) {
-                std::size_t left_count = 0;
-                for (auto lit = left_range.first; lit != left_range.second; ++lit) {
-                    ++left_count;
-                }
-                std::size_t right_count = 0;
-                for (auto rit = right_range.first; rit != right_range.second; ++rit) {
-                    ++right_count;
-                }
-                if (left_count != right_count) {
-                    return false;
-                }
-                continue;
-            }
-            std::vector<Variant> left_vals;
-            for (auto lit = left_range.first; lit != left_range.second; ++lit) {
-                left_vals.push_back(UnwrapContainerItem(lit.get_value(), value_type));
-            }
-            std::vector<Variant> right_vals;
-            for (auto rit = right_range.first; rit != right_range.second; ++rit) {
-                right_vals.push_back(UnwrapContainerItem(rit.get_value(), value_type));
-            }
-            if (left_vals.size() != right_vals.size()) {
-                return false;
-            }
-            std::vector<bool> matched(right_vals.size(), false);
-            for (const auto& lv : left_vals) {
-                bool found_match = false;
-                for (std::size_t r = 0; r < right_vals.size(); ++r) {
-                    if (!matched[r] && PropertyValuesEquivalent(lv, right_vals[r])) {
-                        matched[r] = true;
-                        found_match = true;
-                        break;
-                    }
-                }
-                if (!found_match) {
-                    return false;
-                }
-            }
-        }
-        return true;
+        return CompareAssociativeContainers(left, converted_right, PropertyValuesEquivalent);
     }
 
     return left == converted_right;
@@ -683,14 +976,25 @@ bool PropertyDataModel::HasMixedVectorComponent(int axis) const {
     if (targets_.size() <= 1) {
         return false;
     }
+    const Variant first_val = GetValueForTarget(0);
     double first_comp = 0.0;
-    if (!ExtractVectorComponentDouble(GetValueForTarget(0), axis, &first_comp)) {
+    if (!ExtractVectorComponentDouble(first_val, axis, &first_comp)) {
         return HasMixedValues();
     }
+    const Type t = first_val.get_type();
+    const bool is_int = (t == Type::get<Vector2i>() || t == Type::get<Vector3i>() || t == Type::get<Vector4i>());
+    const bool is_double = (t == Type::get<Vector2d>() || t == Type::get<Vector3d>() || t == Type::get<Vector4d>());
+    const double tol = is_int ? 0.0 : (is_double ? 1.0e-9 : 1.0e-5);
     for (std::size_t i = 1; i < targets_.size(); ++i) {
         double other_comp = 0.0;
-        if (!ExtractVectorComponentDouble(GetValueForTarget(i), axis, &other_comp) ||
-            std::abs(first_comp - other_comp) > 1.0e-5) {
+        if (!ExtractVectorComponentDouble(GetValueForTarget(i), axis, &other_comp)) {
+            return true;
+        }
+        if (is_int) {
+            if (first_comp != other_comp) {
+                return true;
+            }
+        } else if (!detail::FloatingPointEquivalent(first_comp, other_comp, tol)) {
             return true;
         }
     }
@@ -1005,6 +1309,78 @@ Variant PropertyDataModel::CreateDefaultVariantForType(const Type& type) {
     }
     if (type == Type::get<Quaterniond>()) {
         return Variant(Quaterniond::Identity());
+    }
+    if (type == Type::get<Matrix2i>()) {
+        return Variant(Matrix2i(Matrix2i::Identity()));
+    }
+    if (type == Type::get<Matrix2f>()) {
+        return Variant(Matrix2f(Matrix2f::Identity()));
+    }
+    if (type == Type::get<Matrix2d>()) {
+        return Variant(Matrix2d(Matrix2d::Identity()));
+    }
+    if (type == Type::get<Matrix3i>()) {
+        return Variant(Matrix3i(Matrix3i::Identity()));
+    }
+    if (type == Type::get<Matrix3f>()) {
+        return Variant(Matrix3f(Matrix3f::Identity()));
+    }
+    if (type == Type::get<Matrix3d>()) {
+        return Variant(Matrix3d(Matrix3d::Identity()));
+    }
+    if (type == Type::get<VectorXi>()) {
+        return Variant(VectorXi());
+    }
+    if (type == Type::get<VectorXf>()) {
+        return Variant(VectorXf());
+    }
+    if (type == Type::get<VectorXd>()) {
+        return Variant(VectorXd());
+    }
+    if (type == Type::get<MatrixXi>()) {
+        return Variant(MatrixXi());
+    }
+    if (type == Type::get<MatrixXf>()) {
+        return Variant(MatrixXf());
+    }
+    if (type == Type::get<MatrixXd>()) {
+        return Variant(MatrixXd());
+    }
+    if (type == Type::get<Isometry2f>()) {
+        return Variant(Isometry2f(Isometry2f::Identity()));
+    }
+    if (type == Type::get<Isometry2d>()) {
+        return Variant(Isometry2d(Isometry2d::Identity()));
+    }
+    if (type == Type::get<Isometry3f>()) {
+        return Variant(Isometry3f(Isometry3f::Identity()));
+    }
+    if (type == Type::get<Isometry3d>()) {
+        return Variant(Isometry3d(Isometry3d::Identity()));
+    }
+    if (type == Type::get<Affine2f>()) {
+        return Variant(Affine2f(Affine2f::Identity()));
+    }
+    if (type == Type::get<Affine2d>()) {
+        return Variant(Affine2d(Affine2d::Identity()));
+    }
+    if (type == Type::get<Affine3f>()) {
+        return Variant(Affine3f(Affine3f::Identity()));
+    }
+    if (type == Type::get<Affine3d>()) {
+        return Variant(Affine3d(Affine3d::Identity()));
+    }
+    if (type == Type::get<Projective2f>()) {
+        return Variant(Projective2f(Projective2f::Identity()));
+    }
+    if (type == Type::get<Projective2d>()) {
+        return Variant(Projective2d(Projective2d::Identity()));
+    }
+    if (type == Type::get<Projective3f>()) {
+        return Variant(Projective3f(Projective3f::Identity()));
+    }
+    if (type == Type::get<Projective3d>()) {
+        return Variant(Projective3d(Projective3d::Identity()));
     }
     if (type.is_enumeration()) {
         const auto enumeration = type.get_enumeration();

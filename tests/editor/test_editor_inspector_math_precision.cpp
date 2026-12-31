@@ -1,0 +1,1118 @@
+/*
+ * The gobot is a robot simulation platform.
+ * Copyright(c) 2021-2026, RobSimulatorGroup, Qiqi Wu<1258552199@qq.com>.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include "editor_test_helpers.hpp"
+
+#include <gobot/editor/property_inspector/editor_property_primitives.hpp>
+#include "imgui_internal.h"
+
+namespace gobot {
+
+class S47d2cMathPrecisionProbeNode : public Node3D {
+    GOBCLASS(S47d2cMathPrecisionProbeNode, Node3D)
+public:
+    S47d2cMathPrecisionProbeNode() {
+        vecxd_.resize(3);
+        vecxd_ << 1.123456789012, 2.234567890123, 3.345678901234;
+
+        matxd_.resize(2, 3);
+        matxd_ << 1.0, 2.0, 3.0,
+                  4.0, 5.0, 6.123456789012;
+    }
+
+    void SetMat2d(const Matrix2d& m) { mat2d_ = m; }
+    [[nodiscard]] const Matrix2d& GetMat2d() const { return mat2d_; }
+
+    void SetMat3d(const Matrix3d& m) { mat3d_ = m; }
+    [[nodiscard]] const Matrix3d& GetMat3d() const { return mat3d_; }
+
+    void SetVecXd(const VectorXd& v) { vecxd_ = v; }
+    [[nodiscard]] const VectorXd& GetVecXd() const { return vecxd_; }
+
+    void SetEmptyVecXd(const VectorXd& v) { empty_vecxd_ = v; }
+    [[nodiscard]] const VectorXd& GetEmptyVecXd() const { return empty_vecxd_; }
+
+    void SetMatXd(const MatrixXd& m) { matxd_ = m; }
+    [[nodiscard]] const MatrixXd& GetMatXd() const { return matxd_; }
+
+    void SetEmptyMatXd(const MatrixXd& m) { empty_matxd_ = m; }
+    [[nodiscard]] const MatrixXd& GetEmptyMatXd() const { return empty_matxd_; }
+
+    void SetIso2d(const Isometry2d& t) { iso2d_ = t; }
+    [[nodiscard]] const Isometry2d& GetIso2d() const { return iso2d_; }
+
+    void SetAff2d(const Affine2d& t) { aff2d_ = t; }
+    [[nodiscard]] const Affine2d& GetAff2d() const { return aff2d_; }
+
+    void SetProj2d(const Projective2d& t) { proj2d_ = t; }
+    [[nodiscard]] const Projective2d& GetProj2d() const { return proj2d_; }
+
+    void SetAff2f(const Affine2f& t) { aff2f_ = t; }
+    [[nodiscard]] const Affine2f& GetAff2f() const { return aff2f_; }
+
+    void SetProj2f(const Projective2f& t) { proj2f_ = t; }
+    [[nodiscard]] const Projective2f& GetProj2f() const { return proj2f_; }
+
+    void SetIso3d(const Isometry3d& t) { iso3d_ = t; }
+    [[nodiscard]] const Isometry3d& GetIso3d() const { return iso3d_; }
+
+    void SetAff3d(const Affine3d& t) { aff3d_ = t; }
+    [[nodiscard]] const Affine3d& GetAff3d() const { return aff3d_; }
+
+    void SetProj3d(const Projective3d& t) { proj3d_ = t; }
+    [[nodiscard]] const Projective3d& GetProj3d() const { return proj3d_; }
+
+    void SetAff3f(const Affine3f& t) { aff3f_ = t; }
+    [[nodiscard]] const Affine3f& GetAff3f() const { return aff3f_; }
+
+    void SetProj3f(const Projective3f& t) { proj3f_ = t; }
+    [[nodiscard]] const Projective3f& GetProj3f() const { return proj3f_; }
+
+    void SetQuatD(const Quaterniond& q) { quatd_ = q; }
+    [[nodiscard]] const Quaterniond& GetQuatD() const { return quatd_; }
+
+    void SetVec3d(const Vector3d& v) { vec3d_ = v; }
+    [[nodiscard]] const Vector3d& GetVec3d() const { return vec3d_; }
+
+    void SetScalarD(double v) { scalar_d_ = v; }
+    [[nodiscard]] double GetScalarD() const { return scalar_d_; }
+
+    void SetSteppedD(double v) { stepped_d_ = v; }
+    [[nodiscard]] double GetSteppedD() const { return stepped_d_; }
+
+    void SetVecDoubles(const std::vector<double>& v) { vec_doubles_ = v; }
+    [[nodiscard]] const std::vector<double>& GetVecDoubles() const { return vec_doubles_; }
+
+    void SetVecVec3d(const std::vector<Vector3d>& v) { vec_vec3d_ = v; }
+    [[nodiscard]] const std::vector<Vector3d>& GetVecVec3d() const { return vec_vec3d_; }
+
+    void SetMapDoubles(const std::map<std::string, double>& m) { map_doubles_ = m; }
+    [[nodiscard]] const std::map<std::string, double>& GetMapDoubles() const { return map_doubles_; }
+
+    void SetLocked(bool locked) { locked_ = locked; }
+    [[nodiscard]] bool GetLocked() const { return locked_; }
+
+    bool CanEditProperty(const std::string& property_name,
+                         std::string* out_reason = nullptr) const override {
+        if (locked_) {
+            if (out_reason != nullptr) {
+                *out_reason = "Locked by S47d2cMathPrecisionProbeNode.";
+            }
+            return false;
+        }
+        return Node3D::CanEditProperty(property_name, out_reason);
+    }
+
+private:
+    Matrix2d mat2d_{Matrix2d::Identity()};
+    Matrix3d mat3d_{Matrix3d::Identity()};
+    VectorXd vecxd_;
+    VectorXd empty_vecxd_;
+    MatrixXd matxd_;
+    MatrixXd empty_matxd_;
+    Isometry2d iso2d_{Isometry2d::Identity()};
+    Affine2d aff2d_{Affine2d::Identity()};
+    Projective2d proj2d_{Projective2d::Identity()};
+    Affine2f aff2f_{Affine2f::Identity()};
+    Projective2f proj2f_{Projective2f::Identity()};
+    Isometry3d iso3d_{Isometry3d::Identity()};
+    Affine3d aff3d_{Affine3d::Identity()};
+    Projective3d proj3d_{Projective3d::Identity()};
+    Affine3f aff3f_{Affine3f::Identity()};
+    Projective3f proj3f_{Projective3f::Identity()};
+    Quaterniond quatd_{Quaterniond::Identity()};
+    Vector3d vec3d_{0.123456789, 2.0, 3.0};
+    double scalar_d_{1.23456789012};
+    double stepped_d_{0.123456789};
+    std::vector<double> vec_doubles_{1.0, 2.0};
+    std::vector<Vector3d> vec_vec3d_{Vector3d(0.123456789, 2.0, 3.0)};
+    std::map<std::string, double> map_doubles_{{"k", 1.0}};
+    bool locked_{false};
+};
+
+} // namespace gobot
+
+GOBOT_REGISTRATION {
+    gobot::Class_<gobot::S47d2cMathPrecisionProbeNode>("S47d2cMathPrecisionProbeNode")
+            .constructor()(gobot::CtorAsRawPtr)
+            .property("mat2d", &gobot::S47d2cMathPrecisionProbeNode::GetMat2d,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetMat2d)
+            .property("mat3d", &gobot::S47d2cMathPrecisionProbeNode::GetMat3d,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetMat3d)
+            .property("vecxd", &gobot::S47d2cMathPrecisionProbeNode::GetVecXd,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetVecXd)
+            .property("empty_vecxd", &gobot::S47d2cMathPrecisionProbeNode::GetEmptyVecXd,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetEmptyVecXd)
+            .property("matxd", &gobot::S47d2cMathPrecisionProbeNode::GetMatXd,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetMatXd)
+            .property("empty_matxd", &gobot::S47d2cMathPrecisionProbeNode::GetEmptyMatXd,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetEmptyMatXd)
+            .property("iso2d", &gobot::S47d2cMathPrecisionProbeNode::GetIso2d,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetIso2d)
+            .property("aff2d", &gobot::S47d2cMathPrecisionProbeNode::GetAff2d,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetAff2d)
+            .property("proj2d", &gobot::S47d2cMathPrecisionProbeNode::GetProj2d,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetProj2d)
+            .property("aff2f", &gobot::S47d2cMathPrecisionProbeNode::GetAff2f,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetAff2f)
+            .property("proj2f", &gobot::S47d2cMathPrecisionProbeNode::GetProj2f,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetProj2f)
+            .property("iso3d", &gobot::S47d2cMathPrecisionProbeNode::GetIso3d,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetIso3d)
+            .property("aff3d", &gobot::S47d2cMathPrecisionProbeNode::GetAff3d,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetAff3d)
+            .property("proj3d", &gobot::S47d2cMathPrecisionProbeNode::GetProj3d,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetProj3d)
+            .property("aff3f", &gobot::S47d2cMathPrecisionProbeNode::GetAff3f,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetAff3f)
+            .property("proj3f", &gobot::S47d2cMathPrecisionProbeNode::GetProj3f,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetProj3f)
+            .property("quatd", &gobot::S47d2cMathPrecisionProbeNode::GetQuatD,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetQuatD)
+            .property("vec3d", &gobot::S47d2cMathPrecisionProbeNode::GetVec3d,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetVec3d)
+            .property("scalar_d", &gobot::S47d2cMathPrecisionProbeNode::GetScalarD,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetScalarD)
+            .property("stepped_d", &gobot::S47d2cMathPrecisionProbeNode::GetSteppedD,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetSteppedD)(
+                    gobot::AddMetaPropertyInfo(
+                            gobot::PropertyInfo().SetRange(-10.0, 10.0, 0.001, false, false)))
+            .property("vec_doubles", &gobot::S47d2cMathPrecisionProbeNode::GetVecDoubles,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetVecDoubles)
+            .property("vec_vec3d", &gobot::S47d2cMathPrecisionProbeNode::GetVecVec3d,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetVecVec3d)
+            .property("map_doubles", &gobot::S47d2cMathPrecisionProbeNode::GetMapDoubles,
+                      &gobot::S47d2cMathPrecisionProbeNode::SetMapDoubles);
+}
+
+namespace {
+
+void InitHeadlessImGuiOnCurrentContext() {
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.DisplaySize = ImVec2(900.0f, 600.0f);
+    unsigned char* pixels = nullptr;
+    int w = 0;
+    int h = 0;
+    io.Fonts->GetTexDataAsRGBA32(&pixels, &w, &h);
+}
+
+struct HeadlessImGuiScope {
+    ImGuiContext* ctx{nullptr};
+
+    HeadlessImGuiScope() {
+        ctx = ImGui::CreateContext();
+        InitHeadlessImGuiOnCurrentContext();
+    }
+
+    ~HeadlessImGuiScope() {
+        if (ctx != nullptr) {
+            ImGui::DestroyContext(ctx);
+        }
+    }
+};
+
+struct GridGeometry {
+    ImVec2 content_start{0.0f, 0.0f};
+    float avail_x{0.0f};
+    float frame_h{0.0f};
+    ImVec2 inner_spacing{0.0f, 0.0f};
+};
+
+template <typename DrawFn>
+GridGeometry RenderWindowFrame(const char* win_name, float win_w, DrawFn&& draw_fn) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.DeltaTime = 1.0f / 60.0f;
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(win_w, 320.0f), ImGuiCond_Always);
+    GridGeometry geom;
+    if (ImGui::Begin(win_name)) {
+        geom.content_start = ImGui::GetCursorScreenPos();
+        geom.avail_x = ImGui::GetContentRegionAvail().x;
+        geom.frame_h = ImGui::GetFrameHeight();
+        geom.inner_spacing = ImGui::GetStyle().ItemInnerSpacing;
+        draw_fn();
+    }
+    ImGui::End();
+    ImGui::EndFrame();
+    return geom;
+}
+
+ImVec2 ComputeMatrixCellCenter(const GridGeometry& geom, int dim, int row, int col) {
+    const float col_gap = geom.inner_spacing.x;
+    const float cell_width = (geom.avail_x - col_gap * static_cast<float>(dim - 1)) / static_cast<float>(dim);
+    const float btn_w = geom.frame_h + 3.0f;
+    const float input_w = std::max(1.0f, cell_width - btn_w);
+    const float x = geom.content_start.x + static_cast<float>(col) * (cell_width + col_gap) + btn_w + input_w * 0.5f;
+    const float y = geom.content_start.y + static_cast<float>(row) * (geom.frame_h + geom.inner_spacing.y) +
+                    geom.frame_h * 0.5f;
+    return ImVec2(x, y);
+}
+
+template <typename RenderFrameFn>
+void CtrlClickAndTypeValue(ImVec2 pos, const char* text, RenderFrameFn&& render_frame) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(pos.x, pos.y);
+    render_frame();
+    io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    render_frame();
+    io.AddInputCharactersUTF8(text);
+    render_frame();
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    render_frame();
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    render_frame();
+}
+
+template <typename RenderFrameFn>
+void ClickAndTypeInputScalar(ImVec2 pos, const char* text, RenderFrameFn&& render_frame) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(pos.x, pos.y);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_frame();
+    io.AddInputCharactersUTF8(text);
+    render_frame();
+    io.AddKeyEvent(ImGuiKey_Enter, true);
+    render_frame();
+    io.AddKeyEvent(ImGuiKey_Enter, false);
+    render_frame();
+}
+
+template <typename RenderFrameFn>
+void DragHorizontally(ImVec2 start, float dx_step1, float dx_step2, RenderFrameFn&& render_frame) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(start.x, start.y);
+    render_frame();
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+    render_frame();
+    io.AddMousePosEvent(start.x + dx_step1, start.y);
+    render_frame();
+    if (dx_step2 != dx_step1) {
+        io.AddMousePosEvent(start.x + dx_step2, start.y);
+        render_frame();
+    }
+    io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+    render_frame();
+}
+
+} // namespace
+
+TEST(TestEditorInteractions, S47d2cMatrixAndTransformCellIndexIdAndDoublePrecision) {
+    using namespace gobot;
+
+    HeadlessImGuiScope imgui_scope;
+    auto* probe = Object::New<S47d2cMathPrecisionProbeNode>();
+    probe->SetName("MathProbe");
+
+    // Seed distinct entries so any wrong-index read/write or ID collision is immediately exposed.
+    Matrix2d m2;
+    m2 << 1.1, 2.2,
+          3.3, 4.4;
+    probe->SetMat2d(m2);
+
+    Matrix3d m3;
+    m3 << 1.0, 2.0, 3.0,
+          4.0, 5.0, 6.0,
+          7.0, 8.0, 9.0;
+    probe->SetMat3d(m3);
+
+    Affine2d a2 = Affine2d::Identity();
+    a2.linear() << 1.5, 0.25,
+                   -0.35, 2.25;
+    a2.translation() << 10.5, -20.25;
+    probe->SetAff2d(a2);
+
+    Affine2f a2f = Affine2f::Identity();
+    a2f.linear() << 1.5f, 0.25f,
+                    -0.35f, 2.25f;
+    probe->SetAff2f(a2f);
+
+    Projective2d p2 = Projective2d::Identity();
+    p2.matrix()(0, 1) = 0.2;
+    p2.matrix()(1, 0) = -0.3;
+    probe->SetProj2d(p2);
+
+    Projective2f p2f = Projective2f::Identity();
+    p2f.matrix()(0, 1) = 0.2f;
+    p2f.matrix()(1, 0) = -0.3f;
+    probe->SetProj2f(p2f);
+
+    Isometry3d i3 = Isometry3d::Identity();
+    i3.matrix()(1, 0) = -0.25;
+    i3.matrix()(1, 1) = 0.75;
+    probe->SetIso3d(i3);
+
+    Affine3d a3 = Affine3d::Identity();
+    a3.linear() << 1.5, 0.1, 0.2,
+                   -0.4, 2.0, 0.3,
+                   0.5, 0.6, 1.25;
+    a3.translation() << 11.125, -22.25, 33.5;
+    probe->SetAff3d(a3);
+
+    Affine3f a3f = Affine3f::Identity();
+    a3f.linear()(1, 0) = -0.4f;
+    a3f.linear()(1, 1) = 0.9f;
+    probe->SetAff3f(a3f);
+
+    Projective3d p3 = Projective3d::Identity();
+    p3.matrix()(0, 1) = 0.15;
+    p3.matrix()(0, 2) = 0.85;
+    p3.matrix()(1, 0) = -0.45;
+    p3.matrix()(1, 1) = 0.95;
+    probe->SetProj3d(p3);
+
+    Projective3f p3f = Projective3f::Identity();
+    p3f.matrix()(1, 0) = -0.45f;
+    p3f.matrix()(1, 1) = 0.95f;
+    probe->SetProj3f(p3f);
+
+    Variant probe_var(probe);
+    VariantCache cache(probe_var);
+
+    auto make_model = [&](const char* prop_name) {
+        const Property prop = cache.type.get_property(prop_name);
+        EXPECT_TRUE(prop.is_valid()) << prop_name;
+        return std::make_unique<PropertyDataModel>(cache, prop);
+    };
+
+    // 1. Matrix2d: YX (1,0) previously collided with XY (0,1) via "##XY" and truncated to float.
+    {
+        auto* ed = Object::New<EditorPropertyMatrix2>(TypeCategory::Matrix2d, make_model("mat2d"));
+        GridGeometry geom;
+        auto render = [&]() { geom = RenderWindowFrame("Mat2dWin", 420.0f, [&]() { ed->OnImGuiContent(); }); };
+        render();
+        render();
+
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 2, 0, 1), "0.123456789012", render);
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 2, 1, 0), "-0.987654321098", render);
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 2, 1, 0), "nan", render);
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 2, 1, 0), "inf", render);
+
+        const Matrix2d got = probe->GetMat2d();
+        EXPECT_NEAR(got(0, 0), 1.1, 1e-12);
+        EXPECT_NEAR(got(0, 1), 0.123456789012, 1e-11);
+        EXPECT_NEAR(got(1, 0), -0.987654321098, 1e-11);
+        EXPECT_NEAR(got(1, 1), 4.4, 1e-12);
+        Object::Delete(ed);
+    }
+
+    // 2. Matrix3d: XZ (0,2) previously overwrote (0,1); ZX (2,0) previously collided with ZY (2,1) via "##ZY".
+    {
+        auto* ed = Object::New<EditorPropertyMatrix3>(TypeCategory::Matrix3d, make_model("mat3d"));
+        GridGeometry geom;
+        auto render = [&]() { geom = RenderWindowFrame("Mat3dWin", 540.0f, [&]() { ed->OnImGuiContent(); }); };
+        render();
+        render();
+
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 3, 0, 2), "0.123456789012", render);
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 3, 2, 0), "-0.234567890123", render);
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 3, 2, 1), "0.345678901234", render);
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 3, 0, 2), "nan", render);
+
+        const Matrix3d got = probe->GetMat3d();
+        EXPECT_NEAR(got(0, 1), 2.0, 1e-12) << "Editing Matrix3d(0,2) must not corrupt (0,1).";
+        EXPECT_NEAR(got(0, 2), 0.123456789012, 1e-11);
+        EXPECT_NEAR(got(2, 0), -0.234567890123, 1e-11);
+        EXPECT_NEAR(got(2, 1), 0.345678901234, 1e-11);
+        Object::Delete(ed);
+    }
+
+    // 3. Transform2: Affine2f/d & Projective2f/d previously had "##XY" collision on YX (1,0) and clamped scale to [-1,1].
+    {
+        auto* ed = Object::New<EditorPropertyTransform2>(TypeCategory::Affine2d, make_model("aff2d"));
+        GridGeometry geom;
+        auto render = [&]() { geom = RenderWindowFrame("Aff2dWin", 420.0f, [&]() { ed->OnImGuiContent(); }); };
+        render();
+        render();
+
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 2, 0, 0), "2.345678901234", render);
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 2, 0, 1), "0.111111111111", render);
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 2, 1, 0), "-0.222222222222", render);
+
+        const Affine2d got = probe->GetAff2d();
+        EXPECT_NEAR(got(0, 0), 2.345678901234, 1e-11) << "Affine2d must not clamp scale > 1.";
+        EXPECT_NEAR(got(0, 1), 0.111111111111, 1e-11);
+        EXPECT_NEAR(got(1, 0), -0.222222222222, 1e-11);
+        EXPECT_NEAR(got.translation().x(), 10.5, 1e-12);
+        EXPECT_NEAR(got.translation().y(), -20.25, 1e-12);
+        Object::Delete(ed);
+    }
+    {
+        auto* ed = Object::New<EditorPropertyTransform2>(TypeCategory::Affine2f, make_model("aff2f"));
+        GridGeometry geom;
+        auto render = [&]() { geom = RenderWindowFrame("Aff2fWin", 420.0f, [&]() { ed->OnImGuiContent(); }); };
+        render();
+        render();
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 2, 0, 1), "0.42", render);
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 2, 1, 0), "-0.84", render);
+        EXPECT_NEAR(probe->GetAff2f()(0, 1), 0.42f, 1e-5f);
+        EXPECT_NEAR(probe->GetAff2f()(1, 0), -0.84f, 1e-5f);
+        Object::Delete(ed);
+    }
+    {
+        auto* ed = Object::New<EditorPropertyTransform2>(TypeCategory::Projective2d, make_model("proj2d"));
+        GridGeometry geom;
+        auto render = [&]() { geom = RenderWindowFrame("Proj2dWin", 420.0f, [&]() { ed->OnImGuiContent(); }); };
+        render();
+        render();
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 2, 0, 1), "0.135791357913", render);
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 2, 1, 0), "-0.246802468024", render);
+        EXPECT_NEAR(probe->GetProj2d()(0, 1), 0.135791357913, 1e-11);
+        EXPECT_NEAR(probe->GetProj2d()(1, 0), -0.246802468024, 1e-11);
+        Object::Delete(ed);
+    }
+    {
+        auto* ed = Object::New<EditorPropertyTransform2>(TypeCategory::Projective2f, make_model("proj2f"));
+        GridGeometry geom;
+        auto render = [&]() { geom = RenderWindowFrame("Proj2fWin", 420.0f, [&]() { ed->OnImGuiContent(); }); };
+        render();
+        render();
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 2, 0, 1), "0.61", render);
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 2, 1, 0), "-0.73", render);
+        EXPECT_NEAR(probe->GetProj2f()(0, 1), 0.61f, 1e-5f);
+        EXPECT_NEAR(probe->GetProj2f()(1, 0), -0.73f, 1e-5f);
+        Object::Delete(ed);
+    }
+
+    // 4. Transform3:
+    //    - Isometry3d YY (1,1) previously overwrote (1,0), and Isometry3d still clamps to [-1, 1].
+    //    - Projective3d XZ (0,2) previously read/wrote (0,1), and YY (1,1) collided with "##YX".
+    //    - Affine3f/d & Projective3f YY (1,1) previously collided with "##YX".
+    {
+        auto* ed = Object::New<EditorPropertyTransform3>(TypeCategory::Isometry3d, make_model("iso3d"));
+        GridGeometry geom;
+        auto render = [&]() { geom = RenderWindowFrame("Iso3dWin", 540.0f, [&]() { ed->OnImGuiContent(); }); };
+        render();
+        render();
+
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 3, 1, 1), "0.567890123456", render);
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 3, 0, 0), "2.5", render);
+
+        const Isometry3d got = probe->GetIso3d();
+        EXPECT_NEAR(got(1, 0), -0.25, 1e-12) << "Editing Isometry3d(1,1) must not corrupt (1,0).";
+        EXPECT_NEAR(got(1, 1), 0.567890123456, 1e-11);
+        EXPECT_NEAR(got(0, 0), 1.0, 1e-12) << "Isometry3d linear entries must stay clamped to [-1, 1].";
+        Object::Delete(ed);
+    }
+    {
+        auto* ed = Object::New<EditorPropertyTransform3>(TypeCategory::Projective3d, make_model("proj3d"));
+        GridGeometry geom;
+        auto render = [&]() { geom = RenderWindowFrame("Proj3dWin", 540.0f, [&]() { ed->OnImGuiContent(); }); };
+        render();
+        render();
+
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 3, 0, 2), "0.456789012345", render);
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 3, 1, 0), "-0.333333333333", render);
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 3, 1, 1), "0.666666666666", render);
+
+        const Projective3d got = probe->GetProj3d();
+        EXPECT_NEAR(got(0, 1), 0.15, 1e-12) << "Editing Projective3d(0,2) must not touch (0,1).";
+        EXPECT_NEAR(got(0, 2), 0.456789012345, 1e-11);
+        EXPECT_NEAR(got(1, 0), -0.333333333333, 1e-11);
+        EXPECT_NEAR(got(1, 1), 0.666666666666, 1e-11);
+        Object::Delete(ed);
+    }
+    {
+        auto* ed = Object::New<EditorPropertyTransform3>(TypeCategory::Affine3d, make_model("aff3d"));
+        GridGeometry geom;
+        auto render = [&]() { geom = RenderWindowFrame("Aff3dWin", 540.0f, [&]() { ed->OnImGuiContent(); }); };
+        render();
+        render();
+
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 3, 0, 0), "2.718281828459", render);
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 3, 1, 0), "-0.123456789012", render);
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 3, 1, 1), "3.141592653589", render);
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 3, 1, 1), "nan", render);
+
+        const Affine3d got = probe->GetAff3d();
+        EXPECT_NEAR(got(0, 0), 2.718281828459, 1e-11);
+        EXPECT_NEAR(got(1, 0), -0.123456789012, 1e-11);
+        EXPECT_NEAR(got(1, 1), 3.141592653589, 1e-11);
+        EXPECT_NEAR(got.translation().x(), 11.125, 1e-12);
+        EXPECT_NEAR(got.translation().y(), -22.25, 1e-12);
+        EXPECT_NEAR(got.translation().z(), 33.5, 1e-12);
+        Object::Delete(ed);
+    }
+    {
+        auto* ed = Object::New<EditorPropertyTransform3>(TypeCategory::Affine3f, make_model("aff3f"));
+        GridGeometry geom;
+        auto render = [&]() { geom = RenderWindowFrame("Aff3fWin", 540.0f, [&]() { ed->OnImGuiContent(); }); };
+        render();
+        render();
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 3, 1, 0), "-0.55", render);
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 3, 1, 1), "1.75", render);
+        EXPECT_NEAR(probe->GetAff3f()(1, 0), -0.55f, 1e-5f);
+        EXPECT_NEAR(probe->GetAff3f()(1, 1), 1.75f, 1e-5f);
+        Object::Delete(ed);
+    }
+    {
+        auto* ed = Object::New<EditorPropertyTransform3>(TypeCategory::Projective3f, make_model("proj3f"));
+        GridGeometry geom;
+        auto render = [&]() { geom = RenderWindowFrame("Proj3fWin", 540.0f, [&]() { ed->OnImGuiContent(); }); };
+        render();
+        render();
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 3, 1, 0), "-0.22", render);
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 3, 1, 1), "1.33", render);
+        EXPECT_NEAR(probe->GetProj3f()(1, 0), -0.22f, 1e-5f);
+        EXPECT_NEAR(probe->GetProj3f()(1, 1), 1.33f, 1e-5f);
+        Object::Delete(ed);
+    }
+
+    // 5. VectorXd: double precision on drag (NoRoundToFormat) + Ctrl+Click + empty vector safety.
+    {
+        auto* ed = Object::New<EditorPropertyVectorX>(TypeCategory::VectorXd, make_model("vecxd"));
+        auto* empty_ed = Object::New<EditorPropertyVectorX>(TypeCategory::VectorXd, make_model("empty_vecxd"));
+        GridGeometry geom;
+        auto render = [&]() {
+            geom = RenderWindowFrame("VecXdWin", 420.0f, [&]() {
+                ed->OnImGuiContent();
+                empty_ed->OnImGuiContent();
+            });
+        };
+        render();
+        render();
+
+        const float btn_w = geom.frame_h + 3.0f;
+        const ImVec2 row0_center(
+                geom.content_start.x + btn_w + (geom.avail_x - btn_w) * 0.5f,
+                geom.content_start.y + geom.frame_h * 0.5f);
+        const ImVec2 row1_center(
+                row0_center.x,
+                geom.content_start.y + (geom.frame_h + geom.inner_spacing.y) + geom.frame_h * 0.5f);
+
+        const double initial_v0 = probe->GetVecXd()[0];
+        DragHorizontally(row0_center, 5.0f, 5.0f, render);
+        const double after_drag_v0 = probe->GetVecXd()[0];
+        EXPECT_GT(after_drag_v0, initial_v0 + 0.01);
+        EXPECT_GT(std::abs(after_drag_v0 - std::round(after_drag_v0 * 1000.0) / 1000.0), 1e-4)
+                << "VectorXd drag must not round to %.3f.";
+
+        CtrlClickAndTypeValue(row1_center, "0.654321098765", render);
+        EXPECT_NEAR(probe->GetVecXd()[1], 0.654321098765, 1e-11);
+        Object::Delete(empty_ed);
+        Object::Delete(ed);
+    }
+
+    // 6. MatrixXd: exact double precision + empty 0x0 guard (no divide-by-zero).
+    {
+        auto* ed = Object::New<EditorPropertyMatrixX>(TypeCategory::MatrixXd, make_model("matxd"));
+        auto* empty_ed = Object::New<EditorPropertyMatrixX>(TypeCategory::MatrixXd, make_model("empty_matxd"));
+        ImVec2 cell_1_2_center{0.0f, 0.0f};
+        auto render = [&]() {
+            RenderWindowFrame("MatXdWin", 540.0f, [&]() {
+                empty_ed->OnImGuiContent();
+                const ImVec2 table_start = ImGui::GetCursorScreenPos();
+                const float avail_x = ImGui::GetContentRegionAvail().x;
+                ed->OnImGuiContent();
+                const ImVec2 table_end = ImGui::GetCursorScreenPos();
+                // 1 header row + 2 data rows; 4 columns (col0 weight 40, cols 1..3 equal remaining width).
+                const float row_h = (table_end.y - table_start.y) / 3.0f;
+                const float data_col_w = (avail_x - 40.0f) / 3.0f;
+                cell_1_2_center = ImVec2(
+                        table_start.x + 40.0f + data_col_w * 2.5f,
+                        table_start.y + row_h * 2.5f);
+            });
+        };
+        render();
+        render();
+
+        CtrlClickAndTypeValue(cell_1_2_center, "0.765432109876", render);
+        CtrlClickAndTypeValue(cell_1_2_center, "nan", render);
+        EXPECT_NEAR(probe->GetMatXd()(1, 2), 0.765432109876, 1e-11);
+        EXPECT_NEAR(probe->GetMatXd()(0, 0), 1.0, 1e-12);
+        Object::Delete(empty_ed);
+        Object::Delete(ed);
+    }
+
+    Object::Delete(probe);
+}
+
+TEST(TestEditorInteractions, S47d2cVectorAndFloatPrecisionNoRoundAndNoOpEnter) {
+    using namespace gobot;
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_s47d2c_scalar_vec_precision_test";
+    std::error_code ec;
+    std::filesystem::remove_all(project_dir, ec);
+    std::filesystem::create_directories(project_dir, ec);
+    ASSERT_FALSE(ec);
+    struct DirCleanup {
+        std::filesystem::path dir;
+        ~DirCleanup() {
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{project_dir};
+
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>();
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    InitHeadlessImGuiOnCurrentContext();
+    auto* context = editor->GetEngineContext();
+    Node* world = editor->GetEditedSceneRoot();
+    ASSERT_NE(context, nullptr);
+    ASSERT_NE(world, nullptr);
+
+    auto* probe = Object::New<S47d2cMathPrecisionProbeNode>();
+    probe->SetName("ScalarVecProbe");
+    world->AddChild(probe);
+
+    auto* joint = Object::New<Joint3D>();
+    joint->SetName("RevoluteAngleProbe");
+    joint->SetJointType(JointType::Revolute);
+    const RealType exact_angle = static_cast<RealType>(0.123456789012345);
+    joint->SetJointPosition(exact_angle);
+    world->AddChild(joint);
+
+    context->MarkSceneClean();
+
+    // 1. Vector3d drag must preserve sub-1e-3 fractional digits (NoRoundToFormat) and Ctrl+Click preserves double.
+    {
+        Variant probe_var(probe);
+        VariantCache cache(probe_var);
+        auto* ed = Object::New<EditorPropertyVector3>(
+                TypeCategory::Vector3d,
+                std::make_unique<PropertyDataModel>(cache, cache.type.get_property("vec3d")));
+        GridGeometry geom;
+        auto render = [&]() { geom = RenderWindowFrame("Vec3dPrecisionWin", 480.0f, [&]() { ed->OnImGuiContent(); }); };
+        render();
+        render();
+
+        const float axis_btn_w = std::clamp(geom.frame_h * 0.76f, 16.0f, 20.0f);
+        const float axis_gap = std::max(2.0f, geom.inner_spacing.x);
+        const float slot_w = (geom.avail_x - axis_gap * 2.0f) / 3.0f;
+        const float input_w = slot_w - axis_btn_w;
+        const ImVec2 x_center(
+                geom.content_start.x + axis_btn_w + input_w * 0.5f,
+                geom.content_start.y + geom.frame_h * 0.5f);
+        const ImVec2 y_center(
+                geom.content_start.x + (slot_w + axis_gap) + axis_btn_w + input_w * 0.5f,
+                geom.content_start.y + geom.frame_h * 0.5f);
+
+        const double x_before = probe->GetVec3d().x();
+        DragHorizontally(x_center, 5.0f, 5.0f, render);
+        const double x_after = probe->GetVec3d().x();
+        EXPECT_GT(x_after, x_before + 0.1);
+        EXPECT_GT(std::abs(x_after - std::round(x_after * 1000.0) / 1000.0), 1e-4)
+                << "Vector3d drag must preserve precision beyond %.3f.";
+
+        CtrlClickAndTypeValue(y_center, "0.987654321012", render);
+        EXPECT_NEAR(probe->GetVec3d().y(), 0.987654321012, 1e-11);
+        Object::Delete(ed);
+    }
+
+    // 2. EditorPropertyFloat: pressing Enter without editing on a radians_as_degrees field must be a no-op
+    //    (no 1-ULP round-trip drift, no spurious Undo entry, no dirty scene flag).
+    context->MarkSceneClean();
+    const std::size_t cmd_ver_before_noop = context->GetSceneCommandVersion();
+    {
+        Variant joint_var(joint);
+        VariantCache cache(joint_var);
+        auto* ed = Object::New<EditorPropertyFloat>(
+                std::is_same_v<RealType, double> ? TypeCategory::Double : TypeCategory::Float,
+                std::make_unique<PropertyDataModel>(cache, cache.type.get_property("joint_position")));
+        GridGeometry geom;
+        auto render = [&]() { geom = RenderWindowFrame("JointAngleNoOpWin", 360.0f, [&]() { ed->OnImGuiContent(); }); };
+        render();
+        render();
+
+        const ImVec2 field_center(geom.content_start.x + 60.0f, geom.content_start.y + geom.frame_h * 0.5f);
+        ImGuiIO& io = ImGui::GetIO();
+        io.AddMousePosEvent(field_center.x, field_center.y);
+        render();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+        render();
+        io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+        render();
+        io.AddKeyEvent(ImGuiKey_Enter, true);
+        render();
+        io.AddKeyEvent(ImGuiKey_Enter, false);
+        render();
+
+        EXPECT_EQ(joint->GetJointPosition(), exact_angle);
+        EXPECT_EQ(context->GetSceneCommandVersion(), cmd_ver_before_noop);
+        EXPECT_FALSE(editor->IsSceneDirty());
+        Object::Delete(ed);
+    }
+
+    // 3. EditorPropertyFloat (double): exact InputScalar typing + Undo/Redo + DragScalar NoRoundToFormat.
+    {
+        Variant probe_var(probe);
+        VariantCache cache(probe_var);
+        auto* scalar_ed = Object::New<EditorPropertyFloat>(
+                TypeCategory::Double,
+                std::make_unique<PropertyDataModel>(cache, cache.type.get_property("scalar_d")));
+        GridGeometry geom;
+        auto render = [&]() { geom = RenderWindowFrame("ScalarDoubleWin", 360.0f, [&]() { scalar_ed->OnImGuiContent(); }); };
+        render();
+        render();
+
+        const ImVec2 field_center(geom.content_start.x + 60.0f, geom.content_start.y + geom.frame_h * 0.5f);
+        ClickAndTypeInputScalar(field_center, "1.23456789098", render);
+        EXPECT_NEAR(probe->GetScalarD(), 1.23456789098, 1e-11);
+        ASSERT_TRUE(context->CanUndoSceneCommand());
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_NEAR(probe->GetScalarD(), 1.23456789012, 1e-11);
+        ASSERT_TRUE(context->RedoSceneCommand());
+        EXPECT_NEAR(probe->GetScalarD(), 1.23456789098, 1e-11);
+
+        // Blur commit (click outside without Enter) must also persist full double precision.
+        {
+            ImGuiIO& io = ImGui::GetIO();
+            io.AddMousePosEvent(field_center.x, field_center.y);
+            render();
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+            render();
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+            render();
+            io.AddInputCharactersUTF8("2.34567890123");
+            render();
+            // Click outside the input widget to blur and commit.
+            io.AddMousePosEvent(field_center.x, geom.content_start.y + geom.frame_h * 4.0f);
+            render();
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+            render();
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+            render();
+            EXPECT_NEAR(probe->GetScalarD(), 2.34567890123, 1e-11);
+        }
+        Object::Delete(scalar_ed);
+
+        auto* stepped_ed = Object::New<EditorPropertyFloat>(
+                TypeCategory::Double,
+                std::make_unique<PropertyDataModel>(cache, cache.type.get_property("stepped_d")));
+        auto render_step = [&]() {
+            geom = RenderWindowFrame("SteppedDoubleWin", 360.0f, [&]() { stepped_ed->OnImGuiContent(); });
+        };
+        render_step();
+        render_step();
+        const double before_step_drag = probe->GetSteppedD();
+        DragHorizontally(
+                ImVec2(geom.content_start.x + 60.0f, geom.content_start.y + geom.frame_h * 0.5f),
+                5.0f, 5.0f, render_step);
+        const double after_step_drag = probe->GetSteppedD();
+        EXPECT_GT(after_step_drag, before_step_drag + 0.001);
+        // Must retain digits past 6 significant digits (i.e. not rounded to %.6g).
+        EXPECT_GT(std::abs(after_step_drag - std::round(after_step_drag * 1.0e6) / 1.0e6), 1e-8);
+        Object::Delete(stepped_ed);
+
+        // 4. Inline Vector3d drag inside EditorPropertySequenceContainer preserves sub-1e-3 digits (NoRoundToFormat).
+        auto* seq_vec3_ed = Object::New<EditorPropertySequenceContainer>(
+                TypeCategory::Array,
+                std::make_unique<PropertyDataModel>(cache, cache.type.get_property("vec_vec3d")));
+        GridGeometry seq_geom;
+        auto render_seq = [&]() {
+            seq_geom = RenderWindowFrame("SeqVec3dNoRoundWin", 540.0f, [&]() {
+                seq_vec3_ed->OnImGuiContent();
+            });
+        };
+        render_seq();
+        render_seq();
+        // Expand sequence container header first.
+        {
+            ImGuiIO& io = ImGui::GetIO();
+            io.AddMousePosEvent(seq_geom.content_start.x + 12.0f,
+                                seq_geom.content_start.y + seq_geom.frame_h * 0.5f);
+            render_seq();
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, true);
+            render_seq();
+            io.AddMouseButtonEvent(ImGuiMouseButton_Left, false);
+            render_seq();
+        }
+        const ImGuiStyle& st = ImGui::GetStyle();
+        const float row0_y = seq_geom.content_start.y + seq_geom.frame_h + st.ItemSpacing.y + seq_geom.frame_h * 0.5f;
+        const float label_w = ImGui::CalcTextSize("[0]").x;
+        const ImVec2 inline_x_center(
+                seq_geom.content_start.x + st.IndentSpacing + label_w + st.ItemSpacing.x + 16.0f,
+                row0_y);
+        const double before_seq_x = probe->GetVecVec3d()[0].x();
+        DragHorizontally(inline_x_center, 5.0f, 5.0f, render_seq);
+        const double after_seq_x = probe->GetVecVec3d()[0].x();
+        EXPECT_GT(after_seq_x, before_seq_x + 0.05);
+        EXPECT_GT(std::abs(after_seq_x - std::round(after_seq_x * 1000.0) / 1000.0), 1e-4)
+                << "Inline sequence Vector3d drag must preserve precision beyond %.3f.";
+        Object::Delete(seq_vec3_ed);
+    }
+
+    Object::Delete(editor);
+    Object::Delete(tree);
+}
+
+TEST(TestEditorInteractions, S47d2cEditPersistenceUndoRedoGestureMergingProvenanceAndSaveReload) {
+    using namespace gobot;
+
+    auto scene_loader = MakeRef<ResourceFormatLoaderScene>();
+    auto scene_saver = MakeRef<ResourceFormatSaverScene>();
+    ResourceLoader::AddResourceFormatLoader(scene_loader, true);
+    ResourceSaver::AddResourceFormatSaver(scene_saver, true);
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_s47d2c_inspector_persistence_test";
+    std::error_code ec;
+    std::filesystem::remove_all(project_dir, ec);
+    std::filesystem::create_directories(project_dir, ec);
+    ASSERT_FALSE(ec);
+
+    struct ScopedCleanup {
+        std::filesystem::path dir;
+        Ref<ResourceFormatSaverScene> saver;
+        Ref<ResourceFormatLoaderScene> loader;
+        ~ScopedCleanup() {
+            if (loader.IsValid()) ResourceLoader::RemoveResourceFormatLoader(loader);
+            if (saver.IsValid()) ResourceSaver::RemoveResourceFormatSaver(saver);
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{project_dir, scene_saver, scene_loader};
+
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>();
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    InitHeadlessImGuiOnCurrentContext();
+    auto* context = editor->GetEngineContext();
+    Node* world = editor->GetEditedSceneRoot();
+    ASSERT_NE(context, nullptr);
+    ASSERT_NE(world, nullptr);
+
+    auto* node_a = Object::New<S47d2cMathPrecisionProbeNode>();
+    node_a->SetName("ProbeA");
+    world->AddChild(node_a);
+
+    auto* node_b = Object::New<S47d2cMathPrecisionProbeNode>();
+    node_b->SetName("ProbeB");
+    world->AddChild(node_b);
+
+    context->MarkSceneClean();
+
+    // 1. Default provenance & multi-select equivalence for Transform / Quaternion / Matrix types
+    //    (previously broken because Eigen::Transform & Eigen::Quaternion lack RTTR operator==).
+    {
+        Variant va(node_a);
+        Variant vb(node_b);
+        VariantCache ca(va);
+        VariantCache cb(vb);
+
+        for (const char* prop_name : {"aff3d", "iso3d", "proj3d", "quatd", "mat3d"}) {
+            PropertyDataModel single_model(ca, ca.type.get_property(prop_name));
+            EXPECT_EQ(single_model.GetProvenanceInfo().provenance, PropertyProvenance::ClassDefault) << prop_name;
+
+            PropertyDataModel multi_model({&ca, &cb}, ca.type.get_property(prop_name));
+            EXPECT_FALSE(multi_model.HasMixedValues()) << prop_name;
+        }
+
+        // Exact no-op write on Affine3d / Quaterniond must not dirty scene or push Undo command.
+        PropertyDataModel aff_model(ca, ca.type.get_property("aff3d"));
+        ASSERT_TRUE(aff_model.SetValue(Variant(Affine3d(Affine3d::Identity())), false, 0));
+        PropertyDataModel quat_model(ca, ca.type.get_property("quatd"));
+        ASSERT_TRUE(quat_model.SetValue(Variant(Quaterniond(Quaterniond::Identity())), false, 0));
+        EXPECT_FALSE(context->CanUndoSceneCommand());
+        EXPECT_FALSE(editor->IsSceneDirty());
+
+        // Sub-1e-6 double change on Affine3d marks ModifiedFromDefault and ResetToDefault restores Identity.
+        Affine3d perturbed = Affine3d::Identity();
+        perturbed(0, 0) = 1.0 + 1.0e-7;
+        ASSERT_TRUE(aff_model.SetValue(Variant(perturbed), false, 0));
+        EXPECT_EQ(aff_model.GetProvenanceInfo().provenance, PropertyProvenance::ModifiedFromDefault);
+        ASSERT_TRUE(aff_model.ResetToDefault());
+        EXPECT_TRUE(node_a->GetAff3d().matrix().isApprox(Affine3d::Identity().matrix(), 1e-12));
+
+        // Vector3d component mixed detection respects double precision (1e-7 diff is mixed).
+        node_b->SetVec3d(Vector3d(0.123456789 + 1.0e-7, 2.0, 3.0));
+        PropertyDataModel vec_multi({&ca, &cb}, ca.type.get_property("vec3d"));
+        EXPECT_TRUE(vec_multi.HasMixedVectorComponent(0));
+        EXPECT_FALSE(vec_multi.HasMixedVectorComponent(1));
+        EXPECT_FALSE(vec_multi.HasMixedVectorComponent(2));
+        node_b->SetVec3d(node_a->GetVec3d());
+    }
+
+    // 2. Container double sub-1e-6 edit persistence (previously silently dropped by VariantValuesEqual -> 1e-6).
+    context->MarkSceneClean();
+    {
+        Variant va(node_a);
+        VariantCache ca(va);
+
+        PropertyDataModel seq_prop(ca, ca.type.get_property("vec_doubles"));
+        SequenceContainerDataModel seq_model(&seq_prop);
+        ASSERT_TRUE(seq_model.SetElementValue(0, Variant(1.0 + 1.0e-8), false, 0));
+        EXPECT_DOUBLE_EQ(node_a->GetVecDoubles()[0], 1.0 + 1.0e-8);
+        ASSERT_TRUE(context->CanUndoSceneCommand());
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetVecDoubles()[0], 1.0);
+        ASSERT_TRUE(context->RedoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetVecDoubles()[0], 1.0 + 1.0e-8);
+
+        PropertyDataModel map_prop(ca, ca.type.get_property("map_doubles"));
+        AssociativeContainerDataModel map_model(&map_prop);
+        ASSERT_TRUE(map_model.SetEntryValue(Variant(std::string("k")), Variant(1.0 + 2.0e-8), false, 0));
+        EXPECT_DOUBLE_EQ(node_a->GetMapDoubles().at("k"), 1.0 + 2.0e-8);
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetMapDoubles().at("k"), 1.0);
+        ASSERT_TRUE(context->RedoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetMapDoubles().at("k"), 1.0 + 2.0e-8);
+    }
+
+    // 3. Matrix3d Undo/Redo gesture grouping: multi-frame drag = 1 Undo step; separate cell edit = 2nd Undo step.
+    context->MarkSceneClean();
+    {
+        Variant va(node_a);
+        VariantCache ca(va);
+        auto* mat3_ed = Object::New<EditorPropertyMatrix3>(
+                TypeCategory::Matrix3d,
+                std::make_unique<PropertyDataModel>(ca, ca.type.get_property("mat3d")));
+        GridGeometry geom;
+        auto render = [&]() {
+            geom = RenderWindowFrame("Mat3dUndoWin", 540.0f, [&]() { mat3_ed->OnImGuiContent(); });
+        };
+        render();
+        render();
+
+        DragHorizontally(ComputeMatrixCellCenter(geom, 3, 0, 0), 10.0f, 20.0f, render);
+        const double after_drag_00 = node_a->GetMat3d()(0, 0);
+        EXPECT_GT(after_drag_00, 2.0);
+        EXPECT_TRUE(editor->IsSceneDirty());
+
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 3, 1, 1), "0.777777777777", render);
+        EXPECT_NEAR(node_a->GetMat3d()(1, 1), 0.777777777777, 1e-11);
+        EXPECT_TRUE(editor->IsSceneDirty());
+
+        // 1st Undo reverts ONLY cell (1,1); cell (0,0) drag remains intact and scene stays dirty!
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_NEAR(node_a->GetMat3d()(1, 1), 1.0, 1e-12);
+        EXPECT_NEAR(node_a->GetMat3d()(0, 0), after_drag_00, 1e-12);
+        EXPECT_TRUE(editor->IsSceneDirty());
+
+        // 2nd Undo reverts the entire multi-frame drag on cell (0,0) in one step, restoring clean state!
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_NEAR(node_a->GetMat3d()(0, 0), 1.0, 1e-12);
+        EXPECT_FALSE(editor->IsSceneDirty());
+
+        // Redo x2 restores both edits accurately.
+        ASSERT_TRUE(context->RedoSceneCommand());
+        ASSERT_TRUE(context->RedoSceneCommand());
+        EXPECT_NEAR(node_a->GetMat3d()(0, 0), after_drag_00, 1e-12);
+        EXPECT_NEAR(node_a->GetMat3d()(1, 1), 0.777777777777, 1e-11);
+        Object::Delete(mat3_ed);
+    }
+
+    // 4. Multi-target partial read-only baseline on EditorPropertyMatrix2:
+    //    locked target 0 stays untouched while writable target 1 is edited from its own baseline.
+    {
+        node_a->SetLocked(true);
+        Matrix2d m2_locked = Matrix2d::Identity();
+        node_a->SetMat2d(m2_locked);
+        Matrix2d m2_writable = Matrix2d::Identity();
+        m2_writable(0, 0) = 3.5;
+        node_b->SetMat2d(m2_writable);
+
+        Variant va(node_a);
+        Variant vb(node_b);
+        VariantCache ca(va);
+        VariantCache cb(vb);
+        auto* mat2_ed = Object::New<EditorPropertyMatrix2>(
+                TypeCategory::Matrix2d,
+                std::make_unique<PropertyDataModel>(
+                        std::vector<VariantCache*>{&ca, &cb},
+                        ca.type.get_property("mat2d")));
+        GridGeometry geom;
+        auto render = [&]() {
+            geom = RenderWindowFrame("Mat2dPartialRoWin", 420.0f, [&]() { mat2_ed->OnImGuiContent(); });
+        };
+        render();
+        render();
+
+        CtrlClickAndTypeValue(ComputeMatrixCellCenter(geom, 2, 1, 0), "-0.444444444444", render);
+        EXPECT_TRUE(node_a->GetMat2d().isApprox(m2_locked, 1e-12));
+        EXPECT_NEAR(node_b->GetMat2d()(0, 0), 3.5, 1e-12);
+        EXPECT_NEAR(node_b->GetMat2d()(1, 0), -0.444444444444, 1e-11);
+
+        node_a->SetLocked(false);
+        Object::Delete(mat2_ed);
+    }
+
+    // 5. CreateDefaultVariantForType returns finite Identity for fixed Matrix/Transform types.
+    for (const Type& t : {
+                 Type::get<Matrix2d>(),
+                 Type::get<Matrix3d>(),
+                 Type::get<Isometry2d>(),
+                 Type::get<Isometry3d>(),
+                 Type::get<Affine2d>(),
+                 Type::get<Affine3d>(),
+                 Type::get<Projective2d>(),
+                 Type::get<Projective3d>()}) {
+        const Variant def = PropertyDataModel::CreateDefaultVariantForType(t);
+        ASSERT_TRUE(def.is_valid()) << t.get_name().to_string();
+        EXPECT_TRUE(PackedScene::VariantHasOnlyFiniteNumbers(def)) << t.get_name().to_string();
+    }
+
+    // 6. Full .jscn Save -> Reload round-trip preserves full double precision across math properties.
+    {
+        Matrix2d m2;
+        m2 << 1.111111111111, 2.222222222222,
+              -3.333333333333, 4.444444444444;
+        node_a->SetMat2d(m2);
+
+        Affine3d a3 = Affine3d::Identity();
+        a3.linear()(0, 0) = 2.718281828459;
+        a3.linear()(1, 2) = -0.123456789012;
+        a3.translation() << 10.123456789012, -20.234567890123, 30.345678901234;
+        node_a->SetAff3d(a3);
+
+        Projective3d p3 = Projective3d::Identity();
+        p3.matrix()(0, 2) = 0.456789012345;
+        node_a->SetProj3d(p3);
+
+        Ref<PackedScene> packed = MakeRef<PackedScene>();
+        ASSERT_TRUE(packed->Pack(world));
+        ASSERT_TRUE(ResourceSaver::Save(packed, "res://s47d2c_roundtrip.jscn"));
+
+        Ref<PackedScene> reloaded = dynamic_pointer_cast<PackedScene>(
+                ResourceLoader::Load("res://s47d2c_roundtrip.jscn", "", ResourceFormatLoader::CacheMode::Ignore));
+        ASSERT_TRUE(reloaded.IsValid());
+        Node* inst_root = reloaded->Instantiate();
+        ASSERT_NE(inst_root, nullptr);
+        auto* reloaded_a = Object::PointerCastTo<S47d2cMathPrecisionProbeNode>(
+                inst_root->GetNodeOrNull(NodePath("ProbeA")));
+        ASSERT_NE(reloaded_a, nullptr);
+
+        EXPECT_TRUE(reloaded_a->GetMat2d().isApprox(m2, 1e-12));
+        EXPECT_TRUE(reloaded_a->GetMat3d().isApprox(node_a->GetMat3d(), 1e-12));
+        EXPECT_TRUE(reloaded_a->GetVecXd().isApprox(node_a->GetVecXd(), 1e-12));
+        EXPECT_TRUE(reloaded_a->GetMatXd().isApprox(node_a->GetMatXd(), 1e-12));
+        EXPECT_TRUE(reloaded_a->GetAff3d().matrix().isApprox(a3.matrix(), 1e-12));
+        EXPECT_TRUE(reloaded_a->GetProj3d().matrix().isApprox(p3.matrix(), 1e-12));
+        EXPECT_TRUE(reloaded_a->GetVec3d().isApprox(node_a->GetVec3d(), 1e-12));
+        EXPECT_DOUBLE_EQ(reloaded_a->GetScalarD(), node_a->GetScalarD());
+        EXPECT_DOUBLE_EQ(reloaded_a->GetVecDoubles()[0], 1.0 + 1.0e-8);
+        EXPECT_DOUBLE_EQ(reloaded_a->GetMapDoubles().at("k"), 1.0 + 2.0e-8);
+
+        Object::Delete(inst_root);
+    }
+
+    Object::Delete(editor);
+    Object::Delete(tree);
+}

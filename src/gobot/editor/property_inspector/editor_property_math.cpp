@@ -13,6 +13,10 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <string>
+#include <type_traits>
+
+#include <fmt/format.h>
 
 namespace gobot {
 namespace {
@@ -37,6 +41,32 @@ constexpr std::array<AxisVisualStyle, 4> kQuaternionAxisStyles = {{
         {"qy", "##QY", {0.2f, 0.7f, 0.2f, 1.0f}, {0.3f, 0.8f, 0.3f, 1.0f}, {0.2f, 0.7f, 0.2f, 1.0f}},
         {"qz", "##QZ", {0.1f, 0.25f, 0.8f, 1.0f}, {0.2f, 0.35f, 0.9f, 1.0f}, {0.1f, 0.25f, 0.8f, 1.0f}},
         {"qw", "##QW", {0.54f, 0.17f, 0.89f, 1.0f}, {0.66f, 0.29f, 0.95f, 1.0f}, {0.54f, 0.17f, 0.89f, 1.0f}},
+}};
+
+struct MatrixCellSpec {
+    int row;
+    int col;
+    const char* label;
+    const char* drag_id;
+};
+
+constexpr std::array<MatrixCellSpec, 4> kMatrix2Cells = {{
+        {0, 0, "xx", "##XX"},
+        {0, 1, "xy", "##XY"},
+        {1, 0, "yx", "##YX"},
+        {1, 1, "yy", "##YY"},
+}};
+
+constexpr std::array<MatrixCellSpec, 9> kMatrix3Cells = {{
+        {0, 0, "xx", "##XX"},
+        {0, 1, "xy", "##XY"},
+        {0, 2, "xz", "##XZ"},
+        {1, 0, "yx", "##YX"},
+        {1, 1, "yy", "##YY"},
+        {1, 2, "yz", "##YZ"},
+        {2, 0, "zx", "##ZX"},
+        {2, 1, "zy", "##ZY"},
+        {2, 2, "zz", "##ZZ"},
 }};
 
 template <typename QuatT>
@@ -65,11 +95,13 @@ void NormalizeQuaternionSafely(QuatT& q) {
 }
 
 template <typename Scalar>
-bool DrawVectorComponentScalar(const char* drag_id,
-                               Scalar* value,
-                               const PropertyInfo& info) {
+bool DrawMathCellScalar(const char* drag_id,
+                        Scalar* value,
+                        float default_speed,
+                        const PropertyInfo& info,
+                        bool clamp_unit_interval = false) {
     ImGuiDataType data_type = ImGuiDataType_Float;
-    const char* format = "%.3g";
+    const char* format = "%.3f";
     if constexpr (std::is_same_v<Scalar, int>) {
         data_type = ImGuiDataType_S32;
         format = "%d";
@@ -81,12 +113,22 @@ bool DrawVectorComponentScalar(const char* drag_id,
         format = "%.3f";
     }
 
-    float speed = 0.1f;
+    float speed = default_speed;
     Scalar min_v = std::numeric_limits<Scalar>::lowest();
     Scalar max_v = std::numeric_limits<Scalar>::max();
     const void* p_min = nullptr;
     const void* p_max = nullptr;
-    ImGuiSliderFlags flags = ImGuiSliderFlags_None;
+    ImGuiSliderFlags flags = std::is_floating_point_v<Scalar>
+            ? ImGuiSliderFlags_NoRoundToFormat
+            : ImGuiSliderFlags_None;
+
+    if (clamp_unit_interval) {
+        min_v = static_cast<Scalar>(-1);
+        max_v = static_cast<Scalar>(1);
+        p_min = &min_v;
+        p_max = &max_v;
+        flags |= ImGuiSliderFlags_AlwaysClamp;
+    }
 
     if (info.range.has_value()) {
         const PropertyRange& range = *info.range;
@@ -106,13 +148,55 @@ bool DrawVectorComponentScalar(const char* drag_id,
         }
     }
 
-    const bool changed = ImGui::DragScalar(drag_id, data_type, value, speed, p_min, p_max, format, flags);
+    Scalar edited = *value;
+    const bool changed = ImGui::DragScalar(drag_id, data_type, &edited, speed, p_min, p_max, format, flags);
     if constexpr (std::is_floating_point_v<Scalar>) {
-        if (changed && !std::isfinite(*value)) {
+        if (changed && !std::isfinite(edited)) {
             return false;
         }
     }
+    if (changed) {
+        *value = edited;
+    }
     return changed;
+}
+
+template <typename Scalar>
+bool DrawVectorComponentScalar(const char* drag_id,
+                               Scalar* value,
+                               const PropertyInfo& info) {
+    return DrawMathCellScalar(drag_id, value, 0.1f, info, false);
+}
+
+std::uint64_t TrackCellEditGesture(int cell_index,
+                                   bool changed,
+                                   std::uint64_t* active_gesture_id,
+                                   int* active_gesture_cell) {
+    const bool activated = ImGui::IsItemActivated();
+    const bool active = ImGui::IsItemActive();
+    if (activated) {
+        *active_gesture_id = PropertyDataModel::AllocateEditGestureId();
+        *active_gesture_cell = cell_index;
+    }
+
+    std::uint64_t gesture_id = 0;
+    if (changed) {
+        if (*active_gesture_cell == cell_index && *active_gesture_id != 0) {
+            gesture_id = *active_gesture_id;
+        } else {
+            gesture_id = PropertyDataModel::AllocateEditGestureId();
+            if (active) {
+                *active_gesture_id = gesture_id;
+                *active_gesture_cell = cell_index;
+            }
+        }
+    }
+
+    if (!active && *active_gesture_cell == cell_index) {
+        *active_gesture_id = 0;
+        *active_gesture_cell = -1;
+    }
+    return gesture_id;
 }
 
 bool ParseMixedComponentDouble(const std::string& text, double* out_val) {
@@ -251,10 +335,69 @@ void DrawFixedVectorEditor(PropertyDataModel* model,
     ImGui::PopStyleVar();
 }
 
+template <int Dim, typename MatrixLikeT>
+void DrawFixedMatrixGridEditor(PropertyDataModel* model,
+                               MatrixLikeT& matrix,
+                               float default_speed,
+                               bool clamp_unit_interval,
+                               std::uint64_t* active_gesture_id,
+                               int* active_gesture_cell) {
+    static_assert(Dim == 2 || Dim == 3, "DrawFixedMatrixGridEditor supports 2x2 and 3x3 grids.");
+    const PropertyInfo& info = model->GetPropertyInfo();
+    const ImVec2 inner_spacing = ImGui::GetStyle().ItemInnerSpacing;
+    const float avail_x = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    const float col_gap = inner_spacing.x;
+    const float cell_width = (avail_x - col_gap * static_cast<float>(Dim - 1)) / static_cast<float>(Dim);
+    const float frame_height = ImGui::GetFrameHeight();
+    const ImVec2 button_size = {frame_height + 3.0f, frame_height};
+    const float input_width = std::max(1.0f, cell_width - button_size.x);
+
+    const auto& cells = [&]() -> const auto& {
+        if constexpr (Dim == 2) {
+            return kMatrix2Cells;
+        } else {
+            return kMatrix3Cells;
+        }
+    }();
+
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, inner_spacing);
+    for (int cell_idx = 0; cell_idx < Dim * Dim; ++cell_idx) {
+        const MatrixCellSpec& spec = cells[static_cast<std::size_t>(cell_idx)];
+        if (spec.col > 0) {
+            ImGui::SameLine(0.0f, col_gap);
+        }
+        const auto& col_style = kAxisStyles[static_cast<std::size_t>(spec.col)];
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0.0f, inner_spacing.y});
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{1.0f, 1.0f, 1.0f, 1.0f});
+        ImGui::PushStyleColor(ImGuiCol_Button, col_style.normal);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, col_style.hovered);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, col_style.active);
+        ImGui::Button(spec.label, button_size);
+        ImGui::PopStyleColor(4);
+        ImGui::SameLine(0.0f, 0.0f);
+        ImGui::SetNextItemWidth(input_width);
+
+        using Scalar = typename MatrixLikeT::Scalar;
+        Scalar cell = matrix(spec.row, spec.col);
+        const bool changed = DrawMathCellScalar(spec.drag_id, &cell, default_speed, info, clamp_unit_interval);
+        const std::uint64_t gesture_id =
+                TrackCellEditGesture(cell_idx, changed, active_gesture_id, active_gesture_cell);
+        if (changed) {
+            matrix(spec.row, spec.col) = cell;
+            model->SetValue(matrix, true, gesture_id);
+        }
+        ImGui::PopStyleVar();
+    }
+    ImGui::PopStyleVar();
+}
+
 } // namespace
 
 void EditorPropertyVector2::OnImGuiContent() {
     const Variant baseline = property_data_model_->GetEditableBaselineValue();
+    if (!baseline.is_valid()) {
+        return;
+    }
     if (type_category_ == TypeCategory::Vector2i) {
         data_ = baseline.convert<Vector2i>();
     } else if (type_category_ == TypeCategory::Vector2f) {
@@ -263,16 +406,21 @@ void EditorPropertyVector2::OnImGuiContent() {
         data_ = baseline.convert<Vector2d>();
     }
 
+    ImGui::PushID(GetImGuiID().c_str());
     std::visit([this](auto&& arg) {
         DrawFixedVectorEditor<std::decay_t<decltype(arg)>, 2>(
                 property_data_model_, arg, active_gesture_ids_, mixed_input_bufs_);
     }, data_);
+    ImGui::PopID();
 }
 
 ///////////////////////////////////////////////////////////////////
 
 void EditorPropertyVector3::OnImGuiContent() {
     const Variant baseline = property_data_model_->GetEditableBaselineValue();
+    if (!baseline.is_valid()) {
+        return;
+    }
     if (type_category_ == TypeCategory::Vector3i) {
         data_ = baseline.convert<Vector3i>();
     } else if (type_category_ == TypeCategory::Vector3f) {
@@ -281,16 +429,21 @@ void EditorPropertyVector3::OnImGuiContent() {
         data_ = baseline.convert<Vector3d>();
     }
 
+    ImGui::PushID(GetImGuiID().c_str());
     std::visit([this](auto&& arg) {
         DrawFixedVectorEditor<std::decay_t<decltype(arg)>, 3>(
                 property_data_model_, arg, active_gesture_ids_, mixed_input_bufs_);
     }, data_);
+    ImGui::PopID();
 }
 
 ///////////////////////////////////////////////////////////////////
 
 void EditorPropertyVector4::OnImGuiContent() {
     const Variant baseline = property_data_model_->GetEditableBaselineValue();
+    if (!baseline.is_valid()) {
+        return;
+    }
     if (type_category_ == TypeCategory::Vector4i) {
         data_ = baseline.convert<Vector4i>();
     } else if (type_category_ == TypeCategory::Vector4f) {
@@ -299,10 +452,12 @@ void EditorPropertyVector4::OnImGuiContent() {
         data_ = baseline.convert<Vector4d>();
     }
 
+    ImGui::PushID(GetImGuiID().c_str());
     std::visit([this](auto&& arg) {
         DrawFixedVectorEditor<std::decay_t<decltype(arg)>, 4>(
                 property_data_model_, arg, active_gesture_ids_, mixed_input_bufs_);
     }, data_);
+    ImGui::PopID();
 }
 
 ///////////////////////////////////////////////////////////////////
@@ -342,6 +497,9 @@ EditorPropertyQuaternion::ComputeFieldLayout(float available_width,
 
 void EditorPropertyQuaternion::OnImGuiContent() {
     const Variant baseline = property_data_model_->GetEditableBaselineValue();
+    if (!baseline.is_valid()) {
+        return;
+    }
     if (type_category_ == TypeCategory::Quaternionf) {
         data_ = baseline.convert<Quaternionf>();
     } else if (type_category_ == TypeCategory::Quaterniond) {
@@ -360,6 +518,7 @@ void EditorPropertyQuaternion::OnImGuiContent() {
     const float avail_width = std::max(1.0f, ImGui::GetContentRegionAvail().x);
     last_layout_ = ComputeFieldLayout(avail_width, button_width, min_value_width, inner_item_spacing.x);
 
+    ImGui::PushID(GetImGuiID().c_str());
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, inner_item_spacing);
 
     for (int axis = 0; axis < 4; ++axis) {
@@ -390,7 +549,7 @@ void EditorPropertyQuaternion::OnImGuiContent() {
                 if (last_edit_mode && !free_edit_mode_) {
                     std::visit([this](auto&& arg) {
                         NormalizeQuaternionSafely(arg);
-                        property_data_model_->SetValue(arg);
+                        property_data_model_->SetValue(arg, false, 0);
                     }, data_);
                 }
                 ImGui::EndPopup();
@@ -451,929 +610,230 @@ void EditorPropertyQuaternion::OnImGuiContent() {
     }
 
     ImGui::PopStyleVar();
+    ImGui::PopID();
 }
 
 ////////////////////////////////////////////////////////////////////
 
 void EditorPropertyMatrix2::OnImGuiContent() {
+    const Variant baseline = property_data_model_->GetEditableBaselineValue();
+    if (!baseline.is_valid()) {
+        return;
+    }
     if (type_category_ == TypeCategory::Matrix2i) {
-        data_ = property_data_model_->GetValue().convert<Matrix2i>();
+        data_ = baseline.convert<Matrix2i>();
     } else if (type_category_ == TypeCategory::Matrix2f) {
-        data_ = property_data_model_->GetValue().convert<Matrix2f>();
+        data_ = baseline.convert<Matrix2f>();
     } else if (type_category_ == TypeCategory::Matrix2d) {
-        data_ = property_data_model_->GetValue().convert<Matrix2d>();
+        data_ = baseline.convert<Matrix2d>();
     }
 
-    auto divided_width = ImGui::GetContentRegionAvail().x / 2.0f;
-
-    float frame_height = ImGui::GetFrameHeight();
-    ImVec2 button_size = { frame_height + 3.0f, frame_height };
-
-    ImVec2 innerItemSpacing = ImGui::GetStyle().ItemInnerSpacing;
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, innerItemSpacing);
-
-    // XX
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{1.0f, 1.0f, 1.0f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{0.9f, 0.2f, 0.2f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::Button("xx", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Matrix2i>) {
-                int xx = arg(0, 0);
-                if(ImGui::DragInt("##XX", &xx, 0.1f, 0.0f, 0.0f)) {
-                    arg(0, 0) = xx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix2f>) {
-                float xx = arg(0, 0);
-                if(ImGui::DragFloat("##XX", &xx, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(0, 0) = xx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix2d>) {
-                float xx = arg(0, 0);
-                if(ImGui::DragFloat("##XX", &xx, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(0, 0) = xx;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::SameLine();
-
-    // XY
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{ 0.3f, 0.8f, 0.3f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::Button("xy", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Matrix2i>) {
-                int xy = arg(0, 1);
-                if(ImGui::DragInt("##XY", &xy, 0.1f, 0.0f, 0.0f)) {
-                    arg(0, 1) = xy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix2f>) {
-                float xy = arg(0, 1);
-                if(ImGui::DragFloat("##XY", &xy, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(0, 1) = xy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix2d>) {
-                float xy = arg(0, 1);
-                if(ImGui::DragFloat("##XY", &xy, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(0, 1) = xy;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    // YX
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{1.0f, 1.0f, 1.0f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{0.9f, 0.2f, 0.2f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::Button("yx", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Matrix2i>) {
-                int yz = arg(1, 0);
-                if(ImGui::DragInt("##YX", &yz, 0.1f, 0.0f, 0.0f)) {
-                    arg(1, 0) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix2f>) {
-                float yz = arg(1, 0);
-                if(ImGui::DragFloat("##YX", &yz, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(1, 0) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix2d>) {
-                float yz = arg(1, 0);
-                if(ImGui::DragFloat("##XY", &yz, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(1, 0) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::SameLine();
-
-    // YY
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{ 0.3f, 0.8f, 0.3f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::Button("yy", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Matrix2i>) {
-                int yy = arg(1, 1);
-                if(ImGui::DragInt("##YY", &yy, 0.1f, 0.0f, 0.0f)) {
-                    arg(1, 1) = yy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix2f>) {
-                float yy = arg(1, 1);
-                if(ImGui::DragFloat("##YY", &yy, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(1, 1) = yy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix2d>) {
-                float yy = arg(1, 1);
-                if(ImGui::DragFloat("##YY", &yy, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(1, 1) = yy;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::PopStyleVar();
-
+    ImGui::PushID(GetImGuiID().c_str());
+    std::visit([this](auto&& arg) {
+        DrawFixedMatrixGridEditor<2>(
+                property_data_model_, arg, 0.1f, false, &active_gesture_id_, &active_gesture_cell_);
+    }, data_);
+    ImGui::PopID();
 }
 
 /////////////////////////////////////////////////////////////////////
 
 void EditorPropertyMatrix3::OnImGuiContent() {
+    const Variant baseline = property_data_model_->GetEditableBaselineValue();
+    if (!baseline.is_valid()) {
+        return;
+    }
     if (type_category_ == TypeCategory::Matrix3i) {
-        data_ = property_data_model_->GetValue().convert<Matrix3i>();
+        data_ = baseline.convert<Matrix3i>();
     } else if (type_category_ == TypeCategory::Matrix3f) {
-        data_ = property_data_model_->GetValue().convert<Matrix3f>();
+        data_ = baseline.convert<Matrix3f>();
     } else if (type_category_ == TypeCategory::Matrix3d) {
-        data_ = property_data_model_->GetValue().convert<Matrix3d>();
+        data_ = baseline.convert<Matrix3d>();
     }
 
-    auto divided_width = ImGui::GetContentRegionAvail().x / 3.0f;
-
-    float frame_height = ImGui::GetFrameHeight();
-    ImVec2 button_size = { frame_height + 3.0f, frame_height };
-
-    ImVec2 innerItemSpacing = ImGui::GetStyle().ItemInnerSpacing;
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, innerItemSpacing);
-
-    // XX
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{1.0f, 1.0f, 1.0f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{0.9f, 0.2f, 0.2f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::Button("xx", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Matrix3i>) {
-                int xx = arg(0, 0);
-                if(ImGui::DragInt("##XX", &xx, 0.1f, 0.0f, 0.0f)) {
-                    arg(0, 0) = xx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix3f>) {
-                float xx = arg(0, 0);
-                if(ImGui::DragFloat("##XX", &xx, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(0, 0) = xx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix3d>) {
-                float xx = arg(0, 0);
-                if(ImGui::DragFloat("##XX", &xx, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(0, 0) = xx;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::SameLine();
-
-    // XY
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{ 0.3f, 0.8f, 0.3f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::Button("xy", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Matrix3i>) {
-                int xy = arg(0, 1);
-                if(ImGui::DragInt("##XY", &xy, 0.1f, 0.0f, 0.0f)) {
-                    arg(0, 1) = xy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix3f>) {
-                float xy = arg(0, 1);
-                if(ImGui::DragFloat("##XY", &xy, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(0, 1) = xy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix3d>) {
-                float xy = arg(0, 1);
-                if(ImGui::DragFloat("##XY", &xy, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(0, 1) = xy;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::SameLine();
-
-    // XZ
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{ 0.1f, 0.25f, 0.8f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{ 0.2f, 0.35f, 0.9f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 0.1f, 0.25f, 0.8f, 1.0f });
-        ImGui::Button("xz", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Matrix3i>) {
-                int xz = arg(0, 2);
-                if(ImGui::DragInt("##XZ", &xz, 0.1f, 0.0f, 0.0f)) {
-                    arg(0, 2) = xz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix3f>) {
-                float xz = arg(0, 2);
-                if(ImGui::DragFloat("##XZ", &xz, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(0, 2) = xz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix3d>) {
-                float xz = arg(0, 2);
-                if(ImGui::DragFloat("##XZ", &xz, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(0, 1) = xz;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    // YX
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{1.0f, 1.0f, 1.0f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{0.9f, 0.2f, 0.2f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::Button("yx", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Matrix3i>) {
-                int yz = arg(1, 0);
-                if(ImGui::DragInt("##YX", &yz, 0.1f, 0.0f, 0.0f)) {
-                    arg(1, 0) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix3f>) {
-                float yz = arg(1, 0);
-                if(ImGui::DragFloat("##YX", &yz, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(1, 0) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix3d>) {
-                float yz = arg(1, 0);
-                if(ImGui::DragFloat("##YX", &yz, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(1, 0) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::SameLine();
-
-    // YY
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{ 0.3f, 0.8f, 0.3f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::Button("yy", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Matrix3i>) {
-                int yy = arg(1, 1);
-                if(ImGui::DragInt("##YY", &yy, 0.1f, 0.0f, 0.0f)) {
-                    arg(1, 1) = yy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix3f>) {
-                float yy = arg(1, 1);
-                if(ImGui::DragFloat("##YY", &yy, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(1, 1) = yy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix3d>) {
-                float yy = arg(1, 1);
-                if(ImGui::DragFloat("##YY", &yy, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(1, 1) = yy;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::SameLine();
-
-    // YZ
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{ 0.1f, 0.25f, 0.8f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{ 0.2f, 0.35f, 0.9f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 0.1f, 0.25f, 0.8f, 1.0f });
-        ImGui::Button("yz", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Matrix3i>) {
-                int yz = arg(1, 2);
-                if(ImGui::DragInt("##YZ", &yz, 0.1f, 0.0f, 0.0f)) {
-                    arg(1, 2) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix3f>) {
-                float yz = arg(1, 2);
-                if(ImGui::DragFloat("##YZ", &yz, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(1, 2) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix3d>) {
-                float yz = arg(1, 2);
-                if(ImGui::DragFloat("##YZ", &yz, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(1, 2) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    // ZX
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{1.0f, 1.0f, 1.0f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{0.9f, 0.2f, 0.2f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::Button("zx", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Matrix3i>) {
-                int zx = arg(2, 0);
-                if(ImGui::DragInt("##ZX", &zx, 0.1f, 0.0f, 0.0f)) {
-                    arg(2, 0) = zx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix3f>) {
-                float zx = arg(2, 0);
-                if(ImGui::DragFloat("##ZX", &zx, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(2, 0) = zx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix3d>) {
-                float zx = arg(2, 0);
-                if(ImGui::DragFloat("##ZY", &zx, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(2, 0) = zx;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::SameLine();
-
-    // ZY
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{ 0.3f, 0.8f, 0.3f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::Button("zy", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Matrix3i>) {
-                int zy = arg(2, 1);
-                if(ImGui::DragInt("##ZY", &zy, 0.1f, 0.0f, 0.0f)) {
-                    arg(2, 1) = zy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix3f>) {
-                float zy = arg(2, 1);
-                if(ImGui::DragFloat("##ZY", &zy, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(2, 1) = zy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix3d>) {
-                float zy = arg(2, 1);
-                if(ImGui::DragFloat("##ZY", &zy, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(2, 1) = zy;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::SameLine();
-
-    // ZZ
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{ 0.1f, 0.25f, 0.8f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{ 0.2f, 0.35f, 0.9f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 0.1f, 0.25f, 0.8f, 1.0f });
-        ImGui::Button("zz", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Matrix3i>) {
-                int zz = arg(2, 2);
-                if(ImGui::DragInt("##ZZ", &zz, 0.1f, 0.0f, 0.0f)) {
-                    arg(2, 2) = zz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix3f>) {
-                float zz = arg(2, 2);
-                if(ImGui::DragFloat("##ZZ", &zz, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(2, 2) = zz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Matrix3d>) {
-                float zz = arg(2, 2);
-                if(ImGui::DragFloat("##ZZ", &zz, 0.1f, 0.0f, 0.0f, "%.2f")) {
-                    arg(2, 2) = zz;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::PopStyleVar();
-
+    ImGui::PushID(GetImGuiID().c_str());
+    std::visit([this](auto&& arg) {
+        DrawFixedMatrixGridEditor<3>(
+                property_data_model_, arg, 0.1f, false, &active_gesture_id_, &active_gesture_cell_);
+    }, data_);
+    ImGui::PopID();
 }
 
 //////////////////////////////////////////////////////////////////////////////
 
 void EditorPropertyTransform2::OnImGuiContent() {
+    const Variant baseline = property_data_model_->GetEditableBaselineValue();
+    if (!baseline.is_valid()) {
+        return;
+    }
     if (type_category_ == TypeCategory::Isometry2f) {
-        data_ = property_data_model_->GetValue().convert<Isometry2f>();
+        data_ = baseline.convert<Isometry2f>();
     } else if (type_category_ == TypeCategory::Isometry2d) {
-        data_ = property_data_model_->GetValue().convert<Isometry2d>();
+        data_ = baseline.convert<Isometry2d>();
     } else if (type_category_ == TypeCategory::Affine2f) {
-        data_ = property_data_model_->GetValue().convert<Affine2f>();
+        data_ = baseline.convert<Affine2f>();
     } else if (type_category_ == TypeCategory::Affine2d) {
-        data_ = property_data_model_->GetValue().convert<Affine2d>();
+        data_ = baseline.convert<Affine2d>();
     } else if (type_category_ == TypeCategory::Projective2f) {
-        data_ = property_data_model_->GetValue().convert<Projective2f>();
+        data_ = baseline.convert<Projective2f>();
     } else if (type_category_ == TypeCategory::Projective2d) {
-        data_ = property_data_model_->GetValue().convert<Projective2d>();
+        data_ = baseline.convert<Projective2d>();
     }
 
-    auto divided_width = ImGui::GetContentRegionAvail().x / 2.0f;
-
-    float frame_height = ImGui::GetFrameHeight();
-    ImVec2 button_size = { frame_height + 3.0f, frame_height };
-
-    ImVec2 innerItemSpacing = ImGui::GetStyle().ItemInnerSpacing;
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, innerItemSpacing);
-
-    // XX
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{1.0f, 1.0f, 1.0f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{0.9f, 0.2f, 0.2f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::Button("xx", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Isometry2f>) {
-                float xx = arg(0, 0);
-                if(ImGui::DragFloat("##XX", &xx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 0) = xx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Isometry2d>) {
-                float xx = arg(0, 0);
-                if(ImGui::DragFloat("##XX", &xx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 0) = xx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine2f>) {
-                float xx = arg(0, 0);
-                if(ImGui::DragFloat("##XX", &xx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 0) = xx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine2d>) {
-                float xx = arg(0, 0);
-                if(ImGui::DragFloat("##XX", &xx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 0) = xx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective2f>) {
-                float xx = arg(0, 0);
-                if(ImGui::DragFloat("##XX", &xx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 0) = xx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective2d>) {
-                float xx = arg(0, 0);
-                if(ImGui::DragFloat("##XX", &xx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 0) = xx;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::SameLine();
-
-    // XY
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{ 0.3f, 0.8f, 0.3f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::Button("xy", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Isometry2f>) {
-                float xy = arg(0, 1);
-                if(ImGui::DragFloat("##XY", &xy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 1) = xy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Isometry2d>) {
-                float xy = arg(0, 1);
-                if(ImGui::DragFloat("##XY", &xy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 1) = xy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine2f>) {
-                float xy = arg(0, 1);
-                if(ImGui::DragFloat("##XY", &xy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 1) = xy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine2d>) {
-                float xy = arg(0, 1);
-                if(ImGui::DragFloat("##XY", &xy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 1) = xy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective2f>) {
-                float xy = arg(0, 1);
-                if(ImGui::DragFloat("##XY", &xy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 1) = xy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective2d>) {
-                float xy = arg(0, 1);
-                if(ImGui::DragFloat("##XY", &xy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 1) = xy;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    // YX
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{1.0f, 1.0f, 1.0f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{0.9f, 0.2f, 0.2f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::Button("yx", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Isometry2f>) {
-                float yz = arg(1, 0);
-                if(ImGui::DragFloat("##YX", &yz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 0) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Isometry2d>) {
-                float yz = arg(1, 0);
-                if(ImGui::DragFloat("##YX", &yz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 0) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine2f>) {
-                float yz = arg(1, 0);
-                if(ImGui::DragFloat("##XY", &yz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 0) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine2d>) {
-                float yz = arg(1, 0);
-                if(ImGui::DragFloat("##XY", &yz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 0) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective2f>) {
-                float yz = arg(1, 0);
-                if(ImGui::DragFloat("##XY", &yz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 0) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective2d>) {
-                float yz = arg(1, 0);
-                if(ImGui::DragFloat("##XY", &yz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 0) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::SameLine();
-
-    // YY
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{ 0.3f, 0.8f, 0.3f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::Button("yy", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Isometry2f>) {
-                float yy = arg(1, 1);
-                if(ImGui::DragFloat("##YY", &yy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 1) = yy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Isometry2d>) {
-                float yy = arg(1, 1);
-                if(ImGui::DragFloat("##YY", &yy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 1) = yy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine2f>) {
-                float yy = arg(1, 1);
-                if(ImGui::DragFloat("##YY", &yy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 1) = yy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine2d>) {
-                float yy = arg(1, 1);
-                if(ImGui::DragFloat("##YY", &yy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 1) = yy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective2f>) {
-                float yy = arg(1, 1);
-                if(ImGui::DragFloat("##YY", &yy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 1) = yy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective2d>) {
-                float yy = arg(1, 1);
-                if(ImGui::DragFloat("##YY", &yy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 1) = yy;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::PopStyleVar();
-
+    ImGui::PushID(GetImGuiID().c_str());
+    std::visit([this](auto&& arg) {
+        using T = std::decay_t<decltype(arg)>;
+        constexpr bool kIsIsometry = std::is_same_v<T, Isometry2f> || std::is_same_v<T, Isometry2d>;
+        DrawFixedMatrixGridEditor<2>(
+                property_data_model_, arg, 0.01f, kIsIsometry, &active_gesture_id_, &active_gesture_cell_);
+    }, data_);
+    ImGui::PopID();
 }
 
 //////////////////////////////////////////////////////////////
 
 void EditorPropertyVectorX::OnImGuiContent() {
+    const Variant baseline = property_data_model_->GetEditableBaselineValue();
+    if (!baseline.is_valid()) {
+        return;
+    }
     if (type_category_ == TypeCategory::VectorXi) {
-        auto matrix = property_data_model_->GetValue().convert<VectorXi>();
-        rows_ = matrix.size();
-        data_ = matrix;
+        auto vec = baseline.convert<VectorXi>();
+        rows_ = static_cast<int>(vec.size());
+        data_ = std::move(vec);
     } else if (type_category_ == TypeCategory::VectorXf) {
-        auto matrix = property_data_model_->GetValue().convert<VectorXf>();
-        rows_ = matrix.size();
-        data_ = matrix;
+        auto vec = baseline.convert<VectorXf>();
+        rows_ = static_cast<int>(vec.size());
+        data_ = std::move(vec);
     } else if (type_category_ == TypeCategory::VectorXd) {
-        auto matrix = property_data_model_->GetValue().convert<VectorXd>();
-        rows_ = matrix.size();
-        data_ = matrix;
+        auto vec = baseline.convert<VectorXd>();
+        rows_ = static_cast<int>(vec.size());
+        data_ = std::move(vec);
     }
 
-    auto divided_width = ImGui::GetContentRegionAvail().x;
-
-    float frame_height = ImGui::GetFrameHeight();
-    ImVec2 button_size = { frame_height + 3.0f, frame_height };
-
-    ImVec2 innerItemSpacing = ImGui::GetStyle().ItemInnerSpacing;
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, innerItemSpacing);
-
-    for (int i = 0; i < rows_; i++ ) {
-        {
-            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{ 0.59f, 0.71f, 0.26f, 1.0f });
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{ 0.5f, 0.9f, 0.5f, 1.0f });
-            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 0.6f, 0.7f, 0.5f, 1.0f });
-            ImGui::Button(std::to_string(i).c_str(), button_size);
-            ImGui::PopStyleColor(4);
-            ImGui::SameLine();
-            ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-            std::visit([i, this](auto&& arg) {
-                using T = std::decay_t<decltype(arg)>;
-                if constexpr (std::is_same_v<T, VectorXi>) {
-                    int data = arg[i];
-                    if(ImGui::DragInt(fmt::format("##{}", i).c_str(), &data, 0.01f, 0.0f, 0.0f)) {
-                        arg[i] = data;
-                        property_data_model_->SetValue(arg);
-                    }
-                } else if constexpr (std::is_same_v<T, VectorXf>) {
-                    float data = arg[i];
-                    if(ImGui::DragFloat(fmt::format("##{}", i).c_str(), &data, 0.01f, 0.0f, 0.0f, "%.2f")) {
-                        arg[i] = data;
-                        property_data_model_->SetValue(arg);
-                    }
-                } else if constexpr (std::is_same_v<T, VectorXd>) {
-                    float data = arg[i];
-                    if(ImGui::DragFloat(fmt::format("##{}", i).c_str(), &data, 0.01f, 0.0f, 0.0f, "%.2f")) {
-                        arg[i] = data;
-                        property_data_model_->SetValue(arg);
-                    }
-                }
-            }, data_);
-            ImGui::PopStyleVar();
-        }
+    ImGui::PushID(GetImGuiID().c_str());
+    if (rows_ <= 0) {
+        ImGui::TextDisabled("Empty (0)");
+        ImGui::PopID();
+        return;
     }
 
+    const PropertyInfo& info = property_data_model_->GetPropertyInfo();
+    const float avail_x = std::max(1.0f, ImGui::GetContentRegionAvail().x);
+    const float frame_height = ImGui::GetFrameHeight();
+    const ImVec2 button_size = {frame_height + 3.0f, frame_height};
+    const float input_width = std::max(1.0f, avail_x - button_size.x);
+    const ImVec2 inner_spacing = ImGui::GetStyle().ItemInnerSpacing;
+
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, inner_spacing);
+    for (int i = 0; i < rows_; ++i) {
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0.0f, inner_spacing.y});
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{1.0f, 1.0f, 1.0f, 1.0f});
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{0.59f, 0.71f, 0.26f, 1.0f});
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{0.5f, 0.9f, 0.5f, 1.0f});
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{0.6f, 0.7f, 0.5f, 1.0f});
+        ImGui::Button(std::to_string(i).c_str(), button_size);
+        ImGui::PopStyleColor(4);
+        ImGui::SameLine(0.0f, 0.0f);
+        ImGui::SetNextItemWidth(input_width);
+
+        std::visit([i, &info, this](auto&& arg) {
+            using T = std::decay_t<decltype(arg)>;
+            using Scalar = typename T::Scalar;
+            Scalar cell = arg[i];
+            const std::string drag_id = fmt::format("##{}", i);
+            const bool changed = DrawMathCellScalar(drag_id.c_str(), &cell, 0.01f, info, false);
+            const std::uint64_t gesture_id =
+                    TrackCellEditGesture(i, changed, &active_gesture_id_, &active_gesture_cell_);
+            if (changed) {
+                arg[i] = cell;
+                property_data_model_->SetValue(arg, true, gesture_id);
+            }
+        }, data_);
+        ImGui::PopStyleVar();
+    }
     ImGui::PopStyleVar();
+    ImGui::PopID();
 }
 
 //////////////////////////////////////////////////////////////
 
 void EditorPropertyMatrixX::OnImGuiContent() {
+    const Variant baseline = property_data_model_->GetEditableBaselineValue();
+    if (!baseline.is_valid()) {
+        return;
+    }
     if (type_category_ == TypeCategory::MatrixXi) {
-        auto matrix = property_data_model_->GetValue().convert<MatrixXi>();
-        rows_ = matrix.rows();
-        columns_ = matrix.cols();
-        data_ = matrix;
+        auto matrix = baseline.convert<MatrixXi>();
+        rows_ = static_cast<int>(matrix.rows());
+        columns_ = static_cast<int>(matrix.cols());
+        data_ = std::move(matrix);
     } else if (type_category_ == TypeCategory::MatrixXf) {
-        auto matrix = property_data_model_->GetValue().convert<MatrixXf>();
-        rows_ = matrix.rows();
-        columns_ = matrix.cols();
-        data_ = matrix;
+        auto matrix = baseline.convert<MatrixXf>();
+        rows_ = static_cast<int>(matrix.rows());
+        columns_ = static_cast<int>(matrix.cols());
+        data_ = std::move(matrix);
     } else if (type_category_ == TypeCategory::MatrixXd) {
-        auto matrix = property_data_model_->GetValue().convert<MatrixXd>();
-        rows_ = matrix.rows();
-        columns_ = matrix.cols();
-        data_ = matrix;
+        auto matrix = baseline.convert<MatrixXd>();
+        rows_ = static_cast<int>(matrix.rows());
+        columns_ = static_cast<int>(matrix.cols());
+        data_ = std::move(matrix);
     }
 
-    float column_0_width = 40.0f;
-    auto table_width = (ImGui::GetContentRegionAvail().x - column_0_width) / columns_;
+    ImGui::PushID(GetImGuiID().c_str());
+    if (rows_ <= 0 || columns_ <= 0) {
+        ImGui::TextDisabled("Empty (%dx%d)", rows_, columns_);
+        ImGui::PopID();
+        return;
+    }
 
-    ImVec2 innerItemSpacing = ImGui::GetStyle().ItemInnerSpacing;
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, innerItemSpacing);
+    const PropertyInfo& info = property_data_model_->GetPropertyInfo();
+    const float column_0_width = 40.0f;
+    const float table_width = std::max(
+            1.0f,
+            (ImGui::GetContentRegionAvail().x - column_0_width) / static_cast<float>(columns_));
+    const ImVec2 inner_spacing = ImGui::GetStyle().ItemInnerSpacing;
 
-    if (ImGui::BeginTable("table_matrix", columns_ + 1, ImGuiTableFlags_BordersV | ImGuiTableFlags_BordersOuterH | ImGuiTableFlags_RowBg | ImGuiTableFlags_NoBordersInBody | ImGuiTableFlags_NoSavedSettings)) {
-        ImGui::TableSetupColumn("Index", ImGuiTableColumnFlags_NoHide | ImGuiTableColumnFlags_WidthStretch, column_0_width, 0);
-        for(int j = 0; j < columns_; j++) {
-            ImGui::TableSetupColumn(std::to_string(j).c_str(), ImGuiTableColumnFlags_NoHide | ImGuiTableColumnFlags_WidthStretch, table_width, j+1);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, inner_spacing);
+    if (ImGui::BeginTable("table_matrix",
+                          columns_ + 1,
+                          ImGuiTableFlags_BordersV | ImGuiTableFlags_BordersOuterH |
+                          ImGuiTableFlags_RowBg | ImGuiTableFlags_NoBordersInBody |
+                          ImGuiTableFlags_NoSavedSettings)) {
+        ImGui::TableSetupColumn("Index",
+                                ImGuiTableColumnFlags_NoHide | ImGuiTableColumnFlags_WidthStretch,
+                                column_0_width,
+                                0);
+        for (int j = 0; j < columns_; ++j) {
+            ImGui::TableSetupColumn(std::to_string(j).c_str(),
+                                    ImGuiTableColumnFlags_NoHide | ImGuiTableColumnFlags_WidthStretch,
+                                    table_width,
+                                    static_cast<ImGuiID>(j + 1));
         }
-        ImGui::TableSetupScrollFreeze(0, 1); // Make row always visible
+        ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableHeadersRow();
 
-        for (int i = 0; i < rows_; i++) {
+        for (int i = 0; i < rows_; ++i) {
             ImGui::TableNextRow();
-            for (int j = 0; j < columns_ + 1; j++) {
+            for (int j = 0; j < columns_ + 1; ++j) {
                 ImGui::TableSetColumnIndex(j);
                 ImGui::SetNextItemWidth(-FLT_MIN);
                 if (j == 0) {
                     ImGui::TextUnformatted(std::to_string(i).c_str());
                 } else {
-                    std::visit([i, j, this](auto&& arg) {
+                    const int col = j - 1;
+                    const int cell_idx = i * columns_ + col;
+                    std::visit([i, col, cell_idx, &info, this](auto&& arg) {
                         using T = std::decay_t<decltype(arg)>;
-                        if constexpr (std::is_same_v<T, MatrixXi>) {
-                            int data = arg(i, j-1);
-                            if(ImGui::DragInt(fmt::format("##{},{}", i, j-1).c_str(), &data, 0.01f, 0.0f, 0.0f)) {
-                                arg(i, j-1) = data;
-                                property_data_model_->SetValue(arg);
-                            }
-                        } else if constexpr (std::is_same_v<T, MatrixXf>) {
-                            float data = arg(i, j-1);
-                            if(ImGui::DragFloat(fmt::format("##{},{}", i, j-1).c_str(), &data, 0.01f, 0.0f, 0.0f, "%.2f")) {
-                                arg(i, j-1) = data;
-                                property_data_model_->SetValue(arg);
-                            }
-                        } else if constexpr (std::is_same_v<T, MatrixXd>) {
-                            float data = arg(i, j-1);
-                            if(ImGui::DragFloat(fmt::format("##{},{}", i, j-1).c_str(), &data, 0.01f, 0.0f, 0.0f, "%.2f")) {
-                                arg(i, j-1) = data;
-                                property_data_model_->SetValue(arg);
-                            }
+                        using Scalar = typename T::Scalar;
+                        Scalar cell = arg(i, col);
+                        const std::string drag_id = fmt::format("##{},{}", i, col);
+                        const bool changed = DrawMathCellScalar(drag_id.c_str(), &cell, 0.01f, info, false);
+                        const std::uint64_t gesture_id =
+                                TrackCellEditGesture(cell_idx, changed, &active_gesture_id_, &active_gesture_cell_);
+                        if (changed) {
+                            arg(i, col) = cell;
+                            property_data_model_->SetValue(arg, true, gesture_id);
                         }
                     }, data_);
                 }
@@ -1382,544 +842,39 @@ void EditorPropertyMatrixX::OnImGuiContent() {
 
         ImGui::EndTable();
     }
-
     ImGui::PopStyleVar();
+    ImGui::PopID();
 }
-
-
 
 ///////////////////////////////////////////////////////////////////////////
 
 void EditorPropertyTransform3::OnImGuiContent() {
+    const Variant baseline = property_data_model_->GetEditableBaselineValue();
+    if (!baseline.is_valid()) {
+        return;
+    }
     if (type_category_ == TypeCategory::Isometry3f) {
-        data_ = property_data_model_->GetValue().convert<Isometry3f>();
+        data_ = baseline.convert<Isometry3f>();
     } else if (type_category_ == TypeCategory::Isometry3d) {
-        data_ = property_data_model_->GetValue().convert<Isometry3d>();
+        data_ = baseline.convert<Isometry3d>();
     } else if (type_category_ == TypeCategory::Affine3f) {
-        data_ = property_data_model_->GetValue().convert<Affine3f>();
+        data_ = baseline.convert<Affine3f>();
     } else if (type_category_ == TypeCategory::Affine3d) {
-        data_ = property_data_model_->GetValue().convert<Affine3d>();
+        data_ = baseline.convert<Affine3d>();
     } else if (type_category_ == TypeCategory::Projective3f) {
-        data_ = property_data_model_->GetValue().convert<Projective3f>();
+        data_ = baseline.convert<Projective3f>();
     } else if (type_category_ == TypeCategory::Projective3d) {
-        data_ = property_data_model_->GetValue().convert<Projective3d>();
+        data_ = baseline.convert<Projective3d>();
     }
 
-    auto divided_width = ImGui::GetContentRegionAvail().x / 3.0f;
-
-    float frame_height = ImGui::GetFrameHeight();
-    ImVec2 button_size = { frame_height + 3.0f, frame_height };
-
-    ImVec2 innerItemSpacing = ImGui::GetStyle().ItemInnerSpacing;
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, innerItemSpacing);
-
-    // XX
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{1.0f, 1.0f, 1.0f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{0.9f, 0.2f, 0.2f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::Button("xx", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Isometry3f>) {
-                float xx = arg(0, 0);
-                if(ImGui::DragFloat("##XX", &xx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 0) = xx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Isometry3d>) {
-                float xx = arg(0, 0);
-                if(ImGui::DragFloat("##XX", &xx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 0) = xx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine3f>) {
-                float xx = arg(0, 0);
-                if(ImGui::DragFloat("##XX", &xx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 0) = xx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine3d>) {
-                float xx = arg(0, 0);
-                if(ImGui::DragFloat("##XX", &xx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 0) = xx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective3f>) {
-                float xx = arg(0, 0);
-                if(ImGui::DragFloat("##XX", &xx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 0) = xx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective3d>) {
-                float xx = arg(0, 0);
-                if(ImGui::DragFloat("##XX", &xx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 0) = xx;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::SameLine();
-
-    // XY
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{ 0.3f, 0.8f, 0.3f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::Button("xy", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Isometry3f>) {
-                float xy = arg(0, 1);
-                if(ImGui::DragFloat("##XY", &xy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 1) = xy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Isometry3d>) {
-                float xy = arg(0, 1);
-                if(ImGui::DragFloat("##XY", &xy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 1) = xy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine3f>) {
-                float xy = arg(0, 1);
-                if(ImGui::DragFloat("##XY", &xy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 1) = xy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine3d>) {
-                float xy = arg(0, 1);
-                if(ImGui::DragFloat("##XY", &xy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 1) = xy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective3f>) {
-                float xy = arg(0, 1);
-                if(ImGui::DragFloat("##XY", &xy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 1) = xy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective3d>) {
-                float xy = arg(0, 1);
-                if(ImGui::DragFloat("##XY", &xy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 1) = xy;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::SameLine();
-
-    // XZ
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{ 0.1f, 0.25f, 0.8f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{ 0.2f, 0.35f, 0.9f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 0.1f, 0.25f, 0.8f, 1.0f });
-        ImGui::Button("xz", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Isometry3f>) {
-                float xz = arg(0, 2);
-                if(ImGui::DragFloat("##XZ", &xz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 2) = xz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Isometry3d>) {
-                float xz = arg(0, 2);
-                if(ImGui::DragFloat("##XZ", &xz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 2) = xz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine3f>) {
-                float xz = arg(0, 2);
-                if(ImGui::DragFloat("##XZ", &xz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 2) = xz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine3d>) {
-                float xz = arg(0, 2);
-                if(ImGui::DragFloat("##XZ", &xz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 2) = xz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective3f>) {
-                float xz = arg(0, 2);
-                if(ImGui::DragFloat("##XZ", &xz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 2) = xz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective3d>) {
-                float xz = arg(0, 1);
-                if(ImGui::DragFloat("##XZ", &xz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(0, 1) = xz;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    // YX
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{1.0f, 1.0f, 1.0f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{0.9f, 0.2f, 0.2f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::Button("yx", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Isometry3f>) {
-                float yx = arg(1, 0);
-                if(ImGui::DragFloat("##YX", &yx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 0) = yx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Isometry3d>) {
-                float yx = arg(1, 0);
-                if(ImGui::DragFloat("##YX", &yx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 0) = yx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine3f>) {
-                float yx = arg(1, 0);
-                if(ImGui::DragFloat("##YX", &yx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 0) = yx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine3d>) {
-                float yx = arg(1, 0);
-                if(ImGui::DragFloat("##YX", &yx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 0) = yx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective3f>) {
-                float yx = arg(1, 0);
-                if(ImGui::DragFloat("##YX", &yx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 0) = yx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective3d>) {
-                float yx = arg(1, 0);
-                if(ImGui::DragFloat("##YX", &yx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 0) = yx;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::SameLine();
-
-    // YY
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{ 0.3f, 0.8f, 0.3f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::Button("yy", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Isometry3f>) {
-                float yy = arg(1, 1);
-                if(ImGui::DragFloat("##YY", &yy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 1) = yy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Isometry3d>) {
-                float yy = arg(1, 1);
-                if(ImGui::DragFloat("##YY", &yy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 0) = yy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine3f>) {
-                float yy = arg(1, 1);
-                if(ImGui::DragFloat("##YX", &yy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 1) = yy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine3d>) {
-                float yy = arg(1, 1);
-                if(ImGui::DragFloat("##YX", &yy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 1) = yy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective3f>) {
-                float yy = arg(1, 1);
-                if(ImGui::DragFloat("##YX", &yy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 1) = yy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective3d>) {
-                float yy = arg(1, 1);
-                if(ImGui::DragFloat("##YX", &yy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 1) = yy;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::SameLine();
-
-    // YZ
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{ 0.1f, 0.25f, 0.8f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{ 0.2f, 0.35f, 0.9f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 0.1f, 0.25f, 0.8f, 1.0f });
-        ImGui::Button("yz", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Isometry3f>) {
-                float yz = arg(1, 2);
-                if(ImGui::DragFloat("##YZ", &yz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 2) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Isometry3d>) {
-                float yz = arg(1, 2);
-                if(ImGui::DragFloat("##YZ", &yz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 2) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine3f>) {
-                float yz = arg(1, 2);
-                if(ImGui::DragFloat("##YZ", &yz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 2) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine3d>) {
-                float yz = arg(1, 2);
-                if(ImGui::DragFloat("##YZ", &yz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 2) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective3f>) {
-                float yz = arg(1, 2);
-                if(ImGui::DragFloat("##YZ", &yz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 2) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective3d>) {
-                float yz = arg(1, 2);
-                if(ImGui::DragFloat("##YZ", &yz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(1, 2) = yz;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    // ZX
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{1.0f, 1.0f, 1.0f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{0.9f, 0.2f, 0.2f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{0.8f, 0.1f, 0.15f, 1.0f});
-        ImGui::Button("zx", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Isometry3f>) {
-                float zx = arg(2, 0);
-                if(ImGui::DragFloat("##ZX", &zx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(2, 0) = zx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Isometry3d>) {
-                float zx = arg(2, 0);
-                if(ImGui::DragFloat("##ZX", &zx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(2, 0) = zx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine3f>) {
-                float zx = arg(2, 0);
-                if(ImGui::DragFloat("##ZX", &zx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(2, 0) = zx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine3d>) {
-                float zx = arg(2, 0);
-                if(ImGui::DragFloat("##ZX", &zx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(2, 0) = zx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective3f>) {
-                float zx = arg(2, 0);
-                if(ImGui::DragFloat("##ZX", &zx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(2, 0) = zx;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective3d>) {
-                float zx = arg(2, 0);
-                if(ImGui::DragFloat("##ZX", &zx, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(2, 0) = zx;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::SameLine();
-
-    // ZY
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{ 0.3f, 0.8f, 0.3f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 0.2f, 0.7f, 0.2f, 1.0f });
-        ImGui::Button("zy", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Isometry3f>) {
-                float zy = arg(2, 1);
-                if(ImGui::DragFloat("##ZY", &zy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(2, 1) = zy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Isometry3d>) {
-                float zy = arg(2, 1);
-                if(ImGui::DragFloat("##ZY", &zy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(2, 1) = zy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine3f>) {
-                float zy = arg(2, 1);
-                if(ImGui::DragFloat("##ZY", &zy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(2, 1) = zy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine3d>) {
-                float zy = arg(2, 1);
-                if(ImGui::DragFloat("##ZY", &zy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(2, 1) = zy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective3f>) {
-                float zy = arg(2, 1);
-                if(ImGui::DragFloat("##ZY", &zy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(2, 1) = zy;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective3d>) {
-                float zy = arg(2, 1);
-                if(ImGui::DragFloat("##ZY", &zy, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(2, 1) = zy;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::SameLine();
-
-    // ZZ
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0, 0});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{ 1.0f, 1.0f, 1.0f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{ 0.1f, 0.25f, 0.8f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{ 0.2f, 0.35f, 0.9f, 1.0f });
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{ 0.1f, 0.25f, 0.8f, 1.0f });
-        ImGui::Button("zz", button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine();
-        ImGui::SetNextItemWidth(divided_width - button_size.x);
-
-        std::visit([this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            if constexpr (std::is_same_v<T, Isometry3f>) {
-                float zz = arg(2, 2);
-                if(ImGui::DragFloat("##ZZ", &zz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(2, 2) = zz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Isometry3d>) {
-                float zz = arg(2, 2);
-                if(ImGui::DragFloat("##ZZ", &zz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(2, 2) = zz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine3f>) {
-                float zz = arg(2, 2);
-                if(ImGui::DragFloat("##ZZ", &zz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(2, 2) = zz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Affine3d>) {
-                float zz = arg(2, 2);
-                if(ImGui::DragFloat("##ZZ", &zz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(2, 2) = zz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective3f>) {
-                float zz = arg(2, 2);
-                if(ImGui::DragFloat("##ZZ", &zz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(2, 2) = zz;
-                    property_data_model_->SetValue(arg);
-                }
-            } else if constexpr (std::is_same_v<T, Projective3d>) {
-                float zz = arg(2, 2);
-                if(ImGui::DragFloat("##ZZ", &zz, 0.01f, -1.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
-                    arg(2, 2) = zz;
-                    property_data_model_->SetValue(arg);
-                }
-            }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
-
-    ImGui::PopStyleVar();
+    ImGui::PushID(GetImGuiID().c_str());
+    std::visit([this](auto&& arg) {
+        using T = std::decay_t<decltype(arg)>;
+        constexpr bool kIsIsometry = std::is_same_v<T, Isometry3f> || std::is_same_v<T, Isometry3d>;
+        DrawFixedMatrixGridEditor<3>(
+                property_data_model_, arg, 0.01f, kIsIsometry, &active_gesture_id_, &active_gesture_cell_);
+    }, data_);
+    ImGui::PopID();
 }
 
 }
