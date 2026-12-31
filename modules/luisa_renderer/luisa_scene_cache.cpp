@@ -44,8 +44,12 @@ GeometryResource* LuisaRenderer::EnsureGeometry(const gobot::VisualMeshRenderIte
             vertices.push_back({
                     ToFloat3(surface->vertices[i]),
                     ToFloat3(normal),
-                    make_float4(tangent.x(), tangent.y(), tangent.z(), tangent.w()),
-                    make_float2(uv.x(), uv.y()),
+                    make_float4(static_cast<float>(tangent.x()),
+                                static_cast<float>(tangent.y()),
+                                static_cast<float>(tangent.z()),
+                                static_cast<float>(tangent.w())),
+                    make_float2(static_cast<float>(uv.x()),
+                                static_cast<float>(uv.y())),
                     ToFloat4(color)});
         }
         if (vertices.empty() || surface->indices.empty() || surface->indices.size() % 3 != 0) {
@@ -119,12 +123,12 @@ GpuMaterial LuisaRenderer::MakeMaterial(const gobot::RenderMaterialSnapshot& mat
                             material.emissive.green(),
                             material.emissive.blue(),
                             0.0f),
-                make_float4(material.metallic,
-                            material.roughness,
-                            material.specular,
-                            material.normal_scale),
-                make_float4(material.occlusion_strength,
-                            material.alpha_cutoff,
+                make_float4(static_cast<float>(material.metallic),
+                            static_cast<float>(material.roughness),
+                            static_cast<float>(material.specular),
+                            static_cast<float>(material.normal_scale)),
+                make_float4(static_cast<float>(material.occlusion_strength),
+                            static_cast<float>(material.alpha_cutoff),
                             static_cast<float>(material.alpha_mode),
                             material.double_sided ? 1.0f : 0.0f),
                 make_uint4(BindTexture(material.albedo_texture),

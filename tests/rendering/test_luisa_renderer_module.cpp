@@ -137,7 +137,7 @@ TEST(LuisaRendererGpu, RendersCudaRenderProductAovs) {
                          {0.0, 0.0, 0.0},
                          {0.0, 0.0, 1.0});
     RenderViewSnapshot view = CaptureRenderViewSnapshot(camera);
-    view.camera.projection = Matrix4f::Perspective(
+    view.camera.projection = Matrix4::Perspective(
             55.0, static_cast<RealType>(width) / height, 0.05, 20.0);
     view.camera.view_projection = view.camera.projection * view.camera.view;
     const RenderSceneSnapshot scene = CaptureRenderSceneSnapshot(root.get());
@@ -316,7 +316,7 @@ TEST(LuisaRendererGpu, CompositesGaussianBackgroundBehindProxyAovs) {
                          {0.0, 0.0, 0.0},
                          {0.0, 0.0, 1.0});
     RenderViewSnapshot view = CaptureRenderViewSnapshot(camera);
-    view.camera.projection = Matrix4f::Perspective(55.0, 1.0, 0.05, 20.0);
+    view.camera.projection = Matrix4::Perspective(55.0, 1.0, 0.05, 20.0);
     view.camera.view_projection = view.camera.projection * view.camera.view;
 
     RenderProductDesc desc;

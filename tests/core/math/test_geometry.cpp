@@ -8,7 +8,9 @@
 
 #include <gobot/core/math/geometry.hpp>
 #include <gobot/core/math/mesh_validation.hpp>
+#include <cmath>
 #include <limits>
+#include <type_traits>
 #include <gobot/core/io/variant_serializer.hpp>
 
 TEST(TestGeometry, test_setter_getter) {
@@ -192,4 +194,89 @@ TEST(TestGeometry, triangle_mesh_rejects_degenerate_and_nonfinite_faces) {
         EXPECT_FALSE(gobot::ValidateTriangleMesh(vertices, indices, &error));
         EXPECT_NE(error.find("not finite"), std::string::npos);
     }
+}
+
+TEST(TestGeometry, math_half_pi_has_double_precision) {
+    static_assert(std::is_same_v<decltype(Math_HALF_PI), double>,
+                  "Math_HALF_PI must match double precision of Math_PI");
+    EXPECT_LT(std::abs(Math_HALF_PI - (Math_PI * 0.5)), 1.0e-15);
+    EXPECT_LT(std::abs(std::cos(Math_HALF_PI)), 1.0e-15);
+    EXPECT_FLOAT_EQ(static_cast<float>(Math_HALF_PI), 1.5707963267948966f);
+}
+
+TEST(TestGeometry, rttr_registers_all_transform_types_and_round_trips_projective3d) {
+    using namespace gobot;
+
+    for (const char* name : {
+                 "Quaternionf", "Quaterniond",
+                 "Isometry2f", "Isometry2d", "Isometry3f", "Isometry3d",
+                 "Affine2f", "Affine2d", "Affine3f", "Affine3d",
+                 "Projective2f", "Projective2d", "Projective3f", "Projective3d"}) {
+        const rttr::type type = rttr::type::get_by_name(name);
+        ASSERT_TRUE(type.is_valid()) << "Missing RTTR registration for " << name;
+    }
+
+    const rttr::type proj3d_type = rttr::type::get<Projective3d>();
+    ASSERT_TRUE(proj3d_type.is_valid());
+    EXPECT_EQ(proj3d_type.get_name(), "Projective3d");
+    EXPECT_TRUE(proj3d_type.get_property("matrix_data").is_valid());
+
+    Projective3d proj3d = Projective3d::Identity();
+    proj3d.matrix()(0, 3) = 1.2345678901234567;
+    proj3d.matrix()(2, 3) = -0.19999999999999998;
+    proj3d.matrix()(3, 2) = -1.0;
+    proj3d.matrix()(3, 3) = 0.0;
+
+    const auto json_d = VariantSerializer::VariantToJson(proj3d);
+    Variant restored_d((Projective3d()));
+    ASSERT_TRUE(VariantSerializer::JsonToVariant(restored_d, json_d));
+    EXPECT_TRUE(restored_d.get_value<Projective3d>().matrix().isApprox(proj3d.matrix(), 1.0e-15));
+
+    Projective3f proj3f = Projective3f::Identity();
+    proj3f.matrix()(0, 3) = 0.5f;
+    proj3f.matrix()(3, 2) = -1.0f;
+    proj3f.matrix()(3, 3) = 0.0f;
+    const auto json_f = VariantSerializer::VariantToJson(proj3f);
+    Variant restored_f((Projective3f()));
+    ASSERT_TRUE(VariantSerializer::JsonToVariant(restored_f, json_f));
+    EXPECT_TRUE(restored_f.get_value<Projective3f>().matrix().isApprox(proj3f.matrix(), 1.0e-6f));
+
+    Projective3 proj3 = Projective3::Identity();
+    proj3.matrix()(1, 2) = static_cast<RealType>(0.25);
+    proj3.matrix()(3, 2) = static_cast<RealType>(-1.0);
+    const auto json_real = VariantSerializer::VariantToJson(proj3);
+    Variant restored_real((Projective3()));
+    ASSERT_TRUE(VariantSerializer::JsonToVariant(restored_real, json_real));
+    EXPECT_TRUE(restored_real.get_value<Projective3>().matrix().isApprox(proj3.matrix(), CMP_EPSILON));
+}
+
+TEST(TestGeometry, transform_scaled_setters_support_explicit_float_and_double_types) {
+    using namespace gobot;
+
+    // Exercise both Affine3d and Affine3f regardless of active RealType build precision.
+    const EulerAngled euler_d{0.3, -0.5, 0.7};
+    const Vector3d scale_d{1.25, -2.5, 3.75};
+    Affine3d affine_d = Affine3d::Identity();
+    affine_d.SetEulerAngleScaled(euler_d, scale_d, EulerOrder::SXYZ);
+    EXPECT_TRUE(affine_d.GetScale().isApprox(Vector3d{-1.25, -2.5, -3.75}, 1.0e-14));
+
+    Affine3d pure_rot_d = Affine3d::Identity();
+    pure_rot_d.SetEulerAngle(euler_d, EulerOrder::SXYZ);
+    const Quaterniond quat_d = pure_rot_d.GetQuaternion();
+    Affine3d from_quat_d = Affine3d::Identity();
+    from_quat_d.SetQuaternionScaled(quat_d, scale_d);
+    EXPECT_TRUE(from_quat_d.matrix().isApprox(affine_d.matrix(), 1.0e-14));
+
+    const EulerAnglef euler_f{0.3f, -0.5f, 0.7f};
+    const Vector3f scale_f{1.25f, -2.5f, 3.75f};
+    Affine3f affine_f = Affine3f::Identity();
+    affine_f.SetEulerAngleScaled(euler_f, scale_f, EulerOrder::SXYZ);
+    EXPECT_TRUE(affine_f.GetScale().isApprox(Vector3f{-1.25f, -2.5f, -3.75f}, 1.0e-5f));
+
+    Affine3f pure_rot_f = Affine3f::Identity();
+    pure_rot_f.SetEulerAngle(euler_f, EulerOrder::SXYZ);
+    const Quaternionf quat_f = pure_rot_f.GetQuaternion();
+    Affine3f from_quat_f = Affine3f::Identity();
+    from_quat_f.SetQuaternionScaled(quat_f, scale_f);
+    EXPECT_TRUE(from_quat_f.matrix().isApprox(affine_f.matrix(), 1.0e-5f));
 }
