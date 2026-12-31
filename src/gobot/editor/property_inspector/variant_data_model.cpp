@@ -655,65 +655,6 @@ bool MergeVariantComponents(const Variant& target_current,
     return true;
 }
 
-} // namespace detail
-
-namespace {
-
-using detail::ConvertVariantForTargetType;
-using detail::MergeVariantComponents;
-using detail::PropertyValuesEquivalent;
-using detail::SelectAssociativePageIterators;
-using detail::UnwrapContainerItem;
-using detail::VariantValuesEqual;
-
-std::string TruncatePreview(std::string text, std::size_t max_chars) {
-    if (max_chars >= 4 && text.size() > max_chars) {
-        text.resize(max_chars - 3);
-        text += "...";
-    }
-    return text;
-}
-
-template <typename Scalar>
-bool ConvertScalarFromDouble(double value, Scalar* out_scalar) {
-    if (!std::isfinite(value)) {
-        return false;
-    }
-    if constexpr (std::is_same_v<Scalar, int>) {
-        if (value < static_cast<double>(std::numeric_limits<int>::min()) ||
-            value > static_cast<double>(std::numeric_limits<int>::max())) {
-            return false;
-        }
-        if (out_scalar != nullptr) {
-            *out_scalar = static_cast<int>(value);
-        }
-        return true;
-    } else if constexpr (std::is_same_v<Scalar, float>) {
-        if (value < static_cast<double>(std::numeric_limits<float>::lowest()) ||
-            value > static_cast<double>(std::numeric_limits<float>::max())) {
-            return false;
-        }
-        const float narrowed = static_cast<float>(value);
-        if (!std::isfinite(narrowed)) {
-            return false;
-        }
-        if (out_scalar != nullptr) {
-            *out_scalar = narrowed;
-        }
-        return true;
-    } else {
-        if (out_scalar != nullptr) {
-            *out_scalar = static_cast<Scalar>(value);
-        }
-        return true;
-    }
-}
-
-bool IsDynamicMathType(const Type& t) {
-    return t == Type::get<VectorXi>() || t == Type::get<VectorXf>() || t == Type::get<VectorXd>() ||
-           t == Type::get<MatrixXi>() || t == Type::get<MatrixXf>() || t == Type::get<MatrixXd>();
-}
-
 bool ExtractDynamicMathDimensions(const Variant& value, int* out_rows, int* out_cols) {
     if (!value.is_valid()) {
         return false;
@@ -795,62 +736,12 @@ bool ExtractVectorComponentDouble(const Variant& vec_val, int axis, double* out_
     return false;
 }
 
-bool ReplaceVectorComponentDouble(const Variant& vec_val, int axis, double component, Variant* out_vec) {
-    if (!vec_val.is_valid() || axis < 0 || !std::isfinite(component)) {
-        return false;
-    }
-    const Type t = vec_val.get_type();
-    auto replace = [&](auto v, int dim) -> bool {
-        if (axis >= dim) {
-            return false;
-        }
-        using Scalar = std::decay_t<decltype(v[0])>;
-        Scalar converted{};
-        if (!ConvertScalarFromDouble(component, &converted)) {
-            return false;
-        }
-        v[axis] = converted;
-        if (out_vec != nullptr) {
-            *out_vec = Variant(v);
-        }
-        return true;
-    };
-    auto replace_dynamic = [&](auto v) -> bool {
-        if (static_cast<Eigen::Index>(axis) >= v.size()) {
-            return false;
-        }
-        using Scalar = std::decay_t<decltype(v[0])>;
-        Scalar converted{};
-        if (!ConvertScalarFromDouble(component, &converted)) {
-            return false;
-        }
-        v[axis] = converted;
-        if (out_vec != nullptr) {
-            *out_vec = Variant(std::move(v));
-        }
-        return true;
-    };
-    if (t == Type::get<Vector2i>()) return replace(vec_val.get_value<Vector2i>(), 2);
-    if (t == Type::get<Vector2f>()) return replace(vec_val.get_value<Vector2f>(), 2);
-    if (t == Type::get<Vector2d>()) return replace(vec_val.get_value<Vector2d>(), 2);
-    if (t == Type::get<Vector3i>()) return replace(vec_val.get_value<Vector3i>(), 3);
-    if (t == Type::get<Vector3f>()) return replace(vec_val.get_value<Vector3f>(), 3);
-    if (t == Type::get<Vector3d>()) return replace(vec_val.get_value<Vector3d>(), 3);
-    if (t == Type::get<Vector4i>()) return replace(vec_val.get_value<Vector4i>(), 4);
-    if (t == Type::get<Vector4f>()) return replace(vec_val.get_value<Vector4f>(), 4);
-    if (t == Type::get<Vector4d>()) return replace(vec_val.get_value<Vector4d>(), 4);
-    if (t == Type::get<VectorXi>()) return replace_dynamic(vec_val.get_value<VectorXi>());
-    if (t == Type::get<VectorXf>()) return replace_dynamic(vec_val.get_value<VectorXf>());
-    if (t == Type::get<VectorXd>()) return replace_dynamic(vec_val.get_value<VectorXd>());
-    return false;
-}
-
 bool ExtractMatrixCellDouble(const Variant& value,
                              int row,
                              int col,
                              double* out_cell,
-                             bool* out_is_int = nullptr,
-                             bool* out_is_double = nullptr) {
+                             bool* out_is_int,
+                             bool* out_is_double) {
     if (!value.is_valid() || row < 0 || col < 0) {
         return false;
     }
@@ -909,6 +800,118 @@ bool ExtractMatrixCellDouble(const Variant& value,
     if (t == Type::get<Affine3d>()) return read_transform(value.get_value<Affine3d>(), 3);
     if (t == Type::get<Projective3f>()) return read_transform(value.get_value<Projective3f>(), 3);
     if (t == Type::get<Projective3d>()) return read_transform(value.get_value<Projective3d>(), 3);
+    return false;
+}
+
+} // namespace detail
+
+namespace {
+
+using detail::ConvertVariantForTargetType;
+using detail::ExtractDynamicMathDimensions;
+using detail::ExtractMatrixCellDouble;
+using detail::ExtractVectorComponentDouble;
+using detail::MergeVariantComponents;
+using detail::PropertyValuesEquivalent;
+using detail::SelectAssociativePageIterators;
+using detail::UnwrapContainerItem;
+using detail::VariantValuesEqual;
+
+std::string TruncatePreview(std::string text, std::size_t max_chars) {
+    if (max_chars >= 4 && text.size() > max_chars) {
+        text.resize(max_chars - 3);
+        text += "...";
+    }
+    return text;
+}
+
+template <typename Scalar>
+bool ConvertScalarFromDouble(double value, Scalar* out_scalar) {
+    if (!std::isfinite(value)) {
+        return false;
+    }
+    if constexpr (std::is_same_v<Scalar, int>) {
+        if (value < static_cast<double>(std::numeric_limits<int>::min()) ||
+            value > static_cast<double>(std::numeric_limits<int>::max())) {
+            return false;
+        }
+        if (out_scalar != nullptr) {
+            *out_scalar = static_cast<int>(value);
+        }
+        return true;
+    } else if constexpr (std::is_same_v<Scalar, float>) {
+        if (value < static_cast<double>(std::numeric_limits<float>::lowest()) ||
+            value > static_cast<double>(std::numeric_limits<float>::max())) {
+            return false;
+        }
+        const float narrowed = static_cast<float>(value);
+        if (!std::isfinite(narrowed)) {
+            return false;
+        }
+        if (out_scalar != nullptr) {
+            *out_scalar = narrowed;
+        }
+        return true;
+    } else {
+        if (out_scalar != nullptr) {
+            *out_scalar = static_cast<Scalar>(value);
+        }
+        return true;
+    }
+}
+
+bool IsDynamicMathType(const Type& t) {
+    return t == Type::get<VectorXi>() || t == Type::get<VectorXf>() || t == Type::get<VectorXd>() ||
+           t == Type::get<MatrixXi>() || t == Type::get<MatrixXf>() || t == Type::get<MatrixXd>();
+}
+
+bool ReplaceVectorComponentDouble(const Variant& vec_val, int axis, double component, Variant* out_vec) {
+    if (!vec_val.is_valid() || axis < 0 || !std::isfinite(component)) {
+        return false;
+    }
+    const Type t = vec_val.get_type();
+    auto replace = [&](auto v, int dim) -> bool {
+        if (axis >= dim) {
+            return false;
+        }
+        using Scalar = std::decay_t<decltype(v[0])>;
+        Scalar converted{};
+        if (!ConvertScalarFromDouble(component, &converted)) {
+            return false;
+        }
+        v[axis] = converted;
+        if (out_vec != nullptr) {
+            *out_vec = Variant(v);
+        }
+        return true;
+    };
+    auto replace_dynamic = [&](auto v) -> bool {
+        if (static_cast<Eigen::Index>(axis) >= v.size()) {
+            return false;
+        }
+        using Scalar = std::decay_t<decltype(v[0])>;
+        Scalar converted{};
+        if (!ConvertScalarFromDouble(component, &converted)) {
+            return false;
+        }
+        v[axis] = converted;
+        if (out_vec != nullptr) {
+            *out_vec = Variant(std::move(v));
+        }
+        return true;
+    };
+    if (t == Type::get<Vector2i>()) return replace(vec_val.get_value<Vector2i>(), 2);
+    if (t == Type::get<Vector2f>()) return replace(vec_val.get_value<Vector2f>(), 2);
+    if (t == Type::get<Vector2d>()) return replace(vec_val.get_value<Vector2d>(), 2);
+    if (t == Type::get<Vector3i>()) return replace(vec_val.get_value<Vector3i>(), 3);
+    if (t == Type::get<Vector3f>()) return replace(vec_val.get_value<Vector3f>(), 3);
+    if (t == Type::get<Vector3d>()) return replace(vec_val.get_value<Vector3d>(), 3);
+    if (t == Type::get<Vector4i>()) return replace(vec_val.get_value<Vector4i>(), 4);
+    if (t == Type::get<Vector4f>()) return replace(vec_val.get_value<Vector4f>(), 4);
+    if (t == Type::get<Vector4d>()) return replace(vec_val.get_value<Vector4d>(), 4);
+    if (t == Type::get<VectorXi>()) return replace_dynamic(vec_val.get_value<VectorXi>());
+    if (t == Type::get<VectorXf>()) return replace_dynamic(vec_val.get_value<VectorXf>());
+    if (t == Type::get<VectorXd>()) return replace_dynamic(vec_val.get_value<VectorXd>());
     return false;
 }
 

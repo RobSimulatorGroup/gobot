@@ -8,17 +8,19 @@
 #include "gobot/editor/property_inspector/editor_property_math.hpp"
 #include "imgui_internal.h"
 #include "imgui_stdlib.h"
+#include "variant_data_model_internal.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
 #include <type_traits>
-
-#include <fmt/format.h>
+#include <vector>
 
 namespace gobot {
 namespace {
@@ -630,11 +632,396 @@ bool DrawVectorComponentScalar(const char* drag_id,
     return DrawMathCellScalar(drag_id, value, 0.1f, info, false);
 }
 
+struct LocalMathTargetSnapshot {
+    std::vector<Variant> values;
+    std::size_t baseline_index{0};
+    bool is_multi_target{false};
+
+    [[nodiscard]] bool Empty() const {
+        return values.empty() || baseline_index >= values.size();
+    }
+
+    [[nodiscard]] const Variant& BaselineValue() const {
+        return values[baseline_index];
+    }
+};
+
+LocalMathTargetSnapshot CaptureMathTargetSnapshot(PropertyDataModel* model) {
+    LocalMathTargetSnapshot snapshot;
+    if (model == nullptr) {
+        return snapshot;
+    }
+    if (!model->IsMultiTarget()) {
+        snapshot.values.push_back(model->GetEditableBaselineValue());
+        snapshot.baseline_index = 0;
+        snapshot.is_multi_target = false;
+        return snapshot;
+    }
+    const std::size_t count = model->GetTargetCount();
+    snapshot.values.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        snapshot.values.push_back(model->GetValueForTarget(i));
+    }
+    snapshot.baseline_index = model->GetEditableBaselineTargetIndex();
+    snapshot.is_multi_target = true;
+    return snapshot;
+}
+
+template <typename T>
+T ExtractOrConvertVariant(const Variant& value) {
+    if (value.get_type() == Type::get<T>()) {
+        return value.get_value<T>();
+    }
+    return value.convert<T>();
+}
+
+template <typename Scalar>
+bool MathScalarCellsEquivalent(Scalar lhs, Scalar rhs) {
+    if constexpr (std::is_same_v<Scalar, int>) {
+        return lhs == rhs;
+    } else if constexpr (std::is_same_v<Scalar, double>) {
+        return detail::FloatingPointEquivalent(lhs, rhs, 1.0e-9);
+    } else {
+        return detail::FloatingPointEquivalent(
+                static_cast<double>(lhs), static_cast<double>(rhs), 1.0e-5);
+    }
+}
+
+bool HasIncompatibleDynamicMathDimensionsFromSnapshot(const PropertyDataModel* model,
+                                                      const LocalMathTargetSnapshot& snapshot) {
+    if (model == nullptr || !snapshot.is_multi_target || snapshot.values.size() <= 1) {
+        return false;
+    }
+    bool has_baseline = false;
+    int expected_rows = 0;
+    int expected_cols = 0;
+    for (std::size_t i = 0; i < snapshot.values.size(); ++i) {
+        if (model->IsTargetReadOnly(i)) {
+            continue;
+        }
+        int rows = 0;
+        int cols = 0;
+        if (!detail::ExtractDynamicMathDimensions(snapshot.values[i], &rows, &cols)) {
+            return true;
+        }
+        if (!has_baseline) {
+            expected_rows = rows;
+            expected_cols = cols;
+            has_baseline = true;
+        } else if (rows != expected_rows || cols != expected_cols) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool HasMixedValuesFromSnapshot(const LocalMathTargetSnapshot& snapshot) {
+    if (!snapshot.is_multi_target || snapshot.values.size() <= 1) {
+        return false;
+    }
+    const Variant& first = snapshot.values[0];
+    for (std::size_t i = 1; i < snapshot.values.size(); ++i) {
+        if (!detail::PropertyValuesEquivalent(first, snapshot.values[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ComputeVectorComponentMixedFallback(const LocalMathTargetSnapshot& snapshot,
+                                         int axis,
+                                         bool fallback_all_mixed) {
+    const Variant& first_val = snapshot.values[0];
+    int first_rows = 0;
+    int first_cols = 0;
+    const bool first_is_dynamic =
+            detail::ExtractDynamicMathDimensions(first_val, &first_rows, &first_cols);
+    double first_comp = 0.0;
+    if (!detail::ExtractVectorComponentDouble(first_val, axis, &first_comp)) {
+        return fallback_all_mixed;
+    }
+    const Type t = first_val.get_type();
+    const bool is_int = (t == Type::get<Vector2i>() || t == Type::get<Vector3i>() ||
+                         t == Type::get<Vector4i>() || t == Type::get<VectorXi>());
+    const bool is_double = (t == Type::get<Vector2d>() || t == Type::get<Vector3d>() ||
+                            t == Type::get<Vector4d>() || t == Type::get<VectorXd>());
+    const double tol = is_int ? 0.0 : (is_double ? 1.0e-9 : 1.0e-5);
+    for (std::size_t i = 1; i < snapshot.values.size(); ++i) {
+        const Variant& other_val = snapshot.values[i];
+        if (first_is_dynamic) {
+            int other_rows = 0;
+            int other_cols = 0;
+            if (!detail::ExtractDynamicMathDimensions(other_val, &other_rows, &other_cols) ||
+                other_rows != first_rows || other_cols != first_cols) {
+                return true;
+            }
+        }
+        double other_comp = 0.0;
+        if (!detail::ExtractVectorComponentDouble(other_val, axis, &other_comp)) {
+            return true;
+        }
+        if (is_int) {
+            if (first_comp != other_comp) {
+                return true;
+            }
+        } else if (!detail::FloatingPointEquivalent(first_comp, other_comp, tol)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ComputeMatrixCellMixedFallback(const LocalMathTargetSnapshot& snapshot,
+                                    int row,
+                                    int col,
+                                    bool fallback_all_mixed) {
+    const Variant& first_val = snapshot.values[0];
+    int first_rows = 0;
+    int first_cols = 0;
+    const bool first_is_dynamic =
+            detail::ExtractDynamicMathDimensions(first_val, &first_rows, &first_cols);
+    double first_cell = 0.0;
+    bool is_int = false;
+    bool is_double = false;
+    if (!detail::ExtractMatrixCellDouble(first_val, row, col, &first_cell, &is_int, &is_double)) {
+        return fallback_all_mixed;
+    }
+    const double tol = is_int ? 0.0 : (is_double ? 1.0e-9 : 1.0e-5);
+    for (std::size_t i = 1; i < snapshot.values.size(); ++i) {
+        const Variant& other_val = snapshot.values[i];
+        if (first_is_dynamic) {
+            int other_rows = 0;
+            int other_cols = 0;
+            if (!detail::ExtractDynamicMathDimensions(other_val, &other_rows, &other_cols) ||
+                other_rows != first_rows || other_cols != first_cols) {
+                return true;
+            }
+        }
+        double other_cell = 0.0;
+        if (!detail::ExtractMatrixCellDouble(other_val, row, col, &other_cell)) {
+            return true;
+        }
+        if (is_int) {
+            if (first_cell != other_cell) {
+                return true;
+            }
+        } else if (!detail::FloatingPointEquivalent(first_cell, other_cell, tol)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+template <int Dim, typename VectorT>
+std::array<bool, Dim> ComputeFixedVectorMixedFlags(const LocalMathTargetSnapshot& snapshot) {
+    std::array<bool, Dim> mixed{};
+    if (!snapshot.is_multi_target || snapshot.values.size() <= 1) {
+        return mixed;
+    }
+    const Type expected_type = Type::get<VectorT>();
+    bool all_exact_type = true;
+    for (const Variant& v : snapshot.values) {
+        if (!v.is_valid() || v.get_type() != expected_type) {
+            all_exact_type = false;
+            break;
+        }
+    }
+    if (!all_exact_type) {
+        const bool fallback_all_mixed = HasMixedValuesFromSnapshot(snapshot);
+        for (int axis = 0; axis < Dim; ++axis) {
+            mixed[static_cast<std::size_t>(axis)] =
+                    ComputeVectorComponentMixedFallback(snapshot, axis, fallback_all_mixed);
+        }
+        return mixed;
+    }
+    const auto& first = snapshot.values[0].get_value<VectorT>();
+    for (std::size_t k = 1; k < snapshot.values.size(); ++k) {
+        const auto& other = snapshot.values[k].get_value<VectorT>();
+        for (int axis = 0; axis < Dim; ++axis) {
+            const std::size_t idx = static_cast<std::size_t>(axis);
+            if (!mixed[idx] && !MathScalarCellsEquivalent(first[axis], other[axis])) {
+                mixed[idx] = true;
+            }
+        }
+    }
+    return mixed;
+}
+
+template <int Dim, typename MatrixLikeT>
+std::array<bool, Dim * Dim> ComputeFixedMatrixMixedFlags(const LocalMathTargetSnapshot& snapshot) {
+    std::array<bool, Dim * Dim> mixed{};
+    if (!snapshot.is_multi_target || snapshot.values.size() <= 1) {
+        return mixed;
+    }
+    const auto& cells = [&]() -> const auto& {
+        if constexpr (Dim == 2) {
+            return kMatrix2Cells;
+        } else {
+            return kMatrix3Cells;
+        }
+    }();
+    const Type expected_type = Type::get<MatrixLikeT>();
+    bool all_exact_type = true;
+    for (const Variant& v : snapshot.values) {
+        if (!v.is_valid() || v.get_type() != expected_type) {
+            all_exact_type = false;
+            break;
+        }
+    }
+    if (!all_exact_type) {
+        const bool fallback_all_mixed = HasMixedValuesFromSnapshot(snapshot);
+        for (int cell_idx = 0; cell_idx < Dim * Dim; ++cell_idx) {
+            const MatrixCellSpec& spec = cells[static_cast<std::size_t>(cell_idx)];
+            mixed[static_cast<std::size_t>(cell_idx)] =
+                    ComputeMatrixCellMixedFallback(snapshot, spec.row, spec.col, fallback_all_mixed);
+        }
+        return mixed;
+    }
+    const auto& first = snapshot.values[0].get_value<MatrixLikeT>();
+    for (std::size_t k = 1; k < snapshot.values.size(); ++k) {
+        const auto& other = snapshot.values[k].get_value<MatrixLikeT>();
+        for (int cell_idx = 0; cell_idx < Dim * Dim; ++cell_idx) {
+            const std::size_t idx = static_cast<std::size_t>(cell_idx);
+            if (mixed[idx]) {
+                continue;
+            }
+            const MatrixCellSpec& spec = cells[idx];
+            if (!MathScalarCellsEquivalent(first(spec.row, spec.col), other(spec.row, spec.col))) {
+                mixed[idx] = true;
+            }
+        }
+    }
+    return mixed;
+}
+
+template <typename VectorT>
+std::vector<std::uint8_t> ComputeDynamicVectorMixedFlags(const LocalMathTargetSnapshot& snapshot,
+                                                         int rows) {
+    const std::size_t count = rows > 0 ? static_cast<std::size_t>(rows) : 0;
+    std::vector<std::uint8_t> mixed(count, 0);
+    if (!snapshot.is_multi_target || snapshot.values.size() <= 1 || count == 0) {
+        return mixed;
+    }
+    const Type expected_type = Type::get<VectorT>();
+    bool all_same_typed_shape = true;
+    for (const Variant& v : snapshot.values) {
+        if (!v.is_valid() || v.get_type() != expected_type || v.get_value<VectorT>().size() != rows) {
+            all_same_typed_shape = false;
+            break;
+        }
+    }
+    if (!all_same_typed_shape) {
+        int first_rows = 0;
+        int first_cols = 0;
+        const bool first_is_dynamic =
+                detail::ExtractDynamicMathDimensions(snapshot.values[0], &first_rows, &first_cols);
+        if (first_is_dynamic) {
+            for (std::size_t k = 1; k < snapshot.values.size(); ++k) {
+                int other_rows = 0;
+                int other_cols = 0;
+                if (!detail::ExtractDynamicMathDimensions(snapshot.values[k], &other_rows, &other_cols) ||
+                    other_rows != first_rows || other_cols != first_cols) {
+                    std::fill(mixed.begin(), mixed.end(), static_cast<std::uint8_t>(1));
+                    return mixed;
+                }
+            }
+        }
+        const bool fallback_all_mixed = HasMixedValuesFromSnapshot(snapshot);
+        for (int i = 0; i < rows; ++i) {
+            mixed[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>(
+                    ComputeVectorComponentMixedFallback(snapshot, i, fallback_all_mixed) ? 1 : 0);
+        }
+        return mixed;
+    }
+    const auto& first = snapshot.values[0].get_value<VectorT>();
+    for (std::size_t k = 1; k < snapshot.values.size(); ++k) {
+        const auto& other = snapshot.values[k].get_value<VectorT>();
+        for (int i = 0; i < rows; ++i) {
+            const std::size_t idx = static_cast<std::size_t>(i);
+            if (mixed[idx] == 0 && !MathScalarCellsEquivalent(first[i], other[i])) {
+                mixed[idx] = 1;
+            }
+        }
+    }
+    return mixed;
+}
+
+template <typename MatrixT>
+std::vector<std::uint8_t> ComputeDynamicMatrixMixedFlags(const LocalMathTargetSnapshot& snapshot,
+                                                         int rows,
+                                                         int cols) {
+    const std::size_t cell_count = (rows > 0 && cols > 0)
+            ? static_cast<std::size_t>(rows) * static_cast<std::size_t>(cols)
+            : 0;
+    std::vector<std::uint8_t> mixed(cell_count, 0);
+    if (!snapshot.is_multi_target || snapshot.values.size() <= 1 || cell_count == 0) {
+        return mixed;
+    }
+    const Type expected_type = Type::get<MatrixT>();
+    bool all_same_typed_shape = true;
+    for (const Variant& v : snapshot.values) {
+        if (!v.is_valid() || v.get_type() != expected_type) {
+            all_same_typed_shape = false;
+            break;
+        }
+        const auto& mat = v.get_value<MatrixT>();
+        if (mat.rows() != rows || mat.cols() != cols) {
+            all_same_typed_shape = false;
+            break;
+        }
+    }
+    if (!all_same_typed_shape) {
+        int first_rows = 0;
+        int first_cols = 0;
+        const bool first_is_dynamic =
+                detail::ExtractDynamicMathDimensions(snapshot.values[0], &first_rows, &first_cols);
+        if (first_is_dynamic) {
+            for (std::size_t k = 1; k < snapshot.values.size(); ++k) {
+                int other_rows = 0;
+                int other_cols = 0;
+                if (!detail::ExtractDynamicMathDimensions(snapshot.values[k], &other_rows, &other_cols) ||
+                    other_rows != first_rows || other_cols != first_cols) {
+                    std::fill(mixed.begin(), mixed.end(), static_cast<std::uint8_t>(1));
+                    return mixed;
+                }
+            }
+        }
+        const bool fallback_all_mixed = HasMixedValuesFromSnapshot(snapshot);
+        for (int row = 0; row < rows; ++row) {
+            for (int col = 0; col < cols; ++col) {
+                const std::size_t idx =
+                        static_cast<std::size_t>(row) * static_cast<std::size_t>(cols) +
+                        static_cast<std::size_t>(col);
+                mixed[idx] = static_cast<std::uint8_t>(
+                        ComputeMatrixCellMixedFallback(snapshot, row, col, fallback_all_mixed) ? 1 : 0);
+            }
+        }
+        return mixed;
+    }
+    const auto& first = snapshot.values[0].get_value<MatrixT>();
+    for (std::size_t k = 1; k < snapshot.values.size(); ++k) {
+        const auto& other = snapshot.values[k].get_value<MatrixT>();
+        for (int col = 0; col < cols; ++col) {
+            for (int row = 0; row < rows; ++row) {
+                const std::size_t idx =
+                        static_cast<std::size_t>(row) * static_cast<std::size_t>(cols) +
+                        static_cast<std::size_t>(col);
+                if (mixed[idx] == 0 && !MathScalarCellsEquivalent(first(row, col), other(row, col))) {
+                    mixed[idx] = 1;
+                }
+            }
+        }
+    }
+    return mixed;
+}
+
 template <typename VectorT, int Dim>
 void DrawFixedVectorEditor(PropertyDataModel* model,
+                           const LocalMathTargetSnapshot& snapshot,
                            VectorT& vec,
                            std::array<std::uint64_t, Dim>& gesture_ids,
                            std::array<std::string, Dim>& mixed_bufs) {
+    const std::array<bool, Dim> mixed_axes = ComputeFixedVectorMixedFlags<Dim, VectorT>(snapshot);
     const PropertyInfo& info = model->GetPropertyInfo();
     const PropertyDisplayUnit display_unit = model->GetDisplayUnit();
     const ImGuiStyle& imgui_style = ImGui::GetStyle();
@@ -683,7 +1070,7 @@ void DrawFixedVectorEditor(PropertyDataModel* model,
         ImGui::SetNextItemWidth(field_input_w);
 
         const std::size_t idx = static_cast<std::size_t>(axis);
-        if (model->IsMultiTarget() && gesture_ids[idx] == 0 && model->HasMixedVectorComponent(axis)) {
+        if (model->IsMultiTarget() && gesture_ids[idx] == 0 && mixed_axes[idx]) {
             const std::string mixed_id = std::string(style.drag_id) + "_mixed";
             const bool enter = ImGui::InputTextWithHint(
                     mixed_id.c_str(),
@@ -743,12 +1130,15 @@ void DrawFixedVectorEditor(PropertyDataModel* model,
 
 template <int Dim, typename MatrixLikeT>
 void DrawFixedMatrixGridEditor(PropertyDataModel* model,
+                               const LocalMathTargetSnapshot& snapshot,
                                MatrixLikeT& matrix,
                                float default_speed,
                                bool clamp_unit_interval,
                                MathCellEditState* state) {
     static_assert(Dim == 2 || Dim == 3, "DrawFixedMatrixGridEditor supports 2x2 and 3x3 grids.");
     state->PruneStaleDeactivating(ImGui::GetFrameCount());
+    const std::array<bool, Dim * Dim> mixed_cells =
+            ComputeFixedMatrixMixedFlags<Dim, MatrixLikeT>(snapshot);
     const PropertyInfo& info = model->GetPropertyInfo();
     const ImVec2 inner_spacing = ImGui::GetStyle().ItemInnerSpacing;
     const float avail_x = std::max(1.0f, ImGui::GetContentRegionAvail().x);
@@ -785,7 +1175,7 @@ void DrawFixedMatrixGridEditor(PropertyDataModel* model,
 
         using Scalar = typename MatrixLikeT::Scalar;
         Scalar cell = matrix(spec.row, spec.col);
-        const bool cell_is_mixed = model->IsMultiTarget() && model->HasMixedMatrixCell(spec.row, spec.col);
+        const bool cell_is_mixed = mixed_cells[static_cast<std::size_t>(cell_idx)];
         std::uint64_t gesture_id = 0;
         bool allow_merge = true;
         const bool changed = DrawMathCellScalarWithMixed(
@@ -811,22 +1201,23 @@ void DrawFixedMatrixGridEditor(PropertyDataModel* model,
 } // namespace
 
 void EditorPropertyVector2::OnImGuiContent() {
-    const Variant baseline = property_data_model_->GetEditableBaselineValue();
-    if (!baseline.is_valid()) {
+    const LocalMathTargetSnapshot snapshot = CaptureMathTargetSnapshot(property_data_model_);
+    if (snapshot.Empty() || !snapshot.BaselineValue().is_valid()) {
         return;
     }
+    const Variant& baseline = snapshot.BaselineValue();
     if (type_category_ == TypeCategory::Vector2i) {
-        data_ = baseline.convert<Vector2i>();
+        data_ = ExtractOrConvertVariant<Vector2i>(baseline);
     } else if (type_category_ == TypeCategory::Vector2f) {
-        data_ = baseline.convert<Vector2f>();
+        data_ = ExtractOrConvertVariant<Vector2f>(baseline);
     } else if (type_category_ == TypeCategory::Vector2d) {
-        data_ = baseline.convert<Vector2d>();
+        data_ = ExtractOrConvertVariant<Vector2d>(baseline);
     }
 
     ImGui::PushID(GetImGuiID().c_str());
-    std::visit([this](auto&& arg) {
+    std::visit([this, &snapshot](auto&& arg) {
         DrawFixedVectorEditor<std::decay_t<decltype(arg)>, 2>(
-                property_data_model_, arg, active_gesture_ids_, mixed_input_bufs_);
+                property_data_model_, snapshot, arg, active_gesture_ids_, mixed_input_bufs_);
     }, data_);
     ImGui::PopID();
 }
@@ -834,22 +1225,23 @@ void EditorPropertyVector2::OnImGuiContent() {
 ///////////////////////////////////////////////////////////////////
 
 void EditorPropertyVector3::OnImGuiContent() {
-    const Variant baseline = property_data_model_->GetEditableBaselineValue();
-    if (!baseline.is_valid()) {
+    const LocalMathTargetSnapshot snapshot = CaptureMathTargetSnapshot(property_data_model_);
+    if (snapshot.Empty() || !snapshot.BaselineValue().is_valid()) {
         return;
     }
+    const Variant& baseline = snapshot.BaselineValue();
     if (type_category_ == TypeCategory::Vector3i) {
-        data_ = baseline.convert<Vector3i>();
+        data_ = ExtractOrConvertVariant<Vector3i>(baseline);
     } else if (type_category_ == TypeCategory::Vector3f) {
-        data_ = baseline.convert<Vector3f>();
+        data_ = ExtractOrConvertVariant<Vector3f>(baseline);
     } else if (type_category_ == TypeCategory::Vector3d) {
-        data_ = baseline.convert<Vector3d>();
+        data_ = ExtractOrConvertVariant<Vector3d>(baseline);
     }
 
     ImGui::PushID(GetImGuiID().c_str());
-    std::visit([this](auto&& arg) {
+    std::visit([this, &snapshot](auto&& arg) {
         DrawFixedVectorEditor<std::decay_t<decltype(arg)>, 3>(
-                property_data_model_, arg, active_gesture_ids_, mixed_input_bufs_);
+                property_data_model_, snapshot, arg, active_gesture_ids_, mixed_input_bufs_);
     }, data_);
     ImGui::PopID();
 }
@@ -857,22 +1249,23 @@ void EditorPropertyVector3::OnImGuiContent() {
 ///////////////////////////////////////////////////////////////////
 
 void EditorPropertyVector4::OnImGuiContent() {
-    const Variant baseline = property_data_model_->GetEditableBaselineValue();
-    if (!baseline.is_valid()) {
+    const LocalMathTargetSnapshot snapshot = CaptureMathTargetSnapshot(property_data_model_);
+    if (snapshot.Empty() || !snapshot.BaselineValue().is_valid()) {
         return;
     }
+    const Variant& baseline = snapshot.BaselineValue();
     if (type_category_ == TypeCategory::Vector4i) {
-        data_ = baseline.convert<Vector4i>();
+        data_ = ExtractOrConvertVariant<Vector4i>(baseline);
     } else if (type_category_ == TypeCategory::Vector4f) {
-        data_ = baseline.convert<Vector4f>();
+        data_ = ExtractOrConvertVariant<Vector4f>(baseline);
     } else if (type_category_ == TypeCategory::Vector4d) {
-        data_ = baseline.convert<Vector4d>();
+        data_ = ExtractOrConvertVariant<Vector4d>(baseline);
     }
 
     ImGui::PushID(GetImGuiID().c_str());
-    std::visit([this](auto&& arg) {
+    std::visit([this, &snapshot](auto&& arg) {
         DrawFixedVectorEditor<std::decay_t<decltype(arg)>, 4>(
-                property_data_model_, arg, active_gesture_ids_, mixed_input_bufs_);
+                property_data_model_, snapshot, arg, active_gesture_ids_, mixed_input_bufs_);
     }, data_);
     ImGui::PopID();
 }
@@ -1033,23 +1426,24 @@ void EditorPropertyQuaternion::OnImGuiContent() {
 ////////////////////////////////////////////////////////////////////
 
 void EditorPropertyMatrix2::OnImGuiContent() {
-    const Variant baseline = property_data_model_->GetEditableBaselineValue();
-    if (!baseline.is_valid()) {
+    const LocalMathTargetSnapshot snapshot = CaptureMathTargetSnapshot(property_data_model_);
+    if (snapshot.Empty() || !snapshot.BaselineValue().is_valid()) {
         cell_edit_state_.Reset();
         return;
     }
+    const Variant& baseline = snapshot.BaselineValue();
     if (type_category_ == TypeCategory::Matrix2i) {
-        data_ = baseline.convert<Matrix2i>();
+        data_ = ExtractOrConvertVariant<Matrix2i>(baseline);
     } else if (type_category_ == TypeCategory::Matrix2f) {
-        data_ = baseline.convert<Matrix2f>();
+        data_ = ExtractOrConvertVariant<Matrix2f>(baseline);
     } else if (type_category_ == TypeCategory::Matrix2d) {
-        data_ = baseline.convert<Matrix2d>();
+        data_ = ExtractOrConvertVariant<Matrix2d>(baseline);
     }
 
     ImGui::PushID(GetImGuiID().c_str());
-    std::visit([this](auto&& arg) {
+    std::visit([this, &snapshot](auto&& arg) {
         DrawFixedMatrixGridEditor<2>(
-                property_data_model_, arg, 0.1f, false, &cell_edit_state_);
+                property_data_model_, snapshot, arg, 0.1f, false, &cell_edit_state_);
     }, data_);
     ImGui::PopID();
 }
@@ -1057,23 +1451,24 @@ void EditorPropertyMatrix2::OnImGuiContent() {
 /////////////////////////////////////////////////////////////////////
 
 void EditorPropertyMatrix3::OnImGuiContent() {
-    const Variant baseline = property_data_model_->GetEditableBaselineValue();
-    if (!baseline.is_valid()) {
+    const LocalMathTargetSnapshot snapshot = CaptureMathTargetSnapshot(property_data_model_);
+    if (snapshot.Empty() || !snapshot.BaselineValue().is_valid()) {
         cell_edit_state_.Reset();
         return;
     }
+    const Variant& baseline = snapshot.BaselineValue();
     if (type_category_ == TypeCategory::Matrix3i) {
-        data_ = baseline.convert<Matrix3i>();
+        data_ = ExtractOrConvertVariant<Matrix3i>(baseline);
     } else if (type_category_ == TypeCategory::Matrix3f) {
-        data_ = baseline.convert<Matrix3f>();
+        data_ = ExtractOrConvertVariant<Matrix3f>(baseline);
     } else if (type_category_ == TypeCategory::Matrix3d) {
-        data_ = baseline.convert<Matrix3d>();
+        data_ = ExtractOrConvertVariant<Matrix3d>(baseline);
     }
 
     ImGui::PushID(GetImGuiID().c_str());
-    std::visit([this](auto&& arg) {
+    std::visit([this, &snapshot](auto&& arg) {
         DrawFixedMatrixGridEditor<3>(
-                property_data_model_, arg, 0.1f, false, &cell_edit_state_);
+                property_data_model_, snapshot, arg, 0.1f, false, &cell_edit_state_);
     }, data_);
     ImGui::PopID();
 }
@@ -1081,31 +1476,32 @@ void EditorPropertyMatrix3::OnImGuiContent() {
 //////////////////////////////////////////////////////////////////////////////
 
 void EditorPropertyTransform2::OnImGuiContent() {
-    const Variant baseline = property_data_model_->GetEditableBaselineValue();
-    if (!baseline.is_valid()) {
+    const LocalMathTargetSnapshot snapshot = CaptureMathTargetSnapshot(property_data_model_);
+    if (snapshot.Empty() || !snapshot.BaselineValue().is_valid()) {
         cell_edit_state_.Reset();
         return;
     }
+    const Variant& baseline = snapshot.BaselineValue();
     if (type_category_ == TypeCategory::Isometry2f) {
-        data_ = baseline.convert<Isometry2f>();
+        data_ = ExtractOrConvertVariant<Isometry2f>(baseline);
     } else if (type_category_ == TypeCategory::Isometry2d) {
-        data_ = baseline.convert<Isometry2d>();
+        data_ = ExtractOrConvertVariant<Isometry2d>(baseline);
     } else if (type_category_ == TypeCategory::Affine2f) {
-        data_ = baseline.convert<Affine2f>();
+        data_ = ExtractOrConvertVariant<Affine2f>(baseline);
     } else if (type_category_ == TypeCategory::Affine2d) {
-        data_ = baseline.convert<Affine2d>();
+        data_ = ExtractOrConvertVariant<Affine2d>(baseline);
     } else if (type_category_ == TypeCategory::Projective2f) {
-        data_ = baseline.convert<Projective2f>();
+        data_ = ExtractOrConvertVariant<Projective2f>(baseline);
     } else if (type_category_ == TypeCategory::Projective2d) {
-        data_ = baseline.convert<Projective2d>();
+        data_ = ExtractOrConvertVariant<Projective2d>(baseline);
     }
 
     ImGui::PushID(GetImGuiID().c_str());
-    std::visit([this](auto&& arg) {
+    std::visit([this, &snapshot](auto&& arg) {
         using T = std::decay_t<decltype(arg)>;
         constexpr bool kIsIsometry = std::is_same_v<T, Isometry2f> || std::is_same_v<T, Isometry2d>;
         DrawFixedMatrixGridEditor<2>(
-                property_data_model_, arg, 0.01f, kIsIsometry, &cell_edit_state_);
+                property_data_model_, snapshot, arg, 0.01f, kIsIsometry, &cell_edit_state_);
     }, data_);
     ImGui::PopID();
 }
@@ -1114,28 +1510,29 @@ void EditorPropertyTransform2::OnImGuiContent() {
 
 void EditorPropertyVectorX::OnImGuiContent() {
     ImGui::PushID(GetImGuiID().c_str());
-    if (property_data_model_->HasIncompatibleDynamicMathDimensions()) {
+    const LocalMathTargetSnapshot snapshot = CaptureMathTargetSnapshot(property_data_model_);
+    if (HasIncompatibleDynamicMathDimensionsFromSnapshot(property_data_model_, snapshot)) {
         cell_edit_state_.Reset();
         ImGui::TextDisabled("Mixed vector sizes (batch edit unavailable)");
         ImGui::PopID();
         return;
     }
-    const Variant baseline = property_data_model_->GetEditableBaselineValue();
-    if (!baseline.is_valid()) {
+    if (snapshot.Empty() || !snapshot.BaselineValue().is_valid()) {
         cell_edit_state_.Reset();
         ImGui::PopID();
         return;
     }
+    const Variant& baseline = snapshot.BaselineValue();
     if (type_category_ == TypeCategory::VectorXi) {
-        auto vec = baseline.convert<VectorXi>();
+        auto vec = ExtractOrConvertVariant<VectorXi>(baseline);
         rows_ = static_cast<int>(vec.size());
         data_ = std::move(vec);
     } else if (type_category_ == TypeCategory::VectorXf) {
-        auto vec = baseline.convert<VectorXf>();
+        auto vec = ExtractOrConvertVariant<VectorXf>(baseline);
         rows_ = static_cast<int>(vec.size());
         data_ = std::move(vec);
     } else if (type_category_ == TypeCategory::VectorXd) {
-        auto vec = baseline.convert<VectorXd>();
+        auto vec = ExtractOrConvertVariant<VectorXd>(baseline);
         rows_ = static_cast<int>(vec.size());
         data_ = std::move(vec);
     }
@@ -1156,28 +1553,32 @@ void EditorPropertyVectorX::OnImGuiContent() {
     const ImVec2 inner_spacing = ImGui::GetStyle().ItemInnerSpacing;
 
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, inner_spacing);
-    for (int i = 0; i < rows_; ++i) {
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0.0f, inner_spacing.y});
-        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{1.0f, 1.0f, 1.0f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{0.59f, 0.71f, 0.26f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{0.5f, 0.9f, 0.5f, 1.0f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{0.6f, 0.7f, 0.5f, 1.0f});
-        ImGui::Button(std::to_string(i).c_str(), button_size);
-        ImGui::PopStyleColor(4);
-        ImGui::SameLine(0.0f, 0.0f);
-        ImGui::SetNextItemWidth(input_width);
+    std::visit([&snapshot, &info, button_size, input_width, inner_spacing, this](auto&& arg) {
+        using T = std::decay_t<decltype(arg)>;
+        using Scalar = typename T::Scalar;
+        const std::vector<std::uint8_t> mixed_cells =
+                ComputeDynamicVectorMixedFlags<T>(snapshot, rows_);
+        for (int i = 0; i < rows_; ++i) {
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2{0.0f, inner_spacing.y});
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4{1.0f, 1.0f, 1.0f, 1.0f});
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4{0.59f, 0.71f, 0.26f, 1.0f});
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4{0.5f, 0.9f, 0.5f, 1.0f});
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4{0.6f, 0.7f, 0.5f, 1.0f});
+            char label_buf[24];
+            std::snprintf(label_buf, sizeof(label_buf), "%d", i);
+            ImGui::Button(label_buf, button_size);
+            ImGui::PopStyleColor(4);
+            ImGui::SameLine(0.0f, 0.0f);
+            ImGui::SetNextItemWidth(input_width);
 
-        std::visit([i, &info, this](auto&& arg) {
-            using T = std::decay_t<decltype(arg)>;
-            using Scalar = typename T::Scalar;
             Scalar cell = arg[i];
-            const std::string drag_id = fmt::format("##{}", i);
-            const bool cell_is_mixed =
-                    property_data_model_->IsMultiTarget() && property_data_model_->HasMixedVectorComponent(i);
+            char drag_id[24];
+            std::snprintf(drag_id, sizeof(drag_id), "##%d", i);
+            const bool cell_is_mixed = mixed_cells[static_cast<std::size_t>(i)] != 0;
             std::uint64_t gesture_id = 0;
             bool allow_merge = true;
             const bool changed = DrawMathCellScalarWithMixed(
-                    drag_id.c_str(),
+                    drag_id,
                     i,
                     &cell,
                     0.01f,
@@ -1189,11 +1590,12 @@ void EditorPropertyVectorX::OnImGuiContent() {
                     &allow_merge);
             if (changed) {
                 arg[i] = cell;
-                property_data_model_->SetVectorComponent(i, static_cast<double>(cell), allow_merge, gesture_id);
+                property_data_model_->SetVectorComponent(
+                        i, static_cast<double>(cell), allow_merge, gesture_id);
             }
-        }, data_);
-        ImGui::PopStyleVar();
-    }
+            ImGui::PopStyleVar();
+        }
+    }, data_);
     ImGui::PopStyleVar();
     ImGui::PopID();
 }
@@ -1202,30 +1604,31 @@ void EditorPropertyVectorX::OnImGuiContent() {
 
 void EditorPropertyMatrixX::OnImGuiContent() {
     ImGui::PushID(GetImGuiID().c_str());
-    if (property_data_model_->HasIncompatibleDynamicMathDimensions()) {
+    const LocalMathTargetSnapshot snapshot = CaptureMathTargetSnapshot(property_data_model_);
+    if (HasIncompatibleDynamicMathDimensionsFromSnapshot(property_data_model_, snapshot)) {
         cell_edit_state_.Reset();
         ImGui::TextDisabled("Mixed matrix dimensions (batch edit unavailable)");
         ImGui::PopID();
         return;
     }
-    const Variant baseline = property_data_model_->GetEditableBaselineValue();
-    if (!baseline.is_valid()) {
+    if (snapshot.Empty() || !snapshot.BaselineValue().is_valid()) {
         cell_edit_state_.Reset();
         ImGui::PopID();
         return;
     }
+    const Variant& baseline = snapshot.BaselineValue();
     if (type_category_ == TypeCategory::MatrixXi) {
-        auto matrix = baseline.convert<MatrixXi>();
+        auto matrix = ExtractOrConvertVariant<MatrixXi>(baseline);
         rows_ = static_cast<int>(matrix.rows());
         columns_ = static_cast<int>(matrix.cols());
         data_ = std::move(matrix);
     } else if (type_category_ == TypeCategory::MatrixXf) {
-        auto matrix = baseline.convert<MatrixXf>();
+        auto matrix = ExtractOrConvertVariant<MatrixXf>(baseline);
         rows_ = static_cast<int>(matrix.rows());
         columns_ = static_cast<int>(matrix.cols());
         data_ = std::move(matrix);
     } else if (type_category_ == TypeCategory::MatrixXd) {
-        auto matrix = baseline.convert<MatrixXd>();
+        auto matrix = ExtractOrConvertVariant<MatrixXd>(baseline);
         rows_ = static_cast<int>(matrix.rows());
         columns_ = static_cast<int>(matrix.cols());
         data_ = std::move(matrix);
@@ -1257,7 +1660,9 @@ void EditorPropertyMatrixX::OnImGuiContent() {
                                 column_0_width,
                                 0);
         for (int j = 0; j < columns_; ++j) {
-            ImGui::TableSetupColumn(std::to_string(j).c_str(),
+            char col_label[24];
+            std::snprintf(col_label, sizeof(col_label), "%d", j);
+            ImGui::TableSetupColumn(col_label,
                                     ImGuiTableColumnFlags_NoHide | ImGuiTableColumnFlags_WidthStretch,
                                     table_width,
                                     static_cast<ImGuiID>(j + 1));
@@ -1265,28 +1670,30 @@ void EditorPropertyMatrixX::OnImGuiContent() {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableHeadersRow();
 
-        for (int i = 0; i < rows_; ++i) {
-            ImGui::TableNextRow();
-            for (int j = 0; j < columns_ + 1; ++j) {
-                ImGui::TableSetColumnIndex(j);
-                ImGui::SetNextItemWidth(-FLT_MIN);
-                if (j == 0) {
-                    ImGui::TextUnformatted(std::to_string(i).c_str());
-                } else {
-                    const int col = j - 1;
-                    const int cell_idx = i * columns_ + col;
-                    std::visit([i, col, cell_idx, &info, this](auto&& arg) {
-                        using T = std::decay_t<decltype(arg)>;
-                        using Scalar = typename T::Scalar;
+        std::visit([&snapshot, &info, this](auto&& arg) {
+            using T = std::decay_t<decltype(arg)>;
+            using Scalar = typename T::Scalar;
+            const std::vector<std::uint8_t> mixed_cells =
+                    ComputeDynamicMatrixMixedFlags<T>(snapshot, rows_, columns_);
+            for (int i = 0; i < rows_; ++i) {
+                ImGui::TableNextRow();
+                for (int j = 0; j < columns_ + 1; ++j) {
+                    ImGui::TableSetColumnIndex(j);
+                    ImGui::SetNextItemWidth(-FLT_MIN);
+                    if (j == 0) {
+                        ImGui::Text("%d", i);
+                    } else {
+                        const int col = j - 1;
+                        const int cell_idx = i * columns_ + col;
                         Scalar cell = arg(i, col);
-                        const std::string drag_id = fmt::format("##{},{}", i, col);
+                        char drag_id[32];
+                        std::snprintf(drag_id, sizeof(drag_id), "##%d,%d", i, col);
                         const bool cell_is_mixed =
-                                property_data_model_->IsMultiTarget() &&
-                                property_data_model_->HasMixedMatrixCell(i, col);
+                                mixed_cells[static_cast<std::size_t>(cell_idx)] != 0;
                         std::uint64_t gesture_id = 0;
                         bool allow_merge = true;
                         const bool changed = DrawMathCellScalarWithMixed(
-                                drag_id.c_str(),
+                                drag_id,
                                 cell_idx,
                                 &cell,
                                 0.01f,
@@ -1301,10 +1708,10 @@ void EditorPropertyMatrixX::OnImGuiContent() {
                             property_data_model_->SetMatrixCell(
                                     i, col, static_cast<double>(cell), allow_merge, gesture_id);
                         }
-                    }, data_);
+                    }
                 }
             }
-        }
+        }, data_);
 
         ImGui::EndTable();
     }
@@ -1315,31 +1722,32 @@ void EditorPropertyMatrixX::OnImGuiContent() {
 ///////////////////////////////////////////////////////////////////////////
 
 void EditorPropertyTransform3::OnImGuiContent() {
-    const Variant baseline = property_data_model_->GetEditableBaselineValue();
-    if (!baseline.is_valid()) {
+    const LocalMathTargetSnapshot snapshot = CaptureMathTargetSnapshot(property_data_model_);
+    if (snapshot.Empty() || !snapshot.BaselineValue().is_valid()) {
         cell_edit_state_.Reset();
         return;
     }
+    const Variant& baseline = snapshot.BaselineValue();
     if (type_category_ == TypeCategory::Isometry3f) {
-        data_ = baseline.convert<Isometry3f>();
+        data_ = ExtractOrConvertVariant<Isometry3f>(baseline);
     } else if (type_category_ == TypeCategory::Isometry3d) {
-        data_ = baseline.convert<Isometry3d>();
+        data_ = ExtractOrConvertVariant<Isometry3d>(baseline);
     } else if (type_category_ == TypeCategory::Affine3f) {
-        data_ = baseline.convert<Affine3f>();
+        data_ = ExtractOrConvertVariant<Affine3f>(baseline);
     } else if (type_category_ == TypeCategory::Affine3d) {
-        data_ = baseline.convert<Affine3d>();
+        data_ = ExtractOrConvertVariant<Affine3d>(baseline);
     } else if (type_category_ == TypeCategory::Projective3f) {
-        data_ = baseline.convert<Projective3f>();
+        data_ = ExtractOrConvertVariant<Projective3f>(baseline);
     } else if (type_category_ == TypeCategory::Projective3d) {
-        data_ = baseline.convert<Projective3d>();
+        data_ = ExtractOrConvertVariant<Projective3d>(baseline);
     }
 
     ImGui::PushID(GetImGuiID().c_str());
-    std::visit([this](auto&& arg) {
+    std::visit([this, &snapshot](auto&& arg) {
         using T = std::decay_t<decltype(arg)>;
         constexpr bool kIsIsometry = std::is_same_v<T, Isometry3f> || std::is_same_v<T, Isometry3d>;
         DrawFixedMatrixGridEditor<3>(
-                property_data_model_, arg, 0.01f, kIsIsometry, &cell_edit_state_);
+                property_data_model_, snapshot, arg, 0.01f, kIsIsometry, &cell_edit_state_);
     }, data_);
     ImGui::PopID();
 }

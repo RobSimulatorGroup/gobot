@@ -30,16 +30,25 @@ public:
     [[nodiscard]] const Matrix2d& GetMat2d() const { return mat2d_; }
 
     void SetMat3d(const Matrix3d& m) { mat3d_ = m; }
-    [[nodiscard]] const Matrix3d& GetMat3d() const { return mat3d_; }
+    [[nodiscard]] const Matrix3d& GetMat3d() const {
+        ++mat3d_get_count_;
+        return mat3d_;
+    }
 
     void SetVecXd(const VectorXd& v) { vecxd_ = v; }
-    [[nodiscard]] const VectorXd& GetVecXd() const { return vecxd_; }
+    [[nodiscard]] const VectorXd& GetVecXd() const {
+        ++vecxd_get_count_;
+        return vecxd_;
+    }
 
     void SetEmptyVecXd(const VectorXd& v) { empty_vecxd_ = v; }
     [[nodiscard]] const VectorXd& GetEmptyVecXd() const { return empty_vecxd_; }
 
     void SetMatXd(const MatrixXd& m) { matxd_ = m; }
-    [[nodiscard]] const MatrixXd& GetMatXd() const { return matxd_; }
+    [[nodiscard]] const MatrixXd& GetMatXd() const {
+        ++matxd_get_count_;
+        return matxd_;
+    }
 
     void SetEmptyMatXd(const MatrixXd& m) { empty_matxd_ = m; }
     [[nodiscard]] const MatrixXd& GetEmptyMatXd() const { return empty_matxd_; }
@@ -63,7 +72,10 @@ public:
     [[nodiscard]] const Isometry3d& GetIso3d() const { return iso3d_; }
 
     void SetAff3d(const Affine3d& t) { aff3d_ = t; }
-    [[nodiscard]] const Affine3d& GetAff3d() const { return aff3d_; }
+    [[nodiscard]] const Affine3d& GetAff3d() const {
+        ++aff3d_get_count_;
+        return aff3d_;
+    }
 
     void SetProj3d(const Projective3d& t) { proj3d_ = t; }
     [[nodiscard]] const Projective3d& GetProj3d() const { return proj3d_; }
@@ -78,7 +90,10 @@ public:
     [[nodiscard]] const Quaterniond& GetQuatD() const { return quatd_; }
 
     void SetVec3d(const Vector3d& v) { vec3d_ = v; }
-    [[nodiscard]] const Vector3d& GetVec3d() const { return vec3d_; }
+    [[nodiscard]] const Vector3d& GetVec3d() const {
+        ++vec3d_get_count_;
+        return vec3d_;
+    }
 
     void SetScalarD(double v) { scalar_d_ = v; }
     [[nodiscard]] double GetScalarD() const { return scalar_d_; }
@@ -94,6 +109,20 @@ public:
 
     void SetMapDoubles(const std::map<std::string, double>& m) { map_doubles_ = m; }
     [[nodiscard]] const std::map<std::string, double>& GetMapDoubles() const { return map_doubles_; }
+
+    void ResetGetterCounts() const {
+        mat3d_get_count_ = 0;
+        vecxd_get_count_ = 0;
+        matxd_get_count_ = 0;
+        aff3d_get_count_ = 0;
+        vec3d_get_count_ = 0;
+    }
+
+    [[nodiscard]] std::size_t GetMat3dGetCount() const { return mat3d_get_count_; }
+    [[nodiscard]] std::size_t GetVecXdGetCount() const { return vecxd_get_count_; }
+    [[nodiscard]] std::size_t GetMatXdGetCount() const { return matxd_get_count_; }
+    [[nodiscard]] std::size_t GetAff3dGetCount() const { return aff3d_get_count_; }
+    [[nodiscard]] std::size_t GetVec3dGetCount() const { return vec3d_get_count_; }
 
     void SetLocked(bool locked) { locked_ = locked; }
     [[nodiscard]] bool GetLocked() const { return locked_; }
@@ -135,6 +164,11 @@ private:
     std::vector<Vector3d> vec_vec3d_{Vector3d(0.123456789, 2.0, 3.0)};
     std::map<std::string, double> map_doubles_{{"k", 1.0}};
     bool locked_{false};
+    mutable std::size_t mat3d_get_count_{0};
+    mutable std::size_t vecxd_get_count_{0};
+    mutable std::size_t matxd_get_count_{0};
+    mutable std::size_t aff3d_get_count_{0};
+    mutable std::size_t vec3d_get_count_{0};
 };
 
 } // namespace gobot
@@ -2406,6 +2440,347 @@ TEST(TestEditorInteractions, S47d2cMixedMathCellCommitMatchingFirstTargetAndNoOp
         EXPECT_TRUE(node_b->GetMatXd().isApprox(mx_b, 1e-12));
         EXPECT_FALSE(editor->IsSceneDirty());
         Object::Delete(ed);
+    }
+
+    Object::Delete(editor);
+    Object::Delete(tree);
+}
+
+TEST(TestEditorInteractions, S47d2cMultiTargetMathPerFrameGetterReadBounds) {
+    using namespace gobot;
+
+    const std::filesystem::path project_dir =
+            std::filesystem::temp_directory_path() / "gobot_s47d2c_getter_read_bounds_test";
+    std::error_code ec;
+    std::filesystem::remove_all(project_dir, ec);
+    std::filesystem::create_directories(project_dir, ec);
+    ASSERT_FALSE(ec);
+    struct DirCleanup {
+        std::filesystem::path dir;
+        ~DirCleanup() {
+            std::error_code cleanup_ec;
+            std::filesystem::remove_all(dir, cleanup_ec);
+        }
+    } cleanup{project_dir};
+
+    auto default_plugin = MakeRef<EditorInspectorDefaultPlugin>();
+    EditorInspector::AddInspectorPlugin(default_plugin);
+
+    ProjectSettings settings;
+    ASSERT_TRUE(settings.SetProjectPath(project_dir.string()));
+    RenderServer render_server;
+    SimulationServer simulation;
+    auto* tree = Object::New<SceneTree>();
+    tree->Initialize();
+    auto* editor = Object::New<Editor>();
+    InitHeadlessImGuiOnCurrentContext();
+    auto* context = editor->GetEngineContext();
+    Node* world = editor->GetEditedSceneRoot();
+    ASSERT_NE(context, nullptr);
+    ASSERT_NE(world, nullptr);
+
+    auto* node_a = Object::New<S47d2cMathPrecisionProbeNode>();
+    node_a->SetName("TargetA");
+    auto* node_b = Object::New<S47d2cMathPrecisionProbeNode>();
+    node_b->SetName("TargetB");
+    auto* node_locked = Object::New<S47d2cMathPrecisionProbeNode>();
+    node_locked->SetName("TargetLocked");
+    node_locked->SetLocked(true);
+    world->AddChild(node_a);
+    world->AddChild(node_b);
+    world->AddChild(node_locked);
+
+    Variant va(node_a);
+    Variant vb(node_b);
+    Variant vc(node_locked);
+    VariantCache ca(va);
+    VariantCache cb(vb);
+    VariantCache cc(vc);
+    const Type probe_type = ca.type;
+    ASSERT_TRUE(probe_type.is_valid());
+
+    auto make_model = [&](std::vector<VariantCache*> targets, const char* prop_name) {
+        const Property prop = probe_type.get_property(prop_name);
+        EXPECT_TRUE(prop.is_valid()) << prop_name;
+        if (targets.size() == 1) {
+            return std::make_unique<PropertyDataModel>(*targets[0], prop);
+        }
+        return std::make_unique<PropertyDataModel>(std::move(targets), prop);
+    };
+
+    // 1. MatrixXd 32x32, 64x64, 128x128: per-frame RTTR reads must be strictly O(N_targets),
+    //    independent of rows * cols (1 read for single-select, 2 reads for dual-select).
+    for (const int dim : {32, 64, 128}) {
+        MatrixXd mat_a = MatrixXd::Constant(dim, dim, 1.0);
+        MatrixXd mat_b = MatrixXd::Constant(dim, dim, 1.0);
+        for (int r = 0; r < dim; ++r) {
+            mat_b(r, r) = 3.5 + static_cast<double>(r) * 0.01;
+        }
+        node_a->SetMatXd(mat_a);
+        node_b->SetMatXd(mat_b);
+
+        auto* single_ed = Object::New<EditorPropertyMatrixX>(
+                TypeCategory::MatrixXd, make_model({&ca}, "matxd"));
+        node_a->ResetGetterCounts();
+        RenderWindowFrame("SingleMatXdGetterWin", 900.0f, [&]() { single_ed->OnImGuiContent(); });
+        EXPECT_EQ(node_a->GetMatXdGetCount(), 1u) << "dim=" << dim;
+        Object::Delete(single_ed);
+
+        auto* multi_ed = Object::New<EditorPropertyMatrixX>(
+                TypeCategory::MatrixXd, make_model({&ca, &cb}, "matxd"));
+        node_a->ResetGetterCounts();
+        node_b->ResetGetterCounts();
+        RenderWindowFrame("MultiMatXdGetterWin", 900.0f, [&]() { multi_ed->OnImGuiContent(); });
+        EXPECT_EQ(node_a->GetMatXdGetCount(), 1u) << "dim=" << dim;
+        EXPECT_EQ(node_b->GetMatXdGetCount(), 1u) << "dim=" << dim;
+
+        // 3 consecutive frames must read fresh per-frame snapshots (no stale cross-frame cache).
+        node_a->ResetGetterCounts();
+        node_b->ResetGetterCounts();
+        for (int frame = 0; frame < 3; ++frame) {
+            RenderWindowFrame("MultiMatXdGetterWin", 900.0f, [&]() { multi_ed->OnImGuiContent(); });
+        }
+        EXPECT_EQ(node_a->GetMatXdGetCount(), 3u) << "dim=" << dim;
+        EXPECT_EQ(node_b->GetMatXdGetCount(), 3u) << "dim=" << dim;
+        Object::Delete(multi_ed);
+    }
+
+    // 2. MatrixXd 3-target partial read-only (different-shape 4x4 & same-shape 2x3),
+    //    incompatible writable dimensions, and external between-frame mutation without cache drift.
+    {
+        MatrixXd mx_a(2, 3);
+        mx_a << 1.0, 5.0, 3.0,
+                4.0, 5.0, 6.0;
+        MatrixXd mx_b(2, 3);
+        mx_b << 3.5, 5.0, 30.0,
+                40.0, 5.0, 60.0;
+        MatrixXd mx_locked_4x4 = MatrixXd::Constant(4, 4, 9.0);
+        node_a->SetMatXd(mx_a);
+        node_b->SetMatXd(mx_b);
+        node_locked->SetMatXd(mx_locked_4x4);
+
+        auto* ed_diff_ro = Object::New<EditorPropertyMatrixX>(
+                TypeCategory::MatrixXd, make_model({&cc, &ca, &cb}, "matxd"));
+        ImVec2 cell_0_0_center{0.0f, 0.0f};
+        auto render_diff_ro = [&]() {
+            RenderWindowFrame("GetterMatXdDiffRoWin", 540.0f, [&]() {
+                const ImVec2 table_start = ImGui::GetCursorScreenPos();
+                const float avail_x = ImGui::GetContentRegionAvail().x;
+                ed_diff_ro->OnImGuiContent();
+                const ImVec2 table_end = ImGui::GetCursorScreenPos();
+                const float row_h = (table_end.y - table_start.y) / 3.0f;
+                const float data_col_w = (avail_x - 40.0f) / 3.0f;
+                cell_0_0_center = ImVec2(
+                        table_start.x + 40.0f + data_col_w * 0.5f,
+                        table_start.y + row_h * 1.5f);
+            });
+        };
+        node_locked->ResetGetterCounts();
+        node_a->ResetGetterCounts();
+        node_b->ResetGetterCounts();
+        render_diff_ro();
+        EXPECT_EQ(node_locked->GetMatXdGetCount(), 1u);
+        EXPECT_EQ(node_a->GetMatXdGetCount(), 1u);
+        EXPECT_EQ(node_b->GetMatXdGetCount(), 1u);
+        render_diff_ro();
+
+        // Mixed-cell commit matching baseline target (A(0,0)=1.0) still unifies B, preserves locked & unedited cells.
+        context->MarkSceneClean();
+        CtrlClickAndTypeValue(cell_0_0_center, "1", render_diff_ro);
+        EXPECT_DOUBLE_EQ(node_a->GetMatXd()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMatXd()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMatXd()(0, 2), 30.0);
+        EXPECT_TRUE(node_locked->GetMatXd().isApprox(mx_locked_4x4, 1e-12));
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetMatXd()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMatXd()(0, 0), 3.5);
+        EXPECT_FALSE(editor->IsSceneDirty());
+        Object::Delete(ed_diff_ro);
+
+        // Incompatible writable dimensions (32x32 vs 16x16): still O(N_targets) reads and zero writes.
+        node_a->SetMatXd(MatrixXd::Ones(32, 32));
+        node_b->SetMatXd(MatrixXd::Ones(16, 16));
+        context->MarkSceneClean();
+        const std::size_t ver_before_bad = context->GetSceneCommandVersion();
+        auto* ed_bad = Object::New<EditorPropertyMatrixX>(
+                TypeCategory::MatrixXd, make_model({&ca, &cb}, "matxd"));
+        node_a->ResetGetterCounts();
+        node_b->ResetGetterCounts();
+        RenderWindowFrame("GetterMatXdBadWin", 540.0f, [&]() { ed_bad->OnImGuiContent(); });
+        EXPECT_EQ(node_a->GetMatXdGetCount(), 1u);
+        EXPECT_EQ(node_b->GetMatXdGetCount(), 1u);
+        EXPECT_EQ(context->GetSceneCommandVersion(), ver_before_bad);
+        EXPECT_FALSE(editor->IsSceneDirty());
+        Object::Delete(ed_bad);
+
+        // External mutation between frames: Frame 1 equal -> mutate B(0,0)=3.5 -> Frame 2 detects mixed & unifies on "1".
+        MatrixXd eq_mat(2, 3);
+        eq_mat << 1.0, 2.0, 3.0,
+                  4.0, 5.0, 6.0;
+        node_a->SetMatXd(eq_mat);
+        node_b->SetMatXd(eq_mat);
+        auto* ed_live = Object::New<EditorPropertyMatrixX>(
+                TypeCategory::MatrixXd, make_model({&ca, &cb}, "matxd"));
+        ImVec2 live_cell_0_0{0.0f, 0.0f};
+        auto render_live = [&]() {
+            RenderWindowFrame("GetterMatXdLiveWin", 540.0f, [&]() {
+                const ImVec2 table_start = ImGui::GetCursorScreenPos();
+                const float avail_x = ImGui::GetContentRegionAvail().x;
+                ed_live->OnImGuiContent();
+                const ImVec2 table_end = ImGui::GetCursorScreenPos();
+                const float row_h = (table_end.y - table_start.y) / 3.0f;
+                const float data_col_w = (avail_x - 40.0f) / 3.0f;
+                live_cell_0_0 = ImVec2(
+                        table_start.x + 40.0f + data_col_w * 0.5f,
+                        table_start.y + row_h * 1.5f);
+            });
+        };
+        node_a->ResetGetterCounts();
+        node_b->ResetGetterCounts();
+        render_live();
+        EXPECT_EQ(node_a->GetMatXdGetCount(), 1u);
+        EXPECT_EQ(node_b->GetMatXdGetCount(), 1u);
+
+        MatrixXd mutated_b = eq_mat;
+        mutated_b(0, 0) = 3.5;
+        node_b->SetMatXd(mutated_b);
+
+        node_a->ResetGetterCounts();
+        node_b->ResetGetterCounts();
+        render_live();
+        EXPECT_EQ(node_a->GetMatXdGetCount(), 1u);
+        EXPECT_EQ(node_b->GetMatXdGetCount(), 1u);
+
+        context->MarkSceneClean();
+        CtrlClickAndTypeValue(live_cell_0_0, "1", render_live);
+        EXPECT_DOUBLE_EQ(node_a->GetMatXd()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMatXd()(0, 0), 1.0);
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetMatXd()(0, 0), 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetMatXd()(0, 0), 3.5);
+        EXPECT_FALSE(editor->IsSceneDirty());
+        Object::Delete(ed_live);
+    }
+
+    // 3. VectorXd sizes 32, 256, 1024 + partial read-only different-size + incompatible sizes.
+    for (const int len : {32, 256, 1024}) {
+        VectorXd va = VectorXd::Constant(len, 1.0);
+        VectorXd vb = VectorXd::Constant(len, 1.0);
+        vb[0] = 3.5;
+        vb[len - 1] = -7.25;
+        node_a->SetVecXd(va);
+        node_b->SetVecXd(vb);
+
+        auto* single_ed = Object::New<EditorPropertyVectorX>(
+                TypeCategory::VectorXd, make_model({&ca}, "vecxd"));
+        node_a->ResetGetterCounts();
+        RenderWindowFrame("SingleVecXdGetterWin", 420.0f, [&]() { single_ed->OnImGuiContent(); });
+        EXPECT_EQ(node_a->GetVecXdGetCount(), 1u) << "len=" << len;
+        Object::Delete(single_ed);
+
+        auto* multi_ed = Object::New<EditorPropertyVectorX>(
+                TypeCategory::VectorXd, make_model({&ca, &cb}, "vecxd"));
+        node_a->ResetGetterCounts();
+        node_b->ResetGetterCounts();
+        RenderWindowFrame("MultiVecXdGetterWin", 420.0f, [&]() { multi_ed->OnImGuiContent(); });
+        EXPECT_EQ(node_a->GetVecXdGetCount(), 1u) << "len=" << len;
+        EXPECT_EQ(node_b->GetVecXdGetCount(), 1u) << "len=" << len;
+        Object::Delete(multi_ed);
+    }
+    {
+        VectorXd va(3);
+        va << 1.0, 2.2, 3.3;
+        VectorXd vb(3);
+        vb << 3.5, 20.2, 30.3;
+        VectorXd vlocked = VectorXd::Constant(5, 99.0);
+        node_a->SetVecXd(va);
+        node_b->SetVecXd(vb);
+        node_locked->SetVecXd(vlocked);
+
+        auto* ed_vec = Object::New<EditorPropertyVectorX>(
+                TypeCategory::VectorXd, make_model({&cc, &ca, &cb}, "vecxd"));
+        GridGeometry geom;
+        auto render_vec = [&]() {
+            geom = RenderWindowFrame("GetterVecXdRoWin", 420.0f, [&]() { ed_vec->OnImGuiContent(); });
+        };
+        node_locked->ResetGetterCounts();
+        node_a->ResetGetterCounts();
+        node_b->ResetGetterCounts();
+        render_vec();
+        EXPECT_EQ(node_locked->GetVecXdGetCount(), 1u);
+        EXPECT_EQ(node_a->GetVecXdGetCount(), 1u);
+        EXPECT_EQ(node_b->GetVecXdGetCount(), 1u);
+        render_vec();
+
+        const float btn_w = geom.frame_h + 3.0f;
+        const ImVec2 row0_center(
+                geom.content_start.x + btn_w + (geom.avail_x - btn_w) * 0.5f,
+                geom.content_start.y + geom.frame_h * 0.5f);
+        context->MarkSceneClean();
+        CtrlClickAndTypeValue(row0_center, "1", render_vec);
+        EXPECT_DOUBLE_EQ(node_a->GetVecXd()[0], 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetVecXd()[0], 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetVecXd()[1], 20.2);
+        EXPECT_TRUE(node_locked->GetVecXd().isApprox(vlocked, 1e-12));
+        ASSERT_TRUE(context->UndoSceneCommand());
+        EXPECT_DOUBLE_EQ(node_a->GetVecXd()[0], 1.0);
+        EXPECT_DOUBLE_EQ(node_b->GetVecXd()[0], 3.5);
+        EXPECT_FALSE(editor->IsSceneDirty());
+        Object::Delete(ed_vec);
+
+        // Incompatible writable VectorXd sizes (256 vs 128).
+        node_a->SetVecXd(VectorXd::Ones(256));
+        node_b->SetVecXd(VectorXd::Ones(128));
+        auto* bad_vec_ed = Object::New<EditorPropertyVectorX>(
+                TypeCategory::VectorXd, make_model({&ca, &cb}, "vecxd"));
+        node_a->ResetGetterCounts();
+        node_b->ResetGetterCounts();
+        RenderWindowFrame("GetterVecXdBadWin", 420.0f, [&]() { bad_vec_ed->OnImGuiContent(); });
+        EXPECT_EQ(node_a->GetVecXdGetCount(), 1u);
+        EXPECT_EQ(node_b->GetVecXdGetCount(), 1u);
+        Object::Delete(bad_vec_ed);
+    }
+
+    // 4. Fixed math editors (Matrix3d, Affine3d, Vector3d): also strictly 1 read per target per frame.
+    {
+        Matrix3d m3a = Matrix3d::Identity();
+        Matrix3d m3b = Matrix3d::Identity();
+        m3b(0, 0) = 3.5;
+        node_a->SetMat3d(m3a);
+        node_b->SetMat3d(m3b);
+        auto* ed_m3 = Object::New<EditorPropertyMatrix3>(
+                TypeCategory::Matrix3d, make_model({&ca, &cb}, "mat3d"));
+        node_a->ResetGetterCounts();
+        node_b->ResetGetterCounts();
+        RenderWindowFrame("GetterMat3dWin", 540.0f, [&]() { ed_m3->OnImGuiContent(); });
+        EXPECT_EQ(node_a->GetMat3dGetCount(), 1u);
+        EXPECT_EQ(node_b->GetMat3dGetCount(), 1u);
+        Object::Delete(ed_m3);
+
+        Affine3d a3a = Affine3d::Identity();
+        Affine3d a3b = Affine3d::Identity();
+        a3b.linear()(0, 0) = 3.5;
+        node_a->SetAff3d(a3a);
+        node_b->SetAff3d(a3b);
+        auto* ed_a3 = Object::New<EditorPropertyTransform3>(
+                TypeCategory::Affine3d, make_model({&ca, &cb}, "aff3d"));
+        node_a->ResetGetterCounts();
+        node_b->ResetGetterCounts();
+        RenderWindowFrame("GetterAff3dWin", 540.0f, [&]() { ed_a3->OnImGuiContent(); });
+        EXPECT_EQ(node_a->GetAff3dGetCount(), 1u);
+        EXPECT_EQ(node_b->GetAff3dGetCount(), 1u);
+        Object::Delete(ed_a3);
+
+        node_a->SetVec3d(Vector3d(1.0, 2.0, 3.0));
+        node_b->SetVec3d(Vector3d(3.5, 2.0, 9.0));
+        auto* ed_v3 = Object::New<EditorPropertyVector3>(
+                TypeCategory::Vector3d, make_model({&ca, &cb}, "vec3d"));
+        node_a->ResetGetterCounts();
+        node_b->ResetGetterCounts();
+        RenderWindowFrame("GetterVec3dWin", 420.0f, [&]() { ed_v3->OnImGuiContent(); });
+        EXPECT_EQ(node_a->GetVec3dGetCount(), 1u);
+        EXPECT_EQ(node_b->GetVec3dGetCount(), 1u);
+        Object::Delete(ed_v3);
     }
 
     Object::Delete(editor);
