@@ -22,8 +22,11 @@ from gobot.rl.supermimic.model_audit import (
     AUDIT_SCHEMA_VERSION,
     MODEL_PROTOCOL,
     OFFICIAL_LEGACY_V1_ATTESTATIONS,
+    REQUIRED_V2_AUDIT_FIELDS,
+    TOLERANCE_POLICIES,
     audit_model,
     build_official_audit_report,
+    expected_audit_fields,
     verify_checkpoint_scene_compatibility,
     verify_compiled_scene_audit,
     verify_official_scene_integrity,
@@ -215,6 +218,8 @@ def test_audit_model_passes_with_unique_fields_on_real_g1_fixture():
 
     fields = [row["field"] for row in report["checks"]]
     assert len(fields) == len(set(fields)), "duplicate audit check fields detected"
+    assert set(fields) == expected_audit_fields(reference, compare_options=False)
+    assert report["numeric_tolerance"] == TOLERANCE_POLICIES
     for required in (
         "nq",
         "nv",
@@ -222,9 +227,11 @@ def test_audit_model_passes_with_unique_fields_on_real_g1_fixture():
         "nbody",
         "njnt",
         "nexclude",
+        "npair",
         "neq",
         "ntendon",
         "collision_excludes",
+        "explicit_contact_pairs",
         "option/disableflags",
         "option/enableflags",
         "option/disableactuator",
@@ -234,6 +241,217 @@ def test_audit_model_passes_with_unique_fields_on_real_g1_fixture():
         "initial/qacc_finite",
     ):
         assert required in fields
+
+
+def test_audit_model_rejects_explicit_contact_pairs_overriding_friction():
+    # 1. Synthetic scene: explicit floor-to-link pair overriding friction to 0.0001.
+    ref_syn = mujoco.MjModel.from_xml_string(SYNTHETIC_XML)
+    assert ref_syn.npair == 0
+
+    def add_low_friction_pair(root: ET.Element) -> None:
+        contact = root.find("contact")
+        if contact is None:
+            contact = ET.SubElement(root, "contact")
+        ET.SubElement(
+            contact,
+            "pair",
+            {
+                "geom1": "floor",
+                "geom2": "forearm_col",
+                "friction": "0.0001 0.0001 0.0001 0.0001 0.0001",
+            },
+        )
+
+    syn_pair_xml = _mutate_xml(SYNTHETIC_XML, add_low_friction_pair)
+    syn_pair_model = mujoco.MjModel.from_xml_string(syn_pair_xml)
+    assert syn_pair_model.npair == 1
+    assert syn_pair_model.pair_friction[0, 0] == pytest.approx(0.0001)
+
+    for compare_options in (False, True):
+        report = audit_model(
+            ref_syn,
+            _artifact_from_xml(syn_pair_xml),
+            "",
+            compare_options=compare_options,
+        )
+        assert not report["passed"]
+        failed = {row["field"] for row in report["failed_checks"]}
+        assert {"npair", "explicit_contact_pairs"} <= failed
+
+    # Even if both reference and candidate declare npair == 1 with differing friction,
+    # audit_model must fail closed rather than silently skipping pair parameter checks.
+    def add_high_friction_pair(root: ET.Element) -> None:
+        contact = root.find("contact")
+        if contact is None:
+            contact = ET.SubElement(root, "contact")
+        ET.SubElement(
+            contact,
+            "pair",
+            {
+                "geom1": "floor",
+                "geom2": "forearm_col",
+                "friction": "0.9 0.9 0.005 0.0001 0.0001",
+            },
+        )
+
+    ref_with_pair = mujoco.MjModel.from_xml_string(
+        _mutate_xml(SYNTHETIC_XML, add_high_friction_pair)
+    )
+    assert ref_with_pair.npair == 1
+    both_pair_report = audit_model(
+        ref_with_pair, _artifact_from_xml(syn_pair_xml), "", compare_options=True
+    )
+    assert not both_pair_report["passed"]
+    assert "explicit_contact_pairs" in {
+        row["field"] for row in both_pair_report["failed_checks"]
+    }
+
+    # 2. Real G1 fixture + terrain plane: explicit foot-to-ground contact pair
+    # overriding foot friction (0.6 -> 0.0001) must be rejected.
+    def add_terrain_plane(root: ET.Element) -> None:
+        wb = root.find("worldbody")
+        assert wb is not None
+        ET.SubElement(
+            wb,
+            "geom",
+            {
+                "name": "terrain",
+                "type": "plane",
+                "size": "5 5 0.1",
+                "contype": "1",
+                "conaffinity": "1",
+            },
+        )
+
+    g1_ref_xml = _mutate_xml(G1_FIXTURE_XML.read_text(encoding="utf-8"), add_terrain_plane)
+    g1_ref = mujoco.MjModel.from_xml_string(g1_ref_xml)
+    artifact = _compile_real_g1_fixture_artifact()
+    g1_compiled_xml = _mutate_xml(artifact["content"], add_terrain_plane)
+
+    baseline_g1 = audit_model(
+        g1_ref, _artifact_from_xml(g1_compiled_xml), "g1_", compare_options=False
+    )
+    assert baseline_g1["passed"], baseline_g1["failed_checks"]
+
+    def add_foot_ground_pair(root: ET.Element) -> None:
+        contact = root.find("contact")
+        if contact is None:
+            contact = ET.SubElement(root, "contact")
+        ET.SubElement(
+            contact,
+            "pair",
+            {
+                "geom1": "g1_left_foot1_collision",
+                "geom2": "terrain",
+                "friction": "0.0001 0.0001 0.0001 0.0001 0.0001",
+            },
+        )
+
+    g1_pair_xml = _mutate_xml(g1_compiled_xml, add_foot_ground_pair)
+    g1_pair_model = mujoco.MjModel.from_xml_string(g1_pair_xml)
+    assert g1_pair_model.npair == 1
+    assert g1_pair_model.pair_friction[0, 0] == pytest.approx(0.0001)
+
+    for compare_options in (False, True):
+        report_g1 = audit_model(
+            g1_ref,
+            _artifact_from_xml(g1_pair_xml),
+            "g1_",
+            compare_options=compare_options,
+        )
+        assert not report_g1["passed"]
+        failed_g1 = {row["field"] for row in report_g1["failed_checks"]}
+        assert {"npair", "explicit_contact_pairs"} <= failed_g1
+
+
+def test_audit_model_enforces_field_semantic_tolerances():
+    base_xml = _mutate_xml(
+        SYNTHETIC_XML,
+        lambda root: (
+            root.find(".//body[@name='forearm']/inertial").set(
+                "diaginertia", "8.245e-06 7.079e-06 6.339e-06"
+            ),
+            root.find(".//geom[@name='forearm_col']").set(
+                "friction", "0.6 0.005 0.0001"
+            ),
+            root.find(".//joint[@name='hinge_a']").set("damping", "0.0"),
+        ),
+    )
+    ref = mujoco.MjModel.from_xml_string(base_xml)
+    assert ref.opt.timestep == pytest.approx(0.005)
+    assert ref.opt.tolerance == pytest.approx(1.0e-8)
+
+    # Known float32 representation rounding of options must still pass.
+    def apply_f32_option_rounding(root: ET.Element) -> None:
+        opt = root.find("option")
+        assert opt is not None
+        opt.set("timestep", repr(float(np.float32(0.005))))
+        opt.set("tolerance", repr(float(np.float32(1.0e-8))))
+        opt.set("ls_tolerance", repr(float(np.float32(0.01))))
+        opt.set("noslip_tolerance", repr(float(np.float32(1.0e-6))))
+        opt.set("ccd_tolerance", repr(float(np.float32(1.0e-6))))
+        opt.set("gravity", f"0 0 {float(np.float32(-9.81))!r}")
+
+    f32_opt_report = audit_model(
+        ref,
+        _artifact_from_xml(_mutate_xml(base_xml, apply_f32_option_rounding)),
+        "",
+        compare_options=True,
+    )
+    assert f32_opt_report["passed"], f32_opt_report["failed_checks"]
+
+    # Material perturbations that blanket atol=1e-5 previously masked MUST fail.
+    regressions = [
+        (
+            "option/timestep",
+            lambda r: r.find("option").set("timestep", "0.005009"),
+        ),
+        (
+            "option/tolerance",
+            lambda r: r.find("option").set("tolerance", "9e-6"),
+        ),
+        (
+            "option/tolerance",
+            lambda r: r.find("option").set("tolerance", "2e-8"),
+        ),
+        (
+            "option/noslip_tolerance",
+            lambda r: r.find("option").set("noslip_tolerance", "5e-6"),
+        ),
+        (
+            "option/ccd_tolerance",
+            lambda r: r.find("option").set("ccd_tolerance", "5e-6"),
+        ),
+        (
+            "option/ls_tolerance",
+            lambda r: r.find("option").set("ls_tolerance", "0.0101"),
+        ),
+        (
+            "forearm/body_inertia",
+            lambda r: r.find(".//body[@name='forearm']/inertial").set(
+                "diaginertia", "8.245e-06 7.079e-06 1.5e-05"
+            ),
+        ),
+        (
+            "forearm_col/geom_friction",
+            lambda r: r.find(".//geom[@name='forearm_col']").set(
+                "friction", "0.6 0.005 0.000105"
+            ),
+        ),
+        (
+            "hinge_a/dof_damping",
+            lambda r: r.find(".//joint[@name='hinge_a']").set("damping", "1e-6"),
+        ),
+    ]
+    for expected_field, mutator in regressions:
+        report = audit_model(
+            ref,
+            _artifact_from_xml(_mutate_xml(base_xml, mutator)),
+            "",
+            compare_options=True,
+        )
+        assert not report["passed"], f"expected {expected_field} mutation to fail"
+        assert expected_field in {row["field"] for row in report["failed_checks"]}
 
 
 def test_audit_model_rejects_disabled_contacts_and_flag_mutations_on_real_g1():
@@ -484,6 +702,150 @@ def test_verify_reference_files_rejects_tampering_traversal_and_unlisted_mesh(tm
         verify_reference_files(assets, omitted_profile)
 
 
+def test_verify_reference_files_enforces_nested_mjcf_includes(tmp_path):
+    # 1. Nested include chain world.xml -> a.xml -> b.xml where b.xml is unlisted.
+    assets = tmp_path / "nested_flat"
+    assets.mkdir()
+    (assets / "b.xml").write_text(
+        '<mujoco><option gravity="0 0 -1"/></mujoco>\n', encoding="utf-8"
+    )
+    (assets / "a.xml").write_text(
+        '<mujoco><include file="b.xml"/></mujoco>\n', encoding="utf-8"
+    )
+    (assets / "world.xml").write_text(
+        '<mujoco><include file="a.xml"/><worldbody>'
+        '<body name="pelvis"><geom name="p" type="sphere" size="0.1"/></body>'
+        "</worldbody></mujoco>\n",
+        encoding="utf-8",
+    )
+    incomplete_profile = {
+        "files": {
+            "world.xml": _sha256_bytes((assets / "world.xml").read_bytes()),
+            "a.xml": _sha256_bytes((assets / "a.xml").read_bytes()),
+        }
+    }
+    with pytest.raises(ValueError, match="b\\.xml.*missing from robot_profile\\.json"):
+        verify_reference_files(assets, incomplete_profile)
+
+    # Registering b.xml passes, and mutating b.xml gravity (-1 -> -8) fails SHA-256.
+    complete_profile = {
+        "files": {
+            **incomplete_profile["files"],
+            "b.xml": _sha256_bytes((assets / "b.xml").read_bytes()),
+        }
+    }
+    info = verify_reference_files(assets, complete_profile)
+    assert info["file_count"] == 3
+    m_before = mujoco.MjModel.from_xml_path(str(assets / "world.xml"))
+    assert m_before.opt.gravity[2] == pytest.approx(-1.0)
+
+    (assets / "b.xml").write_text(
+        '<mujoco><option gravity="0 0 -8"/></mujoco>\n', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="hash mismatch: b\\.xml"):
+        verify_reference_files(assets, complete_profile)
+
+    # 2. Subdirectory nested include: world.xml -> sub/a.xml -> b.xml (sub/b.xml)
+    # plus <asset><include file="sub/meshes.xml"/> (<mujocoinclude><mesh .../>).
+    sub_assets = tmp_path / "nested_sub"
+    (sub_assets / "sub").mkdir(parents=True)
+    (sub_assets / "meshes").mkdir()
+    stl_bytes = _minimal_binary_stl()
+    (sub_assets / "meshes/tetra.STL").write_bytes(stl_bytes)
+    (sub_assets / "sub/b.xml").write_text(
+        '<mujoco><option gravity="0 0 -9.81"/></mujoco>\n', encoding="utf-8"
+    )
+    (sub_assets / "sub/a.xml").write_text(
+        '<mujoco><include file="b.xml"/></mujoco>\n', encoding="utf-8"
+    )
+    (sub_assets / "sub/meshes.xml").write_text(
+        '<mujocoinclude><mesh name="t" file="tetra.STL"/></mujocoinclude>\n',
+        encoding="utf-8",
+    )
+    (sub_assets / "world.xml").write_text(
+        '<mujoco><compiler meshdir="meshes"/>'
+        '<include file="sub/a.xml"/>'
+        '<asset><include file="sub/meshes.xml"/></asset>'
+        '<worldbody><body name="pelvis"><geom type="mesh" mesh="t"/></body></worldbody>'
+        "</mujoco>\n",
+        encoding="utf-8",
+    )
+    sub_files = {
+        "world.xml": _sha256_bytes((sub_assets / "world.xml").read_bytes()),
+        "sub/a.xml": _sha256_bytes((sub_assets / "sub/a.xml").read_bytes()),
+        "sub/b.xml": _sha256_bytes((sub_assets / "sub/b.xml").read_bytes()),
+        "sub/meshes.xml": _sha256_bytes((sub_assets / "sub/meshes.xml").read_bytes()),
+        "meshes/tetra.STL": _sha256_bytes(stl_bytes),
+    }
+    assert verify_reference_files(sub_assets, {"files": sub_files})["file_count"] == 5
+
+    for omitted_key in ("sub/b.xml", "meshes/tetra.STL"):
+        partial = dict(sub_files)
+        partial.pop(omitted_key)
+        with pytest.raises(ValueError, match="missing from robot_profile\\.json"):
+            verify_reference_files(sub_assets, {"files": partial})
+
+    # 3. Cyclic includes, directory escape, included <compiler>, strippath, and <model> fail closed.
+    cyc = tmp_path / "cyclic"
+    cyc.mkdir()
+    (cyc / "world.xml").write_text('<mujoco><include file="a.xml"/></mujoco>\n', encoding="utf-8")
+    (cyc / "a.xml").write_text('<mujoco><include file="b.xml"/></mujoco>\n', encoding="utf-8")
+    (cyc / "b.xml").write_text('<mujoco><include file="a.xml"/></mujoco>\n', encoding="utf-8")
+    cyc_files = {
+        name: _sha256_bytes((cyc / name).read_bytes())
+        for name in ("world.xml", "a.xml", "b.xml")
+    }
+    with pytest.raises(ValueError, match="cyclic MJCF include"):
+        verify_reference_files(cyc, {"files": cyc_files})
+
+    esc_outside = tmp_path / "outside_inc.xml"
+    esc_outside.write_text("<mujoco/>\n", encoding="utf-8")
+    esc = tmp_path / "escape_inc"
+    esc.mkdir()
+    (esc / "world.xml").write_text('<mujoco><include file="a.xml"/></mujoco>\n', encoding="utf-8")
+    (esc / "a.xml").write_text('<mujoco><include file="../outside_inc.xml"/></mujoco>\n', encoding="utf-8")
+    esc_files = {
+        name: _sha256_bytes((esc / name).read_bytes())
+        for name in ("world.xml", "a.xml")
+    }
+    with pytest.raises(ValueError, match="escapes assets directory"):
+        verify_reference_files(esc, {"files": esc_files})
+
+    comp_inc = tmp_path / "compiler_in_include"
+    comp_inc.mkdir()
+    (comp_inc / "world.xml").write_text('<mujoco><include file="a.xml"/></mujoco>\n', encoding="utf-8")
+    (comp_inc / "a.xml").write_text('<mujoco><compiler meshdir="other"/></mujoco>\n', encoding="utf-8")
+    comp_files = {
+        name: _sha256_bytes((comp_inc / name).read_bytes())
+        for name in ("world.xml", "a.xml")
+    }
+    with pytest.raises(ValueError, match="unsupported <compiler> override"):
+        verify_reference_files(comp_inc, {"files": comp_files})
+
+    strip_dir = tmp_path / "strippath_test"
+    strip_dir.mkdir()
+    (strip_dir / "world.xml").write_text('<mujoco><compiler strippath="true"/></mujoco>\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="strippath='true' is not supported"):
+        verify_reference_files(
+            strip_dir,
+            {"files": {"world.xml": _sha256_bytes((strip_dir / "world.xml").read_bytes())}},
+        )
+
+    attach_dir = tmp_path / "attach_model_test"
+    attach_dir.mkdir()
+    (attach_dir / "ext.xml").write_text("<mujoco/>\n", encoding="utf-8")
+    (attach_dir / "world.xml").write_text(
+        '<mujoco><asset><model name="m" file="ext.xml"/></asset></mujoco>\n',
+        encoding="utf-8",
+    )
+    attach_files = {
+        name: _sha256_bytes((attach_dir / name).read_bytes())
+        for name in ("world.xml", "ext.xml")
+    }
+    with pytest.raises(ValueError, match="unsupported external <model> attachment"):
+        verify_reference_files(attach_dir, {"files": attach_files})
+
+
 def test_schema_v2_fast_path_still_enforces_reference_and_scene_integrity(
     tmp_path, monkeypatch
 ):
@@ -533,16 +895,43 @@ def test_schema_v2_fast_path_still_enforces_reference_and_scene_integrity(
         )
     jscn_path.write_text(orig_jscn, encoding="utf-8")
 
-    # 4. Unknown audit schema_version, bad audit_checks_version, missing fields, or stripped checks fail closed.
+    # 4. Unknown audit schema_version, outdated audit_checks_version (including R1 v2),
+    # truncated checks (only REQUIRED_V2_AUDIT_FIELDS or 1 deleted topology check),
+    # unexpected fields, loosened numeric_tolerance, or invalid max_error fail closed.
     for mutation in (
         lambda a: a.update(schema_version=99),
         lambda a: a.update(schema_version=True),
         lambda a: a.pop("schema_version"),
         lambda a: a.update(audit_checks_version=1),
+        lambda a: a.update(audit_checks_version=2),
         lambda a: a.pop("scene_bundle_digest"),
         lambda a: a.update(reference_file_count=2),
         lambda a: a.update(checks=[{"field": "nq", "passed": True}]),
+        lambda a: a.update(
+            checks=[
+                row for row in a["checks"] if row["field"] in REQUIRED_V2_AUDIT_FIELDS
+            ]
+        ),
+        lambda a: a.update(
+            checks=[row for row in a["checks"] if row["field"] != "pelvis/body_mass"]
+        ),
+        lambda a: a.update(
+            checks=[row for row in a["checks"] if row["field"] != "j0/jnt_range"]
+        ),
+        lambda a: a.update(
+            checks=[row for row in a["checks"] if row["field"] != "j0/actuator_gainprm"]
+        ),
+        lambda a: a.update(
+            checks=[
+                row for row in a["checks"] if row["field"] != "pelvis_col/geom_friction"
+            ]
+        ),
+        lambda a: a["checks"].append({"field": "bogus/extra_field", "passed": True}),
         lambda a: a["checks"].append({"field": "nq", "passed": True}),
+        lambda a: a.update(numeric_tolerance={"atol": 1.0e-5, "rtol": 1.0e-5}),
+        lambda a: a["numeric_tolerance"]["timestep"].update(atol=1.0e-5),
+        lambda a: a["checks"][0].update(max_error=-1.0),
+        lambda a: a["checks"][0].update(max_error=True),
     ):
         broken = deepcopy(orig_audit)
         mutation(broken)

@@ -210,11 +210,15 @@ def test_supermimic_official_v2_live_audit_schema_v2_and_tamper_rejection(tmp_pa
     if not _has_official_v2_assets():
         pytest.skip("local SuperMimic showcase assets not installed")
     import shutil
+    import xml.etree.ElementTree as ET
+    import mujoco
     from gobot.rl.supermimic.config import Config
     from gobot.rl.supermimic.env import TrackingEnv
     from gobot.rl.supermimic.model_audit import (
         AUDIT_CHECKS_VERSION,
         AUDIT_SCHEMA_VERSION,
+        REQUIRED_V2_AUDIT_FIELDS,
+        audit_model,
         build_official_audit_report,
     )
 
@@ -371,6 +375,76 @@ def test_supermimic_official_v2_live_audit_schema_v2_and_tamper_rejection(tmp_pa
     with pytest.raises(ValueError, match="hash mismatch"):
         TrackingEnv(cfg)
     pelvis_stl.write_bytes(orig_stl)
+
+    # Fast path MUST reject truncated Schema v2 reports (only REQUIRED_V2_AUDIT_FIELDS
+    # or even 1 deleted check) and older audit_checks_version=2 reports.
+    v2_only_global = dict(
+        v2_report,
+        checks=[
+            row for row in v2_report["checks"] if row["field"] in REQUIRED_V2_AUDIT_FIELDS
+        ],
+    )
+    audit_path.write_text(json.dumps(v2_only_global, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing topology check fields"):
+        TrackingEnv(cfg)
+
+    v2_missing_one = dict(
+        v2_report,
+        checks=[row for row in v2_report["checks"] if row["field"] != "pelvis/body_mass"],
+    )
+    audit_path.write_text(json.dumps(v2_missing_one, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="missing topology check fields"):
+        TrackingEnv(cfg)
+
+    v2_old_checks = dict(v2_report, audit_checks_version=2)
+    audit_path.write_text(json.dumps(v2_old_checks, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="unsupported SuperMimic audit_checks_version"):
+        TrackingEnv(cfg)
+
+    # Live hardened audit on official compiled G1 scene rejects explicit foot-ground
+    # contact pair friction override, timestep drift, and solver tolerance loosening.
+    ref_world = mujoco.MjModel.from_xml_path(
+        str(project_copy / "assets/supermimic/world.xml")
+    )
+
+    def _mutate_official(fn):
+        root = ET.fromstring(compiled_artifact.content)
+        fn(root)
+        return {
+            "content": ET.tostring(root, encoding="unicode"),
+            "content_digest": compiled_artifact.content_digest,
+        }
+
+    def _add_foot_ground_pair(root: ET.Element) -> None:
+        plane_geom = next(
+            g for g in root.findall(".//geom") if g.attrib.get("type") == "plane"
+        )
+        ET.SubElement(
+            root.find("contact"),
+            "pair",
+            {
+                "geom1": "g1_29dof_left_foot1_collision",
+                "geom2": plane_geom.attrib["name"],
+                "friction": "0.0001 0.0001 0.0001 0.0001 0.0001",
+            },
+        )
+
+    pair_artifact = _mutate_official(_add_foot_ground_pair)
+    pair_rep = audit_model(ref_world, pair_artifact, "g1_29dof_", compare_options=True)
+    assert not pair_rep["passed"]
+    assert {"npair", "explicit_contact_pairs"} <= {
+        row["field"] for row in pair_rep["failed_checks"]
+    }
+
+    dt_artifact = _mutate_official(lambda r: r.find("option").set("timestep", "0.005009"))
+    dt_rep = audit_model(ref_world, dt_artifact, "g1_29dof_", compare_options=True)
+    assert not dt_rep["passed"]
+    assert "option/timestep" in {row["field"] for row in dt_rep["failed_checks"]}
+
+    tol_artifact = _mutate_official(lambda r: r.find("option").set("tolerance", "9e-6"))
+    tol_rep = audit_model(ref_world, tol_artifact, "g1_29dof_", compare_options=True)
+    assert not tol_rep["passed"]
+    assert "option/tolerance" in {row["field"] for row in tol_rep["failed_checks"]}
 
     # Cross-precision v2 audit (different artifact_digest, identical scene_bundle_digest) runs live audit.
     v2_cross = dict(v2_report, artifact_digest="fnv1a64:deadbeefdeadbeef")

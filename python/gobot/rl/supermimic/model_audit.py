@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
 import xml.etree.ElementTree as ET
@@ -17,30 +18,132 @@ from .motion import digest
 MODEL_PROTOCOL = "gobot_supermimic_official_model_v1"
 LEGACY_AUDIT_SCHEMA_VERSION = 1
 AUDIT_SCHEMA_VERSION = 2
-AUDIT_CHECKS_VERSION = 2
+AUDIT_CHECKS_VERSION = 3
 SUPPORTED_AUDIT_SCHEMA_VERSIONS = frozenset(
     {LEGACY_AUDIT_SCHEMA_VERSION, AUDIT_SCHEMA_VERSION}
 )
+
+# Field-semantic numeric tolerance tiers anchored to the reference model values.
+# Keeps float32 scene representation and 6-significant-digit MJCF export compatible
+# without masking timestep, solver-tolerance, inertia, or friction regressions.
+TOLERANCE_POLICIES: dict[str, dict[str, float]] = {
+    "exact": {"atol": 0.0, "rtol": 0.0},
+    "timestep": {"atol": 1.0e-12, "rtol": 1.0e-6},
+    "solver_tolerance": {"atol": 1.0e-15, "rtol": 1.0e-6},
+    "option_scalar": {"atol": 1.0e-12, "rtol": 1.0e-6},
+    "physical_param": {"atol": 1.0e-12, "rtol": 1.0e-5},
+    "geometry_and_pose": {"atol": 1.0e-5, "rtol": 1.0e-5},
+    "initial_dynamics": {"atol": 1.0e-5, "rtol": 1.0e-5},
+}
+
+_TOPOLOGY_COUNT_FIELDS = (
+    "nq",
+    "nv",
+    "nu",
+    "nbody",
+    "njnt",
+    "nexclude",
+    "npair",
+    "neq",
+    "ntendon",
+)
+_ALWAYS_OPTION_EXACT_FIELDS = ("disableflags", "enableflags", "disableactuator")
+_OPTION_EXACT_FIELDS = (
+    "integrator",
+    "cone",
+    "solver",
+    "jacobian",
+    "iterations",
+    "ls_iterations",
+    "noslip_iterations",
+    "ccd_iterations",
+)
+_OPTION_TOLERANCE_FIELDS = (
+    "tolerance",
+    "ls_tolerance",
+    "noslip_tolerance",
+    "ccd_tolerance",
+)
+_OPTION_SCALAR_FIELDS = (
+    "gravity",
+    "wind",
+    "magnetic",
+    "density",
+    "viscosity",
+    "impratio",
+    "o_margin",
+    "o_solref",
+    "o_solimp",
+    "o_friction",
+)
+_BODY_PHYSICAL_FIELDS = ("body_mass", "body_inertia", "body_gravcomp")
+_BODY_GEOMETRY_FIELDS = ("body_ipos",)
+_BODY_EXACT_FIELDS = ("body_jntnum", "body_dofnum")
+_BODY_POSE_FIELDS = ("xpos", "xmat", "ximat")
+_JOINT_EXACT_FIELDS = ("jnt_type", "jnt_limited")
+_JOINT_GEOMETRY_FIELDS = ("jnt_axis", "jnt_pos")
+_JOINT_PHYSICAL_FIELDS = (
+    "jnt_range",
+    "jnt_stiffness",
+    "jnt_margin",
+    "jnt_solref",
+    "jnt_solimp",
+    "jnt_actgravcomp",
+)
+_JOINT_QPOS_FIELDS = ("qpos0", "qpos_spring")
+_DOF_PHYSICAL_FIELDS = (
+    "dof_armature",
+    "dof_damping",
+    "dof_frictionloss",
+    "dof_solref",
+    "dof_solimp",
+)
+_ACTUATOR_EXACT_FIELDS = (
+    "actuator_trntype",
+    "actuator_dyntype",
+    "actuator_gaintype",
+    "actuator_biastype",
+    "actuator_ctrllimited",
+    "actuator_forcelimited",
+    "actuator_actlimited",
+    "actuator_actnum",
+    "actuator_actearly",
+)
+_ACTUATOR_PHYSICAL_FIELDS = (
+    "actuator_dynprm",
+    "actuator_gainprm",
+    "actuator_biasprm",
+    "actuator_gear",
+    "actuator_forcerange",
+)
+_GEOM_EXACT_FIELDS = (
+    "geom_type",
+    "geom_contype",
+    "geom_conaffinity",
+    "geom_condim",
+    "geom_priority",
+)
+_GEOM_PHYSICAL_FIELDS = (
+    "geom_friction",
+    "geom_solref",
+    "geom_solimp",
+    "geom_margin",
+    "geom_gap",
+    "geom_solmix",
+)
+
 REQUIRED_V2_AUDIT_FIELDS = frozenset(
     {
-        "nq",
-        "nv",
-        "nu",
-        "nbody",
-        "njnt",
-        "nexclude",
-        "neq",
-        "ntendon",
+        *_TOPOLOGY_COUNT_FIELDS,
         "collision_excludes",
+        "explicit_contact_pairs",
         "collision_count",
         "actuator_mapping_bijection",
-        "option/disableflags",
-        "option/enableflags",
-        "option/disableactuator",
+        *(f"option/{name}" for name in _ALWAYS_OPTION_EXACT_FIELDS),
+        *(f"option/{name}" for name in _OPTION_EXACT_FIELDS),
         "option/timestep",
-        "option/gravity",
-        "option/integrator",
-        "option/solver",
+        *(f"option/{name}" for name in _OPTION_TOLERANCE_FIELDS),
+        *(f"option/{name}" for name in _OPTION_SCALAR_FIELDS),
         "initial/ncon",
         "initial/qacc_finite",
     }
@@ -78,6 +181,10 @@ _HEX_DIGITS = frozenset("0123456789abcdef")
 
 def _is_strict_int(value: Any) -> bool:
     return type(value) is int
+
+
+def _is_nonneg_finite_number(value: Any) -> bool:
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0.0
 
 
 def _is_sha256_hex(value: Any) -> bool:
@@ -142,6 +249,83 @@ def _joint_dof_width(joint_type: int) -> int:
     return 1
 
 
+def _actuator_audit_name(reference: mujoco.MjModel, idx: int) -> str:
+    if int(reference.actuator_trntype[idx]) == mujoco.mjtTrn.mjTRN_JOINT:
+        return reference.joint(int(reference.actuator_trnid[idx, 0])).name
+    return f"actuator_{idx}_{reference.actuator(idx).name}"
+
+
+def expected_audit_fields(
+    reference: mujoco.MjModel, *, compare_options: bool = True
+) -> frozenset[str]:
+    """Derive the complete set of passing audit check fields from model topology."""
+    fields: set[str] = {
+        *_TOPOLOGY_COUNT_FIELDS,
+        "collision_excludes",
+        "explicit_contact_pairs",
+        *(f"option/{name}" for name in _ALWAYS_OPTION_EXACT_FIELDS),
+        "actuator_mapping_bijection",
+        "collision_count",
+        "initial/ncon",
+        "initial/qacc_finite",
+    }
+    if compare_options:
+        fields.update(f"option/{name}" for name in _OPTION_EXACT_FIELDS)
+        fields.add("option/timestep")
+        fields.update(f"option/{name}" for name in _OPTION_TOLERANCE_FIELDS)
+        fields.update(f"option/{name}" for name in _OPTION_SCALAR_FIELDS)
+
+    for i in range(1, reference.nbody):
+        name = reference.body(i).name
+        for field in (
+            *_BODY_PHYSICAL_FIELDS,
+            *_BODY_GEOMETRY_FIELDS,
+            *_BODY_EXACT_FIELDS,
+            *_BODY_POSE_FIELDS,
+        ):
+            fields.add(f"{name}/{field}")
+        fields.add(f"{name}/parent")
+
+    for i in range(reference.njnt):
+        name = reference.joint(i).name
+        fields.add(f"{name}/body")
+        for field in (
+            *_JOINT_EXACT_FIELDS,
+            *_JOINT_GEOMETRY_FIELDS,
+            *_JOINT_PHYSICAL_FIELDS,
+            *_JOINT_QPOS_FIELDS,
+            *_DOF_PHYSICAL_FIELDS,
+        ):
+            fields.add(f"{name}/{field}")
+        fields.add(f"{name}/effective_actfrcrange")
+        if compare_options:
+            fields.add(f"initial/{name}/qacc")
+
+    for i in range(reference.nu):
+        name = _actuator_audit_name(reference, i)
+        for field in (*_ACTUATOR_EXACT_FIELDS, *_ACTUATOR_PHYSICAL_FIELDS):
+            fields.add(f"{name}/{field}")
+        fields.add(f"{name}/actuator_trnid_secondary")
+        fields.add(f"{name}/actuator_ctrlrange")
+        fields.add(f"{name}/actuator_actrange")
+
+    colliders = np.flatnonzero(reference.geom_contype | reference.geom_conaffinity)
+    for i in colliders:
+        name = reference.geom(int(i)).name
+        fields.add(f"{name}/body")
+        for field in (*_GEOM_EXACT_FIELDS, *_GEOM_PHYSICAL_FIELDS):
+            fields.add(f"{name}/{field}")
+        if reference.geom_type[i] == mujoco.mjtGeom.mjGEOM_MESH:
+            fields.add(f"{name}/convex_support")
+        else:
+            if reference.geom_type[i] != mujoco.mjtGeom.mjGEOM_PLANE:
+                fields.add(f"{name}/size")
+            fields.add(f"{name}/position")
+            fields.add(f"{name}/rotation")
+
+    return frozenset(fields)
+
+
 def audit_model(reference, artifact, prefix, *, compare_options=False):
     """Compare authored compiled physics with the pinned reference MuJoCo model."""
     xml_content, content_digest = _extract_artifact_xml_and_digest(artifact)
@@ -152,23 +336,22 @@ def audit_model(reference, artifact, prefix, *, compare_options=False):
     checks: list[dict[str, Any]] = []
     display_differences: list[dict[str, Any]] = []
 
-    # Reference XML uses six significant digits for float attributes; keep
-    # continuous tolerance explicit and retain exact absolute errors in reports.
-    def compare(name, left, right, *, atol=1.0e-5, rtol=1.0e-5):
+    # Field-semantic comparison anchored to reference values (`abs(left)`),
+    # so inflating candidate values can never widen the allowed tolerance.
+    def compare(name, left, right, *, policy="physical_param"):
+        bounds = TOLERANCE_POLICIES[policy]
+        atol = bounds["atol"]
+        rtol = bounds["rtol"]
         left_arr = np.asarray(left, dtype=np.float64)
         right_arr = np.asarray(right, dtype=np.float64)
         same_shape = left_arr.shape == right_arr.shape
         finite = bool(np.isfinite(left_arr).all() and np.isfinite(right_arr).all())
-        passed = (
-            same_shape
-            and finite
-            and bool(np.allclose(left_arr, right_arr, atol=atol, rtol=rtol))
-        )
+        passed = False
         max_error = None
         if same_shape and finite:
-            max_error = (
-                float(np.max(np.abs(left_arr - right_arr))) if left_arr.size else 0.0
-            )
+            diff = np.abs(left_arr - right_arr)
+            passed = bool(np.all(diff <= (atol + rtol * np.abs(left_arr))))
+            max_error = float(np.max(diff)) if diff.size else 0.0
         checks.append(
             {
                 "field": name,
@@ -178,10 +361,10 @@ def audit_model(reference, artifact, prefix, *, compare_options=False):
         )
 
     def compare_exact(name, left, right):
-        compare(name, left, right, atol=0.0, rtol=0.0)
+        compare(name, left, right, policy="exact")
 
-    # 1. Model topology dimensions and semantic collision exclusion pairs.
-    for name in ("nq", "nv", "nu", "nbody", "njnt", "nexclude", "neq", "ntendon"):
+    # 1. Model topology dimensions, collision exclusions, and explicit contact pairs.
+    for name in _TOPOLOGY_COUNT_FIELDS:
         compare_exact(name, getattr(reference, name), getattr(actual, name))
 
     ref_excludes = _excluded_body_pairs(reference, "")
@@ -195,51 +378,54 @@ def audit_model(reference, artifact, prefix, *, compare_options=False):
         }
     )
 
+    ref_npair = int(reference.npair)
+    act_npair = int(actual.npair)
+    pair_entry: dict[str, Any] = {
+        "field": "explicit_contact_pairs",
+        "passed": ref_npair == 0 and act_npair == 0,
+        "expected": ref_npair,
+        "actual": act_npair,
+    }
+    if not pair_entry["passed"]:
+        pair_entry["reason"] = (
+            "explicit MuJoCo contact pairs are not supported in official model audit"
+        )
+    checks.append(pair_entry)
+
     # 2. Physics-critical MuJoCo flags are always enforced; full solver/ambient
     # options are additionally enforced when compare_options=True.
-    for name in ("disableflags", "enableflags", "disableactuator"):
+    for name in _ALWAYS_OPTION_EXACT_FIELDS:
         compare_exact(
             "option/" + name,
             getattr(reference.opt, name),
             getattr(actual.opt, name),
         )
     if compare_options:
-        for name in (
-            "integrator",
-            "cone",
-            "solver",
-            "jacobian",
-            "iterations",
-            "ls_iterations",
-            "noslip_iterations",
-            "ccd_iterations",
-        ):
+        for name in _OPTION_EXACT_FIELDS:
             compare_exact(
                 "option/" + name,
                 getattr(reference.opt, name),
                 getattr(actual.opt, name),
             )
-        for name in (
-            "timestep",
-            "gravity",
-            "wind",
-            "magnetic",
-            "density",
-            "viscosity",
-            "tolerance",
-            "ls_tolerance",
-            "noslip_tolerance",
-            "ccd_tolerance",
-            "impratio",
-            "o_margin",
-            "o_solref",
-            "o_solimp",
-            "o_friction",
-        ):
+        compare(
+            "option/timestep",
+            reference.opt.timestep,
+            actual.opt.timestep,
+            policy="timestep",
+        )
+        for name in _OPTION_TOLERANCE_FIELDS:
             compare(
                 "option/" + name,
                 getattr(reference.opt, name),
                 getattr(actual.opt, name),
+                policy="solver_tolerance",
+            )
+        for name in _OPTION_SCALAR_FIELDS:
+            compare(
+                "option/" + name,
+                getattr(reference.opt, name),
+                getattr(actual.opt, name),
+                policy="option_scalar",
             )
 
     # 3. Bodies (bijective mapping, inertial parameters, rest kinematics, parent).
@@ -257,21 +443,32 @@ def audit_model(reference, artifact, prefix, *, compare_options=False):
             )
             continue
         matched_bodies.add(int(j))
-        for field in ("body_mass", "body_ipos", "body_inertia", "body_gravcomp"):
+        for field in _BODY_PHYSICAL_FIELDS:
             compare(
                 f"{name}/{field}",
                 getattr(reference, field)[i],
                 getattr(actual, field)[j],
+                policy="physical_param",
             )
-        for field in ("body_jntnum", "body_dofnum"):
+        for field in _BODY_GEOMETRY_FIELDS:
+            compare(
+                f"{name}/{field}",
+                getattr(reference, field)[i],
+                getattr(actual, field)[j],
+                policy="geometry_and_pose",
+            )
+        for field in _BODY_EXACT_FIELDS:
             compare_exact(
                 f"{name}/{field}",
                 getattr(reference, field)[i],
                 getattr(actual, field)[j],
             )
-        for field in ("xpos", "xmat", "ximat"):
+        for field in _BODY_POSE_FIELDS:
             compare(
-                f"{name}/{field}", getattr(before, field)[i], getattr(after, field)[j]
+                f"{name}/{field}",
+                getattr(before, field)[i],
+                getattr(after, field)[j],
+                policy="geometry_and_pose",
             )
         expected_parent = reference.body(int(reference.body_parentid[i])).name
         actual_parent = _body_name_without_prefix(
@@ -314,50 +511,45 @@ def audit_model(reference, artifact, prefix, *, compare_options=False):
                 "actual": actual_body,
             }
         )
-        for field in ("jnt_type", "jnt_limited"):
+        for field in _JOINT_EXACT_FIELDS:
             compare_exact(
                 f"{name}/{field}",
                 getattr(reference, field)[i],
                 getattr(actual, field)[j],
             )
-        for field in (
-            "jnt_axis",
-            "jnt_pos",
-            "jnt_range",
-            "jnt_stiffness",
-            "jnt_margin",
-            "jnt_solref",
-            "jnt_solimp",
-            "jnt_actgravcomp",
-        ):
+        for field in _JOINT_GEOMETRY_FIELDS:
             compare(
                 f"{name}/{field}",
                 getattr(reference, field)[i],
                 getattr(actual, field)[j],
+                policy="geometry_and_pose",
+            )
+        for field in _JOINT_PHYSICAL_FIELDS:
+            compare(
+                f"{name}/{field}",
+                getattr(reference, field)[i],
+                getattr(actual, field)[j],
+                policy="physical_param",
             )
         qi, qj = int(reference.jnt_qposadr[i]), int(actual.jnt_qposadr[j])
         q_count = _joint_qpos_width(int(reference.jnt_type[i]))
         q_actual_count = _joint_qpos_width(int(actual.jnt_type[j]))
-        for field in ("qpos0", "qpos_spring"):
+        for field in _JOINT_QPOS_FIELDS:
             compare(
                 f"{name}/{field}",
                 getattr(reference, field)[qi : qi + q_count],
                 getattr(actual, field)[qj : qj + q_actual_count],
+                policy="geometry_and_pose",
             )
         di, dj = int(reference.jnt_dofadr[i]), int(actual.jnt_dofadr[j])
         d_count = _joint_dof_width(int(reference.jnt_type[i]))
         d_actual_count = _joint_dof_width(int(actual.jnt_type[j]))
-        for field in (
-            "dof_armature",
-            "dof_damping",
-            "dof_frictionloss",
-            "dof_solref",
-            "dof_solimp",
-        ):
+        for field in _DOF_PHYSICAL_FIELDS:
             compare(
                 f"{name}/{field}",
                 getattr(reference, field)[di : di + d_count],
                 getattr(actual, field)[dj : dj + d_actual_count],
+                policy="physical_param",
             )
         # Joint-level actuator force clamping is physically equivalent either when
         # both models match directly, or when the compiler mirrors a single
@@ -378,6 +570,7 @@ def audit_model(reference, artifact, prefix, *, compare_options=False):
                     f"{name}/effective_actfrcrange",
                     reference.jnt_actfrcrange[i],
                     actual.jnt_actfrcrange[j],
+                    policy="physical_param",
                 )
         elif act_jnt_limited:
             ref_joint_actuators = np.flatnonzero(
@@ -393,6 +586,7 @@ def audit_model(reference, artifact, prefix, *, compare_options=False):
                     f"{name}/effective_actfrcrange",
                     reference.actuator_forcerange[ai],
                     actual.jnt_actfrcrange[j],
+                    policy="physical_param",
                 )
             else:
                 checks.append(
@@ -415,14 +609,15 @@ def audit_model(reference, artifact, prefix, *, compare_options=False):
                 f"initial/{name}/qacc",
                 before.qacc[di : di + d_count],
                 after.qacc[dj : dj + d_actual_count],
+                policy="initial_dynamics",
             )
 
     # 5. Actuators (transmission type, joint mapping bijection, gains, bias, limits).
     matched_actuators: set[int] = set()
     for i in range(reference.nu):
         trntype = int(reference.actuator_trntype[i])
+        name = _actuator_audit_name(reference, i)
         if trntype == mujoco.mjtTrn.mjTRN_JOINT:
-            name = reference.joint(int(reference.actuator_trnid[i, 0])).name
             jid = mujoco.mj_name2id(actual, mujoco.mjtObj.mjOBJ_JOINT, prefix + name)
             matches = (
                 np.flatnonzero(
@@ -444,7 +639,6 @@ def audit_model(reference, artifact, prefix, *, compare_options=False):
             j = int(matches[0])
         else:
             act_name = reference.actuator(i).name
-            name = f"actuator_{i}_{act_name}"
             j = mujoco.mj_name2id(actual, mujoco.mjtObj.mjOBJ_ACTUATOR, prefix + act_name)
             if j < 0:
                 j = mujoco.mj_name2id(actual, mujoco.mjtObj.mjOBJ_ACTUATOR, act_name)
@@ -459,17 +653,7 @@ def audit_model(reference, artifact, prefix, *, compare_options=False):
                 continue
             j = int(j)
         matched_actuators.add(j)
-        for field in (
-            "actuator_trntype",
-            "actuator_dyntype",
-            "actuator_gaintype",
-            "actuator_biastype",
-            "actuator_ctrllimited",
-            "actuator_forcelimited",
-            "actuator_actlimited",
-            "actuator_actnum",
-            "actuator_actearly",
-        ):
+        for field in _ACTUATOR_EXACT_FIELDS:
             compare_exact(
                 f"{name}/{field}",
                 getattr(reference, field)[i],
@@ -480,17 +664,12 @@ def audit_model(reference, artifact, prefix, *, compare_options=False):
             reference.actuator_trnid[i, 1],
             actual.actuator_trnid[j, 1],
         )
-        for field in (
-            "actuator_dynprm",
-            "actuator_gainprm",
-            "actuator_biasprm",
-            "actuator_gear",
-            "actuator_forcerange",
-        ):
+        for field in _ACTUATOR_PHYSICAL_FIELDS:
             compare(
                 f"{name}/{field}",
                 getattr(reference, field)[i],
                 getattr(actual, field)[j],
+                policy="physical_param",
             )
         if bool(reference.actuator_ctrllimited[i]) or bool(
             actual.actuator_ctrllimited[j]
@@ -499,6 +678,7 @@ def audit_model(reference, artifact, prefix, *, compare_options=False):
                 f"{name}/actuator_ctrlrange",
                 reference.actuator_ctrlrange[i],
                 actual.actuator_ctrlrange[j],
+                policy="physical_param",
             )
         else:
             checks.append(
@@ -515,6 +695,7 @@ def audit_model(reference, artifact, prefix, *, compare_options=False):
                 f"{name}/actuator_actrange",
                 reference.actuator_actrange[i],
                 actual.actuator_actrange[j],
+                policy="physical_param",
             )
         else:
             checks.append(
@@ -581,30 +762,18 @@ def audit_model(reference, artifact, prefix, *, compare_options=False):
                 "actual": actual_geom_body,
             }
         )
-        for field in (
-            "geom_type",
-            "geom_contype",
-            "geom_conaffinity",
-            "geom_condim",
-            "geom_priority",
-        ):
+        for field in _GEOM_EXACT_FIELDS:
             compare_exact(
                 f"{name}/{field}",
                 getattr(reference, field)[i],
                 getattr(actual, field)[j],
             )
-        for field in (
-            "geom_friction",
-            "geom_solref",
-            "geom_solimp",
-            "geom_margin",
-            "geom_gap",
-            "geom_solmix",
-        ):
+        for field in _GEOM_PHYSICAL_FIELDS:
             compare(
                 f"{name}/{field}",
                 getattr(reference, field)[i],
                 getattr(actual, field)[j],
+                policy="physical_param",
             )
         if (
             reference.geom_type[i] == mujoco.mjtGeom.mjGEOM_MESH
@@ -614,6 +783,7 @@ def audit_model(reference, artifact, prefix, *, compare_options=False):
                 f"{name}/convex_support",
                 support(reference, before, i),
                 support(actual, after, j),
+                policy="geometry_and_pose",
             )
         else:
             if (
@@ -633,9 +803,24 @@ def audit_model(reference, artifact, prefix, *, compare_options=False):
                         }
                     )
             else:
-                compare(f"{name}/size", reference.geom_size[i], actual.geom_size[j])
-            compare(f"{name}/position", before.geom_xpos[i], after.geom_xpos[j])
-            compare(f"{name}/rotation", before.geom_xmat[i], after.geom_xmat[j])
+                compare(
+                    f"{name}/size",
+                    reference.geom_size[i],
+                    actual.geom_size[j],
+                    policy="physical_param",
+                )
+            compare(
+                f"{name}/position",
+                before.geom_xpos[i],
+                after.geom_xpos[j],
+                policy="geometry_and_pose",
+            )
+            compare(
+                f"{name}/rotation",
+                before.geom_xmat[i],
+                after.geom_xmat[j],
+                policy="geometry_and_pose",
+            )
 
     # 7. Initial forward state sanity checks.
     compare_exact("initial/ncon", before.ncon, after.ncon)
@@ -655,14 +840,22 @@ def audit_model(reference, artifact, prefix, *, compare_options=False):
             raise RuntimeError(f"duplicate audit check field: {field_name}")
         seen_fields.add(field_name)
 
+    passed = all(row["passed"] for row in checks)
+    if passed:
+        expected_fields = expected_audit_fields(
+            reference, compare_options=compare_options
+        )
+        if seen_fields != expected_fields:
+            raise RuntimeError(
+                "internal audit field mismatch between audit_model and expected_audit_fields"
+            )
+
     return {
         "schema_version": AUDIT_SCHEMA_VERSION,
         "audit_checks_version": AUDIT_CHECKS_VERSION,
-        "passed": all(row["passed"] for row in checks),
+        "passed": passed,
         "numeric_tolerance": {
-            "atol": 1.0e-5,
-            "rtol": 1.0e-5,
-            "reason": "float32 scene and MuJoCo XML precision",
+            tier: dict(bounds) for tier, bounds in TOLERANCE_POLICIES.items()
         },
         "reference_version": mujoco.__version__,
         "artifact_digest": content_digest,
@@ -672,50 +865,158 @@ def audit_model(reference, artifact, prefix, *, compare_options=False):
     }
 
 
+_TEXTURE_FILE_ATTRS = (
+    "file",
+    "filefront",
+    "fileback",
+    "fileright",
+    "fileleft",
+    "fileup",
+    "filedown",
+)
+
+
 def _verify_world_xml_asset_coverage(
     assets_dir: Path, world_xml_path: Path, profile_files: Mapping[str, str]
 ) -> None:
-    """Ensure every external file referenced by world.xml is hashed in profile['files']."""
+    """Ensure every external file referenced by world.xml (including nested includes) is hashed."""
     root_resolved = assets_dir.resolve()
+    world_resolved = world_xml_path.resolve()
     try:
-        tree = ET.parse(world_xml_path)
+        root_tree = ET.parse(world_resolved)
     except ET.ParseError as exc:
         raise ValueError(f"invalid reference world.xml: {exc}") from exc
-    root = tree.getroot()
-    compiler = root.find("compiler")
-    assetdir = compiler.attrib.get("assetdir", "") if compiler is not None else ""
-    meshdir = compiler.attrib.get("meshdir", assetdir) if compiler is not None else ""
+    root_el = root_tree.getroot()
+
+    top_compilers = root_el.findall("compiler")
+    if len(root_el.findall(".//compiler")) != len(top_compilers):
+        raise ValueError(
+            "reference world.xml contains unsupported nested <compiler> element"
+        )
+    assetdir = ""
+    meshdir_override: str | None = None
+    texturedir_override: str | None = None
+    for compiler in top_compilers:
+        if compiler.attrib.get("strippath", "").strip().lower() == "true":
+            raise ValueError(
+                "reference world.xml compiler strippath='true' is not supported"
+            )
+        if "assetdir" in compiler.attrib:
+            assetdir = compiler.attrib["assetdir"]
+        if "meshdir" in compiler.attrib:
+            meshdir_override = compiler.attrib["meshdir"]
+        if "texturedir" in compiler.attrib:
+            texturedir_override = compiler.attrib["texturedir"]
+    meshdir = assetdir if meshdir_override is None else meshdir_override
+    texturedir = assetdir if texturedir_override is None else texturedir_override
+
+    for dir_label, dir_value in (
+        ("assetdir", assetdir),
+        ("meshdir", meshdir),
+        ("texturedir", texturedir),
+    ):
+        if dir_value:
+            raw_dir = Path(dir_value)
+            if raw_dir.is_absolute():
+                raise ValueError(
+                    f"reference world.xml uses absolute compiler {dir_label}: {dir_value}"
+                )
+            resolved_dir = (world_resolved.parent / raw_dir).resolve()
+            if not resolved_dir.is_relative_to(root_resolved):
+                raise ValueError(
+                    f"reference world.xml compiler {dir_label} escapes assets directory: {dir_value}"
+                )
 
     normalized_keys = {
         PurePosixPath(key).as_posix(): key for key in profile_files
     }
 
-    def check_ref(base_dir: str, rel_file: str) -> None:
-        if not rel_file:
-            return
+    def check_ref(base_path: Path, rel_file: str, *, source_name: str) -> Path:
         raw = Path(rel_file)
         if raw.is_absolute():
-            raise ValueError(f"reference world.xml uses absolute asset path: {rel_file}")
-        combined = (assets_dir / base_dir / raw) if base_dir else (assets_dir / raw)
-        resolved = combined.resolve()
+            raise ValueError(
+                f"reference XML {source_name!r} uses absolute asset path: {rel_file}"
+            )
+        resolved = (base_path / raw).resolve()
         if not resolved.is_relative_to(root_resolved):
-            raise ValueError(f"reference world.xml asset escapes assets directory: {rel_file}")
+            raise ValueError(
+                f"reference XML {source_name!r} asset escapes assets directory: {rel_file}"
+            )
         rel_posix = resolved.relative_to(root_resolved).as_posix()
         if rel_posix not in normalized_keys:
             raise ValueError(
-                f"reference world.xml asset {rel_posix!r} is missing from robot_profile.json files manifest"
+                f"reference XML asset {rel_posix!r} (referenced by {source_name!r}) "
+                "is missing from robot_profile.json files manifest"
+            )
+        if not resolved.is_file():
+            raise ValueError(
+                f"reference XML asset {rel_posix!r} (referenced by {source_name!r}) does not exist"
+            )
+        return resolved
+
+    mesh_base = (world_resolved.parent / meshdir) if meshdir else world_resolved.parent
+    asset_base = (
+        (world_resolved.parent / assetdir) if assetdir else world_resolved.parent
+    )
+    texture_base = (
+        (world_resolved.parent / texturedir) if texturedir else world_resolved.parent
+    )
+
+    visited: set[Path] = set()
+
+    def scan_xml(xml_path: Path, parsed_root: ET.Element | None, active_stack: set[Path]) -> None:
+        resolved_xml = xml_path.resolve()
+        rel_xml = resolved_xml.relative_to(root_resolved).as_posix()
+        if resolved_xml in active_stack:
+            raise ValueError(f"cyclic MJCF include detected: {rel_xml!r}")
+        if resolved_xml in visited:
+            return
+        if parsed_root is None:
+            try:
+                parsed_root = ET.parse(resolved_xml).getroot()
+            except ET.ParseError as exc:
+                raise ValueError(f"invalid included reference XML {rel_xml!r}: {exc}") from exc
+            if parsed_root.findall(".//compiler"):
+                raise ValueError(
+                    f"included reference XML {rel_xml!r} contains unsupported <compiler> override"
+                )
+
+        if parsed_root.findall(".//model"):
+            raise ValueError(
+                f"reference XML {rel_xml!r} contains unsupported external <model> attachment"
             )
 
-    for tag, base_dir in (
-        (".//include", ""),
-        (".//asset/mesh", meshdir),
-        (".//asset/hfield", assetdir),
-        (".//asset/skin", assetdir),
-    ):
-        for element in root.findall(tag):
-            file_attr = element.attrib.get("file")
-            if file_attr:
-                check_ref(base_dir, file_attr)
+        for tag, base_path in (
+            (".//mesh", mesh_base),
+            (".//hfield", asset_base),
+            (".//skin", asset_base),
+        ):
+            for element in parsed_root.findall(tag):
+                file_attr = element.attrib.get("file")
+                if file_attr:
+                    check_ref(base_path, file_attr, source_name=rel_xml)
+
+        for element in parsed_root.findall(".//texture"):
+            for attr in _TEXTURE_FILE_ATTRS:
+                file_attr = element.attrib.get(attr)
+                if file_attr:
+                    check_ref(texture_base, file_attr, source_name=rel_xml)
+
+        next_stack = active_stack | {resolved_xml}
+        for include_el in parsed_root.findall(".//include"):
+            file_attr = include_el.attrib.get("file")
+            if not file_attr:
+                raise ValueError(
+                    f"reference XML {rel_xml!r} contains <include> without a file attribute"
+                )
+            included_path = check_ref(
+                resolved_xml.parent, file_attr, source_name=rel_xml
+            )
+            scan_xml(included_path, None, next_stack)
+
+        visited.add(resolved_xml)
+
+    scan_xml(world_resolved, root_el, set())
 
 
 def verify_reference_files(
@@ -785,11 +1086,33 @@ def build_official_audit_report(
     return report
 
 
+def _validate_tolerance_policies(recorded: Any) -> None:
+    if not isinstance(recorded, Mapping):
+        raise ValueError("official Schema v2 audit is missing numeric_tolerance policy map")
+    if set(recorded.keys()) != set(TOLERANCE_POLICIES.keys()):
+        raise ValueError(
+            "official Schema v2 audit numeric_tolerance policy tiers do not match current audit policy"
+        )
+    for tier, expected_bounds in TOLERANCE_POLICIES.items():
+        entry = recorded.get(tier)
+        if not isinstance(entry, Mapping) or set(entry.keys()) != {"atol", "rtol"}:
+            raise ValueError(
+                f"official Schema v2 audit has invalid numeric_tolerance tier {tier!r}"
+            )
+        for key in ("atol", "rtol"):
+            val = entry.get(key)
+            if not _is_nonneg_finite_number(val) or float(val) != expected_bounds[key]:
+                raise ValueError(
+                    f"official Schema v2 audit numeric_tolerance[{tier!r}][{key!r}] mismatch"
+                )
+
+
 def _validate_v2_audit_record(
     audit: Mapping[str, Any],
     *,
     profile_digest: str,
     live_scene_bundle_digest: str,
+    world_xml_path: Path,
     world_xml_sha256: str,
     reference_file_count: int,
 ) -> None:
@@ -817,6 +1140,7 @@ def _validate_v2_audit_record(
         or recorded_file_count != reference_file_count
     ):
         raise ValueError("official Schema v2 audit reference_file_count mismatch")
+    _validate_tolerance_policies(audit.get("numeric_tolerance"))
     checks = audit.get("checks")
     failed_checks = audit.get("failed_checks")
     if not isinstance(checks, list) or not checks:
@@ -830,12 +1154,43 @@ def _validate_v2_audit_record(
         field = row.get("field")
         if not isinstance(field, str) or not field or field in seen:
             raise ValueError("official Schema v2 audit contains invalid or duplicate check fields")
+        if "max_error" in row and row["max_error"] is not None:
+            if not _is_nonneg_finite_number(row["max_error"]):
+                raise ValueError(
+                    f"official Schema v2 audit check {field!r} has invalid max_error"
+                )
         seen.add(field)
     missing_required = REQUIRED_V2_AUDIT_FIELDS - seen
     if missing_required:
         raise ValueError(
             "official Schema v2 audit is missing required check fields: "
             + ", ".join(sorted(missing_required))
+        )
+    reference_model = mujoco.MjModel.from_xml_path(str(world_xml_path))
+    expected_fields = expected_audit_fields(reference_model, compare_options=True)
+    missing_topology = expected_fields - seen
+    if missing_topology:
+        preview = ", ".join(sorted(missing_topology)[:8])
+        suffix = (
+            f" (+{len(missing_topology) - 8} more)"
+            if len(missing_topology) > 8
+            else ""
+        )
+        raise ValueError(
+            "official Schema v2 audit is missing topology check fields "
+            f"({len(missing_topology)}): {preview}{suffix}"
+        )
+    unexpected_fields = seen - expected_fields
+    if unexpected_fields:
+        preview = ", ".join(sorted(unexpected_fields)[:8])
+        suffix = (
+            f" (+{len(unexpected_fields) - 8} more)"
+            if len(unexpected_fields) > 8
+            else ""
+        )
+        raise ValueError(
+            "official Schema v2 audit contains unexpected check fields "
+            f"({len(unexpected_fields)}): {preview}{suffix}"
         )
 
 
@@ -926,6 +1281,7 @@ def verify_official_scene_integrity(
             audit,
             profile_digest=profile_digest,
             live_scene_bundle_digest=live_bundle,
+            world_xml_path=ref_info["world_xml_path"],
             world_xml_sha256=ref_info["world_xml_sha256"],
             reference_file_count=ref_info["file_count"],
         )
