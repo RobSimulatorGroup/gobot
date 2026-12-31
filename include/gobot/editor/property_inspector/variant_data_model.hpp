@@ -137,6 +137,10 @@ public:
 
     [[nodiscard]] bool HasMixedVectorComponent(int axis) const;
 
+    [[nodiscard]] bool HasMixedMatrixCell(int row, int col) const;
+
+    [[nodiscard]] bool HasIncompatibleDynamicMathDimensions() const;
+
     [[nodiscard]] bool IsPropertyReadOnly() const;
 
     [[nodiscard]] bool IsForceReadOnly() const { return force_read_only_; }
@@ -169,6 +173,12 @@ public:
                             double component_value,
                             bool allow_merge = true,
                             std::uint64_t merge_group_id = 0);
+
+    bool SetMatrixCell(int row,
+                       int col,
+                       double cell_value,
+                       bool allow_merge = true,
+                       std::uint64_t merge_group_id = 0);
 
     bool ApplyPerTargetValues(
             const std::function<PropertyTargetApplyDecision(std::size_t, Variant*)>& value_builder,
