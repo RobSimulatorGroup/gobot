@@ -396,10 +396,15 @@ def test_supermimic_official_v2_live_audit_schema_v2_and_tamper_rejection(tmp_pa
     with pytest.raises(ValueError, match="missing topology check fields"):
         TrackingEnv(cfg)
 
-    v2_old_checks = dict(v2_report, audit_checks_version=2)
-    audit_path.write_text(json.dumps(v2_old_checks, indent=2) + "\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="unsupported SuperMimic audit_checks_version"):
-        TrackingEnv(cfg)
+    for old_checks_version in (2, 3):
+        v2_old_checks = dict(v2_report, audit_checks_version=old_checks_version)
+        audit_path.write_text(
+            json.dumps(v2_old_checks, indent=2) + "\n", encoding="utf-8"
+        )
+        with pytest.raises(
+            ValueError, match="unsupported SuperMimic audit_checks_version"
+        ):
+            TrackingEnv(cfg)
 
     # Live hardened audit on official compiled G1 scene rejects explicit foot-ground
     # contact pair friction override, timestep drift, and solver tolerance loosening.
@@ -445,6 +450,41 @@ def test_supermimic_official_v2_live_audit_schema_v2_and_tamper_rejection(tmp_pa
     tol_rep = audit_model(ref_world, tol_artifact, "g1_29dof_", compare_options=True)
     assert not tol_rep["passed"]
     assert "option/tolerance" in {row["field"] for row in tol_rep["failed_checks"]}
+
+    # Six dynamics/poly injections on official compiled G1 left_hip_pitch_joint.
+    hip_joint = "g1_29dof_left_hip_pitch_joint"
+
+    def _find_hip_act(root: ET.Element) -> ET.Element:
+        return next(
+            el
+            for el in root.findall(".//actuator/*")
+            if el.attrib.get("joint") == hip_joint
+        )
+
+    def _find_hip_jnt(root: ET.Element) -> ET.Element:
+        el = root.find(f".//joint[@name='{hip_joint}']")
+        assert el is not None
+        return el
+
+    for mutator, expected_fields in (
+        (lambda r: _find_hip_act(r).set("damping", "10"), {"left_hip_pitch_joint/actuator_damping"}),
+        (lambda r: _find_hip_act(r).set("damping", "0 10 0"), {"left_hip_pitch_joint/actuator_dampingpoly"}),
+        (lambda r: _find_hip_act(r).set("armature", "1"), {"left_hip_pitch_joint/actuator_armature"}),
+        (
+            lambda r: (
+                _find_hip_act(r).set("delay", "0.02"),
+                _find_hip_act(r).set("nsample", "10"),
+            ),
+            {"left_hip_pitch_joint/actuator_delay", "left_hip_pitch_joint/actuator_history"},
+        ),
+        (lambda r: _find_hip_jnt(r).set("damping", "0 10 0"), {"left_hip_pitch_joint/dof_dampingpoly"}),
+        (lambda r: _find_hip_jnt(r).set("stiffness", "0 10 0"), {"left_hip_pitch_joint/jnt_stiffnesspoly"}),
+    ):
+        dyn_rep = audit_model(
+            ref_world, _mutate_official(mutator), "g1_29dof_", compare_options=True
+        )
+        assert not dyn_rep["passed"]
+        assert expected_fields <= {row["field"] for row in dyn_rep["failed_checks"]}
 
     # Cross-precision v2 audit (different artifact_digest, identical scene_bundle_digest) runs live audit.
     v2_cross = dict(v2_report, artifact_digest="fnv1a64:deadbeefdeadbeef")

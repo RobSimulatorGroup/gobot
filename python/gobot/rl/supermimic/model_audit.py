@@ -1,4 +1,8 @@
-"""Hardened physics model audit and official scene/checkpoint compatibility checks."""
+"""Hardened physics model audit and official scene/checkpoint compatibility checks.
+
+Scoped to physical compatibility verification of official G1 SuperMimic models
+against pinned reference exports rather than general arbitrary-MuJoCo equivalence.
+"""
 
 from __future__ import annotations
 
@@ -18,7 +22,7 @@ from .motion import digest
 MODEL_PROTOCOL = "gobot_supermimic_official_model_v1"
 LEGACY_AUDIT_SCHEMA_VERSION = 1
 AUDIT_SCHEMA_VERSION = 2
-AUDIT_CHECKS_VERSION = 3
+AUDIT_CHECKS_VERSION = 4
 SUPPORTED_AUDIT_SCHEMA_VERSIONS = frozenset(
     {LEGACY_AUDIT_SCHEMA_VERSION, AUDIT_SCHEMA_VERSION}
 )
@@ -85,6 +89,7 @@ _JOINT_GEOMETRY_FIELDS = ("jnt_axis", "jnt_pos")
 _JOINT_PHYSICAL_FIELDS = (
     "jnt_range",
     "jnt_stiffness",
+    "jnt_stiffnesspoly",
     "jnt_margin",
     "jnt_solref",
     "jnt_solimp",
@@ -94,6 +99,7 @@ _JOINT_QPOS_FIELDS = ("qpos0", "qpos_spring")
 _DOF_PHYSICAL_FIELDS = (
     "dof_armature",
     "dof_damping",
+    "dof_dampingpoly",
     "dof_frictionloss",
     "dof_solref",
     "dof_solimp",
@@ -108,6 +114,7 @@ _ACTUATOR_EXACT_FIELDS = (
     "actuator_actlimited",
     "actuator_actnum",
     "actuator_actearly",
+    "actuator_history",
 )
 _ACTUATOR_PHYSICAL_FIELDS = (
     "actuator_dynprm",
@@ -115,6 +122,10 @@ _ACTUATOR_PHYSICAL_FIELDS = (
     "actuator_biasprm",
     "actuator_gear",
     "actuator_forcerange",
+    "actuator_damping",
+    "actuator_dampingpoly",
+    "actuator_armature",
+    "actuator_delay",
 )
 _GEOM_EXACT_FIELDS = (
     "geom_type",

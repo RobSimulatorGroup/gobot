@@ -454,6 +454,120 @@ def test_audit_model_enforces_field_semantic_tolerances():
         assert expected_field in {row["field"] for row in report["failed_checks"]}
 
 
+def test_audit_model_rejects_actuator_dynamics_and_nonlinear_joint_poly_mutations():
+    reference = mujoco.MjModel.from_xml_path(str(G1_FIXTURE_XML))
+    artifact = _compile_real_g1_fixture_artifact()
+    joint_name = "left_hip_pitch_joint"
+    prefixed_joint = f"g1_{joint_name}"
+
+    def probe_qacc(xml: str, *, qpos_offset: float, qvel_val: float, ctrl_val: float) -> float:
+        model = mujoco.MjModel.from_xml_string(xml)
+        data = mujoco.MjData(model)
+        jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, prefixed_joint)
+        assert jid >= 0
+        qadr = int(model.jnt_qposadr[jid])
+        dadr = int(model.jnt_dofadr[jid])
+        matches = np.flatnonzero(
+            (model.actuator_trntype == mujoco.mjtTrn.mjTRN_JOINT)
+            & (model.actuator_trnid[:, 0] == jid)
+        )
+        assert len(matches) == 1
+        aid = int(matches[0])
+        data.qpos[qadr] += qpos_offset
+        data.qvel[dadr] = qvel_val
+        data.ctrl[aid] = ctrl_val
+        mujoco.mj_forward(model, data)
+        return float(data.qacc[dadr])
+
+    def find_hip_actuator(root: ET.Element) -> ET.Element:
+        for el in root.findall(".//actuator/*"):
+            if el.attrib.get("joint") == prefixed_joint:
+                return el
+        raise AssertionError(f"missing actuator for {prefixed_joint}")
+
+    def find_hip_joint(root: ET.Element) -> ET.Element:
+        el = root.find(f".//joint[@name='{prefixed_joint}']")
+        assert el is not None
+        return el
+
+    base_act_qacc = probe_qacc(
+        artifact["content"], qpos_offset=0.0, qvel_val=1.0, ctrl_val=0.5
+    )
+    base_jnt_qacc = probe_qacc(
+        artifact["content"], qpos_offset=0.5, qvel_val=1.0, ctrl_val=0.5
+    )
+
+    cases = [
+        (
+            "actuator_damping",
+            lambda r: find_hip_actuator(r).set("damping", "10"),
+            {f"{joint_name}/actuator_damping"},
+            (0.0, 1.0, 0.5),
+            base_act_qacc,
+        ),
+        (
+            "actuator_dampingpoly",
+            lambda r: find_hip_actuator(r).set("damping", "0 10 0"),
+            {f"{joint_name}/actuator_dampingpoly"},
+            (0.0, 1.0, 0.5),
+            base_act_qacc,
+        ),
+        (
+            "actuator_armature",
+            lambda r: find_hip_actuator(r).set("armature", "1"),
+            {f"{joint_name}/actuator_armature"},
+            (0.0, 1.0, 0.5),
+            base_act_qacc,
+        ),
+        (
+            "actuator_delay_and_history",
+            lambda r: (
+                find_hip_actuator(r).set("delay", "0.02"),
+                find_hip_actuator(r).set("nsample", "10"),
+            ),
+            {f"{joint_name}/actuator_delay", f"{joint_name}/actuator_history"},
+            (0.0, 1.0, 0.5),
+            base_act_qacc,
+        ),
+        (
+            "joint_dof_dampingpoly",
+            lambda r: find_hip_joint(r).set("damping", "0 10 0"),
+            {f"{joint_name}/dof_dampingpoly"},
+            (0.5, 1.0, 0.5),
+            base_jnt_qacc,
+        ),
+        (
+            "joint_stiffnesspoly",
+            lambda r: find_hip_joint(r).set("stiffness", "0 10 0"),
+            {f"{joint_name}/jnt_stiffnesspoly"},
+            (0.5, 1.0, 0.5),
+            base_jnt_qacc,
+        ),
+    ]
+
+    for label, mutator, expected_failed, (dq, dqdot, u), baseline_qacc in cases:
+        mutated_xml = _mutate_xml(artifact["content"], mutator)
+        mutated_qacc = probe_qacc(
+            mutated_xml, qpos_offset=dq, qvel_val=dqdot, ctrl_val=u
+        )
+        assert abs(mutated_qacc - baseline_qacc) > 10.0, (
+            f"{label} did not produce expected dynamics divergence: "
+            f"{baseline_qacc} vs {mutated_qacc}"
+        )
+        for compare_options in (False, True):
+            report = audit_model(
+                reference,
+                _artifact_from_xml(mutated_xml),
+                "g1_",
+                compare_options=compare_options,
+            )
+            assert not report["passed"], f"{label} should fail audit"
+            failed = {row["field"] for row in report["failed_checks"]}
+            assert expected_failed <= failed, (
+                f"{label} expected {expected_failed} in {failed}"
+            )
+
+
 def test_audit_model_rejects_disabled_contacts_and_flag_mutations_on_real_g1():
     reference = mujoco.MjModel.from_xml_path(str(G1_FIXTURE_XML))
     artifact = _compile_real_g1_fixture_artifact()
@@ -895,7 +1009,7 @@ def test_schema_v2_fast_path_still_enforces_reference_and_scene_integrity(
         )
     jscn_path.write_text(orig_jscn, encoding="utf-8")
 
-    # 4. Unknown audit schema_version, outdated audit_checks_version (including R1 v2),
+    # 4. Unknown audit schema_version, outdated audit_checks_version (including R1 v2 and R2 v3),
     # truncated checks (only REQUIRED_V2_AUDIT_FIELDS or 1 deleted topology check),
     # unexpected fields, loosened numeric_tolerance, or invalid max_error fail closed.
     for mutation in (
@@ -904,6 +1018,7 @@ def test_schema_v2_fast_path_still_enforces_reference_and_scene_integrity(
         lambda a: a.pop("schema_version"),
         lambda a: a.update(audit_checks_version=1),
         lambda a: a.update(audit_checks_version=2),
+        lambda a: a.update(audit_checks_version=3),
         lambda a: a.pop("scene_bundle_digest"),
         lambda a: a.update(reference_file_count=2),
         lambda a: a.update(checks=[{"field": "nq", "passed": True}]),
@@ -919,7 +1034,22 @@ def test_schema_v2_fast_path_still_enforces_reference_and_scene_integrity(
             checks=[row for row in a["checks"] if row["field"] != "j0/jnt_range"]
         ),
         lambda a: a.update(
+            checks=[row for row in a["checks"] if row["field"] != "j0/jnt_stiffnesspoly"]
+        ),
+        lambda a: a.update(
+            checks=[row for row in a["checks"] if row["field"] != "j0/dof_dampingpoly"]
+        ),
+        lambda a: a.update(
             checks=[row for row in a["checks"] if row["field"] != "j0/actuator_gainprm"]
+        ),
+        lambda a: a.update(
+            checks=[row for row in a["checks"] if row["field"] != "j0/actuator_damping"]
+        ),
+        lambda a: a.update(
+            checks=[row for row in a["checks"] if row["field"] != "j0/actuator_delay"]
+        ),
+        lambda a: a.update(
+            checks=[row for row in a["checks"] if row["field"] != "j0/actuator_history"]
         ),
         lambda a: a.update(
             checks=[
