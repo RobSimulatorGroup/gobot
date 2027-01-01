@@ -439,22 +439,11 @@ TEST(TestReadOnlySceneConsumption, modular_scene_extraction_precision_gate_deter
     ReadOnlySceneExportResult strict_res =
             ReadOnlySceneExtractor::LoadAndExtractFromPath(ws_path, strict_opts);
 
-    ReadOnlySceneExportResult extracted;
-    if (ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
-        ASSERT_TRUE(strict_res.ok) << strict_res.error;
-        EXPECT_EQ(strict_res.descriptor.provenance.build_real_precision, "f64");
-        EXPECT_FALSE(strict_res.descriptor.provenance.allow_f32_preview);
-        extracted = std::move(strict_res);
-    } else {
-        EXPECT_FALSE(strict_res.ok);
-        EXPECT_EQ(strict_res.error_code, ReadOnlySceneExportErrorCode::PrecisionMismatch);
-        ReadOnlySceneExportOptions preview_opts = strict_opts;
-        preview_opts.require_double_precision = false;
-        extracted = ReadOnlySceneExtractor::LoadAndExtractFromPath(ws_path, preview_opts);
-        ASSERT_TRUE(extracted.ok) << extracted.error;
-        EXPECT_EQ(extracted.descriptor.provenance.build_real_precision, "f32");
-        EXPECT_TRUE(extracted.descriptor.provenance.allow_f32_preview);
-    }
+    ASSERT_TRUE(ReadOnlySceneExtractor::IsDoublePrecisionBuild());
+    ASSERT_TRUE(strict_res.ok) << strict_res.error;
+    EXPECT_EQ(strict_res.descriptor.provenance.build_real_precision, "f64");
+    EXPECT_FALSE(strict_res.descriptor.provenance.allow_f32_preview);
+    ReadOnlySceneExportResult extracted = std::move(strict_res);
 
     const ReadOnlySceneDescriptor& d = extracted.descriptor;
     EXPECT_EQ(d.schema_version, 1u);
@@ -467,7 +456,7 @@ TEST(TestReadOnlySceneConsumption, modular_scene_extraction_precision_gate_deter
     EXPECT_EQ(d.conventions.first_step_control_contract, "sync_before_first_step");
 
     // Physics settings + resolved dynamic attachment pool
-    const double real_tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 1e-12 : 1e-6;
+    constexpr double real_tol = 1e-12;
     EXPECT_TRUE(d.physics_settings.has_scene_authored_settings);
     EXPECT_NEAR(d.physics_settings.fixed_time_step_s, 0.002, real_tol);
     EXPECT_EQ(d.physics_settings.integrator, "implicitfast");
@@ -683,7 +672,7 @@ TEST(TestReadOnlySceneConsumption, modular_scene_extraction_precision_gate_deter
     }
     mj_forward(m.get(), mj_d.get());
 
-    const double step_tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 1e-10 : 1e-5;
+    constexpr double step_tol = 1e-10;
     check_body_pose("DualArmBot", "left_mount/palm", bot_prefix + "left_mount/palm", step_tol);
     check_body_pose("PayloadA", "PayloadA", payload_prefix + "PayloadA", step_tol);
 
@@ -807,7 +796,7 @@ TEST(TestReadOnlySceneConsumption, compiled_mjcf_initial_state_keyframe_matches_
     Object::Delete(root);
 
     ReadOnlySceneExportOptions opts;
-    opts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    opts.require_double_precision = true;
     opts.include_compiled_mujoco_artifact = true;
     const ReadOnlySceneExportResult extracted =
             ReadOnlySceneExtractor::LoadAndExtractFromPath(scene_path, opts);
@@ -833,7 +822,7 @@ TEST(TestReadOnlySceneConsumption, compiled_mjcf_initial_state_keyframe_matches_
 
     // Verify qpos0 was NOT mutated to initial_position and default mj_makeData does NOT auto-apply keyframe!
     const ReadOnlySceneDescriptor& d = extracted.descriptor;
-    const double tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 1e-12 : 1e-5;
+    constexpr double tol = 1e-12;
     std::unique_ptr<mjData, decltype(&mj_deleteData)> d_default(mj_makeData(m.get()), mj_deleteData);
     ASSERT_NE(d_default, nullptr);
     for (const auto& ij : d.initial_state.joints) {
@@ -885,7 +874,7 @@ TEST(TestReadOnlySceneConsumption, compiled_mjcf_initial_state_keyframe_matches_
     // Exact equivalence across qpos, qvel, ctrl immediately after restore!
     // Lossless IEEE-754 MJCF serialization preserves full f64 precision in compiled_model.xml,
     // matching scene_descriptor.v1.json to machine precision on f64 builds.
-    const double xml_tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 1e-14 : 1e-5;
+    constexpr double xml_tol = 1e-14;
     for (int i = 0; i < m->nq; ++i) {
         EXPECT_NEAR(d_key->qpos[i], d_desc->qpos[i], xml_tol) << "qpos[" << i << "]";
     }
@@ -903,7 +892,7 @@ TEST(TestReadOnlySceneConsumption, compiled_mjcf_initial_state_keyframe_matches_
         mj_step(m.get(), d_desc.get());
         mj_step(m.get(), d_key.get());
     }
-    const double post_step_tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 1e-13 : 2e-5;
+    constexpr double post_step_tol = 1e-13;
     for (int i = 0; i < m->nq; ++i) {
         EXPECT_NEAR(d_key->qpos[i], d_desc->qpos[i], post_step_tol) << "post-step qpos[" << i << "]";
     }
@@ -1626,13 +1615,6 @@ TEST(TestReadOnlySceneConsumption, cli_exporter_end_to_end) {
                       " --project \"" + project.dir.string() + "\"" +
                       " --scene \"" + ws_path + "\"" +
                       " --out \"" + out_dir.string() + "\"";
-    if (!ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
-        // Without --allow-f32 on f32 build, CLI MUST fail closed (non-zero)!
-        const int fail_rc = std::system((cmd + " >/dev/null 2>&1").c_str());
-        EXPECT_NE(fail_rc, 0);
-        EXPECT_FALSE(std::filesystem::exists(out_dir / "manifest.json"));
-        cmd += " --allow-f32";
-    }
 #ifdef GOBOT_HAS_MUJOCO
     cmd += " --with-mujoco-artifact";
 #endif
@@ -1720,14 +1702,11 @@ TEST(TestReadOnlySceneConsumption, cli_exporter_unwritable_home_keeps_stdout_pur
     const std::filesystem::path stderr_summary_path = project.dir / "ro_home_stderr.txt";
     const std::filesystem::path stdout_desc_path = project.dir / "ro_home_descriptor.json";
 
-    std::string base_cmd =
+    const std::string base_cmd =
             std::string("cd \"") + ro_cwd.string() + "\" && env -u GOBOT_LOG_DIR HOME=\"" +
             fake_home.string() + "\" \"" + GOBOT_SCENE_EXPORT_BIN + "\"" +
             " --project \"" + project.dir.string() + "\"" +
             " --scene \"" + ws_path + "\"";
-    if (!ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
-        base_cmd += " --allow-f32";
-    }
 
     const int rc1 = std::system(
             (base_cmd + " --out \"" + out_dir.string() + "\" >\"" + stdout_summary_path.string() +
@@ -1782,7 +1761,7 @@ TEST(TestReadOnlySceneConsumption, primitive_collision_shapes_preserve_real_type
 
     Variant accepted;
     ASSERT_TRUE(cyl->ValidatePropertyValue("radius", Variant(kCylRadius), &accepted));
-    const double tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 1e-15 : 1e-6;
+    constexpr double tol = 1e-15;
     EXPECT_NEAR(accepted.convert<double>(), kCylRadius, tol);
 
     auto* root = Object::New<Node3D>();
@@ -1978,10 +1957,8 @@ TEST(TestReadOnlySceneConsumption, compiled_mjcf_preserves_full_ieee754_precisio
     ASSERT_TRUE(res.mujoco_artifact.has_value());
 
     const std::string& xml = res.mujoco_artifact->content;
-    if (ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
-        // Must NOT be truncated to 6 significant digits (3.75246)!
-        EXPECT_NE(xml.find("3.7524578917878086"), std::string::npos) << xml;
-    }
+    // Must NOT be truncated to 6 significant digits (3.75246)!
+    EXPECT_NE(xml.find("3.7524578917878086"), std::string::npos) << xml;
 
     char mj_err[1024] = {};
     mjSpec* parsed_spec = mj_parseXMLString(xml.c_str(), nullptr, mj_err, sizeof(mj_err));
@@ -1990,7 +1967,7 @@ TEST(TestReadOnlySceneConsumption, compiled_mjcf_preserves_full_ieee754_precisio
     std::unique_ptr<mjModel, decltype(&mj_deleteModel)> m(mj_compile(parsed_spec, nullptr), mj_deleteModel);
     ASSERT_NE(m, nullptr) << (mjs_getError(parsed_spec) ? mjs_getError(parsed_spec) : "compile failed");
 
-    const double tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 1e-14 : 1e-5;
+    constexpr double tol = 1e-14;
     EXPECT_NEAR(m->opt.timestep, kTimestep, tol);
     EXPECT_NEAR(m->opt.gravity[2], kGravityZ, tol);
     EXPECT_NEAR(m->opt.tolerance, 1.234567890123e-8, tol);
@@ -2080,7 +2057,7 @@ TEST(TestReadOnlySceneConsumption, compiled_mjcf_preserves_full_ieee754_precisio
     }
 
     // Also verify near-default 1e-16 pose residuals (which mj_saveXMLString omits) survive round-trip bit-exact.
-    if (ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
+    {
         PhysicsSceneSnapshot eps_snap;
         PhysicsRobotSnapshot eps_robot;
         eps_robot.name = "eps_bot";

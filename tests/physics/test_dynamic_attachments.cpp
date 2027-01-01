@@ -983,7 +983,7 @@ TEST(TestDynamicAttachments, S31c_IndependentPhysicsWrenchVerification) {
 TEST(TestDynamicAttachments, S31_QueuedPhysicsWorldAsyncCommandParityAndZeroAllocF64) {
     if (!MuJoCoPhysicsWorld::IsBackendAvailable()) GTEST_SKIP();
 
-    // P2 compile-time f64 precision guarantees independent of GOB_REAL_T_IS_DOUBLE.
+    // P2 compile-time f64 precision guarantees.
     static_assert(std::is_same_v<decltype(DynamicAttachmentState::force_world)::Scalar, double>);
     static_assert(std::is_same_v<decltype(DynamicAttachmentState::torque_world)::Scalar, double>);
     static_assert(std::is_same_v<decltype(DynamicAttachmentState::anchor_a_world)::Scalar, double>);

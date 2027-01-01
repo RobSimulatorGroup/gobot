@@ -238,7 +238,7 @@ Ref<PhysicsWorld> BuildWorld(const PhysicsSceneSnapshot& snapshot,
 }
 
 TEST(TestAttachmentPadWrench, S32c_AnalyticalDecompositionSignFrameRotationShiftConnectAndFailClosed) {
-    // Compile-time f64 precision guarantees independent of GOB_REAL_T_IS_DOUBLE.
+    // Compile-time f64 precision guarantees.
     static_assert(std::is_same_v<decltype(AttachmentPadWrench::normal_force_signed_n), double>);
     static_assert(std::is_same_v<decltype(AttachmentPadWrench::normal_tension_n), double>);
     static_assert(std::is_same_v<decltype(AttachmentPadWrench::tangential_shear_n), double>);

@@ -11,16 +11,13 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <type_traits>
 
 namespace gobot {
 
 namespace {
 
 bool IsLinearOrthogonal(const Matrix3 &linear) {
-    constexpr RealType kOrthoEps = std::is_same_v<RealType, double>
-            ? static_cast<RealType>(1e-12)
-            : static_cast<RealType>(1e-5);
+    constexpr RealType kOrthoEps = 1e-12;
     constexpr RealType kMinNorm = std::numeric_limits<RealType>::min();
     const RealType norms[3] = {
             linear.col(0).norm(),
@@ -46,9 +43,7 @@ void OrthogonalizeLinear(Matrix3 &linear) {
     // orthogonal residual without fabricating perpendicular axes or inflating
     // collapsed dimensions. Preserves determinant (including reflection sign)
     // on non-degenerate sheared matrices and zeroes linearly dependent columns.
-    constexpr RealType kDependentEps = std::is_same_v<RealType, double>
-            ? static_cast<RealType>(1e-12)
-            : static_cast<RealType>(1e-5);
+    constexpr RealType kDependentEps = 1e-12;
     constexpr RealType kMinNorm = std::numeric_limits<RealType>::min();
 
     Vector3 basis[3];

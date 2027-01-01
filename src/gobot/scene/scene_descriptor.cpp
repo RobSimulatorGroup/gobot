@@ -31,10 +31,9 @@
 #include <unistd.h>
 #endif
 
-#include <Eigen/SVD>
-
 #include "gobot/core/config/project_setting.hpp"
 #include "gobot/core/io/resource_loader.hpp"
+#include "gobot/core/math/rigid_transform.hpp"
 #include "gobot/core/sha256.hpp"
 #include "gobot/physics/physics_scene_compiler.hpp"
 #include "gobot/physics/physics_server.hpp"
@@ -50,8 +49,7 @@
 namespace gobot {
 namespace {
 
-constexpr double kExactRigidOrthoTolerance = 1.0e-14;
-constexpr double kRotationOrthoTolerance = 1.0e-5;
+constexpr double kRotationOrthoTolerance = kNearUnitRigidOrthoTolerance;
 constexpr double kQuaternionNormTolerance = 1.0e-4;
 
 bool Sha256FileHex(const std::filesystem::path& path,
@@ -112,57 +110,6 @@ bool ValidateMatrix3SO3(const Matrix3d& r, std::string* out_reason = nullptr) {
         return false;
     }
     return true;
-}
-
-Matrix3d PolarProjectSO3IfNeeded(const Matrix3d& rot) {
-    const double ortho_err = (rot.transpose() * rot - Matrix3d::Identity()).cwiseAbs().maxCoeff();
-    const double det_err = std::abs(rot.determinant() - 1.0);
-    if (ortho_err <= kExactRigidOrthoTolerance && det_err <= kExactRigidOrthoTolerance) {
-        return rot;
-    }
-    Eigen::JacobiSVD<Matrix3d> svd(rot, Eigen::ComputeFullU | Eigen::ComputeFullV);
-    Matrix3d projected = svd.matrixU() * svd.matrixV().transpose();
-    if (projected.determinant() < 0.0) {
-        Matrix3d u = svd.matrixU();
-        u.col(2) *= -1.0;
-        projected = u * svd.matrixV().transpose();
-    }
-    return projected;
-}
-
-Affine3 CanonicalizeNearUnitRigidTransform(const Affine3& transform) {
-    // Keep camera chain traversal consistent with PhysicsSceneCompiler: in float32 builds,
-    // leave clean Matrix3f chains untouched; AffineToPoseDescriptor() still enforces
-    // ValidateMatrix3SO3() (<= 1e-5) and double-precision polar projection for exported poses.
-    if constexpr (sizeof(RealType) < sizeof(double)) {
-        return transform;
-    }
-    const Matrix3d linear = transform.linear().cast<double>();
-    if (!linear.allFinite()) {
-        return transform;
-    }
-    const double det = linear.determinant();
-    if (!std::isfinite(det) || det <= 0.0) {
-        return transform;
-    }
-    const double ortho_err = (linear.transpose() * linear - Matrix3d::Identity()).cwiseAbs().maxCoeff();
-    const double det_err = std::abs(det - 1.0);
-    if (!std::isfinite(ortho_err) || !std::isfinite(det_err)) {
-        return transform;
-    }
-    if (ortho_err <= kExactRigidOrthoTolerance && det_err <= kExactRigidOrthoTolerance) {
-        return transform;
-    }
-    if (ortho_err > kRotationOrthoTolerance || det_err > kRotationOrthoTolerance) {
-        return transform;
-    }
-    const Matrix3d projected = PolarProjectSO3IfNeeded(linear);
-    if (!projected.allFinite()) {
-        return transform;
-    }
-    Affine3 canonical = transform;
-    canonical.linear() = projected.cast<RealType>();
-    return canonical;
 }
 
 bool AffineToPoseDescriptor(const Affine3& transform,
@@ -2127,16 +2074,6 @@ void RunInitialSelfContactPreflight(const PhysicsSceneSnapshot& snapshot,
     *out_report = std::move(report);
 }
 
-std::string FormatPrecisionMismatchError(std::string_view operation) {
-    return std::string(operation) +
-           " requires a double-precision Gobot build (GOB_REAL_T_IS_DOUBLE=ON, RealType=f64), "
-           "but this binary was built with RealType=f32. Build an f64 installation or wheel with "
-           "-DGOB_REAL_T_IS_DOUBLE=ON (for Python wheels: CMAKE_ARGS=\"-DGOB_REAL_T_IS_DOUBLE=ON\"), "
-           "or pass require_double_precision=false (--allow-f32) only for non-production preview. "
-           "Note: info, verify-bundle (including --against-project), and diff-bundles support "
-           "existing f64 bundles directly on f32 builds.";
-}
-
 } // namespace
 
 const char* ToString(ReadOnlySceneExportErrorCode code) noexcept {
@@ -2165,11 +2102,11 @@ const char* ToString(ReadOnlySceneExportErrorCode code) noexcept {
 }
 
 bool ReadOnlySceneExtractor::IsDoublePrecisionBuild() noexcept {
-    return sizeof(RealType) >= sizeof(double);
+    return true;
 }
 
 const char* ReadOnlySceneExtractor::GetBuildRealPrecision() noexcept {
-    return IsDoublePrecisionBuild() ? "f64" : "f32";
+    return "f64";
 }
 
 bool ReadOnlySceneExtractor::IsMuJoCoArtifactSupported() noexcept {
@@ -2201,11 +2138,6 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
         options.initial_self_contact_penetration_threshold_m < 0.0) {
         return fail(ReadOnlySceneExportErrorCode::InvalidArgument,
                     "initial_self_contact_penetration_threshold_m must be finite and non-negative.");
-    }
-
-    if (options.require_double_precision && !IsDoublePrecisionBuild()) {
-        return fail(ReadOnlySceneExportErrorCode::PrecisionMismatch,
-                    FormatPrecisionMismatchError("Read-only scene extraction"));
     }
 
     if (options.fail_on_unresolved_overrides) {
@@ -2292,7 +2224,7 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
     desc.provenance.gobot_version = GOBOT_VERSION;
     desc.provenance.gobot_commit = GOBOT_VERSION_COMMIT;
     desc.provenance.build_real_precision = GetBuildRealPrecision();
-    desc.provenance.allow_f32_preview = !IsDoublePrecisionBuild();
+    desc.provenance.allow_f32_preview = false;
     desc.provenance.source_scene_path = NormalizeSourceSceneLabel(source_scene_path);
     desc.provenance.scene_instances = std::move(collected_instances);
     desc.diagnostics = compiled.diagnostics;
@@ -3183,12 +3115,6 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::LoadAndExtractFromPathCore(
         return result;
     }
 
-    if (options.require_double_precision && !IsDoublePrecisionBuild()) {
-        result.error_code = ReadOnlySceneExportErrorCode::PrecisionMismatch;
-        result.error = FormatPrecisionMismatchError("Read-only scene export");
-        return result;
-    }
-
     // Load PackedScene cleanly with CacheMode::Ignore (strict read-only, fresh load).
     Ref<PackedScene> packed = dynamic_pointer_cast<PackedScene>(
             ResourceLoader::Load(scene_path, "PackedScene", ResourceFormatLoader::CacheMode::Ignore));
@@ -3224,12 +3150,6 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::LoadAndExtractFromPath(
     if (scene_path.empty()) {
         result.error_code = ReadOnlySceneExportErrorCode::InvalidArgument;
         result.error = "Scene path must not be empty.";
-        return result;
-    }
-
-    if (options.require_double_precision && !IsDoublePrecisionBuild()) {
-        result.error_code = ReadOnlySceneExportErrorCode::PrecisionMismatch;
-        result.error = FormatPrecisionMismatchError("Read-only scene export");
         return result;
     }
 

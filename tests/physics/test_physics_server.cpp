@@ -5049,7 +5049,7 @@ TEST(TestPhysicsServer, mujoco_mimic_joint_equality_tracks_master_and_validates)
     EXPECT_NE(artifact->content.find("<equality>"), std::string::npos);
     EXPECT_NE(artifact->content.find("joint1=\"gripper_bot_counter_jaw_joint\""), std::string::npos);
     EXPECT_NE(artifact->content.find("joint2=\"gripper_bot_moving_jaw_joint\""), std::string::npos);
-    const double kAttrTol = sizeof(gobot::RealType) == 8 ? 1e-12 : 1e-5;
+    constexpr double kAttrTol = 1e-12;
     const auto eq_solref = ParseXmlElementNumericAttr(
             artifact->content, "name=\"gripper_bot_counter_jaw_joint_mimic\"", "solref");
     ASSERT_EQ(eq_solref.size(), 2u) << artifact->content;
@@ -6202,7 +6202,7 @@ TEST(TestPhysicsServer, mujoco_lazy_artifact_matches_compile_scene_artifact_and_
         EXPECT_NE(lazy_artifact->content.find("ctrl=\""), std::string::npos);
 
         // Verify single-compile preserved authored mimic solimp without double-compile mutation.
-        const double kTol = sizeof(RealType) == 8 ? 1e-12 : 1e-5;
+        constexpr double kTol = 1e-12;
         const auto eq_solimp = ParseXmlElementNumericAttr(
                 lazy_artifact->content, "name=\"opt_bot_follower_joint_mimic\"", "solimp");
         ASSERT_EQ(eq_solimp.size(), 5u) << lazy_artifact->content;

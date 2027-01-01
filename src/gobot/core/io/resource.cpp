@@ -190,16 +190,14 @@ bool VariantRuntimeValueEqual(const Variant& lhs, const Variant& rhs) {
     if (type == Type::get<Vector4>()) {
         return lhs.get_value<Vector4>() == rhs.get_value<Vector4>();
     }
-    if constexpr (!std::is_same_v<RealType, float>) {
-        if (type == Type::get<Vector2f>()) {
-            return lhs.get_value<Vector2f>() == rhs.get_value<Vector2f>();
-        }
-        if (type == Type::get<Vector3f>()) {
-            return lhs.get_value<Vector3f>() == rhs.get_value<Vector3f>();
-        }
-        if (type == Type::get<Vector4f>()) {
-            return lhs.get_value<Vector4f>() == rhs.get_value<Vector4f>();
-        }
+    if (type == Type::get<Vector2f>()) {
+        return lhs.get_value<Vector2f>() == rhs.get_value<Vector2f>();
+    }
+    if (type == Type::get<Vector3f>()) {
+        return lhs.get_value<Vector3f>() == rhs.get_value<Vector3f>();
+    }
+    if (type == Type::get<Vector4f>()) {
+        return lhs.get_value<Vector4f>() == rhs.get_value<Vector4f>();
     }
     return false;
 }

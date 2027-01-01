@@ -101,14 +101,14 @@ void SaveSceneTree(Node* root, const std::filesystem::path& fs_path) {
 
 ReadOnlySceneExportOptions DefaultTestExportOptions(bool with_mujoco = false) {
     ReadOnlySceneExportOptions opts;
-    opts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    opts.require_double_precision = true;
     opts.include_compiled_mujoco_artifact = with_mujoco;
     return opts;
 }
 
 SceneBundleVerifyOptions DefaultTestVerifyOptions(const std::string& against_project = {}) {
     SceneBundleVerifyOptions opts;
-    opts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    opts.require_double_precision = true;
     opts.verify_sha256 = true;
     opts.against_project_dir = against_project;
     return opts;
@@ -116,7 +116,7 @@ SceneBundleVerifyOptions DefaultTestVerifyOptions(const std::string& against_pro
 
 SceneBundleDiffOptions DefaultTestDiffOptions() {
     SceneBundleDiffOptions opts;
-    opts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    opts.require_double_precision = true;
     return opts;
 }
 
@@ -816,13 +816,10 @@ TEST(TestSceneBundleWorkflow, single_authoritative_export_parity_p1_3) {
 #ifdef GOBOT_SCENE_EXPORT_BIN
     // Path C: Headless CLI `gobot_scene_export export`.
     const std::filesystem::path b_cli = project.dir / "b_cli";
-    std::string cmd = std::string("\"") + GOBOT_SCENE_EXPORT_BIN + "\"" +
+    const std::string cmd = std::string("\"") + GOBOT_SCENE_EXPORT_BIN + "\"" +
                       " export --project \"" + project.dir.string() + "\"" +
                       " --scene \"" + scene_res + "\"" +
                       " --out \"" + b_cli.string() + "\"";
-    if (!ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
-        cmd += " --allow-f32";
-    }
     const int rc = ExtractExitCode(std::system((cmd + " >/dev/null 2>&1").c_str()));
     ASSERT_EQ(rc, 0);
     EXPECT_EQ(ReadFileBytes(b_path / "scene_descriptor.v1.json"),
@@ -868,7 +865,7 @@ TEST(TestSceneBundleWorkflow, batch_catalog_failure_isolation_p2) {
             {"schema_version", 1},
             {"project_root", "."},
             {"default_export_options", {
-                    {"require_double_precision", ReadOnlySceneExtractor::IsDoublePrecisionBuild()},
+                    {"require_double_precision", true},
                     {"with_mujoco_artifact", false},
             }},
             {"scenes", Json::array({
@@ -938,7 +935,6 @@ TEST(TestSceneBundleWorkflow, cli_subcommands_exit_codes_and_pure_json_stdout) {
     v2.cargo_pos = Vector3{0.55, 0.0, 0.5};
     const std::string s2 = BuildModularSceneVariant(project, "worlds/s2.jscn", v2);
 
-    const std::string f32_flag = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? "" : " --allow-f32";
     const std::string bin = std::string("\"") + GOBOT_SCENE_EXPORT_BIN + "\"";
     const std::filesystem::path out_json = project.dir / "cli_out.json";
 
@@ -956,7 +952,7 @@ TEST(TestSceneBundleWorkflow, cli_subcommands_exit_codes_and_pure_json_stdout) {
 
     // validate -> exit 0
     {
-        auto [rc, doc] = run_cli("validate --project \"" + project.dir.string() + "\" --scene \"" + s1 + "\"" + f32_flag);
+        auto [rc, doc] = run_cli("validate --project \"" + project.dir.string() + "\" --scene \"" + s1 + "\"");
         EXPECT_EQ(rc, 0);
         EXPECT_TRUE(doc.at("ok").get<bool>());
     }
@@ -966,13 +962,13 @@ TEST(TestSceneBundleWorkflow, cli_subcommands_exit_codes_and_pure_json_stdout) {
     const std::filesystem::path b2 = project.dir / "b2";
     {
         auto [rc, doc] = run_cli("export --project \"" + project.dir.string() + "\" --scene \"" + s1 +
-                                 "\" --out \"" + b1.string() + "\"" + f32_flag);
+                                 "\" --out \"" + b1.string() + "\"");
         EXPECT_EQ(rc, 0);
         EXPECT_TRUE(doc.at("ok").get<bool>());
     }
     {
         auto [rc, doc] = run_cli("export --project \"" + project.dir.string() + "\" --scene \"" + s2 +
-                                 "\" --out \"" + b2.string() + "\"" + f32_flag);
+                                 "\" --out \"" + b2.string() + "\"");
         EXPECT_EQ(rc, 0);
         EXPECT_TRUE(doc.at("ok").get<bool>());
     }
@@ -980,7 +976,7 @@ TEST(TestSceneBundleWorkflow, cli_subcommands_exit_codes_and_pure_json_stdout) {
     // verify-bundle -> exit 0 fresh, exit 3 when stale
     {
         auto [rc, doc] = run_cli("verify-bundle --bundle \"" + b1.string() +
-                                 "\" --against-project \"" + project.dir.string() + "\"" + f32_flag);
+                                 "\" --against-project \"" + project.dir.string() + "\"");
         EXPECT_EQ(rc, 0);
         EXPECT_TRUE(doc.at("ok").get<bool>());
         EXPECT_FALSE(doc.at("stale").get<bool>());
@@ -989,7 +985,7 @@ TEST(TestSceneBundleWorkflow, cli_subcommands_exit_codes_and_pure_json_stdout) {
         const std::string orig = ReadFileBytes(project.dir / "tools" / "tool_v1.jscn");
         WriteFileBytes(project.dir / "tools" / "tool_v1.jscn", orig + " ");
         auto [rc, doc] = run_cli("verify-bundle --bundle \"" + b1.string() +
-                                 "\" --against-project \"" + project.dir.string() + "\"" + f32_flag);
+                                 "\" --against-project \"" + project.dir.string() + "\"");
         EXPECT_EQ(rc, 3);
         EXPECT_FALSE(doc.at("ok").get<bool>());
         EXPECT_TRUE(doc.at("stale").get<bool>());
@@ -999,7 +995,7 @@ TEST(TestSceneBundleWorkflow, cli_subcommands_exit_codes_and_pure_json_stdout) {
     // diff-bundles --fail-on-breaking -> exit 4 on moved cargo, exit 0 on identical bundles
     {
         auto [rc, doc] = run_cli("diff-bundles --before \"" + b1.string() + "\" --after \"" + b2.string() +
-                                 "\" --fail-on-breaking" + f32_flag);
+                                 "\" --fail-on-breaking");
         EXPECT_EQ(rc, 4);
         EXPECT_TRUE(doc.at("ok").get<bool>());
         EXPECT_TRUE(doc.at("has_breaking_changes").get<bool>());
@@ -1007,7 +1003,7 @@ TEST(TestSceneBundleWorkflow, cli_subcommands_exit_codes_and_pure_json_stdout) {
     }
     {
         auto [rc, doc] = run_cli("diff-bundles --before \"" + b1.string() + "\" --after \"" + b1.string() +
-                                 "\" --fail-on-breaking" + f32_flag);
+                                 "\" --fail-on-breaking");
         EXPECT_EQ(rc, 0);
         EXPECT_FALSE(doc.at("has_changes").get<bool>());
     }
@@ -1017,7 +1013,7 @@ TEST(TestSceneBundleWorkflow, cli_subcommands_exit_codes_and_pure_json_stdout) {
     Json cat = {
             {"schema_version", 1},
             {"project_root", "."},
-            {"default_export_options", {{"require_double_precision", ReadOnlySceneExtractor::IsDoublePrecisionBuild()}}},
+            {"default_export_options", {{"require_double_precision", true}}},
             {"scenes", Json::array({
                     {{"id", "s1"}, {"scene", s1}, {"bundle_dir", "b1"}},
                     {{"id", "s2"}, {"scene", s2}, {"bundle_dir", "b2"}},
@@ -1025,7 +1021,7 @@ TEST(TestSceneBundleWorkflow, cli_subcommands_exit_codes_and_pure_json_stdout) {
     };
     WriteFileBytes(cat_path, cat.dump(2) + "\n");
     {
-        auto [rc, doc] = run_cli("batch --catalog \"" + cat_path.string() + "\" --mode verify" + f32_flag);
+        auto [rc, doc] = run_cli("batch --catalog \"" + cat_path.string() + "\" --mode verify");
         EXPECT_EQ(rc, 0);
         EXPECT_TRUE(doc.at("ok").get<bool>());
         EXPECT_EQ(doc.at("passed_count").get<std::uint64_t>(), 2u);
@@ -1146,7 +1142,7 @@ TEST(TestSceneBundleWorkflow, initial_self_contact_preflight_aggregates_respects
     const std::string clean_scene = build_scene(0.5, "clean_jaws.jscn");
 
     ReadOnlySceneExportOptions opts;
-    opts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    opts.require_double_precision = true;
     opts.check_initial_self_contacts = true;
     opts.initial_self_contact_penetration_threshold_m = 0.001;
     opts.fail_on_initial_self_contact = false;
@@ -1269,12 +1265,11 @@ TEST(TestSceneBundleWorkflow, initial_self_contact_preflight_aggregates_respects
 
 #if defined(GOBOT_SCENE_EXPORT_BIN) && defined(GOBOT_HAS_MUJOCO)
     // 6. Headless CLI validate reports structured initial_self_contact_check JSON & enforces strict exit code.
-    const std::string f32_flag = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? "" : " --allow-f32";
     auto run_cli_validate = [&](const std::string& extra) -> std::pair<int, Json> {
         const std::filesystem::path out_file = project.dir / "cli_isc_out.json";
         const std::string cmd = std::string("\"") + GOBOT_SCENE_EXPORT_BIN + "\" validate --project \"" +
-                                project.dir.string() + "\" --scene \"" + overlapping_scene + "\"" +
-                                f32_flag + " " + extra + " > \"" + out_file.string() + "\" 2>/dev/null";
+                                project.dir.string() + "\" --scene \"" + overlapping_scene + "\" " +
+                                extra + " > \"" + out_file.string() + "\" 2>/dev/null";
         const int rc = ExtractExitCode(std::system(cmd.c_str()));
         return {rc, Json::parse(ReadFileBytes(out_file))};
     };
@@ -1297,21 +1292,22 @@ TEST(TestSceneBundleWorkflow, initial_self_contact_preflight_aggregates_respects
 
 TEST(TestSceneBundleWorkflow, workflow_info_and_precision_capability_contract) {
     const SceneWorkflowInfoReport info = SceneBundleWorkflow::GetWorkflowInfo();
-    const bool is_f64 = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    EXPECT_TRUE(ReadOnlySceneExtractor::IsDoublePrecisionBuild());
+    EXPECT_STREQ(ReadOnlySceneExtractor::GetBuildRealPrecision(), "f64");
     EXPECT_TRUE(info.ok);
     EXPECT_EQ(info.schema_version, kSceneWorkflowToolSchemaVersion);
     EXPECT_EQ(info.bundle_format_version, kReadOnlySceneDescriptorSchemaVersion);
     EXPECT_EQ(info.descriptor_schema_version, kReadOnlySceneDescriptorSchemaVersion);
     EXPECT_EQ(info.workflow_schema_version, kSceneWorkflowToolSchemaVersion);
     EXPECT_FALSE(info.gobot_version.empty());
-    EXPECT_EQ(info.build_real_precision, is_f64 ? "f64" : "f32");
-    EXPECT_EQ(info.is_double_precision_build, is_f64);
-    EXPECT_EQ(info.real_t_bytes, static_cast<std::uint32_t>(sizeof(RealType)));
+    EXPECT_EQ(info.build_real_precision, "f64");
+    EXPECT_TRUE(info.is_double_precision_build);
+    EXPECT_EQ(info.real_t_bytes, 8u);
     EXPECT_EQ(info.mujoco_enabled, ReadOnlySceneExtractor::IsMuJoCoArtifactSupported());
     EXPECT_EQ(info.strict_export_default_precision, "f64");
     EXPECT_TRUE(info.capabilities.info);
-    EXPECT_EQ(info.capabilities.strict_f64_export, is_f64);
-    EXPECT_EQ(info.capabilities.strict_f64_validate, is_f64);
+    EXPECT_TRUE(info.capabilities.strict_f64_export);
+    EXPECT_TRUE(info.capabilities.strict_f64_validate);
     EXPECT_TRUE(info.capabilities.f32_preview_export);
     EXPECT_TRUE(info.capabilities.f32_preview_validate);
     EXPECT_TRUE(info.capabilities.verify_bundle);
@@ -1320,39 +1316,16 @@ TEST(TestSceneBundleWorkflow, workflow_info_and_precision_capability_contract) {
     EXPECT_TRUE(info.capabilities.diff_bundles);
     EXPECT_TRUE(info.capabilities.diff_f64_bundle);
     EXPECT_TRUE(info.capabilities.batch_verify);
-    EXPECT_EQ(info.capabilities.batch_strict_f64_export, is_f64);
-    EXPECT_EQ(info.capabilities.batch_strict_f64_validate, is_f64);
+    EXPECT_TRUE(info.capabilities.batch_strict_f64_export);
+    EXPECT_TRUE(info.capabilities.batch_strict_f64_validate);
     EXPECT_EQ(info.capabilities.mujoco_artifact_export, info.mujoco_enabled);
 
     const Json info_json = SceneBundleWorkflow::ToJson(info);
-    EXPECT_EQ(info_json.at("build_real_precision").get<std::string>(), info.build_real_precision);
+    EXPECT_EQ(info_json.at("build_real_precision").get<std::string>(), "f64");
     EXPECT_EQ(info_json.at("bundle_format_version").get<std::uint32_t>(), 1u);
     EXPECT_EQ(info_json.at("mujoco_enabled").get<bool>(), info.mujoco_enabled);
-    EXPECT_EQ(info_json.at("capabilities").at("strict_f64_export").get<bool>(), is_f64);
+    EXPECT_TRUE(info_json.at("capabilities").at("strict_f64_export").get<bool>());
     EXPECT_TRUE(info_json.at("capabilities").at("verify_bundle_against_project").get<bool>());
-
-    if (!is_f64) {
-        WorkflowTempProject project("f32_gate");
-        ProjectSettings::Scope scope(&project.settings);
-        BuildToolScene(project.dir / "tools" / "tool_v1.jscn", "EndEffector", "suction_pad");
-        const std::string s1 = BuildModularSceneVariant(project, "worlds/s1.jscn", ModularProjectVariant{});
-
-        ReadOnlySceneExportOptions strict_opts;
-        strict_opts.require_double_precision = true;
-        const SceneValidationReport vr = SceneBundleWorkflow::ValidateSceneFromPath(s1, strict_opts);
-        EXPECT_FALSE(vr.ok);
-        EXPECT_EQ(vr.error_code, ReadOnlySceneExportErrorCode::PrecisionMismatch);
-        EXPECT_NE(vr.error.find("-DGOB_REAL_T_IS_DOUBLE=ON"), std::string::npos);
-        EXPECT_NE(vr.error.find("--allow-f32"), std::string::npos);
-        EXPECT_NE(vr.error.find("verify-bundle"), std::string::npos);
-
-        const std::filesystem::path out_dir = project.dir / "blocked_f32_export";
-        const SceneBundleExportReport er =
-                SceneBundleWorkflow::ExportSceneBundleFromPath(s1, out_dir.string(), strict_opts);
-        EXPECT_FALSE(er.ok);
-        EXPECT_EQ(er.error_code, ReadOnlySceneExportErrorCode::PrecisionMismatch);
-        EXPECT_FALSE(std::filesystem::exists(out_dir));
-    }
 
 #ifdef GOBOT_SCENE_EXPORT_BIN
     WorkflowTempProject cli_project("cli_info");
@@ -1370,10 +1343,10 @@ TEST(TestSceneBundleWorkflow, workflow_info_and_precision_capability_contract) {
         EXPECT_TRUE(ReadFileBytes(err_file).empty());
         const Json doc = Json::parse(ReadFileBytes(out_file));
         EXPECT_TRUE(doc.at("ok").get<bool>());
-        EXPECT_EQ(doc.at("build_real_precision").get<std::string>(), info.build_real_precision);
+        EXPECT_EQ(doc.at("build_real_precision").get<std::string>(), "f64");
         EXPECT_EQ(doc.at("bundle_format_version").get<std::uint32_t>(), 1u);
         EXPECT_EQ(doc.at("mujoco_enabled").get<bool>(), info.mujoco_enabled);
-        EXPECT_EQ(doc.at("capabilities").at("strict_f64_export").get<bool>(), is_f64);
+        EXPECT_TRUE(doc.at("capabilities").at("strict_f64_export").get<bool>());
     }
 
     EXPECT_EQ(run_raw("info --help"), 0);

@@ -394,14 +394,7 @@ TEST(LuisaRendererGpu, CompositesGaussianBackgroundBehindProxyAovs) {
 
     // Reject world scales that underflow/overflow GPU float32 representation rather
     // than silently submitting a degenerate zero-scale model matrix to gsplat.
-    std::vector<double> invalid_scales = {0.0};
-    if (sizeof(RealType) == 8) {
-        invalid_scales.push_back(1.0e-60);
-        invalid_scales.push_back(1.0e-40);
-        invalid_scales.push_back(1.0e60);
-    } else {
-        invalid_scales.push_back(1.0e20);
-    }
+    const std::vector<double> invalid_scales = {0.0, 1.0e-60, 1.0e-40, 1.0e60};
     for (const double invalid_scale : invalid_scales) {
         gaussian->SetScale({static_cast<RealType>(invalid_scale),
                             static_cast<RealType>(invalid_scale),
@@ -1139,9 +1132,7 @@ TEST(LuisaRendererGpu, ExtremePhotometricAndExposureSaturateWithoutNanAndPreserv
         *out_center_rgb = {rgb[center * 3u + 0u], rgb[center * 3u + 1u], rgb[center * 3u + 2u]};
     };
 
-    const RealType extreme = sizeof(RealType) == 8
-                                     ? static_cast<RealType>(1.0e60)
-                                     : static_cast<RealType>(1.0e20);
+    constexpr RealType extreme = 1.0e60;
 
     // 1. Product kernel normal baseline: mid-tone lit surface.
     std::array<std::uint8_t, 3> baseline_rgb{};
@@ -1422,12 +1413,7 @@ TEST(LuisaRendererGpu, HomogeneousUnprojectionAndNearPointLightMatchOpenGL) {
         EXPECT_LE(std::abs(static_cast<int>(gl_rgb[0]) - static_cast<int>(cuda_rgb[0])), 4)
                 << "far=" << far_plane;
 
-        std::vector<double> vp_scales = {1.0e7, -1.0e7};
-        if (sizeof(RealType) == 8) {
-            vp_scales.push_back(1.0e100);
-            vp_scales.push_back(1.0e-100);
-            vp_scales.push_back(-1.0e100);
-        }
+        const std::vector<double> vp_scales = {1.0e7, -1.0e7, 1.0e100, 1.0e-100, -1.0e100};
         for (const double vp_scale : vp_scales) {
             RenderViewSnapshot scaled_view = view;
             scaled_view.camera.view_projection *= static_cast<RealType>(vp_scale);

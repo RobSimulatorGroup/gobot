@@ -243,7 +243,7 @@ void BuildModularWorkstationInEditor(SceneBundleEditorFixture& f,
 
 ReadOnlySceneExportOptions MakeNativePrecisionExportOptions() {
     ReadOnlySceneExportOptions opts;
-    opts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    opts.require_double_precision = true;
     return opts;
 }
 
@@ -328,23 +328,16 @@ TEST(TestEditorSceneBundleWorkflow, S44d_2_CleanDiskExportCliByteParityAndGuards
     ASSERT_TRUE(f.editor->SaveEditedScene(scene_path));
     ASSERT_TRUE(f.editor->OpenSceneFromPath(scene_path));
 
-    // Guard 1: Precision guard behavior on f32 vs f64.
+    // Guard 1: Strict f64 export succeeds natively on the unified f64 build.
     const std::filesystem::path precision_out = f.temp_dir / "bundle_precision_test";
     {
         EditorSceneBundleExportOptions strict_f64_opts;
         strict_f64_opts.output_dir = precision_out.string();
         strict_f64_opts.export_options.require_double_precision = true;
         const EditorSceneBundleExportResult res = f.editor->ExportEditedSceneBundle(strict_f64_opts);
-        if (ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
-            ASSERT_TRUE(res.ok) << res.error;
-            EXPECT_EQ(res.export_report.build_real_precision, "f64");
-            EXPECT_FALSE(res.export_report.allow_f32_preview);
-        } else {
-            EXPECT_FALSE(res.ok);
-            EXPECT_TRUE(res.blocked_by_precision);
-            EXPECT_EQ(res.error_code, "precision_mismatch");
-            EXPECT_FALSE(std::filesystem::exists(precision_out));
-        }
+        ASSERT_TRUE(res.ok) << res.error;
+        EXPECT_EQ(res.export_report.build_real_precision, "f64");
+        EXPECT_FALSE(res.export_report.allow_f32_preview);
     }
 
     // Verify FormatCliExportCommand produces a production f64 command (no --allow-f32) when forced.
@@ -577,7 +570,7 @@ TEST(TestEditorSceneBundleWorkflow, S44d_4_PreOverwriteDiffPreviewAndPostOverwri
     const EditorPreOverwriteDiffResult preview = f.editor->PreviewOverwriteSceneBundleDiff(
             bundle_dir.string(),
             exp_opts.export_options,
-            /*allow_f32_existing_bundle=*/!ReadOnlySceneExtractor::IsDoublePrecisionBuild());
+            /*allow_f32_existing_bundle=*/false);
     ASSERT_TRUE(preview.ok) << preview.error;
     EXPECT_TRUE(preview.target_exists);
     EXPECT_TRUE(preview.target_is_verified_bundle);
@@ -637,13 +630,6 @@ TEST(TestEditorSceneBundleWorkflow, S44d_5_StalenessBackgroundWorkerProgressCanc
     ASSERT_NE(panel, nullptr);
     const std::filesystem::path bundle_dir = f.temp_dir / "panel_bundle";
     panel->SetOutputBundleDir(bundle_dir.string());
-    if (!ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
-        // Without explicit opt-in, f32 export via panel MUST fail closed!
-        EXPECT_FALSE(panel->TriggerExport(false));
-        EXPECT_TRUE(panel->GetLastExportResult().blocked_by_precision);
-        panel->SetAllowF32PreviewExport(true);
-        panel->SetInspectF32PreviewBundles(true);
-    }
     ASSERT_TRUE(panel->TriggerExport(false)) << panel->GetLastExportResult().error;
     EXPECT_EQ(panel->GetActiveTab(), SceneBundlePanel::Tab::Audit);
 
@@ -672,7 +658,7 @@ TEST(TestEditorSceneBundleWorkflow, S44d_5_StalenessBackgroundWorkerProgressCanc
     {
         std::atomic<int> progress_events{0};
         SceneBundleVerifyOptions cancel_opts;
-        cancel_opts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+        cancel_opts.require_double_precision = true;
         cancel_opts.verify_sha256 = true;
         cancel_opts.against_project_dir = f.temp_dir.string();
         cancel_opts.progress_callback = [&](const SceneBundleProgressInfo&) {
@@ -751,10 +737,6 @@ TEST(TestEditorSceneBundleWorkflow, S44d_6_SceneSwitchResetsOverwriteAndCrossSou
     ASSERT_NE(panel, nullptr);
     const std::filesystem::path bundle_a = f.temp_dir / "bundle_scene_a";
     panel->SetOutputBundleDir(bundle_a.string());
-    if (!ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
-        panel->SetAllowF32PreviewExport(true);
-        panel->SetInspectF32PreviewBundles(true);
-    }
     ASSERT_TRUE(panel->TriggerValidate(SceneBundleValidationSource::LiveScene));
     ASSERT_TRUE(panel->TriggerExport(false)) << panel->GetLastExportResult().error;
     EXPECT_EQ(panel->GetLastExportResult().outcome, EditorSceneBundleExportOutcome::SucceededVerified);
@@ -868,10 +850,6 @@ TEST(TestEditorSceneBundleWorkflow, S44d_7_PostExportVerificationThreeWayOutcome
 
     SceneBundlePanel* panel = f.Panel();
     ASSERT_NE(panel, nullptr);
-    if (!ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
-        panel->SetAllowF32PreviewExport(true);
-        panel->SetInspectF32PreviewBundles(true);
-    }
 
     struct ScopedPostWriteHook {
         explicit ScopedPostWriteHook(std::function<void(const std::string&)> fn) {
@@ -960,10 +938,6 @@ TEST(TestEditorSceneBundleWorkflow, S44d_8_AsyncExportProgressPrePublishCancelAn
 
     SceneBundlePanel* panel = f.Panel();
     ASSERT_NE(panel, nullptr);
-    if (!ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
-        panel->SetAllowF32PreviewExport(true);
-        panel->SetInspectF32PreviewBundles(true);
-    }
 
     auto count_leftover_temp_dirs = [](const std::filesystem::path& parent) -> std::size_t {
         std::size_t count = 0;
@@ -1090,7 +1064,7 @@ TEST(TestEditorSceneBundleWorkflow, S44d_8_AsyncExportProgressPrePublishCancelAn
 
         // Independently verify the published bundle on disk is 100% cryptographically intact & has v2 iterations=90!
         SceneBundleVerifyOptions verify_opts;
-        verify_opts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+        verify_opts.require_double_precision = true;
         verify_opts.verify_sha256 = true;
         verify_opts.against_project_dir = f.temp_dir.string();
         const SceneBundleVerifyReport disk_verify =
@@ -1200,10 +1174,6 @@ TEST(TestEditorSceneBundleWorkflow, S44d_9_ConcurrentTargetReplacementRejectedWi
     ASSERT_TRUE(f.editor->OpenSceneFromPath(scene_a));
     SceneBundlePanel* panel = f.Panel();
     ASSERT_NE(panel, nullptr);
-    if (!ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
-        panel->SetAllowF32PreviewExport(true);
-        panel->SetInspectF32PreviewBundles(true);
-    }
 
     // Case 1: Initial state = ExistingVerifiedBundle (same-source Bundle A).
     // Between Step 1 preflight (confirmed same-source A) and WriteBundle(), another task replaces
@@ -1390,10 +1360,6 @@ TEST(TestEditorSceneBundleWorkflow, S44d_10_CrossSourceConfirmationRequiresFresh
     ASSERT_TRUE(f.editor->OpenSceneFromPath(scene_a));
     SceneBundlePanel* panel = f.Panel();
     ASSERT_NE(panel, nullptr);
-    if (!ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
-        panel->SetAllowF32PreviewExport(true);
-        panel->SetInspectF32PreviewBundles(true);
-    }
 
     // Negative Control 1: Unpreviewed direct Export blocked on Bundle B -> user tries to confirm
     // without running Preview -> external task replaces Bundle B with Bundle C -> retry Export
@@ -1612,7 +1578,6 @@ TEST(TestEditorSceneBundleWorkflow, S45b_InitialSelfContactPreflightPanelControl
     const std::filesystem::path async_out = f.temp_dir / "s45b_async_export_bundle";
     panel->SetOutputBundleDir(async_out.string());
     panel->SetOverwriteExisting(false);
-    panel->SetAllowF32PreviewExport(!ReadOnlySceneExtractor::IsDoublePrecisionBuild());
     ASSERT_NE(panel->TriggerExportAsync(false), 0u);
     ASSERT_TRUE(panel->WaitForAsyncIdleForTesting());
     ASSERT_TRUE(panel->HasLastExportResult());

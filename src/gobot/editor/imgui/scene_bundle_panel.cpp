@@ -89,14 +89,12 @@ float CalcInputWithLabelWidth(float input_w, const char* label) {
     return input_w + (label_w > 0.0f ? (ImGui::GetStyle().ItemInnerSpacing.x + label_w) : 0.0f);
 }
 
-const char* PrecisionBannerText(bool is_f64) {
-    return is_f64
-                   ? (ICON_MDI_SHIELD_CHECK " Precision: f64 (Production Ready)")
-                   : (ICON_MDI_SHIELD_OFF " Precision: f32 (Preview Only — Production export requires f64)");
+const char* PrecisionBannerText() {
+    return ICON_MDI_SHIELD_CHECK " Precision: f64 (Production Ready)";
 }
 
-float CalcPrecisionBannerWidth(bool is_f64) {
-    return ImGui::CalcTextSize(PrecisionBannerText(is_f64)).x;
+float CalcPrecisionBannerWidth() {
+    return ImGui::CalcTextSize(PrecisionBannerText()).x;
 }
 
 bool SameLineIfFits(float row_start_screen_x, float row_right_screen_x, float next_item_w) {
@@ -268,13 +266,8 @@ ReadOnlySceneExportOptions SceneBundlePanel::BuildExportOptions(bool for_validat
     opts.fail_on_initial_self_contact = fail_on_initial_self_contact_;
     opts.fail_on_unresolved_overrides = true;
     opts.stage_external_mesh_assets = true;
-    if (ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
-        opts.require_double_precision = true;
-    } else {
-        // In f32 builds, Validate allows inspecting structural/physics diagnostics (clearly labeled
-        // as f32 preview), whereas Export remains fail-closed unless the user explicitly opts in.
-        opts.require_double_precision = for_validation ? false : !allow_f32_preview_export_;
-    }
+    (void)for_validation;
+    opts.require_double_precision = true;
     return opts;
 }
 
@@ -493,7 +486,7 @@ std::uint64_t SceneBundlePanel::TriggerPreviewOverwriteDiffAsync() {
     pending_preview_scene_change_version_ = editor->GetSceneChangeVersion();
     pending_preview_source_scene_path_ = editor->GetCurrentScenePath();
 
-    const bool require_f64 = ReadOnlySceneExtractor::IsDoublePrecisionBuild() && !inspect_f32_preview_bundles_;
+    const bool require_f64 = !inspect_f32_preview_bundles_;
     SceneBundleVerifyOptions verify_opts;
     verify_opts.require_double_precision = require_f64;
     verify_opts.verify_sha256 = true;
@@ -728,19 +721,9 @@ void SceneBundlePanel::JumpToScenePath(const std::string& scene_path, bool focus
 }
 
 void SceneBundlePanel::DrawPrecisionBanner(bool compact) {
-    const bool is_f64 = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    (void)compact;
     ImGui::PushTextWrapPos(0.0f);
-    if (is_f64) {
-        ImGui::TextColored(ImVec4(0.32f, 0.85f, 0.42f, 1.0f), "%s", PrecisionBannerText(true));
-    } else {
-        ImGui::TextColored(ImVec4(0.95f, 0.72f, 0.22f, 1.0f), "%s", PrecisionBannerText(false));
-        if (!compact) {
-            ImGui::TextWrapped(
-                    "This Editor binary was built with RealType=f32. Production Scene Bundles must be exported "
-                    "with an f64 build (GOB_REAL_T_IS_DOUBLE=ON). Preview f32 exports are marked "
-                    "allow_f32_preview=true and rejected by strict f64 consumers.");
-        }
-    }
+    ImGui::TextColored(ImVec4(0.32f, 0.85f, 0.42f, 1.0f), "%s", PrecisionBannerText());
     ImGui::PopTextWrapPos();
 }
 
@@ -976,8 +959,7 @@ void SceneBundlePanel::DrawValidateTab() {
         }
     }
 
-    const bool is_f64 = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
-    if (SameLineIfFits(row_start_x, row_right_x, CalcPrecisionBannerWidth(is_f64))) {
+    if (SameLineIfFits(row_start_x, row_right_x, CalcPrecisionBannerWidth())) {
         last_layout_metrics_.validate_controls_wrapped = true;
     }
     DrawPrecisionBanner(/*compact=*/true);
@@ -1277,7 +1259,6 @@ void SceneBundlePanel::DrawExportTab() {
     }
     SyncSceneVersionInvalidation();
 
-    const bool is_f64 = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
     const bool play_active = editor->IsPlayActiveOrResetPending();
     const EditorExportDirtyState dirty = editor->InspectExportDirtyDependencies();
     const ReadOnlySceneExportOptions cli_export_opts = BuildExportOptions(/*for_validation=*/false);
@@ -1291,10 +1272,9 @@ void SceneBundlePanel::DrawExportTab() {
     // Row 1: Always-visible action toolbar (Async Export / Save & Export + Pre-Overwrite Diff + CLI Copy + Precision).
     const SceneBundleAsyncStatus async_status = GetAsyncStatus();
     const bool export_running = async_status.running && async_status.kind == SceneBundleAsyncJobKind::ExportBundle;
-    const bool precision_allowed = is_f64 || allow_f32_preview_export_;
-    const bool can_export_directly = !export_running && !play_active && precision_allowed &&
+    const bool can_export_directly = !export_running && !play_active &&
                                      !output_bundle_dir_.empty() && !dirty.HasBlockingDirtyAssets();
-    const bool can_save_and_export = !export_running && !play_active && precision_allowed &&
+    const bool can_save_and_export = !export_running && !play_active &&
                                      !output_bundle_dir_.empty() && dirty.HasBlockingDirtyAssets() &&
                                      dirty.CanAutoSaveAllBlocking();
 
@@ -1314,10 +1294,8 @@ void SceneBundlePanel::DrawExportTab() {
 
     const char* primary_export_label =
             can_save_and_export
-                    ? (is_f64 ? ICON_MDI_EXPORT " Save Dirty Assets & Export (f64)"
-                              : ICON_MDI_EXPORT " Save Dirty & Export f32 Preview")
-                    : (is_f64 ? ICON_MDI_EXPORT " Export Scene Bundle (f64)"
-                              : ICON_MDI_EXPORT " Export f32 Preview Bundle");
+                    ? ICON_MDI_EXPORT " Save Dirty Assets & Export (f64)"
+                    : ICON_MDI_EXPORT " Export Scene Bundle (f64)";
 
     if (dirty.root_scene_unsaved) {
         if (ImGui::Button("Save Scene As...##BtnExportSaveAs")) {
@@ -1366,7 +1344,7 @@ void SceneBundlePanel::DrawExportTab() {
         last_status_banner_ = "Copied production f64 CLI export command to clipboard.";
     }
     record_export_overflow();
-    if (SameLineIfFits(exp_row_start_x, exp_row_right_x, CalcPrecisionBannerWidth(is_f64))) {
+    if (SameLineIfFits(exp_row_start_x, exp_row_right_x, CalcPrecisionBannerWidth())) {
         last_layout_metrics_.export_controls_wrapped = true;
     }
     DrawPrecisionBanner(/*compact=*/true);
@@ -1423,18 +1401,6 @@ void SceneBundlePanel::DrawExportTab() {
     }
     record_export_overflow();
 
-    if (!is_f64) {
-        const char* full_f32_label =
-                "Allow f32 preview export (non-production; rejected by f64 consumers)";
-        const char* compact_f32_label = "Allow f32 preview export (non-production)";
-        const char* chosen_f32_label =
-                (CalcCheckboxWidth(full_f32_label) <= exp_avail_w) ? full_f32_label : compact_f32_label;
-        ImGui::Checkbox(chosen_f32_label, &allow_f32_preview_export_);
-        record_export_overflow();
-        if (chosen_f32_label != full_f32_label && ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("%s", full_f32_label);
-        }
-    }
     if (play_active) {
         ImGui::PushTextWrapPos(0.0f);
         ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1.0f),

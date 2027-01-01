@@ -8,6 +8,7 @@
 
 #include <gobot/core/math/geometry.hpp>
 #include <gobot/core/math/mesh_validation.hpp>
+#include <gobot/core/math/rigid_transform.hpp>
 #include <cmath>
 #include <limits>
 #include <type_traits>
@@ -279,4 +280,92 @@ TEST(TestGeometry, transform_scaled_setters_support_explicit_float_and_double_ty
     Affine3f from_quat_f = Affine3f::Identity();
     from_quat_f.SetQuaternionScaled(quat_f, scale_f);
     EXPECT_TRUE(from_quat_f.matrix().isApprox(affine_f.matrix(), 1.0e-5f));
+}
+
+TEST(TestGeometry, canonicalize_near_unit_rigid_transform_respects_so3_and_1e5_boundaries) {
+    using namespace gobot;
+
+    const Matrix3d base_rot =
+            (AngleAxisd(0.42, Vector3d::UnitZ()) * AngleAxisd(-0.73, Vector3d::UnitY()) *
+             AngleAxisd(0.29, Vector3d::UnitX()))
+                    .toRotationMatrix();
+    const Vector3d translation{1.234567890123, -0.987654321098, 2.5};
+
+    // 1. Exact double SO(3) (<= 1e-14): bit-exact fast-path passthrough.
+    {
+        Affine3 exact = Affine3::Identity();
+        exact.linear() = base_rot;
+        exact.translation() = translation;
+        const Affine3 canonical = CanonicalizeNearUnitRigidTransform(exact);
+        EXPECT_EQ(canonical.matrix(), exact.matrix());
+        EXPECT_EQ(PolarProjectSO3IfNeeded(base_rot), base_rot);
+    }
+
+    // 2. Near-unit float32 quantization / positive <= 1e-5 boundary: projected to exact SO(3)
+    //    while preserving translation bit-for-bit.
+    for (const Vector3d& near_scale : {
+                 Vector3d{1.0, 1.0000001192092896, 0.9999999403953552},
+                 Vector3d{1.0 + 4.0e-6, 1.0, 1.0},
+                 Vector3d{1.0 - 4.0e-6, 1.0, 1.0},
+                 Vector3d{1.0 + 2.0e-6, 1.0 - 2.0e-6, 1.0 + 2.0e-6}}) {
+        Affine3 noisy = Affine3::Identity();
+        noisy.linear() = base_rot * near_scale.asDiagonal();
+        noisy.translation() = translation;
+
+        const double in_ortho_err =
+                (noisy.linear().transpose() * noisy.linear() - Matrix3d::Identity()).cwiseAbs().maxCoeff();
+        const double in_det_err = std::abs(noisy.linear().determinant() - 1.0);
+        ASSERT_GT(std::max(in_ortho_err, in_det_err), kExactRigidOrthoTolerance);
+        ASSERT_LE(in_ortho_err, kNearUnitRigidOrthoTolerance);
+        ASSERT_LE(in_det_err, kNearUnitRigidOrthoTolerance);
+
+        const Affine3 canonical = CanonicalizeNearUnitRigidTransform(noisy);
+        EXPECT_EQ(canonical.translation(), translation);
+        const double out_ortho_err =
+                (canonical.linear().transpose() * canonical.linear() - Matrix3d::Identity()).cwiseAbs().maxCoeff();
+        const double out_det_err = std::abs(canonical.linear().determinant() - 1.0);
+        EXPECT_LE(out_ortho_err, kExactRigidOrthoTolerance);
+        EXPECT_LE(out_det_err, kExactRigidOrthoTolerance);
+        EXPECT_TRUE(canonical.linear().isApprox(base_rot, 1.0e-12));
+    }
+
+    // 3. Just outside the 1e-5 boundary (non-unit scale or shear): left bit-exact untouched
+    //    so scalable nodes keep their scale and strict rigid validators fail closed.
+    for (const Matrix3d& non_rigid : {
+                 Matrix3d(base_rot * Vector3d{1.0 + 6.0e-6, 1.0, 1.0}.asDiagonal()),
+                 Matrix3d(base_rot * Vector3d{1.0 - 6.0e-6, 1.0, 1.0}.asDiagonal()),
+                 Matrix3d(base_rot * Vector3d{2.0, 2.0, 2.0}.asDiagonal()),
+                 Matrix3d(base_rot * (Matrix3d() << 1.0, 2.0e-5, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0).finished())}) {
+        Affine3 scaled = Affine3::Identity();
+        scaled.linear() = non_rigid;
+        scaled.translation() = translation;
+        const Affine3 result = CanonicalizeNearUnitRigidTransform(scaled);
+        EXPECT_EQ(result.matrix(), scaled.matrix());
+    }
+
+    // 4. Mirrored (det < 0), singular (det == 0), and non-finite transforms: left untouched.
+    for (const Matrix3d& rejected : {
+                 Matrix3d(base_rot * Vector3d{1.0, 1.0, -1.0}.asDiagonal()),
+                 Matrix3d(base_rot * Vector3d{1.0, 1.0, -1.0000002}.asDiagonal()),
+                 Matrix3d(base_rot * Vector3d{1.0, 0.0, 1.0}.asDiagonal())}) {
+        Affine3 tf = Affine3::Identity();
+        tf.linear() = rejected;
+        tf.translation() = translation;
+        const Affine3 result = CanonicalizeNearUnitRigidTransform(tf);
+        EXPECT_EQ(result.matrix(), tf.matrix());
+    }
+
+    {
+        Affine3 non_finite = Affine3::Identity();
+        non_finite.linear()(0, 0) = std::numeric_limits<double>::quiet_NaN();
+        const Affine3 result = CanonicalizeNearUnitRigidTransform(non_finite);
+        EXPECT_TRUE(std::isnan(result.linear()(0, 0)));
+        EXPECT_TRUE(std::isnan(PolarProjectSO3IfNeeded(non_finite.linear())(0, 0)));
+    }
+    {
+        Affine3 inf_tf = Affine3::Identity();
+        inf_tf.linear()(1, 1) = std::numeric_limits<double>::infinity();
+        const Affine3 result = CanonicalizeNearUnitRigidTransform(inf_tf);
+        EXPECT_TRUE(std::isinf(result.linear()(1, 1)));
+    }
 }

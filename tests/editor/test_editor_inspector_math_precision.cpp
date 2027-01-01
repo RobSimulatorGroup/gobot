@@ -856,7 +856,7 @@ TEST(TestEditorInteractions, S47d2cVectorAndFloatPrecisionNoRoundAndNoOpEnter) {
         Variant joint_var(joint);
         VariantCache cache(joint_var);
         auto* ed = Object::New<EditorPropertyFloat>(
-                std::is_same_v<RealType, double> ? TypeCategory::Double : TypeCategory::Float,
+                TypeCategory::Double,
                 std::make_unique<PropertyDataModel>(cache, cache.type.get_property("joint_position")));
         GridGeometry geom;
         auto render = [&]() { geom = RenderWindowFrame("JointAngleNoOpWin", 360.0f, [&]() { ed->OnImGuiContent(); }); };

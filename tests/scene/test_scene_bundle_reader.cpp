@@ -582,7 +582,7 @@ TEST(TestSceneBundleReader, load_verified_authoritative_initial_state_and_t0_par
     // Source project is now completely deleted from disk.
 
     SceneBundleLoadOptions load_opts;
-    load_opts.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    load_opts.allow_f32_preview = false;
 
     if (!ReadOnlySceneExtractor::IsMuJoCoArtifactSupported()) {
         // Without MuJoCo compiled in, descriptor has no compiled artifact (MissingCompiledPhysicsArtifact);
@@ -609,14 +609,14 @@ TEST(TestSceneBundleReader, load_verified_authoritative_initial_state_and_t0_par
     const SceneBundleLoadResult loaded = SceneBundleReader::LoadVerified(isolated_bundle.string(), load_opts);
     ASSERT_TRUE(loaded.ok) << loaded.error;
     EXPECT_EQ(loaded.error_code, SceneBundleLoadErrorCode::Ok);
-    EXPECT_EQ(loaded.bundle.preview_f32, !ReadOnlySceneExtractor::IsDoublePrecisionBuild());
+    EXPECT_FALSE(loaded.bundle.preview_f32);
     ASSERT_TRUE(loaded.bundle.HasCompiledPhysicsArtifact());
     ASSERT_TRUE(loaded.bundle.physics_verification.has_value());
 
     const PhysicsBundleVerificationReport& pv = *loaded.bundle.physics_verification;
     EXPECT_TRUE(pv.ok);
     EXPECT_TRUE(pv.has_initial_state_keyframe);
-    const double tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 1e-12 : 1e-5;
+    constexpr double tol = 1e-12;
     EXPECT_LE(pv.max_keyframe_qpos_diff, tol);
     EXPECT_LE(pv.max_keyframe_qvel_diff, tol);
     EXPECT_LE(pv.max_keyframe_ctrl_diff, tol);
@@ -741,7 +741,7 @@ TEST(TestSceneBundleReader, zero_dof_fixed_base_bundle_loads_cleanly) {
     ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(extracted, bundle_dir.string(), &err)) << err;
 
     SceneBundleLoadOptions load_opts;
-    load_opts.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    load_opts.allow_f32_preview = false;
     const SceneBundleLoadResult loaded = SceneBundleReader::LoadVerified(bundle_dir.string(), load_opts);
     ASSERT_TRUE(loaded.ok) << loaded.error;
     ASSERT_TRUE(loaded.bundle.physics_verification.has_value());
@@ -953,7 +953,7 @@ TEST(TestSceneBundleReader, forged_manifest_structural_and_keyframe_mismatches_f
     };
 
     SceneBundleLoadOptions opts;
-    opts.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    opts.allow_f32_preview = false;
 
     // Forgery A: Mutate <key name="initial_state"> qpos value in XML & re-sign manifest -> InitialStateMismatch!
     {
@@ -1204,7 +1204,7 @@ TEST(TestSceneBundleReader, post_verify_disk_mutation_toctou_uses_only_in_memory
     ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(extracted, bundle_dir.string(), &err)) << err;
 
     SceneBundleLoadOptions opts;
-    opts.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    opts.allow_f32_preview = false;
 
     const SceneBundleLoadResult baseline = SceneBundleReader::LoadVerified(bundle_dir.string(), opts);
     ASSERT_TRUE(baseline.ok) << baseline.error;
@@ -1279,7 +1279,7 @@ TEST(TestSceneBundleReader, non_finite_physical_parameters_and_semantics_mismatc
     };
 
     SceneBundleLoadOptions opts;
-    opts.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    opts.allow_f32_preview = false;
 
     // --- P1-1: Non-finite physical parameters in compiled_model.xml must fail closed ---
 
@@ -1705,7 +1705,7 @@ TEST(TestSceneBundleReader, affine_motor_and_rotated_frame_joint_axis_semantics)
     ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(extracted, base_bundle.string(), &err)) << err;
 
     SceneBundleLoadOptions opts;
-    opts.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    opts.allow_f32_preview = false;
 
     // Positive: rotated frames, Position+Affine, Motor(gear=2.5), and Passive+Affine all pass cleanly!
     const auto loaded = SceneBundleReader::LoadVerified(base_bundle.string(), opts);
@@ -1788,7 +1788,7 @@ TEST(TestSceneBundleReader, topology_body_joint_binding_virtual_root_fixed_links
     ProjectSettings::Scope scope(&project.settings);
 
     SceneBundleLoadOptions opts;
-    opts.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    opts.allow_f32_preview = false;
 
     // Part A: Rich positive scene exercising VirtualRoot, floating base, fixed child links,
     // fixed sibling links, fixed-from-VirtualRoot base, multi-joint body, and non-default RK4/CG/Elliptic options.
@@ -2550,7 +2550,7 @@ TEST(TestSceneBundleReader, rigid_pose_canonicalization_handles_f32_scale_noise_
     };
 
     ReadOnlySceneExportOptions exp_opts;
-    exp_opts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    exp_opts.require_double_precision = true;
 #ifdef GOBOT_HAS_MUJOCO
     exp_opts.include_compiled_mujoco_artifact = true;
 #else
@@ -2610,7 +2610,7 @@ TEST(TestSceneBundleReader, rigid_pose_canonicalization_handles_f32_scale_noise_
     ASSERT_EQ(clean_res.descriptor.robots.size(), 1u);
     ASSERT_EQ(noisy_res.descriptor.robots.size(), 1u);
     ASSERT_EQ(clean_res.descriptor.robots[0].links.size(), noisy_res.descriptor.robots[0].links.size());
-    const double pose_tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 1.0e-13 : 1.0e-5;
+    constexpr double pose_tol = 1.0e-13;
     for (std::size_t i = 0; i < clean_res.descriptor.robots[0].links.size(); ++i) {
         const auto& cl = clean_res.descriptor.robots[0].links[i].world_pose;
         const auto& nl = noisy_res.descriptor.robots[0].links[i].world_pose;
@@ -2639,12 +2639,12 @@ TEST(TestSceneBundleReader, rigid_pose_canonicalization_handles_f32_scale_noise_
     ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(noisy_res, bundle_dir.string(), &write_err)) << write_err;
 
     SceneBundleLoadOptions load_opts;
-    load_opts.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    load_opts.allow_f32_preview = false;
     const auto loaded = SceneBundleReader::LoadVerified(bundle_dir.string(), load_opts);
     ASSERT_TRUE(loaded.ok) << loaded.error;
 
     // Tampering body pos in XML by 1e-8 m must STILL fail closed under strict f64 (tolerance not relaxed).
-    if (ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
+    {
         const std::filesystem::path tampered_dir = project.dir / "noisy_arm_tampered_pos";
         std::filesystem::copy(bundle_dir, tampered_dir, std::filesystem::copy_options::recursive);
         std::string xml = ReadWholeFile(tampered_dir / "compiled_model.xml");

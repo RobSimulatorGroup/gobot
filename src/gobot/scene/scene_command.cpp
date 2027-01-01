@@ -6,7 +6,6 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
-#include <type_traits>
 #include <unordered_set>
 #include <utility>
 
@@ -182,20 +181,14 @@ constexpr std::array<const char*, 3> kTransformOverrideProperties = {
 RealType TransformOverrideDeltaEpsilon(std::size_t component_index, bool exact_local_position) {
     if (component_index == 0) {
         if (exact_local_position) {
-            return static_cast<RealType>(0.0);
+            return 0.0;
         }
-        return std::is_same_v<RealType, double>
-                       ? static_cast<RealType>(1e-11)
-                       : static_cast<RealType>(1e-6);
+        return 1e-11;
     }
     if (component_index == 1) {
-        return std::is_same_v<RealType, double>
-                       ? static_cast<RealType>(1e-10)
-                       : static_cast<RealType>(1e-4);
+        return 1e-10;
     }
-    return std::is_same_v<RealType, double>
-                   ? static_cast<RealType>(1e-11)
-                   : static_cast<RealType>(1e-6);
+    return 1e-11;
 }
 
 std::array<Vector3, 3> ReadNode3DLocalTransformComponents(const Node3D* node) {

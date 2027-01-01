@@ -154,35 +154,27 @@ TEST_F(TestResourceFormatScene, primitive_shapes_roundtrip_preserves_real_type_p
     ASSERT_TRUE(loaded_cap.IsValid());
     ASSERT_TRUE(loaded_sph.IsValid());
 
-    if constexpr (std::is_same_v<gobot::RealType, double>) {
-        // Distinguish double from float32 truncation without loose tolerances.
-        EXPECT_DOUBLE_EQ(loaded_cyl->GetRadius(), kCylRadius);
-        EXPECT_DOUBLE_EQ(loaded_cyl->GetHeight(), kCylHeight);
-        EXPECT_DOUBLE_EQ(loaded_cap->GetRadius(), kCapRadius);
-        EXPECT_DOUBLE_EQ(loaded_cap->GetHeight(), kCapHeight);
-        EXPECT_DOUBLE_EQ(loaded_sph->GetRadius(), kSphRadius);
+    // Distinguish double from float32 truncation without loose tolerances.
+    EXPECT_DOUBLE_EQ(loaded_cyl->GetRadius(), kCylRadius);
+    EXPECT_DOUBLE_EQ(loaded_cyl->GetHeight(), kCylHeight);
+    EXPECT_DOUBLE_EQ(loaded_cap->GetRadius(), kCapRadius);
+    EXPECT_DOUBLE_EQ(loaded_cap->GetHeight(), kCapHeight);
+    EXPECT_DOUBLE_EQ(loaded_sph->GetRadius(), kSphRadius);
 
-        EXPECT_NE(loaded_cyl->GetRadius(), static_cast<double>(static_cast<float>(kCylRadius)));
-        EXPECT_NE(loaded_cyl->GetHeight(), static_cast<double>(static_cast<float>(kCylHeight)));
-        EXPECT_NE(loaded_cap->GetRadius(), static_cast<double>(static_cast<float>(kCapRadius)));
-        EXPECT_NE(loaded_cap->GetHeight(), static_cast<double>(static_cast<float>(kCapHeight)));
-        EXPECT_NE(loaded_sph->GetRadius(), static_cast<double>(static_cast<float>(kSphRadius)));
+    EXPECT_NE(loaded_cyl->GetRadius(), static_cast<double>(static_cast<float>(kCylRadius)));
+    EXPECT_NE(loaded_cyl->GetHeight(), static_cast<double>(static_cast<float>(kCylHeight)));
+    EXPECT_NE(loaded_cap->GetRadius(), static_cast<double>(static_cast<float>(kCapRadius)));
+    EXPECT_NE(loaded_cap->GetHeight(), static_cast<double>(static_cast<float>(kCapHeight)));
+    EXPECT_NE(loaded_sph->GetRadius(), static_cast<double>(static_cast<float>(kSphRadius)));
 
-        const auto cyl_json = LoadJsonFile("/tmp/test_project/cyl_prec.jres");
-        const auto cap_json = LoadJsonFile("/tmp/test_project/cap_prec.jres");
-        const auto sph_json = LoadJsonFile("/tmp/test_project/sph_prec.jres");
-        EXPECT_DOUBLE_EQ(cyl_json["__RESOURCE__"]["radius"].get<double>(), kCylRadius);
-        EXPECT_DOUBLE_EQ(cyl_json["__RESOURCE__"]["height"].get<double>(), kCylHeight);
-        EXPECT_DOUBLE_EQ(cap_json["__RESOURCE__"]["radius"].get<double>(), kCapRadius);
-        EXPECT_DOUBLE_EQ(cap_json["__RESOURCE__"]["height"].get<double>(), kCapHeight);
-        EXPECT_DOUBLE_EQ(sph_json["__RESOURCE__"]["radius"].get<double>(), kSphRadius);
-    } else {
-        EXPECT_FLOAT_EQ(loaded_cyl->GetRadius(), static_cast<float>(kCylRadius));
-        EXPECT_FLOAT_EQ(loaded_cyl->GetHeight(), static_cast<float>(kCylHeight));
-        EXPECT_FLOAT_EQ(loaded_cap->GetRadius(), static_cast<float>(kCapRadius));
-        EXPECT_FLOAT_EQ(loaded_cap->GetHeight(), static_cast<float>(kCapHeight));
-        EXPECT_FLOAT_EQ(loaded_sph->GetRadius(), static_cast<float>(kSphRadius));
-    }
+    const auto cyl_json = LoadJsonFile("/tmp/test_project/cyl_prec.jres");
+    const auto cap_json = LoadJsonFile("/tmp/test_project/cap_prec.jres");
+    const auto sph_json = LoadJsonFile("/tmp/test_project/sph_prec.jres");
+    EXPECT_DOUBLE_EQ(cyl_json["__RESOURCE__"]["radius"].get<double>(), kCylRadius);
+    EXPECT_DOUBLE_EQ(cyl_json["__RESOURCE__"]["height"].get<double>(), kCylHeight);
+    EXPECT_DOUBLE_EQ(cap_json["__RESOURCE__"]["radius"].get<double>(), kCapRadius);
+    EXPECT_DOUBLE_EQ(cap_json["__RESOURCE__"]["height"].get<double>(), kCapHeight);
+    EXPECT_DOUBLE_EQ(sph_json["__RESOURCE__"]["radius"].get<double>(), kSphRadius);
 }
 
 TEST_F(TestResourceFormatScene, test_subresource) {
@@ -202,9 +194,7 @@ TEST_F(TestResourceFormatScene, test_subresource) {
     ASSERT_TRUE(box->get_type().get_name() == "BoxMesh");
     auto box_load = gobot::dynamic_pointer_cast<gobot::BoxMesh>(box);
     ASSERT_EQ(box_load->GetWidth(), static_cast<gobot::RealType>(1.1));
-    if constexpr (std::is_same_v<gobot::RealType, double>) {
-        EXPECT_NE(box_load->GetWidth(), static_cast<double>(1.1f));
-    }
+    EXPECT_NE(box_load->GetWidth(), static_cast<double>(1.1f));
     auto material3d = gobot::dynamic_pointer_cast<gobot::PBRMaterial3D>(box_load->GetMaterial());
     ASSERT_TRUE(material3d.IsValid());
     ASSERT_TRUE(material3d->GetAlbedo().blue() == 0.1f);
@@ -269,9 +259,7 @@ TEST_F(TestResourceFormatScene, test_extresource) {
     ASSERT_TRUE(box->get_type().get_name() == "BoxMesh");
     auto box_load = gobot::dynamic_pointer_cast<gobot::BoxMesh>(box);
     ASSERT_EQ(box_load->GetWidth(), static_cast<gobot::RealType>(1.1));
-    if constexpr (std::is_same_v<gobot::RealType, double>) {
-        EXPECT_NE(box_load->GetWidth(), static_cast<double>(1.1f));
-    }
+    EXPECT_NE(box_load->GetWidth(), static_cast<double>(1.1f));
     auto material3d = gobot::dynamic_pointer_cast<gobot::PBRMaterial3D>(box_load->GetMaterial());
     ASSERT_TRUE(material3d.IsValid());
     ASSERT_TRUE(material3d->GetAlbedo().blue() == 0.1f);
@@ -3887,17 +3875,10 @@ TEST_F(TestResourceFormatScene, p13d_v4_overflow_or_incompatible_override_preser
 
     auto expect_fov_y_rejected_1e60 = [](const PropertyOverride& r) {
         EXPECT_EQ(r.status, PropertyOverrideStatus::Rejected);
-        if constexpr (std::is_same_v<RealType, float>) {
-            // 1e60 overflows IEEE-754 float during strict JSON deserialization.
-            EXPECT_FALSE(r.value.is_valid());
-            ASSERT_TRUE(r.raw_json.has_value());
-            EXPECT_DOUBLE_EQ(r.raw_json->get<double>(), 1e60);
-        } else {
-            // 1e60 fits in double and is rejected by Camera3D::ValidatePropertyValue().
-            ASSERT_TRUE(r.value.is_valid());
-            EXPECT_DOUBLE_EQ(r.value.get_value<double>(), 1e60);
-            EXPECT_FALSE(r.raw_json.has_value());
-        }
+        // 1e60 fits in double and is rejected by Camera3D::ValidatePropertyValue().
+        ASSERT_TRUE(r.value.is_valid());
+        EXPECT_DOUBLE_EQ(r.value.get_value<double>(), 1e60);
+        EXPECT_FALSE(r.raw_json.has_value());
     };
     auto expect_image_width_overflow_rejected = [](const PropertyOverride& r) {
         // 4294967296 overflows int32_t during strict JSON deserialization in both f32 and f64 builds.
@@ -10461,7 +10442,7 @@ TEST_F(TestResourceFormatScene, s47a2_export_flattened_snapshot_valid_multi_inst
         EXPECT_EQ(compiled.snapshot.robots[0].attachment_pads.size(), 2u);
 
         ReadOnlySceneExportOptions extract_opts;
-        extract_opts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+        extract_opts.require_double_precision = true;
         extract_opts.require_authored_stable_ids = true;
         extract_opts.fail_on_unresolved_overrides = true;
         const ReadOnlySceneExportResult extracted =

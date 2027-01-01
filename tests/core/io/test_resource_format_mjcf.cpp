@@ -801,7 +801,7 @@ TEST(TestResourceFormatMJCF, preserves_constraint_response_through_packed_scene)
     gobot::PhysicsSceneArtifact artifact;
     ASSERT_TRUE(gobot::PhysicsServer::CompileSceneArtifact(
         gobot::PhysicsBackendType::MuJoCoCpu, compiled.snapshot, {}, &artifact, &error)) << error;
-    const double kAttrTol = sizeof(gobot::RealType) == 8 ? 1e-12 : 1e-5;
+    constexpr double kAttrTol = 1e-12;
     const auto hinge_solref = ParseXmlElementNumericAttr(
             artifact.content, "name=\"constraints_hinge\"", "solreflimit");
     ASSERT_EQ(hinge_solref.size(), 2u) << artifact.content;
@@ -1076,7 +1076,7 @@ TEST(TestResourceFormatMJCF, roundtrips_multi_joint_body_gravcomp_mimic_and_name
     EXPECT_NE(artifact.content.find("<equality>"), std::string::npos) << artifact.content;
     EXPECT_NE(artifact.content.find("joint1=\"mobile_gripper_counter_jaw_joint\""), std::string::npos);
     EXPECT_NE(artifact.content.find("joint2=\"mobile_gripper_moving_jaw_joint\""), std::string::npos);
-    const double kAttrTol = sizeof(gobot::RealType) == 8 ? 1e-12 : 1e-5;
+    constexpr double kAttrTol = 1e-12;
     const auto eq_solref = ParseXmlElementNumericAttr(
             artifact.content, "name=\"mobile_gripper_counter_jaw_joint_mimic\"", "solref");
     ASSERT_GE(eq_solref.size(), 1u) << artifact.content;

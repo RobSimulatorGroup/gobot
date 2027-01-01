@@ -44,7 +44,7 @@ Vector2d ProjectWorldPointToPixel(const Matrix4& projection,
     return Vector2d(u, v);
 }
 
-constexpr double kScalarTol = sizeof(RealType) == sizeof(double) ? 1.0e-9 : 1.0e-4;
+constexpr double kScalarTol = 1.0e-9;
 
 } // namespace
 
