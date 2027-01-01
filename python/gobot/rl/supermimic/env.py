@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 from pathlib import Path
 
@@ -19,15 +18,19 @@ from gobot.rl.common.rotation_primitives import (
     quat_mul,
 )
 from gobot.rl.common.rotations import euler_quat, mat_to_quat
+from .model_audit import (
+    MODEL_PROTOCOL,
+    run_live_reference_audit,
+    verify_compiled_scene_audit,
+    verify_official_scene_integrity,
+)
 from .physics_rewards import (
     TrackingRewardCfg,
     reanchor_reference,
     tracking_reward_terms,
 )
-from .motion import MotionLibrary, digest
+from .motion import MotionLibrary
 from .sampler import ReturnSampler
-
-MODEL_PROTOCOL = "gobot_supermimic_official_model_v1"
 
 
 class SceneKinematicsAdapter(nn.Module):
@@ -53,31 +56,18 @@ class TrackingEnv:
     def __init__(self, cfg):
         self.cfg = cfg
         self.profile_path = Path(cfg.project) / "assets/supermimic/robot_profile.json"
-        self.profile = json.loads(self.profile_path.read_text())
-        p = self.profile
-        if p.get("protocol") != MODEL_PROTOCOL or p["anchor_link"] != "pelvis":
-            raise ValueError(
-                "prepare an audited official G1 scene; reproduced profiles are not interchangeable"
-            )
-        self.profile_digest = digest(self.profile_path)
-        audit = json.loads(
-            self.profile_path.with_name("world_physics_audit.json").read_text()
+        self._audit_preflight = verify_official_scene_integrity(
+            cfg.project, cfg.scene, self.profile_path
         )
-        if (
-            not audit.get("passed")
-            or audit.get("profile_sha256") != self.profile_digest
-        ):
-            raise ValueError(
-                "official scene profile must have a passing static model audit"
-            )
-        self.audited_artifact_digest = audit["artifact_digest"]
+        self.profile = self._audit_preflight["profile"]
+        p = self.profile
+        self.profile_digest = self._audit_preflight["profile_digest"]
+        self.scene_bundle_digest = self._audit_preflight["scene_bundle_digest"]
+        self.audited_artifact_digest = self._audit_preflight["audited_artifact_digest"]
+        self._live_audit_report = None
         self.num_envs = cfg.num_envs
         self.joint_names = tuple(p["joint_names"])
         self.body_names = tuple(p["tracked_links"])
-        if self.body_names[0] != "pelvis" or len(self.joint_names) != 29:
-            raise ValueError(
-                "official GenCoord requires pelvis first and 29 named joints"
-            )
         self.batch = ArticulationBatch(
             project_path=cfg.project,
             scene_path=cfg.scene,
@@ -95,14 +85,21 @@ class TrackingEnv:
             njmax=cfg.njmax,
         )
         try:
-            if self.batch.artifact.content_digest != self.audited_artifact_digest:
-                raise ValueError(
-                    "compiled official scene differs from the audited model; re-audit scene changes"
-                )
+            self.audit_verification, self._live_audit_report = (
+                verify_compiled_scene_audit(self._audit_preflight, self.batch.artifact)
+            )
             self._initialize()
         except BaseException:
             self.batch.close()
             raise
+
+    def ensure_live_reference_audit(self):
+        """Ensure the hardened live MuJoCo audit has run and passed in this process."""
+        if self._live_audit_report is None:
+            self._live_audit_report = run_live_reference_audit(
+                self._audit_preflight, self.batch.artifact
+            )
+        return self._live_audit_report
 
     def _initialize(self):
         cfg, p = self.cfg, self.profile

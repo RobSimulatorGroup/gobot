@@ -275,10 +275,62 @@ def test_explicit_weight_transfer_starts_fresh_and_logs_tensorboard(scene_config
     assert second["learner_updates"] == 0 and second["control_steps"] == 1
     assert loaded["actor_optimizers"][0]["state"] == {}
     assert loaded["initialization"]["source_signature"] == "older-source-identity"
+    assert "scene_bundle_digest" in loaded["identity"]
     for key, value in ck["actor"].items():
         if not "normalizer" in key:
             torch.testing.assert_close(loaded["actor"][key], value, rtol=0, atol=0)
     assert list((scene_config.output / "tensorboard").glob("events.out.tfevents.*"))
+
+    # Cross-precision / cross-compiler v2 checkpoint (different artifact digest,
+    # identical scene_bundle_digest) transfers via initialize_from while blocking resume.
+    cross_ck = torch.load(first["checkpoint"], weights_only=True)
+    cross_ck["identity"] = dict(cross_ck["identity"], scene="fnv1a64:0123456789abcdef")
+    cross_path = scene_config.output.parent / "cross_precision.pt"
+    torch.save(cross_ck, cross_path)
+    cross_run = run(
+        replace(
+            scene_config,
+            steps=1,
+            seed=9,
+            initialize_from=cross_path,
+            output=scene_config.output.parent / "initialized_cross",
+        )
+    )
+    assert cross_run["control_steps"] == 1
+
+    # Mismatched scene_bundle_digest is rejected by initialize_from.
+    bad_bundle = torch.load(first["checkpoint"], weights_only=True)
+    bad_bundle["identity"] = dict(
+        bad_bundle["identity"], scene_bundle_digest="sha256:" + "0" * 64
+    )
+    bad_bundle_path = scene_config.output.parent / "bad_bundle.pt"
+    torch.save(bad_bundle, bad_bundle_path)
+    with pytest.raises(ValueError, match="scene differs"):
+        run(
+            replace(
+                scene_config,
+                initialize_from=bad_bundle_path,
+                output=scene_config.output.parent / "invalid_bundle_init",
+            )
+        )
+
+    # Unattested legacy v1 checkpoint (no scene_bundle_digest, wrong scene) is rejected.
+    bad_legacy = torch.load(first["checkpoint"], weights_only=True)
+    bad_legacy_ident = dict(bad_legacy["identity"])
+    bad_legacy_ident.pop("scene_bundle_digest", None)
+    bad_legacy_ident["scene"] = "fnv1a64:0000000000000000"
+    bad_legacy["identity"] = bad_legacy_ident
+    bad_legacy_path = scene_config.output.parent / "bad_legacy.pt"
+    torch.save(bad_legacy, bad_legacy_path)
+    with pytest.raises(ValueError, match="scene differs"):
+        run(
+            replace(
+                scene_config,
+                initialize_from=bad_legacy_path,
+                output=scene_config.output.parent / "invalid_legacy_init",
+            )
+        )
+
     ck["format"] = "reproduced"
     torch.save(ck, legacy)
     with pytest.raises(ValueError, match="requires a SuperMimic checkpoint"):

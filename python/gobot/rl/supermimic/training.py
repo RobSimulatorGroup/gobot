@@ -26,6 +26,7 @@ from .distributed import Distributed, resolve_config
 from .logging import MetricsWriter, Progress, write_json
 from .env import TrackingEnv
 from .imagination import WorldModelEnv
+from .model_audit import verify_checkpoint_scene_compatibility
 from .models import Dynamics, MultiEncoderAE, build_mlp
 from .motion import digest
 from .policy_learner import ActorCriticPolicyLearner
@@ -204,6 +205,7 @@ class Trainer:
             "source": self.sources,
             "motion": env.motion.identity,
             "scene": env.batch.artifact.content_digest,
+            "scene_bundle_digest": env.scene_bundle_digest,
             "profile": env.profile_digest,
         }
         self.signature = hashlib.sha256(
@@ -340,9 +342,11 @@ class Trainer:
         ck = torch.load(path, map_location="cpu", weights_only=True)
         if ck.get("format") != FORMAT:
             raise ValueError("initialize_from requires a SuperMimic checkpoint")
-        for key in ("scene", "profile", "motion"):
-            if ck["identity"][key] != self.identity[key]:
-                raise ValueError(f"initialize_from {key} differs from this run")
+        verify_checkpoint_scene_compatibility(
+            ck.get("identity"), self.env, context="initialize_from"
+        )
+        if ck["identity"].get("motion") != self.identity["motion"]:
+            raise ValueError("initialize_from motion differs from this run")
         for key in (
             "actor_obs",
             "history_length",

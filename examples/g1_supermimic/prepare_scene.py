@@ -8,7 +8,7 @@ import shutil
 import gobot
 import mujoco
 
-from .model_audit import audit_model
+from gobot.rl.supermimic.model_audit import build_official_audit_report
 from .reference import LOCK, sha256
 
 
@@ -48,15 +48,13 @@ def prepare(source, project):
         ctx.fixed_time_step = profile["physics_dt"]
         ctx.set_mujoco_solver_settings(profile["solver_settings"])
         artifact = ctx.compile_scene_artifact(gobot.PhysicsBackendType.MuJoCoCpu)
-        report = audit_model(
-            mujoco.MjModel.from_xml_path(str(target / "world.xml")),
+        report = build_official_audit_report(
+            project,
+            "res://g1_29dof_flat_scene.jscn",
+            target / "robot_profile.json",
             artifact,
             "g1_29dof_",
             compare_options=True,
-        )
-        report.update(
-            protocol=profile["protocol"],
-            profile_sha256=sha256(target / "robot_profile.json"),
         )
         (target / "world_physics_audit.json").write_text(
             json.dumps(report, indent=2) + "\n"
