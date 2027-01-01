@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gobot/rendering/gpu_numeric_guard.hpp"
 #include "gobot/rendering/luisa_renderer_module_api.hpp"
 
 #include <cuda.h>
@@ -101,11 +102,19 @@ SceneRendererCapabilities MakeCapabilities();
 void SetError(char* destination, std::size_t size, const std::string& message);
 std::string CudaError(CUresult result, const char* operation);
 Device CreateCudaDevice(Context& context, const BinaryIO* binary_io, std::size_t* out_device_index = nullptr);
-float4x4 ToLuisaMatrix(const Matrix4& matrix);
-float3x3 ToLuisaMatrix3(const Matrix3& matrix);
-std::array<float, 16> ToFloatMatrix(const Matrix4& matrix);
-float3 ToFloat3(const Vector3& value);
-float4 ToFloat4(const Color& value);
+float4x4 ToLuisaMatrix4f(const Eigen::Matrix4f& matrix);
+float4x4 ToLuisaAffineMatrix(const Matrix4& matrix);
+float4x4 ToLuisaProjectiveMatrix(const Matrix4& matrix);
+float3x3 ToLuisaDirectionMatrix3(const Matrix3& matrix);
+std::array<float, 16> ToFloatAffineMatrix(const Matrix4& matrix);
+std::array<float, 16> ToFloatProjectiveMatrix(const Matrix4& matrix);
+float3 ToLuisaPosition3(const Vector3& value);
+float3 ToLuisaDirection3(const Vector3& value);
+float3 ToLuisaVertexNormal(const Vector3& value);
+float4 ToLuisaVertexTangent(const Vector4& value);
+float2 ToLuisaUv2(const Vector2& value);
+float3 ToLuisaRgb3(const Color& value);
+float4 ToLuisaColor4(const Color& value);
 std::vector<float4> ConvertImage(const ImageStorageData& image);
 Sampler ToSampler(const RenderTextureSnapshot& texture);
 

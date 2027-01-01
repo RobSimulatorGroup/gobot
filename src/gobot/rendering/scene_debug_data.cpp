@@ -1,4 +1,5 @@
 #include "gobot/rendering/scene_debug_data.hpp"
+#include "gobot/rendering/gpu_numeric_guard.hpp"
 #include "gobot/rendering/scene_render_items.hpp"
 #include "gobot/scene/deformable_body_3d.hpp"
 #include "gobot/scene/resources/box_shape_3d.hpp"
@@ -14,9 +15,10 @@
 namespace gobot {
 namespace {
 void PushWorldVertex(std::vector<float>& vertices, const Vector3& point) {
-    vertices.push_back(static_cast<float>(point.x()));
-    vertices.push_back(static_cast<float>(point.y()));
-    vertices.push_back(static_cast<float>(point.z()));
+    const Eigen::Vector3f safe = rendering::NarrowGpuPosition3(point);
+    vertices.push_back(safe.x());
+    vertices.push_back(safe.y());
+    vertices.push_back(safe.z());
 }
 
 void AppendLine(std::vector<float>& vertices,

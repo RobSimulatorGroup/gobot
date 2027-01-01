@@ -5,6 +5,7 @@
 #endif
 
 #include <cmath>
+#include <limits>
 
 namespace gobot::luisa_renderer {
 
@@ -51,12 +52,30 @@ bool LuisaRenderer::EnqueueGaussianToBuffer(const gobot::RenderSceneSnapshot& sn
         return false;
     }
     const gobot::Matrix3 linear = item.model.template block<3, 3>(0, 0);
+    if (!linear.allFinite()) {
+        *error = "GaussianSplat3D world transform must be finite.";
+        return false;
+    }
     const gobot::Vector3 scales{
             linear.col(0).norm(), linear.col(1).norm(), linear.col(2).norm()};
-    const float mean_scale = static_cast<float>(scales.mean());
-    if (!(mean_scale > 0.0f) ||
+    const double mean_scale_d = static_cast<double>(scales.mean());
+    if (!std::isfinite(mean_scale_d) ||
+        mean_scale_d < static_cast<double>(std::numeric_limits<float>::min()) ||
+        mean_scale_d > static_cast<double>(gobot::rendering::kMaxGpuCoordinate) ||
         (scales.array() - scales.mean()).abs().maxCoeff() > 1e-5 * scales.mean()) {
-        *error = "GaussianSplat3D requires a positive uniform world scale.";
+        *error = "GaussianSplat3D requires a finite positive uniform world scale within GPU float32 bounds.";
+        return false;
+    }
+    const float mean_scale_f = static_cast<float>(mean_scale_d);
+    if (!std::isfinite(mean_scale_f) || !(mean_scale_f > 0.0f)) {
+        *error = "GaussianSplat3D requires a positive uniform world scale representable in GPU float32.";
+        return false;
+    }
+    const Eigen::Matrix4f narrowed_model = gobot::rendering::NarrowGpuAffineMatrix4(item.model);
+    if (!narrowed_model.allFinite() ||
+        !(narrowed_model.block<3, 3>(0, 0).cwiseAbs().maxCoeff() >=
+          std::numeric_limits<float>::min())) {
+        *error = "GaussianSplat3D narrowed GPU world transform has degenerate scale.";
         return false;
     }
     const gobot::Matrix3 rotation = linear / scales.mean();
@@ -99,21 +118,29 @@ bool LuisaRenderer::EnqueueGaussianToBuffer(const gobot::RenderSceneSnapshot& sn
     }
 
     if (success) {
-        const std::array<float, 16> view_matrix = ToFloatMatrix(view.camera.view);
-        const std::array<float, 16> projection_matrix = ToFloatMatrix(view.camera.projection);
-        const std::array<float, 16> model_matrix = ToFloatMatrix(item.model);
+        const std::array<float, 16> view_matrix = ToFloatAffineMatrix(view.camera.view);
+        const std::array<float, 16> projection_matrix = ToFloatProjectiveMatrix(view.camera.projection);
+        const std::array<float, 16> model_matrix = ToFloatAffineMatrix(item.model);
+        const Eigen::Vector3f camera_pos = gobot::rendering::NarrowGpuPosition3(
+                view.camera.world_position);
+        const gobot::Color clear_color = gobot::rendering::SanitizeGpuColor(
+                snapshot.environment.clear_color);
+        const float safe_near = gobot::rendering::NarrowGpuPositiveDistance(
+                view.camera.z_near, 1.0e-6f, 0.05f);
+        const float safe_far = gobot::rendering::NarrowGpuPositiveDistance(
+                view.camera.z_far, safe_near + 1.0e-4f, 4000.0f);
         gsplat_inference::CameraData camera;
         camera.view_column_major = view_matrix.data();
         camera.projection_column_major = projection_matrix.data();
         camera.model_column_major = model_matrix.data();
-        camera.camera_position[0] = static_cast<float>(view.camera.world_position.x());
-        camera.camera_position[1] = static_cast<float>(view.camera.world_position.y());
-        camera.camera_position[2] = static_cast<float>(view.camera.world_position.z());
-        camera.clear_color[0] = snapshot.environment.clear_color.red();
-        camera.clear_color[1] = snapshot.environment.clear_color.green();
-        camera.clear_color[2] = snapshot.environment.clear_color.blue();
-        camera.near_plane = static_cast<float>(view.camera.z_near);
-        camera.far_plane = static_cast<float>(view.camera.z_far);
+        camera.camera_position[0] = camera_pos.x();
+        camera.camera_position[1] = camera_pos.y();
+        camera.camera_position[2] = camera_pos.z();
+        camera.clear_color[0] = clear_color.red();
+        camera.clear_color[1] = clear_color.green();
+        camera.clear_color[2] = clear_color.blue();
+        camera.near_plane = safe_near;
+        camera.far_plane = safe_far;
         camera.width = width;
         camera.height = height;
         camera.top_left_origin = top_left_origin;

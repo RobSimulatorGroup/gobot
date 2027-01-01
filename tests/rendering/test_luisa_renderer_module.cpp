@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
@@ -390,6 +391,37 @@ TEST(LuisaRendererGpu, CompositesGaussianBackgroundBehindProxyAovs) {
     EXPECT_LT(ray_traced_rgb[center * 3u], 10u);
     EXPECT_LT(ray_traced_rgb[center * 3u + 1u], 10u);
     EXPECT_LT(ray_traced_rgb[center * 3u + 2u], 10u);
+
+    // Reject world scales that underflow/overflow GPU float32 representation rather
+    // than silently submitting a degenerate zero-scale model matrix to gsplat.
+    std::vector<double> invalid_scales = {0.0};
+    if (sizeof(RealType) == 8) {
+        invalid_scales.push_back(1.0e-60);
+        invalid_scales.push_back(1.0e-40);
+        invalid_scales.push_back(1.0e60);
+    } else {
+        invalid_scales.push_back(1.0e20);
+    }
+    for (const double invalid_scale : invalid_scales) {
+        gaussian->SetScale({static_cast<RealType>(invalid_scale),
+                            static_cast<RealType>(invalid_scale),
+                            static_cast<RealType>(invalid_scale)});
+        const RenderSceneSnapshot invalid_scene = CaptureRenderSceneSnapshot(root.get());
+        EXPECT_THROW(
+                static_cast<void>(product.Capture(invalid_scene, view)),
+                std::runtime_error)
+                << "scale=" << invalid_scale;
+    }
+
+    // Restoring a valid positive float32-representable scale must capture cleanly again.
+    gaussian->SetScale({1.0, 1.0, 1.0});
+    const std::shared_ptr<RenderFrame> recovered = product.Capture(
+            CaptureRenderSceneSnapshot(root.get()), view);
+    ASSERT_NE(recovered, nullptr);
+    ASSERT_TRUE(recovered->Get(RenderOutputType::Rgb)->CopyToHost(rgb.data(), rgb.size()));
+    EXPECT_GT(rgb[center * 3u], rgb[center * 3u + 1u] + 40u);
+    EXPECT_GT(rgb[center * 3u], rgb[center * 3u + 2u] + 40u);
+
     render_server->Free(viewport);
     std::filesystem::remove(ply_path);
 }
@@ -996,6 +1028,729 @@ TEST(LuisaRendererGpu, ViewportDepthPrepassWritesAlphaMaskedDepthBuffer) {
     EXPECT_NEAR(depth_buffer[left_px], expected_gl_depth(3.0), 1e-2f);
     EXPECT_NEAR(depth_buffer[right_px], expected_gl_depth(5.0), 1e-2f);
     EXPECT_LT(depth_buffer[left_px], depth_buffer[right_px]);
+}
+
+TEST(LuisaRendererGpu, ExtremePhotometricAndExposureSaturateWithoutNanAndPreserveDouble) {
+    const char* run_gpu_test = std::getenv("GOBOT_RUN_LUISA_GPU_TEST");
+    if (run_gpu_test == nullptr || std::string{run_gpu_test} != "1") {
+        GTEST_SKIP() << "Set GOBOT_RUN_LUISA_GPU_TEST=1 on a CUDA runner.";
+    }
+    ASSERT_EQ(setenv("GOBOT_LUISA_RENDERER_LIBRARY", GOBOT_TEST_LUISA_MODULE_PATH, 1), 0);
+
+    HeadlessRenderContext context;
+    ASSERT_TRUE(context.Initialize()) << context.GetLastError();
+    RenderServer* render_server = RenderServer::GetInstance();
+    ASSERT_NE(render_server, nullptr);
+
+    auto delete_node = [](Node3D* node) {
+        if (node != nullptr) {
+            Object::Delete(node);
+        }
+    };
+    std::unique_ptr<Node3D, decltype(delete_node)> root(Object::New<Node3D>(), delete_node);
+    root->SetName("World");
+
+    auto* env = Object::New<Environment3D>();
+    env->SetSkyColor({0.4f, 0.5f, 0.6f, 1.0f});
+    env->SetGroundColor({0.1f, 0.1f, 0.1f, 1.0f});
+    env->SetAmbientIntensity(0.2);
+    env->SetExposure(1.0);
+    env->SetEnvironmentIntensity(1.0);
+    root->AddChild(env);
+
+    auto* light = Object::New<DirectionalLight3D>();
+    light->SetName("Sun");
+    light->SetColor({1.0f, 1.0f, 1.0f, 1.0f});
+    light->SetIntensity(1.5);
+    light->SetShadowEnabled(false);
+    light->SetQuaternion(Quaternion(AngleAxis(Math_PI * 0.5, Vector3::UnitX())));
+    root->AddChild(light);
+
+    auto quad_mesh = MakeRef<ArrayMesh>();
+    MeshSurfaceData surface;
+    surface.vertices = {{-2.0, 0.0, -2.0}, {2.0, 0.0, -2.0}, {2.0, 0.0, 2.0}, {-2.0, 0.0, 2.0}};
+    surface.indices = {0, 1, 2, 0, 2, 3};
+    surface.normals = {{0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}};
+    surface.tangents = {{1.0, 0.0, 0.0, 1.0}, {1.0, 0.0, 0.0, 1.0},
+                        {1.0, 0.0, 0.0, 1.0}, {1.0, 0.0, 0.0, 1.0}};
+    surface.uv0 = {{0.0, 0.0}, {1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}};
+    quad_mesh->SetSurfaces({surface});
+
+    auto normal_img = MakeRef<Image>(2, 2, false, ImageFormat::RGBA8);
+    for (int y = 0; y < 2; ++y) {
+        for (int x = 0; x < 2; ++x) {
+            normal_img->SetPixel(x, y, Color{0.5f, 0.5f, 1.0f, 1.0f});
+        }
+    }
+    auto material = MakeRef<PBRMaterial3D>();
+    material->SetAlbedo({0.8f, 0.8f, 0.8f, 1.0f});
+    material->SetRoughness(0.6);
+    material->SetNormalTexture(MakeRef<Texture2D>(normal_img));
+    material->SetDoubleSided(true);
+
+    auto* quad_node = Object::New<MeshInstance3D>();
+    quad_node->SetName("Quad");
+    quad_node->SetMesh(quad_mesh);
+    quad_node->SetMaterial(material);
+    root->AddChild(quad_node);
+
+    constexpr int width = 33;
+    constexpr int height = 33;
+    Camera3D camera;
+    camera.SetPerspective(55.0, 0.1, 20.0);
+    camera.SetAspect(1.0);
+    camera.SetViewMatrix({0.0, -3.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
+    const RenderViewSnapshot view = CaptureRenderViewSnapshot(camera);
+
+    RenderProductDesc desc;
+    desc.width = width;
+    desc.height = height;
+    desc.device = RenderDevice::Cuda;
+    desc.mode = RenderProductMode::Minimal;
+    desc.outputs = {RenderOutputType::Rgb, RenderOutputType::LinearDepth, RenderOutputType::WorldNormal};
+    RenderProduct product(desc);
+
+    const std::size_t center = static_cast<std::size_t>(height / 2) * width + (width / 2);
+    auto capture_product = [&](std::array<std::uint8_t, 3>* out_center_rgb,
+                               bool expect_unperturbed_normal = true) {
+        const auto frame = product.Capture(CaptureRenderSceneSnapshot(root.get()), view);
+        ASSERT_NE(frame, nullptr);
+        std::vector<std::uint8_t> rgb(static_cast<std::size_t>(width) * height * 3u);
+        std::vector<float> depth(static_cast<std::size_t>(width) * height);
+        std::vector<float> normal(static_cast<std::size_t>(width) * height * 3u);
+        ASSERT_TRUE(frame->Get(RenderOutputType::Rgb)->CopyToHost(rgb.data(), rgb.size()));
+        ASSERT_TRUE(frame->Get(RenderOutputType::LinearDepth)
+                            ->CopyToHost(depth.data(), depth.size() * sizeof(float)));
+        ASSERT_TRUE(frame->Get(RenderOutputType::WorldNormal)
+                            ->CopyToHost(normal.data(), normal.size() * sizeof(float)));
+        EXPECT_TRUE(std::isfinite(depth[center]));
+        EXPECT_NEAR(depth[center], 3.0f, 1.0e-2f);
+        const float nx = normal[center * 3u + 0u];
+        const float ny = normal[center * 3u + 1u];
+        const float nz = normal[center * 3u + 2u];
+        EXPECT_TRUE(std::isfinite(nx));
+        EXPECT_TRUE(std::isfinite(ny));
+        EXPECT_TRUE(std::isfinite(nz));
+        EXPECT_NEAR(std::sqrt(nx * nx + ny * ny + nz * nz), 1.0f, 1.0e-2f);
+        EXPECT_LT(ny, 0.0f);
+        if (expect_unperturbed_normal) {
+            EXPECT_NEAR(ny, -1.0f, 1.0e-2f);
+        }
+        *out_center_rgb = {rgb[center * 3u + 0u], rgb[center * 3u + 1u], rgb[center * 3u + 2u]};
+    };
+
+    const RealType extreme = sizeof(RealType) == 8
+                                     ? static_cast<RealType>(1.0e60)
+                                     : static_cast<RealType>(1.0e20);
+
+    // 1. Product kernel normal baseline: mid-tone lit surface.
+    std::array<std::uint8_t, 3> baseline_rgb{};
+    capture_product(&baseline_rgb);
+    EXPECT_GT(baseline_rgb[0], 40u);
+    EXPECT_LT(baseline_rgb[0], 245u);
+    EXPECT_GT(baseline_rgb[1], 40u);
+    EXPECT_LT(baseline_rgb[1], 245u);
+    EXPECT_GT(baseline_rgb[2], 40u);
+    EXPECT_LT(baseline_rgb[2], 245u);
+
+    // 2. Product kernel: extreme intensity + normal exposure -> saturated bright white.
+    light->SetIntensity(extreme);
+    std::array<std::uint8_t, 3> extreme_light_rgb{};
+    capture_product(&extreme_light_rgb);
+    EXPECT_EQ(light->GetIntensity(), extreme);
+    EXPECT_GE(extreme_light_rgb[0], 252u);
+    EXPECT_GE(extreme_light_rgb[1], 252u);
+    EXPECT_GE(extreme_light_rgb[2], 252u);
+
+    // 3. Product kernel: normal intensity + extreme exposure -> saturated bright white.
+    light->SetIntensity(1.5);
+    env->SetExposure(extreme);
+    std::array<std::uint8_t, 3> extreme_exposure_rgb{};
+    capture_product(&extreme_exposure_rgb);
+    EXPECT_EQ(env->GetExposure(), extreme);
+    EXPECT_GE(extreme_exposure_rgb[0], 252u);
+    EXPECT_GE(extreme_exposure_rgb[1], 252u);
+    EXPECT_GE(extreme_exposure_rgb[2], 252u);
+
+    // 4. Product kernel: combined extreme intensity + exposure + ambient + env + normal_scale.
+    light->SetIntensity(extreme);
+    env->SetExposure(extreme);
+    env->SetAmbientIntensity(extreme);
+    env->SetEnvironmentIntensity(extreme);
+    material->SetNormalScale(extreme);
+    std::array<std::uint8_t, 3> combined_white_rgb{};
+    capture_product(&combined_white_rgb, false);
+    EXPECT_EQ(light->GetIntensity(), extreme);
+    EXPECT_EQ(env->GetExposure(), extreme);
+    EXPECT_EQ(env->GetAmbientIntensity(), extreme);
+    EXPECT_EQ(env->GetEnvironmentIntensity(), extreme);
+    EXPECT_EQ(material->GetNormalScale(), extreme);
+    EXPECT_GE(combined_white_rgb[0], 252u);
+    EXPECT_GE(combined_white_rgb[1], 252u);
+    EXPECT_GE(combined_white_rgb[2], 252u);
+
+    // 5. Product kernel: pure red extreme light + extreme exposure + zero ambient.
+    light->SetColor({1.0f, 0.0f, 0.0f, 1.0f});
+    env->SetAmbientIntensity(0.0);
+    std::array<std::uint8_t, 3> combined_red_rgb{};
+    capture_product(&combined_red_rgb, false);
+    EXPECT_GE(combined_red_rgb[0], 252u);
+    EXPECT_LE(combined_red_rgb[1], 2u);
+    EXPECT_LE(combined_red_rgb[2], 2u);
+
+    // 6. Product kernel: close PointLight3D with extreme intensity & range.
+    light->SetEnabled(false);
+    auto* point_light = Object::New<PointLight3D>();
+    point_light->SetName("ClosePoint");
+    point_light->SetPosition({0.0, -0.05, 0.0});
+    point_light->SetColor({0.0f, 1.0f, 0.0f, 1.0f});
+    point_light->SetIntensity(extreme);
+    point_light->SetRange(extreme);
+    root->AddChild(point_light);
+    material->SetNormalScale(1.0);
+    std::array<std::uint8_t, 3> point_green_rgb{};
+    capture_product(&point_green_rgb, true);
+    EXPECT_EQ(point_light->GetIntensity(), extreme);
+    EXPECT_EQ(point_light->GetRange(), extreme);
+    EXPECT_LE(point_green_rgb[0], 2u);
+    EXPECT_GE(point_green_rgb[1], 252u);
+    EXPECT_LE(point_green_rgb[2], 2u);
+    point_light->SetEnabled(false);
+    light->SetEnabled(true);
+
+    // 6. Product kernel: back-lit surface (n_dot_l == 0) with extreme light + moderate ambient.
+    light->SetColor({1.0f, 1.0f, 1.0f, 1.0f});
+    light->SetQuaternion(Quaternion(AngleAxis(-Math_PI * 0.5, Vector3::UnitX())));
+    env->SetAmbientIntensity(0.35);
+    env->SetExposure(1.0);
+    env->SetEnvironmentIntensity(1.0);
+    material->SetNormalScale(1.0);
+    std::array<std::uint8_t, 3> backlit_rgb{};
+    capture_product(&backlit_rgb);
+    EXPECT_GT(backlit_rgb[0], 25u);
+    EXPECT_LT(backlit_rgb[0], 220u);
+    EXPECT_GT(backlit_rgb[1], 25u);
+    EXPECT_LT(backlit_rgb[1], 220u);
+    EXPECT_GT(backlit_rgb[2], 25u);
+    EXPECT_LT(backlit_rgb[2], 220u);
+
+    // 8. Viewport path-tracer (trace_kernel + tone_kernel): verify normal baseline
+    //    produces mid-tone pixels and combined extreme intensity + exposure saturates
+    //    cleanly across multi-frame accumulation both without and with denoising.
+    const RID viewport = render_server->ViewportCreate();
+    render_server->ViewportSetSize(viewport, width, height);
+    light->SetQuaternion(Quaternion(AngleAxis(Math_PI * 0.5, Vector3::UnitX())));
+    light->SetColor({1.0f, 1.0f, 1.0f, 1.0f});
+    light->SetIntensity(1.5);
+    env->SetSkyColor({0.0f, 0.0f, 0.0f, 1.0f});
+    env->SetGroundColor({0.0f, 0.0f, 0.0f, 1.0f});
+    env->SetAmbientIntensity(0.0);
+    env->SetExposure(1.0);
+    env->SetEnvironmentIntensity(0.0);
+    {
+        SceneRendererSettings baseline_settings;
+        baseline_settings.mode = SceneRendererMode::ProgressivePathTracing;
+        baseline_settings.samples_per_frame = 1;
+        baseline_settings.max_accumulated_samples = 8;
+        baseline_settings.max_bounces = 2;
+        baseline_settings.denoise = false;
+        baseline_settings.adaptive_quality = false;
+        render_server->SetSceneRendererSettings(baseline_settings);
+        render_server->RenderSceneToViewport(viewport, root.get(), &camera);
+        ASSERT_EQ(render_server->GetSceneRendererStats().active_mode,
+                  SceneRendererMode::ProgressivePathTracing);
+        const std::vector<std::uint8_t> pt_base =
+                render_server->ReadViewportRgbPixels(viewport, true);
+        ASSERT_EQ(pt_base.size(), static_cast<std::size_t>(width) * height * 3u);
+        EXPECT_GT(pt_base[center * 3u + 0u], 40u);
+        EXPECT_LT(pt_base[center * 3u + 0u], 245u);
+    }
+
+    light->SetColor({1.0f, 0.0f, 0.0f, 1.0f});
+    light->SetIntensity(extreme);
+    env->SetExposure(extreme);
+
+    for (const bool denoise : {false, true}) {
+        SceneRendererSettings settings;
+        settings.mode = SceneRendererMode::ProgressivePathTracing;
+        settings.samples_per_frame = 1;
+        settings.max_accumulated_samples = 8;
+        settings.max_bounces = 2;
+        settings.denoise = denoise;
+        settings.adaptive_quality = false;
+        render_server->SetSceneRendererSettings(settings);
+
+        for (std::uint64_t sample = 1; sample <= 3; ++sample) {
+            render_server->RenderSceneToViewport(viewport, root.get(), &camera);
+            const SceneRendererStats stats = render_server->GetSceneRendererStats();
+            ASSERT_EQ(stats.active_mode, SceneRendererMode::ProgressivePathTracing) << stats.status;
+        }
+        const std::vector<std::uint8_t> pt_rgb =
+                render_server->ReadViewportRgbPixels(viewport, true);
+        ASSERT_EQ(pt_rgb.size(), static_cast<std::size_t>(width) * height * 3u);
+        EXPECT_GE(pt_rgb[center * 3u + 0u], 252u) << "denoise=" << denoise;
+        EXPECT_LE(pt_rgb[center * 3u + 1u], 2u) << "denoise=" << denoise;
+        EXPECT_LE(pt_rgb[center * 3u + 2u], 2u) << "denoise=" << denoise;
+    }
+
+    render_server->Free(viewport);
+}
+
+TEST(LuisaRendererGpu, HomogeneousUnprojectionAndNearPointLightMatchOpenGL) {
+    const char* run_gpu_test = std::getenv("GOBOT_RUN_LUISA_GPU_TEST");
+    if (run_gpu_test == nullptr || std::string{run_gpu_test} != "1") {
+        GTEST_SKIP() << "Set GOBOT_RUN_LUISA_GPU_TEST=1 on a CUDA runner.";
+    }
+    ASSERT_EQ(setenv("GOBOT_LUISA_RENDERER_LIBRARY", GOBOT_TEST_LUISA_MODULE_PATH, 1), 0);
+
+    HeadlessRenderContext context;
+    ASSERT_TRUE(context.Initialize()) << context.GetLastError();
+    RenderServer* render_server = RenderServer::GetInstance();
+    ASSERT_NE(render_server, nullptr);
+
+    auto delete_node = [](Node3D* node) {
+        if (node != nullptr) {
+            Object::Delete(node);
+        }
+    };
+    std::unique_ptr<Node3D, decltype(delete_node)> root(Object::New<Node3D>(), delete_node);
+    root->SetName("World");
+
+    auto* env = Object::New<Environment3D>();
+    env->SetSkyColor({0.0f, 0.0f, 0.0f, 1.0f});
+    env->SetGroundColor({0.0f, 0.0f, 0.0f, 1.0f});
+    env->SetAmbientIntensity(0.0);
+    env->SetExposure(1.0);
+    env->SetEnvironmentIntensity(0.0);
+    root->AddChild(env);
+
+    auto* light = Object::New<DirectionalLight3D>();
+    light->SetName("Sun");
+    light->SetColor({1.0f, 1.0f, 1.0f, 1.0f});
+    light->SetIntensity(1.5);
+    light->SetShadowEnabled(false);
+    light->SetQuaternion(Quaternion(AngleAxis(Math_PI * 0.5, Vector3::UnitX())));
+    root->AddChild(light);
+
+    auto quad_mesh = MakeRef<ArrayMesh>();
+    MeshSurfaceData surface;
+    surface.vertices = {{-2.0, 0.0, -2.0}, {2.0, 0.0, -2.0}, {2.0, 0.0, 2.0}, {-2.0, 0.0, 2.0}};
+    surface.indices = {0, 1, 2, 0, 2, 3};
+    surface.normals = {{0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}};
+    surface.uv0 = {{0.0, 0.0}, {1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}};
+    quad_mesh->SetSurfaces({surface});
+
+    auto material = MakeRef<PBRMaterial3D>();
+    material->SetAlbedo({0.8f, 0.8f, 0.8f, 1.0f});
+    material->SetRoughness(0.6);
+    material->SetNormalScale(0.0);
+    material->SetDoubleSided(true);
+
+    auto* quad_node = Object::New<MeshInstance3D>();
+    quad_node->SetName("Quad");
+    quad_node->SetMesh(quad_mesh);
+    quad_node->SetMaterial(material);
+    quad_node->SetPosition({10.0, 0.0, 0.0});
+    root->AddChild(quad_node);
+
+    constexpr int width = 33;
+    constexpr int height = 33;
+    const int total_pixels = width * height;
+    const std::size_t center = static_cast<std::size_t>(height / 2) * width + (width / 2);
+
+    RenderProductDesc cuda_desc;
+    cuda_desc.width = width;
+    cuda_desc.height = height;
+    cuda_desc.device = RenderDevice::Cuda;
+    cuda_desc.mode = RenderProductMode::Minimal;
+    cuda_desc.outputs = {RenderOutputType::Rgb, RenderOutputType::LinearDepth};
+    RenderProduct cuda_product(cuda_desc);
+
+    RenderProductDesc gl_desc = cuda_desc;
+    gl_desc.device = RenderDevice::Cpu;
+    RenderProduct gl_product(gl_desc);
+
+    auto capture_stats = [&](RenderProduct& prod,
+                             bool is_cuda,
+                             const RenderViewSnapshot& view,
+                             float* out_center_depth,
+                             int* out_hit_count,
+                             std::array<std::uint8_t, 3>* out_center_rgb) {
+        const auto frame = prod.Capture(CaptureRenderSceneSnapshot(root.get()), view);
+        ASSERT_NE(frame, nullptr);
+        std::vector<float> depth(static_cast<std::size_t>(total_pixels));
+        std::vector<std::uint8_t> rgb(static_cast<std::size_t>(total_pixels) * 3u);
+        if (is_cuda) {
+            ASSERT_TRUE(frame->Get(RenderOutputType::LinearDepth)
+                                ->CopyToHost(depth.data(), depth.size() * sizeof(float)));
+            ASSERT_TRUE(frame->Get(RenderOutputType::Rgb)->CopyToHost(rgb.data(), rgb.size()));
+        } else {
+            std::memcpy(depth.data(),
+                        frame->Get(RenderOutputType::LinearDepth)->GetData(),
+                        depth.size() * sizeof(float));
+            std::memcpy(rgb.data(),
+                        frame->Get(RenderOutputType::Rgb)->GetData(),
+                        rgb.size());
+        }
+        *out_center_depth = depth[center];
+        *out_hit_count = static_cast<int>(std::count_if(
+                depth.begin(), depth.end(), [](float d) { return std::isfinite(d) && d > 0.0f && d < 10.0f; }));
+        *out_center_rgb = {rgb[center * 3u + 0u], rgb[center * 3u + 1u], rgb[center * 3u + 2u]};
+    };
+
+    // 1. Non-origin camera with normal far=20 and ultra-far=2,000,000 (far_h.w = 5e-7 < 1e-6),
+    //    plus scaled equivalent view_projection matrices.
+    Camera3D camera;
+    camera.SetAspect(1.0);
+    camera.SetViewMatrix({10.0, -3.0, 0.0}, {10.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
+    for (const double far_plane : {20.0, 2000000.0}) {
+        camera.SetPerspective(55.0, 2.0, far_plane);
+        const RenderViewSnapshot view = CaptureRenderViewSnapshot(camera);
+        float gl_depth = 0.0f;
+        float cuda_depth = 0.0f;
+        int gl_hits = 0;
+        int cuda_hits = 0;
+        std::array<std::uint8_t, 3> gl_rgb{};
+        std::array<std::uint8_t, 3> cuda_rgb{};
+        capture_stats(gl_product, false, view, &gl_depth, &gl_hits, &gl_rgb);
+        capture_stats(cuda_product, true, view, &cuda_depth, &cuda_hits, &cuda_rgb);
+        EXPECT_EQ(gl_hits, total_pixels) << "far=" << far_plane;
+        EXPECT_EQ(cuda_hits, total_pixels) << "far=" << far_plane;
+        EXPECT_NEAR(gl_depth, 3.0f, 1.0e-2f) << "far=" << far_plane;
+        EXPECT_NEAR(cuda_depth, 3.0f, 1.0e-2f) << "far=" << far_plane;
+        EXPECT_GT(cuda_rgb[0], 40u) << "far=" << far_plane;
+        EXPECT_LE(std::abs(static_cast<int>(gl_rgb[0]) - static_cast<int>(cuda_rgb[0])), 4)
+                << "far=" << far_plane;
+
+        std::vector<double> vp_scales = {1.0e7, -1.0e7};
+        if (sizeof(RealType) == 8) {
+            vp_scales.push_back(1.0e100);
+            vp_scales.push_back(1.0e-100);
+            vp_scales.push_back(-1.0e100);
+        }
+        for (const double vp_scale : vp_scales) {
+            RenderViewSnapshot scaled_view = view;
+            scaled_view.camera.view_projection *= static_cast<RealType>(vp_scale);
+            float scaled_depth = 0.0f;
+            int scaled_hits = 0;
+            std::array<std::uint8_t, 3> scaled_rgb{};
+            capture_stats(cuda_product, true, scaled_view, &scaled_depth, &scaled_hits, &scaled_rgb);
+            EXPECT_EQ(scaled_hits, total_pixels) << "far=" << far_plane << " vp_scale=" << vp_scale;
+            EXPECT_NEAR(scaled_depth, 3.0f, 1.0e-2f)
+                    << "far=" << far_plane << " vp_scale=" << vp_scale;
+            EXPECT_GT(scaled_rgb[0], 40u) << "far=" << far_plane << " vp_scale=" << vp_scale;
+        }
+    }
+
+    // 2. Verify trace_kernel (ProgressivePathTracing) with the same non-origin camera and far=2,000,000.
+    const RID viewport = render_server->ViewportCreate();
+    render_server->ViewportSetSize(viewport, width, height);
+    camera.SetPerspective(55.0, 2.0, 2000000.0);
+    SceneRendererSettings pt_settings;
+    pt_settings.mode = SceneRendererMode::ProgressivePathTracing;
+    pt_settings.samples_per_frame = 1;
+    pt_settings.max_accumulated_samples = 4;
+    pt_settings.max_bounces = 2;
+    pt_settings.denoise = false;
+    pt_settings.adaptive_quality = false;
+    render_server->SetSceneRendererSettings(pt_settings);
+    render_server->RenderSceneToViewport(viewport, root.get(), &camera);
+    ASSERT_EQ(render_server->GetSceneRendererStats().active_mode,
+              SceneRendererMode::ProgressivePathTracing);
+    const std::vector<std::uint8_t> pt_rgb =
+            render_server->ReadViewportRgbPixels(viewport, true);
+    ASSERT_EQ(pt_rgb.size(), static_cast<std::size_t>(total_pixels) * 3u);
+    EXPECT_GT(pt_rgb[center * 3u + 0u], 40u);
+    EXPECT_GT(pt_rgb[center * 3u + 1u], 40u);
+    EXPECT_GT(pt_rgb[center * 3u + 2u], 40u);
+    render_server->Free(viewport);
+
+    // 3. Cross-backend near point-light parity across the 1e-4 distance threshold.
+    quad_node->SetPosition({0.0, 0.0, 0.0});
+    camera.SetPerspective(55.0, 0.1, 20.0);
+    camera.SetViewMatrix({0.0, -3.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
+    const RenderViewSnapshot near_view = CaptureRenderViewSnapshot(camera);
+    light->SetEnabled(false);
+    auto* point_light = Object::New<PointLight3D>();
+    point_light->SetName("NearGreenPoint");
+    point_light->SetColor({0.0f, 1.0f, 0.0f, 1.0f});
+    // Use unsaturated intensity (attenuation at <0.1m is 100x) so cross-backend
+    // mid-tone luminance directly verifies directional parity across 1e-4m.
+    point_light->SetIntensity(0.004);
+    point_light->SetRange(5.0);
+    root->AddChild(point_light);
+
+    std::uint8_t prev_green = 255u;
+    for (const double y_pos : {-0.00011, -0.00009, -0.00005, 0.00005, 0.0}) {
+        point_light->SetPosition({0.0, static_cast<RealType>(y_pos), 0.0});
+        float gl_depth = 0.0f;
+        float cuda_depth = 0.0f;
+        int gl_hits = 0;
+        int cuda_hits = 0;
+        std::array<std::uint8_t, 3> gl_rgb{};
+        std::array<std::uint8_t, 3> cuda_rgb{};
+        capture_stats(gl_product, false, near_view, &gl_depth, &gl_hits, &gl_rgb);
+        capture_stats(cuda_product, true, near_view, &cuda_depth, &cuda_hits, &cuda_rgb);
+        EXPECT_LE(std::abs(static_cast<int>(gl_rgb[1]) - static_cast<int>(cuda_rgb[1])), 2)
+                << "y=" << y_pos << " gl=" << int(gl_rgb[1]) << " cuda=" << int(cuda_rgb[1]);
+        if (y_pos < 0.0) {
+            EXPECT_GT(gl_rgb[1], 35u) << "y=" << y_pos;
+            EXPECT_LT(gl_rgb[1], 220u) << "y=" << y_pos;
+            EXPECT_GT(cuda_rgb[1], 35u) << "y=" << y_pos;
+            EXPECT_LT(cuda_rgb[1], 220u) << "y=" << y_pos;
+            EXPECT_LE(gl_rgb[1], prev_green) << "y=" << y_pos;
+            prev_green = gl_rgb[1];
+        } else {
+            EXPECT_EQ(gl_rgb[1], 0u) << "y=" << y_pos;
+            EXPECT_EQ(cuda_rgb[1], 0u) << "y=" << y_pos;
+        }
+    }
+}
+
+TEST(LuisaRendererGpu, ScaledNonUniformAndLargeScaleNormalsAndTangentsMatchOpenGL) {
+    const char* run_gpu_test = std::getenv("GOBOT_RUN_LUISA_GPU_TEST");
+    if (run_gpu_test == nullptr || std::string{run_gpu_test} != "1") {
+        GTEST_SKIP() << "Set GOBOT_RUN_LUISA_GPU_TEST=1 on a CUDA runner.";
+    }
+    ASSERT_EQ(setenv("GOBOT_LUISA_RENDERER_LIBRARY", GOBOT_TEST_LUISA_MODULE_PATH, 1), 0);
+
+    HeadlessRenderContext context;
+    ASSERT_TRUE(context.Initialize()) << context.GetLastError();
+
+    auto delete_node = [](Node3D* node) {
+        if (node != nullptr) {
+            Object::Delete(node);
+        }
+    };
+    std::unique_ptr<Node3D, decltype(delete_node)> root(Object::New<Node3D>(), delete_node);
+    root->SetName("World");
+
+    auto* env = Object::New<Environment3D>();
+    env->SetSkyColor({0.4f, 0.5f, 0.6f, 1.0f});
+    env->SetGroundColor({0.1f, 0.1f, 0.1f, 1.0f});
+    env->SetAmbientIntensity(0.2);
+    env->SetExposure(1.0);
+    env->SetEnvironmentIntensity(1.0);
+    root->AddChild(env);
+
+    auto* light = Object::New<DirectionalLight3D>();
+    light->SetName("Sun");
+    light->SetColor({1.0f, 1.0f, 1.0f, 1.0f});
+    light->SetIntensity(1.5);
+    light->SetShadowEnabled(false);
+    light->SetQuaternion(Quaternion(AngleAxis(Math_PI * 0.5, Vector3::UnitX())));
+    root->AddChild(light);
+
+    MeshSurfaceData base_surface;
+    base_surface.vertices = {{-2.0, 0.0, -2.0}, {2.0, 0.0, -2.0}, {2.0, 0.0, 2.0}, {-2.0, 0.0, 2.0}};
+    base_surface.indices = {0, 1, 2, 0, 2, 3};
+    base_surface.normals = {{0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}};
+    base_surface.tangents = {{1.0, 0.0, 0.0, 1.0}, {1.0, 0.0, 0.0, 1.0},
+                             {1.0, 0.0, 0.0, 1.0}, {1.0, 0.0, 0.0, 1.0}};
+    base_surface.uv0 = {{0.0, 0.0}, {1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}};
+
+    auto material = MakeRef<PBRMaterial3D>();
+    material->SetAlbedo({0.8f, 0.8f, 0.8f, 1.0f});
+    material->SetRoughness(0.6);
+    material->SetDoubleSided(true);
+
+    auto* quad_node = Object::New<MeshInstance3D>();
+    quad_node->SetName("Quad");
+    quad_node->SetMaterial(material);
+    root->AddChild(quad_node);
+
+    constexpr int width = 33;
+    constexpr int height = 33;
+    const int total_pixels = width * height;
+    const std::size_t center = static_cast<std::size_t>(height / 2) * width + (width / 2);
+
+    Camera3D camera;
+    camera.SetPerspective(55.0, 0.1, 20.0);
+    camera.SetAspect(1.0);
+    camera.SetViewMatrix({0.0, -3.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
+    const RenderViewSnapshot view = CaptureRenderViewSnapshot(camera);
+
+    RenderProductDesc cuda_desc;
+    cuda_desc.width = width;
+    cuda_desc.height = height;
+    cuda_desc.device = RenderDevice::Cuda;
+    cuda_desc.mode = RenderProductMode::Minimal;
+    cuda_desc.outputs = {RenderOutputType::Rgb, RenderOutputType::LinearDepth, RenderOutputType::WorldNormal};
+    RenderProduct cuda_product(cuda_desc);
+
+    RenderProductDesc gl_desc = cuda_desc;
+    gl_desc.device = RenderDevice::Cpu;
+    RenderProduct gl_product(gl_desc);
+
+    auto capture_center = [&](RenderProduct& prod,
+                              bool is_cuda,
+                              Eigen::Vector3f* out_normal,
+                              std::array<std::uint8_t, 3>* out_rgb,
+                              float* out_depth) {
+        const auto frame = prod.Capture(CaptureRenderSceneSnapshot(root.get()), view);
+        ASSERT_NE(frame, nullptr);
+        std::vector<float> depth(static_cast<std::size_t>(total_pixels));
+        std::vector<float> normal(static_cast<std::size_t>(total_pixels) * 3u);
+        std::vector<std::uint8_t> rgb(static_cast<std::size_t>(total_pixels) * 3u);
+        if (is_cuda) {
+            ASSERT_TRUE(frame->Get(RenderOutputType::LinearDepth)
+                                ->CopyToHost(depth.data(), depth.size() * sizeof(float)));
+            ASSERT_TRUE(frame->Get(RenderOutputType::WorldNormal)
+                                ->CopyToHost(normal.data(), normal.size() * sizeof(float)));
+            ASSERT_TRUE(frame->Get(RenderOutputType::Rgb)->CopyToHost(rgb.data(), rgb.size()));
+        } else {
+            std::memcpy(depth.data(),
+                        frame->Get(RenderOutputType::LinearDepth)->GetData(),
+                        depth.size() * sizeof(float));
+            std::memcpy(normal.data(),
+                        frame->Get(RenderOutputType::WorldNormal)->GetData(),
+                        normal.size() * sizeof(float));
+            std::memcpy(rgb.data(),
+                        frame->Get(RenderOutputType::Rgb)->GetData(),
+                        rgb.size());
+        }
+        *out_depth = depth[center];
+        *out_normal = Eigen::Vector3f{normal[center * 3u + 0u],
+                                      normal[center * 3u + 1u],
+                                      normal[center * 3u + 2u]};
+        *out_rgb = {rgb[center * 3u + 0u], rgb[center * 3u + 1u], rgb[center * 3u + 2u]};
+    };
+
+    // 1. 30 deg X-rotated quad across normal, anisotropic (10000, 0.005, 0.005),
+    //    and large uniform scales (1e5, 1e10): OpenGL & Luisa CUDA WorldNormal and RGB match.
+    const Eigen::Vector3f expected_rot_normal{
+            0.0f, -static_cast<float>(std::cos(Math_PI / 6.0)),
+            -static_cast<float>(std::sin(Math_PI / 6.0))};
+    std::array<std::uint8_t, 3> baseline_rgb{};
+    bool has_baseline = false;
+    for (const auto [sx, sy] : std::array<std::pair<double, double>, 5>{
+                 {{1.0, 1.0}, {10000.0, 0.02}, {10000.0, 0.005}, {1.0e5, 1.0e5}, {1.0e10, 1.0e10}}}) {
+        auto mesh = MakeRef<ArrayMesh>();
+        MeshSurfaceData surf = base_surface;
+        for (auto& v : surf.vertices) {
+            v.x() /= static_cast<RealType>(sx);
+            v.z() /= static_cast<RealType>(sy);
+        }
+        mesh->SetSurfaces({surf});
+        quad_node->SetMesh(mesh);
+        quad_node->SetQuaternion(Quaternion(AngleAxis(Math_PI / 6.0, Vector3::UnitX())));
+        quad_node->SetScale({static_cast<RealType>(sx),
+                             static_cast<RealType>(sy),
+                             static_cast<RealType>(sy)});
+
+        Eigen::Vector3f gl_normal{}, cuda_normal{};
+        std::array<std::uint8_t, 3> gl_rgb{}, cuda_rgb{};
+        float gl_depth = 0.0f, cuda_depth = 0.0f;
+        capture_center(gl_product, false, &gl_normal, &gl_rgb, &gl_depth);
+        capture_center(cuda_product, true, &cuda_normal, &cuda_rgb, &cuda_depth);
+
+        EXPECT_NEAR(gl_depth, 3.0f, 1.0e-2f) << "sx=" << sx << " sy=" << sy;
+        EXPECT_NEAR(cuda_depth, 3.0f, 1.0e-2f) << "sx=" << sx << " sy=" << sy;
+        EXPECT_NEAR(gl_normal.x(), expected_rot_normal.x(), 1.0e-2f) << "sx=" << sx << " sy=" << sy;
+        EXPECT_NEAR(gl_normal.y(), expected_rot_normal.y(), 1.0e-2f) << "sx=" << sx << " sy=" << sy;
+        EXPECT_NEAR(gl_normal.z(), expected_rot_normal.z(), 1.0e-2f) << "sx=" << sx << " sy=" << sy;
+        EXPECT_NEAR(cuda_normal.x(), expected_rot_normal.x(), 1.0e-2f) << "sx=" << sx << " sy=" << sy;
+        EXPECT_NEAR(cuda_normal.y(), expected_rot_normal.y(), 1.0e-2f) << "sx=" << sx << " sy=" << sy;
+        EXPECT_NEAR(cuda_normal.z(), expected_rot_normal.z(), 1.0e-2f) << "sx=" << sx << " sy=" << sy;
+        for (int c = 0; c < 3; ++c) {
+            EXPECT_LE(std::abs(static_cast<int>(gl_rgb[c]) - static_cast<int>(cuda_rgb[c])), 2)
+                    << "sx=" << sx << " sy=" << sy << " c=" << c;
+        }
+        if (!has_baseline) {
+            baseline_rgb = gl_rgb;
+            has_baseline = true;
+        } else {
+            for (int c = 0; c < 3; ++c) {
+                EXPECT_LE(std::abs(static_cast<int>(gl_rgb[c]) - static_cast<int>(baseline_rgb[c])), 2)
+                        << "sx=" << sx << " sy=" << sy << " c=" << c;
+                EXPECT_LE(std::abs(static_cast<int>(cuda_rgb[c]) - static_cast<int>(baseline_rgb[c])), 2)
+                        << "sx=" << sx << " sy=" << sy << " c=" << c;
+            }
+        }
+    }
+
+    // 2. Smooth custom vertex normals distinct from geometric face normal must be
+    //    preserved across large uniform scales (1e5, 1e10) on BOTH OpenGL and Luisa CUDA.
+    quad_node->SetQuaternion(Quaternion::Identity());
+    const Vector3 custom_vertex_normal{0.25, -std::sqrt(1.0 - 0.25 * 0.25), 0.0};
+    for (const double s : {1.0, 1.0e5, 1.0e10}) {
+        auto mesh = MakeRef<ArrayMesh>();
+        MeshSurfaceData surf = base_surface;
+        for (auto& v : surf.vertices) {
+            v.x() /= static_cast<RealType>(s);
+            v.z() /= static_cast<RealType>(s);
+        }
+        surf.normals = {custom_vertex_normal, custom_vertex_normal,
+                        custom_vertex_normal, custom_vertex_normal};
+        mesh->SetSurfaces({surf});
+        quad_node->SetMesh(mesh);
+        quad_node->SetScale({static_cast<RealType>(s),
+                             static_cast<RealType>(s),
+                             static_cast<RealType>(s)});
+
+        Eigen::Vector3f gl_normal{}, cuda_normal{};
+        std::array<std::uint8_t, 3> gl_rgb{}, cuda_rgb{};
+        float gl_depth = 0.0f, cuda_depth = 0.0f;
+        capture_center(gl_product, false, &gl_normal, &gl_rgb, &gl_depth);
+        capture_center(cuda_product, true, &cuda_normal, &cuda_rgb, &cuda_depth);
+        EXPECT_NEAR(gl_normal.x(), 0.25f, 1.0e-2f) << "scale=" << s;
+        EXPECT_NEAR(gl_normal.y(), static_cast<float>(custom_vertex_normal.y()), 1.0e-2f) << "scale=" << s;
+        EXPECT_NEAR(cuda_normal.x(), 0.25f, 1.0e-2f) << "scale=" << s;
+        EXPECT_NEAR(cuda_normal.y(), static_cast<float>(custom_vertex_normal.y()), 1.0e-2f) << "scale=" << s;
+    }
+
+    // 3. Normal-map tangent scaling parity at 1.0 and 1e-5, plus zero-tangent sentinel.
+    auto tilted_normal_img = MakeRef<Image>(2, 2, false, ImageFormat::RGBA8);
+    for (int y = 0; y < 2; ++y) {
+        for (int x = 0; x < 2; ++x) {
+            tilted_normal_img->SetPixel(x, y, Color{0.75f, 0.5f, 0.85f, 1.0f});
+        }
+    }
+    material->SetNormalTexture(MakeRef<Texture2D>(tilted_normal_img));
+    material->SetNormalScale(1.0);
+    for (const double s : {1.0, 1.0e-5}) {
+        auto mesh = MakeRef<ArrayMesh>();
+        MeshSurfaceData surf = base_surface;
+        for (auto& v : surf.vertices) {
+            v.x() /= static_cast<RealType>(s);
+            v.z() /= static_cast<RealType>(s);
+        }
+        mesh->SetSurfaces({surf});
+        quad_node->SetMesh(mesh);
+        quad_node->SetScale({static_cast<RealType>(s),
+                             static_cast<RealType>(s),
+                             static_cast<RealType>(s)});
+
+        Eigen::Vector3f gl_normal{}, cuda_normal{};
+        std::array<std::uint8_t, 3> gl_rgb{}, cuda_rgb{};
+        float gl_depth = 0.0f, cuda_depth = 0.0f;
+        capture_center(gl_product, false, &gl_normal, &gl_rgb, &gl_depth);
+        capture_center(cuda_product, true, &cuda_normal, &cuda_rgb, &cuda_depth);
+        EXPECT_GT(gl_normal.x(), 0.45f) << "scale=" << s;
+        EXPECT_GT(cuda_normal.x(), 0.45f) << "scale=" << s;
+        EXPECT_NEAR(gl_normal.x(), cuda_normal.x(), 2.0e-2f) << "scale=" << s;
+        EXPECT_NEAR(gl_normal.y(), cuda_normal.y(), 2.0e-2f) << "scale=" << s;
+        EXPECT_NEAR(gl_normal.z(), cuda_normal.z(), 2.0e-2f) << "scale=" << s;
+    }
+
+    {
+        auto mesh = MakeRef<ArrayMesh>();
+        MeshSurfaceData surf = base_surface;
+        surf.tangents = {{0.0, 0.0, 0.0, 0.0}, {0.0, 0.0, 0.0, 0.0},
+                         {0.0, 0.0, 0.0, 0.0}, {0.0, 0.0, 0.0, 0.0}};
+        mesh->SetSurfaces({surf});
+        quad_node->SetMesh(mesh);
+        quad_node->SetScale({1.0, 1.0, 1.0});
+        Eigen::Vector3f gl_normal{}, cuda_normal{};
+        std::array<std::uint8_t, 3> gl_rgb{}, cuda_rgb{};
+        float gl_depth = 0.0f, cuda_depth = 0.0f;
+        capture_center(gl_product, false, &gl_normal, &gl_rgb, &gl_depth);
+        capture_center(cuda_product, true, &cuda_normal, &cuda_rgb, &cuda_depth);
+        EXPECT_NEAR(gl_normal.x(), 0.0f, 1.0e-2f);
+        EXPECT_NEAR(gl_normal.y(), -1.0f, 1.0e-2f);
+        EXPECT_NEAR(cuda_normal.x(), 0.0f, 1.0e-2f);
+        EXPECT_NEAR(cuda_normal.y(), -1.0f, 1.0e-2f);
+    }
 }
 
 } // namespace gobot

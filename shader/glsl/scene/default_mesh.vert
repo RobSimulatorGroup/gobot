@@ -16,19 +16,35 @@ out vec4 v_color;
 out vec4 v_world_tangent;
 out vec2 v_uv;
 
+vec3 scale_safe_normalize(vec3 v, vec3 fallback) {
+    if (any(isnan(v)) || any(isinf(v))) {
+        return fallback;
+    }
+    vec3 abs_v = abs(v);
+    float max_abs = max(abs_v.x, max(abs_v.y, abs_v.z));
+    if (!(max_abs > 0.0) || isinf(max_abs) || isnan(max_abs)) {
+        return fallback;
+    }
+    vec3 scaled = v / max_abs;
+    if (any(isnan(scaled)) || any(isinf(scaled))) {
+        return fallback;
+    }
+    float len2 = dot(scaled, scaled);
+    if (!(len2 > 0.0) || isinf(len2) || isnan(len2)) {
+        return fallback;
+    }
+    return scaled * inversesqrt(len2);
+}
+
 void main() {
     vec4 world_position = u_model * vec4(a_position, 1.0);
     v_world_position = world_position.xyz;
     vec3 transformed_normal = u_normal_matrix * a_normal;
-    float normal_len2 = dot(transformed_normal, transformed_normal);
-    v_world_normal = normal_len2 > 1e-8
-            ? transformed_normal * inversesqrt(normal_len2)
-            : vec3(0.0, 0.0, 1.0);
+    v_world_normal = scale_safe_normalize(transformed_normal, vec3(0.0, 0.0, 1.0));
     v_color = a_color;
     vec3 transformed_tangent = mat3(u_model) * a_tangent.xyz;
-    float tangent_len2 = dot(transformed_tangent, transformed_tangent);
     v_world_tangent = vec4(
-            tangent_len2 > 1e-8 ? transformed_tangent * inversesqrt(tangent_len2) : vec3(0.0),
+            scale_safe_normalize(transformed_tangent, vec3(0.0)),
             a_tangent.w);
     v_uv = a_uv;
     gl_Position = u_view_projection * world_position;

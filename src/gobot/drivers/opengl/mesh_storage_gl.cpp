@@ -9,6 +9,7 @@
 
 #include "gobot/error_macros.hpp"
 #include "gobot/core/math/math_defs.hpp"
+#include "gobot/rendering/gpu_numeric_guard.hpp"
 
 #include <array>
 #include <algorithm>
@@ -19,16 +20,17 @@ namespace gobot::opengl {
 namespace {
 
 void PushVertex(std::vector<float>& vertices, RealType x, RealType y, RealType z) {
-    vertices.push_back(static_cast<float>(x));
-    vertices.push_back(static_cast<float>(y));
-    vertices.push_back(static_cast<float>(z));
+    vertices.push_back(rendering::NarrowGpuCoordinate(x));
+    vertices.push_back(rendering::NarrowGpuCoordinate(y));
+    vertices.push_back(rendering::NarrowGpuCoordinate(z));
 }
 
 void PushColor(std::vector<float>& colors, const Color& color) {
-    colors.push_back(color.red());
-    colors.push_back(color.green());
-    colors.push_back(color.blue());
-    colors.push_back(color.alpha());
+    const Color safe = rendering::SanitizeGpuColor(color);
+    colors.push_back(safe.red());
+    colors.push_back(safe.green());
+    colors.push_back(safe.blue());
+    colors.push_back(safe.alpha());
 }
 
 Vector3 ReadVertex(const std::vector<float>& vertices, uint32_t index) {
