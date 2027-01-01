@@ -73,6 +73,26 @@ vec3 safe_normalize(vec3 v, vec3 fallback) {
             : fallback;
 }
 
+vec3 scale_safe_normalize(vec3 v, vec3 fallback) {
+    if (any(isnan(v)) || any(isinf(v))) {
+        return fallback;
+    }
+    vec3 abs_v = abs(v);
+    float max_abs = max(abs_v.x, max(abs_v.y, abs_v.z));
+    if (!(max_abs > 0.0) || isinf(max_abs) || isnan(max_abs)) {
+        return fallback;
+    }
+    vec3 scaled = v / max_abs;
+    if (any(isnan(scaled)) || any(isinf(scaled))) {
+        return fallback;
+    }
+    float len2 = dot(scaled, scaled);
+    if (!(len2 > 0.0) || isinf(len2) || isnan(len2)) {
+        return fallback;
+    }
+    return scaled * inversesqrt(len2);
+}
+
 float sanitize_radiance_channel(float c) {
     if (isnan(c) || c <= 0.0) {
         return 0.0;
@@ -155,7 +175,7 @@ vec3 aces_film(vec3 color) {
 }
 
 vec2 direction_to_equirect_uv(vec3 direction) {
-    direction = safe_normalize(u_environment_rotation * direction, direction);
+    direction = scale_safe_normalize(u_environment_rotation * direction, direction);
     return vec2(atan(direction.y, direction.x) / (2.0 * PI) + 0.5,
                 acos(clamp(direction.z, -1.0, 1.0)) / PI);
 }
@@ -242,7 +262,7 @@ void main() {
             }
         }
     }
-    vec3 view_dir = safe_normalize(u_camera_position - v_world_position, vec3(0.0, 0.0, 1.0));
+    vec3 view_dir = scale_safe_normalize(u_camera_position - v_world_position, vec3(0.0, 0.0, 1.0));
     vec4 sampled_albedo = vec4(1.0);
     if (u_has_albedo_texture) {
         sampled_albedo = texture(u_albedo_texture, v_uv);

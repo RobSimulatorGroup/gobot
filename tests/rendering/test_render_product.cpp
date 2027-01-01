@@ -451,22 +451,106 @@ TEST(RenderProduct, gpu_numeric_guard_categories_and_aces_overflow_safety) {
     EXPECT_NEAR(clip.y() / clip.w(), -6.0f, 1.0e-5f);
     EXPECT_NEAR(clip.z() / clip.w(), 8.0f, 1.0e-5f);
 
-    // Scale-invariant normal matrix: small or extreme uniform scale with rotation
-    // must preserve transformed normal direction rather than collapsing to Identity.
-    for (const double scale_d : {0.01, 1.0, 1.0e10}) {
+    // Scale-invariant normal matrix: small, large, and non-uniform scales with
+    // rotation must preserve transformed normal direction rather than collapsing
+    // to Identity, while singular and non-finite matrices still fall back safely.
+    for (const double scale_d : {0.01, 1.0, 1.0e5, 1.0e10}) {
         Matrix4 rotated_model = Matrix4::Identity();
         rotated_model.block<3, 3>(0, 0) =
                 AngleAxis(Math_PI * 0.5, Vector3::UnitZ()).toRotationMatrix() *
                 static_cast<RealType>(scale_d);
         const Eigen::Matrix3f normal_mat = ComputeSafeNormalMatrix3(rotated_model);
         EXPECT_TRUE(normal_mat.allFinite());
+        EXPECT_FALSE(normal_mat.isIdentity()) << "scale=" << scale_d;
         const Eigen::Vector3f transformed = (normal_mat * Eigen::Vector3f{1.0f, 0.0f, 0.0f}).normalized();
         EXPECT_NEAR(transformed.x(), 0.0f, 1.0e-5f);
         EXPECT_NEAR(transformed.y(), 1.0f, 1.0e-5f);
         EXPECT_NEAR(transformed.z(), 0.0f, 1.0e-5f);
     }
 
+    // Non-uniform scales including (10000, 0.005, 0.005) (normalized det = 2.5e-13)
+    // and negative reflection scale must preserve exact normal directions and sign.
+    const Matrix3 rot_x30 = AngleAxis(Math_PI / 6.0, Vector3::UnitX()).toRotationMatrix();
+    const Eigen::Vector3f expected_rot_y_normal{
+            0.0f, -static_cast<float>(std::cos(Math_PI / 6.0)),
+            -static_cast<float>(std::sin(Math_PI / 6.0))};
+    for (const auto [sx, sy] : std::array<std::pair<double, double>, 3>{
+                 {{10000.0, 0.02}, {10000.0, 0.005}, {-10000.0, 0.005}}}) {
+        Matrix4 non_uniform = Matrix4::Identity();
+        non_uniform.block<3, 3>(0, 0) =
+                rot_x30 * Vector3{static_cast<RealType>(sx),
+                                  static_cast<RealType>(sy),
+                                  static_cast<RealType>(sy)}
+                                  .asDiagonal();
+        std::feclearexcept(FE_ALL_EXCEPT);
+        const Eigen::Matrix3f normal_mat = ComputeSafeNormalMatrix3(non_uniform);
+        EXPECT_EQ(std::fetestexcept(FE_OVERFLOW), 0);
+        EXPECT_TRUE(normal_mat.allFinite());
+        EXPECT_FALSE(normal_mat.isIdentity()) << "sx=" << sx << " sy=" << sy;
+        const Eigen::Vector3f y_normal =
+                (normal_mat * Eigen::Vector3f{0.0f, -1.0f, 0.0f}).normalized();
+        EXPECT_NEAR(y_normal.x(), expected_rot_y_normal.x(), 1.0e-4f);
+        EXPECT_NEAR(y_normal.y(), expected_rot_y_normal.y(), 1.0e-4f);
+        EXPECT_NEAR(y_normal.z(), expected_rot_y_normal.z(), 1.0e-4f);
+        const Eigen::Vector3f x_normal =
+                (normal_mat * Eigen::Vector3f{1.0f, 0.0f, 0.0f}).normalized();
+        EXPECT_NEAR(x_normal.x(), sx < 0.0 ? -1.0f : 1.0f, 1.0e-4f);
+        EXPECT_NEAR(x_normal.y(), 0.0f, 1.0e-4f);
+        EXPECT_NEAR(x_normal.z(), 0.0f, 1.0e-4f);
+    }
+
+    // Singular and non-finite model linear blocks must fall back cleanly to Identity.
+    EXPECT_TRUE(ComputeSafeNormalMatrix3(Matrix4::Zero()).isApprox(Eigen::Matrix3f::Identity()));
+    EXPECT_TRUE(ComputeSafeNormalMatrix3(nan_matrix).isApprox(Eigen::Matrix3f::Identity()));
+    {
+        Matrix4 inf_matrix = Matrix4::Identity();
+        inf_matrix(1, 1) = inf_real;
+        EXPECT_TRUE(ComputeSafeNormalMatrix3(inf_matrix).isApprox(Eigen::Matrix3f::Identity()));
+
+        Matrix4 zero_col = Matrix4::Identity();
+        zero_col.block<3, 3>(0, 0) = rot_x30 * Vector3{1.0, 1.0, 0.0}.asDiagonal();
+        EXPECT_TRUE(ComputeSafeNormalMatrix3(zero_col).isApprox(Eigen::Matrix3f::Identity()));
+
+        Matrix4 zero_row = Matrix4::Identity();
+        zero_row.block<3, 3>(0, 0) = Vector3{1.0, 1.0, 0.0}.asDiagonal() * rot_x30;
+        EXPECT_TRUE(ComputeSafeNormalMatrix3(zero_row).isApprox(Eigen::Matrix3f::Identity()));
+
+        Matrix4 coplanar = Matrix4::Identity();
+        coplanar(0, 0) = 1.0; coplanar(0, 1) = 2.0; coplanar(0, 2) = 3.0;
+        coplanar(1, 0) = 0.0; coplanar(1, 1) = 1.0; coplanar(1, 2) = 1.0;
+        coplanar(2, 0) = 2.0; coplanar(2, 1) = 3.0; coplanar(2, 2) = 5.0;
+        EXPECT_TRUE(ComputeSafeNormalMatrix3(coplanar).isApprox(Eigen::Matrix3f::Identity()));
+    }
+
     if (sizeof(RealType) == 8) {
+        // Both-sides rotated anisotropic scale (10000, 0.005, 0.005): even after
+        // column equilibration |det| ~ 2.5e-13 <= 1e-12, yet FullPivLU stays accurate.
+        const Matrix3 rot_left = AngleAxis(0.35, Vector3::UnitZ()).toRotationMatrix();
+        const Matrix3 rot_right = AngleAxis(0.7, Vector3::UnitY()).toRotationMatrix();
+        Matrix4 sheared_aniso = Matrix4::Identity();
+        sheared_aniso.block<3, 3>(0, 0) =
+                rot_left * Vector3{10000.0, 0.005, 0.005}.asDiagonal() * rot_right;
+        const Eigen::Matrix3f aniso_normal_mat = ComputeSafeNormalMatrix3(sheared_aniso);
+        EXPECT_TRUE(aniso_normal_mat.allFinite());
+        EXPECT_FALSE(aniso_normal_mat.isIdentity());
+        const Eigen::Vector3d expected_aniso =
+                (sheared_aniso.block<3, 3>(0, 0).cast<double>().inverse().transpose() *
+                 Eigen::Vector3d{0.0, -1.0, 0.0})
+                        .normalized();
+        const Eigen::Vector3f actual_aniso =
+                (aniso_normal_mat * Eigen::Vector3f{0.0f, -1.0f, 0.0f}).normalized();
+        EXPECT_NEAR(actual_aniso.x(), static_cast<float>(expected_aniso.x()), 1.0e-4f);
+        EXPECT_NEAR(actual_aniso.y(), static_cast<float>(expected_aniso.y()), 1.0e-4f);
+        EXPECT_NEAR(actual_aniso.z(), static_cast<float>(expected_aniso.z()), 1.0e-4f);
+
+        // Both-sides rotated singular rank-2 matrix (double rounding noise ~1e-16)
+        // must still be rejected cleanly as Identity.
+        Matrix4 rotated_singular = Matrix4::Identity();
+        rotated_singular.block<3, 3>(0, 0) =
+                rot_left * Vector3{1.0, 1.0, 0.0}.asDiagonal() * rot_right;
+        EXPECT_TRUE(ComputeSafeNormalMatrix3(rotated_singular)
+                            .isApprox(Eigen::Matrix3f::Identity()));
+
         const RealType tiny_real = static_cast<RealType>(1.0e-60);
         Matrix3 tiny_dir_mat = Matrix3::Zero();
         tiny_dir_mat(0, 1) = -tiny_real;
@@ -1077,6 +1161,215 @@ TEST(RenderProduct, opengl_near_point_light_preserves_direction_across_distance_
     EXPECT_LT(green_50um, green_90um);
     EXPECT_EQ(green_behind, 0u);
     EXPECT_EQ(green_zero, 0u);
+}
+
+TEST(RenderProduct, opengl_scaled_normal_and_tangent_preserve_world_normal_and_rgb) {
+    if (std::getenv("GOBOT_RUN_RENDER_GPU_TEST") == nullptr) {
+        GTEST_SKIP() << "Set GOBOT_RUN_RENDER_GPU_TEST=1 on an EGL runner.";
+    }
+    HeadlessRenderContext context;
+    ASSERT_TRUE(context.Initialize()) << context.GetLastError();
+
+    auto delete_node = [](Node3D* node) {
+        if (node != nullptr) Object::Delete(node);
+    };
+    std::unique_ptr<Node3D, decltype(delete_node)> root(Object::New<Node3D>(), delete_node);
+    root->SetName("World");
+
+    auto* env = Object::New<Environment3D>();
+    env->SetSkyColor({0.4f, 0.5f, 0.6f, 1.0f});
+    env->SetGroundColor({0.1f, 0.1f, 0.1f, 1.0f});
+    env->SetAmbientIntensity(0.2);
+    env->SetExposure(1.0);
+    env->SetEnvironmentIntensity(1.0);
+    root->AddChild(env);
+
+    auto* light = Object::New<DirectionalLight3D>();
+    light->SetName("Sun");
+    light->SetColor({1.0f, 1.0f, 1.0f, 1.0f});
+    light->SetIntensity(1.5);
+    light->SetShadowEnabled(false);
+    light->SetQuaternion(Quaternion(AngleAxis(Math_PI * 0.5, Vector3::UnitX())));
+    root->AddChild(light);
+
+    MeshSurfaceData base_surface;
+    base_surface.vertices = {{-2.0, 0.0, -2.0}, {2.0, 0.0, -2.0}, {2.0, 0.0, 2.0}, {-2.0, 0.0, 2.0}};
+    base_surface.indices = {0, 1, 2, 0, 2, 3};
+    base_surface.normals = {{0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}};
+    base_surface.tangents = {{1.0, 0.0, 0.0, 1.0}, {1.0, 0.0, 0.0, 1.0},
+                             {1.0, 0.0, 0.0, 1.0}, {1.0, 0.0, 0.0, 1.0}};
+    base_surface.uv0 = {{0.0, 0.0}, {1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}};
+
+    auto material = MakeRef<PBRMaterial3D>();
+    material->SetAlbedo({0.8f, 0.8f, 0.8f, 1.0f});
+    material->SetRoughness(0.6);
+    material->SetDoubleSided(true);
+
+    auto* quad_node = Object::New<MeshInstance3D>();
+    quad_node->SetName("Quad");
+    quad_node->SetMaterial(material);
+    root->AddChild(quad_node);
+
+    constexpr int width = 33;
+    constexpr int height = 33;
+    const std::size_t center = static_cast<std::size_t>(height / 2) * width + (width / 2);
+    Camera3D camera;
+    camera.SetPerspective(55.0, 0.1, 20.0);
+    camera.SetAspect(1.0);
+    camera.SetViewMatrix({0.0, -3.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
+    const RenderViewSnapshot view = CaptureRenderViewSnapshot(camera);
+
+    RenderProductDesc desc;
+    desc.width = width;
+    desc.height = height;
+    desc.device = RenderDevice::Cpu;
+    desc.outputs = {RenderOutputType::Rgb, RenderOutputType::LinearDepth, RenderOutputType::WorldNormal};
+    RenderProduct product(desc);
+
+    auto capture_center = [&](Eigen::Vector3f* out_normal,
+                              std::array<std::uint8_t, 3>* out_rgb,
+                              float* out_depth) {
+        const auto frame = product.Capture(CaptureRenderSceneSnapshot(root.get()), view);
+        ASSERT_NE(frame, nullptr);
+        const auto* rgb = static_cast<const std::uint8_t*>(frame->Get(RenderOutputType::Rgb)->GetData());
+        const auto* depth = static_cast<const float*>(frame->Get(RenderOutputType::LinearDepth)->GetData());
+        const auto* normal = static_cast<const float*>(frame->Get(RenderOutputType::WorldNormal)->GetData());
+        *out_depth = depth[center];
+        *out_normal = Eigen::Vector3f{normal[center * 3u + 0u],
+                                      normal[center * 3u + 1u],
+                                      normal[center * 3u + 2u]};
+        *out_rgb = {rgb[center * 3u + 0u], rgb[center * 3u + 1u], rgb[center * 3u + 2u]};
+    };
+
+    // 1. Positive regression: 30 deg X-rotated quad across normal, anisotropic
+    //    (10000, 0.005, 0.005), and large uniform scales (1e5, 1e10) must match
+    //    exact WorldNormal (0, -0.866025, -0.5) and baseline RGB (~180).
+    const Eigen::Vector3f expected_rot_normal{
+            0.0f, -static_cast<float>(std::cos(Math_PI / 6.0)),
+            -static_cast<float>(std::sin(Math_PI / 6.0))};
+    std::array<std::uint8_t, 3> baseline_rgb{};
+    bool has_baseline = false;
+    for (const auto [sx, sy] : std::array<std::pair<double, double>, 5>{
+                 {{1.0, 1.0}, {10000.0, 0.02}, {10000.0, 0.005}, {1.0e5, 1.0e5}, {1.0e10, 1.0e10}}}) {
+        auto mesh = MakeRef<ArrayMesh>();
+        MeshSurfaceData surf = base_surface;
+        for (auto& v : surf.vertices) {
+            v.x() /= static_cast<RealType>(sx);
+            v.z() /= static_cast<RealType>(sy);
+        }
+        mesh->SetSurfaces({surf});
+        quad_node->SetMesh(mesh);
+        quad_node->SetQuaternion(Quaternion(AngleAxis(Math_PI / 6.0, Vector3::UnitX())));
+        quad_node->SetScale({static_cast<RealType>(sx),
+                             static_cast<RealType>(sy),
+                             static_cast<RealType>(sy)});
+
+        Eigen::Vector3f normal{};
+        std::array<std::uint8_t, 3> rgb{};
+        float depth = 0.0f;
+        capture_center(&normal, &rgb, &depth);
+        EXPECT_TRUE(normal.allFinite()) << "sx=" << sx << " sy=" << sy;
+        EXPECT_NEAR(depth, 3.0f, 1.0e-2f) << "sx=" << sx << " sy=" << sy;
+        EXPECT_NEAR(normal.x(), expected_rot_normal.x(), 1.0e-2f) << "sx=" << sx << " sy=" << sy;
+        EXPECT_NEAR(normal.y(), expected_rot_normal.y(), 1.0e-2f) << "sx=" << sx << " sy=" << sy;
+        EXPECT_NEAR(normal.z(), expected_rot_normal.z(), 1.0e-2f) << "sx=" << sx << " sy=" << sy;
+        EXPECT_GT(rgb[0], 140u) << "sx=" << sx << " sy=" << sy;
+        EXPECT_LT(rgb[0], 210u) << "sx=" << sx << " sy=" << sy;
+        if (!has_baseline) {
+            baseline_rgb = rgb;
+            has_baseline = true;
+        } else {
+            EXPECT_LE(std::abs(static_cast<int>(rgb[0]) - static_cast<int>(baseline_rgb[0])), 2)
+                    << "sx=" << sx << " sy=" << sy;
+            EXPECT_LE(std::abs(static_cast<int>(rgb[1]) - static_cast<int>(baseline_rgb[1])), 2)
+                    << "sx=" << sx << " sy=" << sy;
+            EXPECT_LE(std::abs(static_cast<int>(rgb[2]) - static_cast<int>(baseline_rgb[2])), 2)
+                    << "sx=" << sx << " sy=" << sy;
+        }
+    }
+
+    // 2. Positive & negative tangent normalization across extreme small/large scales:
+    //    tilted normal map must perturb WorldNormal identically at scale 1, 1e-5, 1e5,
+    //    while zero tangent sentinel still disables tangent perturbation cleanly.
+    auto tilted_normal_img = MakeRef<Image>(2, 2, false, ImageFormat::RGBA8);
+    for (int y = 0; y < 2; ++y) {
+        for (int x = 0; x < 2; ++x) {
+            tilted_normal_img->SetPixel(x, y, Color{0.75f, 0.5f, 0.85f, 1.0f});
+        }
+    }
+    material->SetNormalTexture(MakeRef<Texture2D>(tilted_normal_img));
+    material->SetNormalScale(1.0);
+    quad_node->SetQuaternion(Quaternion::Identity());
+
+    Eigen::Vector3f baseline_tangent_normal = Eigen::Vector3f::Zero();
+    for (const double s : {1.0, 1.0e-5, 1.0e5}) {
+        auto mesh = MakeRef<ArrayMesh>();
+        MeshSurfaceData surf = base_surface;
+        for (auto& v : surf.vertices) {
+            v.x() /= static_cast<RealType>(s);
+            v.z() /= static_cast<RealType>(s);
+        }
+        mesh->SetSurfaces({surf});
+        quad_node->SetMesh(mesh);
+        quad_node->SetScale({static_cast<RealType>(s),
+                             static_cast<RealType>(s),
+                             static_cast<RealType>(s)});
+
+        Eigen::Vector3f normal{};
+        std::array<std::uint8_t, 3> rgb{};
+        float depth = 0.0f;
+        capture_center(&normal, &rgb, &depth);
+        EXPECT_TRUE(normal.allFinite()) << "scale=" << s;
+        EXPECT_GT(normal.x(), 0.45f) << "scale=" << s;
+        EXPECT_LT(normal.y(), -0.7f) << "scale=" << s;
+        if (s == 1.0) {
+            baseline_tangent_normal = normal;
+        } else {
+            EXPECT_NEAR(normal.x(), baseline_tangent_normal.x(), 1.0e-2f) << "scale=" << s;
+            EXPECT_NEAR(normal.y(), baseline_tangent_normal.y(), 1.0e-2f) << "scale=" << s;
+            EXPECT_NEAR(normal.z(), baseline_tangent_normal.z(), 1.0e-2f) << "scale=" << s;
+        }
+    }
+
+    // Zero tangent sentinel must disable normal-map perturbation.
+    {
+        auto mesh = MakeRef<ArrayMesh>();
+        MeshSurfaceData surf = base_surface;
+        surf.tangents = {{0.0, 0.0, 0.0, 0.0}, {0.0, 0.0, 0.0, 0.0},
+                         {0.0, 0.0, 0.0, 0.0}, {0.0, 0.0, 0.0, 0.0}};
+        mesh->SetSurfaces({surf});
+        quad_node->SetMesh(mesh);
+        quad_node->SetScale({1.0, 1.0, 1.0});
+        Eigen::Vector3f normal{};
+        std::array<std::uint8_t, 3> rgb{};
+        float depth = 0.0f;
+        capture_center(&normal, &rgb, &depth);
+        EXPECT_TRUE(normal.allFinite());
+        EXPECT_NEAR(normal.x(), 0.0f, 1.0e-2f);
+        EXPECT_NEAR(normal.y(), -1.0f, 1.0e-2f);
+        EXPECT_NEAR(normal.z(), 0.0f, 1.0e-2f);
+    }
+
+    // 3. Negative vertex normal fallbacks: zero and NaN normals must cleanly fall
+    //    back to finite unit +Z without NaN/Inf.
+    material->SetNormalTexture({});
+    const RealType nan_real = std::numeric_limits<RealType>::quiet_NaN();
+    for (const Vector3 bad_normal : {Vector3{0.0, 0.0, 0.0}, Vector3{nan_real, 0.0, 0.0}}) {
+        auto mesh = MakeRef<ArrayMesh>();
+        MeshSurfaceData surf = base_surface;
+        surf.normals = {bad_normal, bad_normal, bad_normal, bad_normal};
+        mesh->SetSurfaces({surf});
+        quad_node->SetMesh(mesh);
+        quad_node->SetScale({1.0, 1.0, 1.0});
+        Eigen::Vector3f normal{};
+        std::array<std::uint8_t, 3> rgb{};
+        float depth = 0.0f;
+        capture_center(&normal, &rgb, &depth);
+        EXPECT_TRUE(normal.allFinite());
+        EXPECT_NEAR(normal.x(), 0.0f, 1.0e-2f);
+        EXPECT_NEAR(normal.y(), 0.0f, 1.0e-2f);
+        EXPECT_NEAR(normal.z(), 1.0f, 1.0e-2f);
+    }
 }
 
 } // namespace gobot

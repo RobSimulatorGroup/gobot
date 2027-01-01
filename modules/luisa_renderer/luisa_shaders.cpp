@@ -43,13 +43,19 @@ void LuisaRenderer::CompileShaders() {
                        fallback);
         };
         Callable scale_safe_normalize = [](Float3 v, Float3 fallback) noexcept {
-            Float max_abs = max(abs(v.x), max(abs(v.y), abs(v.z)));
             Float3 result = def(fallback);
-            $if ((max_abs > 0.0f) & !isinf(max_abs) & !isnan(max_abs)) {
-                Float3 scaled = v / max_abs;
-                Float len2 = dot(scaled, scaled);
-                $if ((len2 > 0.0f) & !isinf(len2) & !isnan(len2)) {
-                    result = scaled * rsqrt(len2);
+            Bool finite_v = all(!isnan(v)) & all(!isinf(v));
+            $if (finite_v) {
+                Float max_abs = max(abs(v.x), max(abs(v.y), abs(v.z)));
+                $if ((max_abs > 0.0f) & !isinf(max_abs) & !isnan(max_abs)) {
+                    Float3 scaled = v / max_abs;
+                    Bool finite_scaled = all(!isnan(scaled)) & all(!isinf(scaled));
+                    $if (finite_scaled) {
+                        Float len2 = dot(scaled, scaled);
+                        $if ((len2 > 0.0f) & !isinf(len2) & !isnan(len2)) {
+                            result = scaled * rsqrt(len2);
+                        };
+                    };
                 };
             };
             return result;
@@ -173,21 +179,22 @@ void LuisaRenderer::CompileShaders() {
             };
             return result;
         };
-        Callable direction_to_equirect_uv = [safe_normalize](Float3 direction,
-                                                             Float3x3 rotation) noexcept {
-            Float3 rotated = safe_normalize(rotation * direction, direction);
+        Callable direction_to_equirect_uv = [scale_safe_normalize](Float3 direction,
+                                                                   Float3x3 rotation) noexcept {
+            Float3 rotated = scale_safe_normalize(rotation * direction, direction);
             return make_float2(
                     atan2(rotated.y, rotated.x) / (2.0f * constants::pi) + 0.5f,
                     acos(clamp(rotated.z, -1.0f, 1.0f)) / constants::pi);
         };
-        Callable apply_normal_map = [safe_normalize](Float3 normal,
-                                                     Float4 tangent4,
-                                                     Float4x4 model,
-                                                     Float3 sampled_map,
-                                                     Float normal_scale) noexcept {
+        Callable apply_normal_map = [safe_normalize, scale_safe_normalize](Float3 normal,
+                                                                           Float4 tangent4,
+                                                                           Float4x4 model,
+                                                                           Float3 sampled_map,
+                                                                           Float normal_scale) noexcept {
             Float3 result = def(normal);
             Float3 world_tangent = (model * make_float4(tangent4.xyz(), 0.0f)).xyz();
-            Float3 ortho_tangent = world_tangent - normal * dot(normal, world_tangent);
+            Float3 unit_tangent = scale_safe_normalize(world_tangent, make_float3(0.0f));
+            Float3 ortho_tangent = unit_tangent - normal * dot(normal, unit_tangent);
             Float ortho_len2 = dot(ortho_tangent, ortho_tangent);
             $if ((ortho_len2 > 1.0e-8f) & !isinf(ortho_len2) & !isnan(ortho_len2)) {
                 Float3 t = ortho_tangent * rsqrt(ortho_len2);
@@ -382,8 +389,8 @@ void LuisaRenderer::CompileShaders() {
                     Float3 raw_normal = (normal_transform * make_float4(
                             triangle_interpolate(hit.bary, vertex0.normal, vertex1.normal, vertex2.normal),
                             0.0f)).xyz();
-                    Float3 fallback_normal = safe_normalize(geo_normal, make_float3(0.0f, 0.0f, 1.0f));
-                    normal = safe_normalize(raw_normal, fallback_normal);
+                    Float3 fallback_normal = scale_safe_normalize(geo_normal, make_float3(0.0f, 0.0f, 1.0f));
+                    normal = scale_safe_normalize(raw_normal, fallback_normal);
                     normal = faceforward(normal, ray->direction(), normal);
                     $if (material.textures0.z != kInvalidTexture) {
                         Float4 tangent4 = triangle_interpolate(
@@ -673,8 +680,8 @@ void LuisaRenderer::CompileShaders() {
                 Float3 raw_normal = (normal_transform * make_float4(
                         triangle_interpolate(hit.bary, vertex0.normal, vertex1.normal, vertex2.normal),
                         0.0f)).xyz();
-                Float3 fallback_normal = safe_normalize(geo_normal, make_float3(0.0f, 0.0f, 1.0f));
-                Float3 normal = safe_normalize(raw_normal, fallback_normal);
+                Float3 fallback_normal = scale_safe_normalize(geo_normal, make_float3(0.0f, 0.0f, 1.0f));
+                Float3 normal = scale_safe_normalize(raw_normal, fallback_normal);
                 normal = faceforward(normal, ray->direction(), normal);
                 $if (material.textures0.z != kInvalidTexture) {
                     Float4 tangent4 = triangle_interpolate(

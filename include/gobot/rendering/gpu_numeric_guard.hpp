@@ -286,36 +286,73 @@ template <int Rows, int Cols>
 }
 
 [[nodiscard]] inline Eigen::Matrix3f ComputeSafeNormalMatrix3(const Matrix4& model) noexcept {
-    const Matrix3d linear_d = model.template block<3, 3>(0, 0).template cast<double>();
+    const Eigen::Matrix3d linear_d = model.template block<3, 3>(0, 0).template cast<double>();
     if (!linear_d.allFinite()) {
         return Eigen::Matrix3f::Identity();
     }
-    const double linear_max = linear_d.cwiseAbs().maxCoeff();
-    if (!(linear_max > 0.0) || !std::isfinite(linear_max)) {
+    // Column-equilibrate linear_d = equilibrated * diag(col_scales) so valid
+    // non-uniform scales (e.g. (10000, 0.005, 0.005)) or extreme uniform scales
+    // (1e100 / 1e-100) do not artificially collapse determinant/pivot checks.
+    double col_scales[3];
+    Eigen::Matrix3d equilibrated;
+    for (int c = 0; c < 3; ++c) {
+        const double col_max = linear_d.col(c).cwiseAbs().maxCoeff();
+        if (!(col_max > 0.0) || !std::isfinite(col_max)) {
+            return Eigen::Matrix3f::Identity();
+        }
+        col_scales[c] = col_max;
+        for (int r = 0; r < 3; ++r) {
+            equilibrated(r, c) = linear_d(r, c) / col_max;
+        }
+    }
+
+    Eigen::FullPivLU<Eigen::Matrix3d> lu(equilibrated);
+    lu.setThreshold(1.0e-12);
+    if (!lu.isInvertible()) {
         return Eigen::Matrix3f::Identity();
     }
-    const Matrix3d scaled_linear = detail::ScaleByMaxAbs(linear_d, linear_max);
-    const double det = scaled_linear.determinant();
-    if (!std::isfinite(det) || std::abs(det) <= 1.0e-12) {
+    const Eigen::Matrix3d inv_equilibrated = lu.inverse();
+    if (!inv_equilibrated.allFinite()) {
         return Eigen::Matrix3f::Identity();
     }
-    const Matrix3d inv_scaled_t = scaled_linear.inverse().transpose();
-    if (!inv_scaled_t.allFinite()) {
+    const double residual =
+            (equilibrated * inv_equilibrated - Eigen::Matrix3d::Identity()).cwiseAbs().maxCoeff();
+    if (!std::isfinite(residual) || residual > 1.0e-3) {
         return Eigen::Matrix3f::Identity();
     }
-    const double inv_max = inv_scaled_t.cwiseAbs().maxCoeff();
+
+    // (linear_d^{-1})^T = (equilibrated^{-1})^T * diag(1 / col_scales).
+    // Pre-multiplying by min_col > 0 keeps column weights in (0, 1] without
+    // overflow and preserves exact sign (including reflections with det < 0).
+    const double min_col = std::min(col_scales[0], std::min(col_scales[1], col_scales[2]));
+    const double max_col = std::max(col_scales[0], std::max(col_scales[1], col_scales[2]));
+    Eigen::Matrix3d scaled_inv_t;
+    for (int c = 0; c < 3; ++c) {
+        const double col_weight = min_col / col_scales[c];
+        for (int r = 0; r < 3; ++r) {
+            scaled_inv_t(r, c) = inv_equilibrated(c, r) * col_weight;
+        }
+    }
+    if (!scaled_inv_t.allFinite()) {
+        return Eigen::Matrix3f::Identity();
+    }
+    const double inv_max = scaled_inv_t.cwiseAbs().maxCoeff();
     if (!(inv_max > 0.0) || !std::isfinite(inv_max)) {
         return Eigen::Matrix3f::Identity();
     }
-    if (linear_max >= static_cast<double>(kMinGpuRescaleThreshold) &&
-        linear_max <= static_cast<double>(kMaxGpuMatrixEntry)) {
-        const double unscaled_max = inv_max / linear_max;
+
+    if (min_col >= static_cast<double>(kMinGpuRescaleThreshold) &&
+        max_col <= static_cast<double>(kMaxGpuMatrixEntry)) {
+        const double unscaled_max = inv_max / min_col;
         if (unscaled_max >= static_cast<double>(kMinGpuRescaleThreshold) &&
             unscaled_max <= static_cast<double>(kMaxGpuMatrixEntry)) {
-            return detail::ScaleByMaxAbs(inv_scaled_t, linear_max).template cast<float>();
+            const Eigen::Matrix3d unscaled_inv_t = detail::ScaleByMaxAbs(scaled_inv_t, min_col);
+            if (unscaled_inv_t.allFinite()) {
+                return unscaled_inv_t.cast<float>();
+            }
         }
     }
-    return detail::ScaleByMaxAbs(inv_scaled_t, inv_max).template cast<float>();
+    return detail::ScaleByMaxAbs(scaled_inv_t, inv_max).cast<float>();
 }
 
 // Affine Matrix4 (model, view): preserves linear 3x3 when representable and

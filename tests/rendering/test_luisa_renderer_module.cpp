@@ -1507,4 +1507,250 @@ TEST(LuisaRendererGpu, HomogeneousUnprojectionAndNearPointLightMatchOpenGL) {
     }
 }
 
+TEST(LuisaRendererGpu, ScaledNonUniformAndLargeScaleNormalsAndTangentsMatchOpenGL) {
+    const char* run_gpu_test = std::getenv("GOBOT_RUN_LUISA_GPU_TEST");
+    if (run_gpu_test == nullptr || std::string{run_gpu_test} != "1") {
+        GTEST_SKIP() << "Set GOBOT_RUN_LUISA_GPU_TEST=1 on a CUDA runner.";
+    }
+    ASSERT_EQ(setenv("GOBOT_LUISA_RENDERER_LIBRARY", GOBOT_TEST_LUISA_MODULE_PATH, 1), 0);
+
+    HeadlessRenderContext context;
+    ASSERT_TRUE(context.Initialize()) << context.GetLastError();
+
+    auto delete_node = [](Node3D* node) {
+        if (node != nullptr) {
+            Object::Delete(node);
+        }
+    };
+    std::unique_ptr<Node3D, decltype(delete_node)> root(Object::New<Node3D>(), delete_node);
+    root->SetName("World");
+
+    auto* env = Object::New<Environment3D>();
+    env->SetSkyColor({0.4f, 0.5f, 0.6f, 1.0f});
+    env->SetGroundColor({0.1f, 0.1f, 0.1f, 1.0f});
+    env->SetAmbientIntensity(0.2);
+    env->SetExposure(1.0);
+    env->SetEnvironmentIntensity(1.0);
+    root->AddChild(env);
+
+    auto* light = Object::New<DirectionalLight3D>();
+    light->SetName("Sun");
+    light->SetColor({1.0f, 1.0f, 1.0f, 1.0f});
+    light->SetIntensity(1.5);
+    light->SetShadowEnabled(false);
+    light->SetQuaternion(Quaternion(AngleAxis(Math_PI * 0.5, Vector3::UnitX())));
+    root->AddChild(light);
+
+    MeshSurfaceData base_surface;
+    base_surface.vertices = {{-2.0, 0.0, -2.0}, {2.0, 0.0, -2.0}, {2.0, 0.0, 2.0}, {-2.0, 0.0, 2.0}};
+    base_surface.indices = {0, 1, 2, 0, 2, 3};
+    base_surface.normals = {{0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}};
+    base_surface.tangents = {{1.0, 0.0, 0.0, 1.0}, {1.0, 0.0, 0.0, 1.0},
+                             {1.0, 0.0, 0.0, 1.0}, {1.0, 0.0, 0.0, 1.0}};
+    base_surface.uv0 = {{0.0, 0.0}, {1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}};
+
+    auto material = MakeRef<PBRMaterial3D>();
+    material->SetAlbedo({0.8f, 0.8f, 0.8f, 1.0f});
+    material->SetRoughness(0.6);
+    material->SetDoubleSided(true);
+
+    auto* quad_node = Object::New<MeshInstance3D>();
+    quad_node->SetName("Quad");
+    quad_node->SetMaterial(material);
+    root->AddChild(quad_node);
+
+    constexpr int width = 33;
+    constexpr int height = 33;
+    const int total_pixels = width * height;
+    const std::size_t center = static_cast<std::size_t>(height / 2) * width + (width / 2);
+
+    Camera3D camera;
+    camera.SetPerspective(55.0, 0.1, 20.0);
+    camera.SetAspect(1.0);
+    camera.SetViewMatrix({0.0, -3.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
+    const RenderViewSnapshot view = CaptureRenderViewSnapshot(camera);
+
+    RenderProductDesc cuda_desc;
+    cuda_desc.width = width;
+    cuda_desc.height = height;
+    cuda_desc.device = RenderDevice::Cuda;
+    cuda_desc.mode = RenderProductMode::Minimal;
+    cuda_desc.outputs = {RenderOutputType::Rgb, RenderOutputType::LinearDepth, RenderOutputType::WorldNormal};
+    RenderProduct cuda_product(cuda_desc);
+
+    RenderProductDesc gl_desc = cuda_desc;
+    gl_desc.device = RenderDevice::Cpu;
+    RenderProduct gl_product(gl_desc);
+
+    auto capture_center = [&](RenderProduct& prod,
+                              bool is_cuda,
+                              Eigen::Vector3f* out_normal,
+                              std::array<std::uint8_t, 3>* out_rgb,
+                              float* out_depth) {
+        const auto frame = prod.Capture(CaptureRenderSceneSnapshot(root.get()), view);
+        ASSERT_NE(frame, nullptr);
+        std::vector<float> depth(static_cast<std::size_t>(total_pixels));
+        std::vector<float> normal(static_cast<std::size_t>(total_pixels) * 3u);
+        std::vector<std::uint8_t> rgb(static_cast<std::size_t>(total_pixels) * 3u);
+        if (is_cuda) {
+            ASSERT_TRUE(frame->Get(RenderOutputType::LinearDepth)
+                                ->CopyToHost(depth.data(), depth.size() * sizeof(float)));
+            ASSERT_TRUE(frame->Get(RenderOutputType::WorldNormal)
+                                ->CopyToHost(normal.data(), normal.size() * sizeof(float)));
+            ASSERT_TRUE(frame->Get(RenderOutputType::Rgb)->CopyToHost(rgb.data(), rgb.size()));
+        } else {
+            std::memcpy(depth.data(),
+                        frame->Get(RenderOutputType::LinearDepth)->GetData(),
+                        depth.size() * sizeof(float));
+            std::memcpy(normal.data(),
+                        frame->Get(RenderOutputType::WorldNormal)->GetData(),
+                        normal.size() * sizeof(float));
+            std::memcpy(rgb.data(),
+                        frame->Get(RenderOutputType::Rgb)->GetData(),
+                        rgb.size());
+        }
+        *out_depth = depth[center];
+        *out_normal = Eigen::Vector3f{normal[center * 3u + 0u],
+                                      normal[center * 3u + 1u],
+                                      normal[center * 3u + 2u]};
+        *out_rgb = {rgb[center * 3u + 0u], rgb[center * 3u + 1u], rgb[center * 3u + 2u]};
+    };
+
+    // 1. 30 deg X-rotated quad across normal, anisotropic (10000, 0.005, 0.005),
+    //    and large uniform scales (1e5, 1e10): OpenGL & Luisa CUDA WorldNormal and RGB match.
+    const Eigen::Vector3f expected_rot_normal{
+            0.0f, -static_cast<float>(std::cos(Math_PI / 6.0)),
+            -static_cast<float>(std::sin(Math_PI / 6.0))};
+    std::array<std::uint8_t, 3> baseline_rgb{};
+    bool has_baseline = false;
+    for (const auto [sx, sy] : std::array<std::pair<double, double>, 5>{
+                 {{1.0, 1.0}, {10000.0, 0.02}, {10000.0, 0.005}, {1.0e5, 1.0e5}, {1.0e10, 1.0e10}}}) {
+        auto mesh = MakeRef<ArrayMesh>();
+        MeshSurfaceData surf = base_surface;
+        for (auto& v : surf.vertices) {
+            v.x() /= static_cast<RealType>(sx);
+            v.z() /= static_cast<RealType>(sy);
+        }
+        mesh->SetSurfaces({surf});
+        quad_node->SetMesh(mesh);
+        quad_node->SetQuaternion(Quaternion(AngleAxis(Math_PI / 6.0, Vector3::UnitX())));
+        quad_node->SetScale({static_cast<RealType>(sx),
+                             static_cast<RealType>(sy),
+                             static_cast<RealType>(sy)});
+
+        Eigen::Vector3f gl_normal{}, cuda_normal{};
+        std::array<std::uint8_t, 3> gl_rgb{}, cuda_rgb{};
+        float gl_depth = 0.0f, cuda_depth = 0.0f;
+        capture_center(gl_product, false, &gl_normal, &gl_rgb, &gl_depth);
+        capture_center(cuda_product, true, &cuda_normal, &cuda_rgb, &cuda_depth);
+
+        EXPECT_NEAR(gl_depth, 3.0f, 1.0e-2f) << "sx=" << sx << " sy=" << sy;
+        EXPECT_NEAR(cuda_depth, 3.0f, 1.0e-2f) << "sx=" << sx << " sy=" << sy;
+        EXPECT_NEAR(gl_normal.x(), expected_rot_normal.x(), 1.0e-2f) << "sx=" << sx << " sy=" << sy;
+        EXPECT_NEAR(gl_normal.y(), expected_rot_normal.y(), 1.0e-2f) << "sx=" << sx << " sy=" << sy;
+        EXPECT_NEAR(gl_normal.z(), expected_rot_normal.z(), 1.0e-2f) << "sx=" << sx << " sy=" << sy;
+        EXPECT_NEAR(cuda_normal.x(), expected_rot_normal.x(), 1.0e-2f) << "sx=" << sx << " sy=" << sy;
+        EXPECT_NEAR(cuda_normal.y(), expected_rot_normal.y(), 1.0e-2f) << "sx=" << sx << " sy=" << sy;
+        EXPECT_NEAR(cuda_normal.z(), expected_rot_normal.z(), 1.0e-2f) << "sx=" << sx << " sy=" << sy;
+        for (int c = 0; c < 3; ++c) {
+            EXPECT_LE(std::abs(static_cast<int>(gl_rgb[c]) - static_cast<int>(cuda_rgb[c])), 2)
+                    << "sx=" << sx << " sy=" << sy << " c=" << c;
+        }
+        if (!has_baseline) {
+            baseline_rgb = gl_rgb;
+            has_baseline = true;
+        } else {
+            for (int c = 0; c < 3; ++c) {
+                EXPECT_LE(std::abs(static_cast<int>(gl_rgb[c]) - static_cast<int>(baseline_rgb[c])), 2)
+                        << "sx=" << sx << " sy=" << sy << " c=" << c;
+                EXPECT_LE(std::abs(static_cast<int>(cuda_rgb[c]) - static_cast<int>(baseline_rgb[c])), 2)
+                        << "sx=" << sx << " sy=" << sy << " c=" << c;
+            }
+        }
+    }
+
+    // 2. Smooth custom vertex normals distinct from geometric face normal must be
+    //    preserved across large uniform scales (1e5, 1e10) on BOTH OpenGL and Luisa CUDA.
+    quad_node->SetQuaternion(Quaternion::Identity());
+    const Vector3 custom_vertex_normal{0.25, -std::sqrt(1.0 - 0.25 * 0.25), 0.0};
+    for (const double s : {1.0, 1.0e5, 1.0e10}) {
+        auto mesh = MakeRef<ArrayMesh>();
+        MeshSurfaceData surf = base_surface;
+        for (auto& v : surf.vertices) {
+            v.x() /= static_cast<RealType>(s);
+            v.z() /= static_cast<RealType>(s);
+        }
+        surf.normals = {custom_vertex_normal, custom_vertex_normal,
+                        custom_vertex_normal, custom_vertex_normal};
+        mesh->SetSurfaces({surf});
+        quad_node->SetMesh(mesh);
+        quad_node->SetScale({static_cast<RealType>(s),
+                             static_cast<RealType>(s),
+                             static_cast<RealType>(s)});
+
+        Eigen::Vector3f gl_normal{}, cuda_normal{};
+        std::array<std::uint8_t, 3> gl_rgb{}, cuda_rgb{};
+        float gl_depth = 0.0f, cuda_depth = 0.0f;
+        capture_center(gl_product, false, &gl_normal, &gl_rgb, &gl_depth);
+        capture_center(cuda_product, true, &cuda_normal, &cuda_rgb, &cuda_depth);
+        EXPECT_NEAR(gl_normal.x(), 0.25f, 1.0e-2f) << "scale=" << s;
+        EXPECT_NEAR(gl_normal.y(), static_cast<float>(custom_vertex_normal.y()), 1.0e-2f) << "scale=" << s;
+        EXPECT_NEAR(cuda_normal.x(), 0.25f, 1.0e-2f) << "scale=" << s;
+        EXPECT_NEAR(cuda_normal.y(), static_cast<float>(custom_vertex_normal.y()), 1.0e-2f) << "scale=" << s;
+    }
+
+    // 3. Normal-map tangent scaling parity at 1.0 and 1e-5, plus zero-tangent sentinel.
+    auto tilted_normal_img = MakeRef<Image>(2, 2, false, ImageFormat::RGBA8);
+    for (int y = 0; y < 2; ++y) {
+        for (int x = 0; x < 2; ++x) {
+            tilted_normal_img->SetPixel(x, y, Color{0.75f, 0.5f, 0.85f, 1.0f});
+        }
+    }
+    material->SetNormalTexture(MakeRef<Texture2D>(tilted_normal_img));
+    material->SetNormalScale(1.0);
+    for (const double s : {1.0, 1.0e-5}) {
+        auto mesh = MakeRef<ArrayMesh>();
+        MeshSurfaceData surf = base_surface;
+        for (auto& v : surf.vertices) {
+            v.x() /= static_cast<RealType>(s);
+            v.z() /= static_cast<RealType>(s);
+        }
+        mesh->SetSurfaces({surf});
+        quad_node->SetMesh(mesh);
+        quad_node->SetScale({static_cast<RealType>(s),
+                             static_cast<RealType>(s),
+                             static_cast<RealType>(s)});
+
+        Eigen::Vector3f gl_normal{}, cuda_normal{};
+        std::array<std::uint8_t, 3> gl_rgb{}, cuda_rgb{};
+        float gl_depth = 0.0f, cuda_depth = 0.0f;
+        capture_center(gl_product, false, &gl_normal, &gl_rgb, &gl_depth);
+        capture_center(cuda_product, true, &cuda_normal, &cuda_rgb, &cuda_depth);
+        EXPECT_GT(gl_normal.x(), 0.45f) << "scale=" << s;
+        EXPECT_GT(cuda_normal.x(), 0.45f) << "scale=" << s;
+        EXPECT_NEAR(gl_normal.x(), cuda_normal.x(), 2.0e-2f) << "scale=" << s;
+        EXPECT_NEAR(gl_normal.y(), cuda_normal.y(), 2.0e-2f) << "scale=" << s;
+        EXPECT_NEAR(gl_normal.z(), cuda_normal.z(), 2.0e-2f) << "scale=" << s;
+    }
+
+    {
+        auto mesh = MakeRef<ArrayMesh>();
+        MeshSurfaceData surf = base_surface;
+        surf.tangents = {{0.0, 0.0, 0.0, 0.0}, {0.0, 0.0, 0.0, 0.0},
+                         {0.0, 0.0, 0.0, 0.0}, {0.0, 0.0, 0.0, 0.0}};
+        mesh->SetSurfaces({surf});
+        quad_node->SetMesh(mesh);
+        quad_node->SetScale({1.0, 1.0, 1.0});
+        Eigen::Vector3f gl_normal{}, cuda_normal{};
+        std::array<std::uint8_t, 3> gl_rgb{}, cuda_rgb{};
+        float gl_depth = 0.0f, cuda_depth = 0.0f;
+        capture_center(gl_product, false, &gl_normal, &gl_rgb, &gl_depth);
+        capture_center(cuda_product, true, &cuda_normal, &cuda_rgb, &cuda_depth);
+        EXPECT_NEAR(gl_normal.x(), 0.0f, 1.0e-2f);
+        EXPECT_NEAR(gl_normal.y(), -1.0f, 1.0e-2f);
+        EXPECT_NEAR(cuda_normal.x(), 0.0f, 1.0e-2f);
+        EXPECT_NEAR(cuda_normal.y(), -1.0f, 1.0e-2f);
+    }
+}
+
 } // namespace gobot
