@@ -130,6 +130,11 @@ def main() -> int:
     package_root = Path(gobot.__file__).resolve().parent
     verify_payload(package_root)
 
+    if gobot.get_build_real_precision() != "f64":
+        raise RuntimeError(
+            f"installed wheel must be built in f64 precision, got {gobot.get_build_real_precision()!r}"
+        )
+
     if gobot.render.RenderBuffer is not gobot._core.RenderBuffer:
         raise RuntimeError("gobot.render.RenderBuffer does not expose the native wheel type")
     if gobot.render.RenderFrame is not gobot._core.RenderFrame:
@@ -244,7 +249,12 @@ def Xform "World"
         env=scene_export_env,
     )
     info_doc = json.loads(scene_export_info.stdout)
-    if not info_doc.get("ok") or info_doc.get("build_real_precision") not in {"f32", "f64"}:
+    if (
+        not info_doc.get("ok")
+        or info_doc.get("build_real_precision") != "f64"
+        or info_doc.get("is_double_precision_build") is not True
+        or info_doc.get("real_t_bytes") != 8
+    ):
         raise RuntimeError(f"unexpected gobot_scene_export info payload: {info_doc!r}")
 
     bundle_run_bin = bundle_run_launcher._find_bundle_run_executable()
@@ -261,7 +271,12 @@ def Xform "World"
         env=bundle_run_env,
     )
     bundle_info_doc = json.loads(bundle_run_info.stdout)
-    if not bundle_info_doc.get("ok") or bundle_info_doc.get("build_real_precision") not in {"f32", "f64"}:
+    if (
+        not bundle_info_doc.get("ok")
+        or bundle_info_doc.get("build_real_precision") != "f64"
+        or bundle_info_doc.get("is_double_precision_build") is not True
+        or bundle_info_doc.get("real_t_bytes") != 8
+    ):
         raise RuntimeError(f"unexpected gobot_bundle_run info payload: {bundle_info_doc!r}")
 
     unexpected_missing: dict[str, set[str]] = {}

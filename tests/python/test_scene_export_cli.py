@@ -243,9 +243,11 @@ def test_live_native_binary_info_if_configured() -> None:
     assert doc["ok"] is True
     assert doc["schema_version"] == 1
     assert doc["bundle_format_version"] == 1
-    assert doc["build_real_precision"] in {"f32", "f64"}
+    assert doc["build_real_precision"] == "f64"
+    assert doc["is_double_precision_build"] is True
+    assert doc["real_t_bytes"] == 8
     assert isinstance(doc["mujoco_enabled"], bool)
-    assert doc["capabilities"]["strict_f64_export"] == (doc["build_real_precision"] == "f64")
+    assert doc["capabilities"]["strict_f64_export"] is True
     assert doc["capabilities"]["verify_f64_bundle"] is True
     assert doc["capabilities"]["diff_f64_bundle"] is True
 

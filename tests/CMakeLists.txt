@@ -717,6 +717,23 @@ set_tests_properties(test_python_build_backend
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
 )
 
+set(GOBOT_PRECISION_CONTRACT_TEST_ENV
+        "${GOBOT_PYTHON_TEST_ENV};CUDA_VISIBLE_DEVICES=;PYTEST_DISABLE_PLUGIN_AUTOLOAD=1;GOBOT_TEST_CMAKE_EXECUTABLE=${CMAKE_COMMAND}")
+if(GOB_BUILD_MUJOCO)
+    string(APPEND GOBOT_PRECISION_CONTRACT_TEST_ENV ";GOBOT_TEST_EXPECT_MUJOCO=1")
+endif()
+add_test(
+        NAME test_python_precision_contract
+        COMMAND ${Python3_EXECUTABLE} -S
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/run_required_pytest.py -q
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_precision_contract.py
+)
+set_tests_properties(test_python_precision_contract
+        PROPERTIES
+            ENVIRONMENT "${GOBOT_PRECISION_CONTRACT_TEST_ENV}"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
+
 add_test(
         NAME test_python_release_wheel
         COMMAND ${Python3_EXECUTABLE} -S

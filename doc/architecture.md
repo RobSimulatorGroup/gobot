@@ -197,8 +197,8 @@ submodules:
   ProxSuite headers under `3rdparty/proxsuite/` (private to `gobot_core`, never
   installed publicly).
 - **Strict IEEE-754 `f64` & symbol isolation**: precision control units under
-  `src/gobot/control/` are permanently fixed at `double` (never parameterized
-  by `GOB_REAL_T_IS_DOUBLE`), compiled with `-ffp-contract=off -fno-fast-math`
+  `src/gobot/control/` are permanently fixed at `double` (independent of engine
+  headers and build targets), compiled with `-ffp-contract=off -fno-fast-math`
   while preserving explicit `std::fma()`, and linked with hidden default symbol
   visibility plus an anonymous symbol version script (`cmake/gobot_control.version`)
   so only explicit `gobot_*` C ABI symbols (`GOBOT_CONTROL_API`) are exported.

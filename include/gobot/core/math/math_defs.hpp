@@ -124,15 +124,13 @@ enum class Axis
 
 
 /**
- * The "Real" type is an abstract type used for real numbers, such as 1.5,
- * in contrast to integer numbers. Precision can be controlled with the
- * presence or absence of the REAL_T_IS_DOUBLE define.
+ * The "Real" type is Gobot's authoritative scalar type for scene transforms,
+ * kinematics, physics, planning, and control (IEEE-754 double precision).
+ * GPU rendering and RL batch interfaces narrow explicitly to float32 at
+ * their boundaries.
  */
-#ifdef REAL_T_IS_DOUBLE
 using RealType = double;
-#else
-using RealType = float;
-#endif
+static_assert(sizeof(RealType) == 8, "Gobot RealType must be 64-bit IEEE-754 double.");
 
 template <typename _Scalar = RealType>
 struct MatrixData {

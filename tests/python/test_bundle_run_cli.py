@@ -243,7 +243,9 @@ def test_live_native_binary_info_if_configured() -> None:
     assert doc["tool"] == "gobot_bundle_run"
     assert doc["schema_version"] == 1
     assert doc["bundle_format_version"] == 1
-    assert doc["build_real_precision"] in {"f32", "f64"}
+    assert doc["build_real_precision"] == "f64"
+    assert doc["is_double_precision_build"] is True
+    assert doc["real_t_bytes"] == 8
     assert isinstance(doc["mujoco_enabled"], bool)
     assert doc["capabilities"]["verify_bundle_manifest"] is True
     assert doc["capabilities"]["run_f64_bundle"] == doc["mujoco_enabled"]
