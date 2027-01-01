@@ -17,6 +17,7 @@ from gobot.ipc import CompiledIpcSceneArtifact
 from gobot.sim.providers import CompiledMuJoCoIpcArtifact
 
 from libuipc_test_scenes import TEST_SCENE_NAMES, build_libuipc_test_scene
+from scene_repro_test_utils import assert_authored_scene_matches
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,21 +27,12 @@ SCENE_NAMES = ("fr3_brick_grasp.jscn",)
 
 
 def _assert_authored_scene_matches(actual, expected):
-    def compare(a, b, path):
-        if isinstance(a, dict):
-            assert a.keys() == b.keys(), (path, a.keys() - b.keys(), b.keys() - a.keys())
-            for key in a:
-                compare(a[key], b[key], path + "/" + key)
-        elif isinstance(a, list):
-            assert len(a) == len(b), path
-            for index, (first, second) in enumerate(zip(a, b, strict=True)):
-                compare(first, second, path + f"/{index}")
-        elif isinstance(a, float):
-            # A single float32 ULP can differ after URDF transform decomposition.
-            assert math.isclose(a, b, rel_tol=1e-7, abs_tol=1e-7), path
-        else:
-            assert a == b, path
-    compare(actual, expected, "scene")
+    assert_authored_scene_matches(
+        actual,
+        expected,
+        f32_float_tol=1.0e-7,
+        f64_derived_transform_properties=frozenset({"scale", "rotation_degrees"}),
+    )
 
 
 def _load_builder():

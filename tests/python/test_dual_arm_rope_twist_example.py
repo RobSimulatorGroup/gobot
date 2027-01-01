@@ -33,6 +33,7 @@ except ModuleNotFoundError as error:
 
 import gobot
 from gobot.sim.providers import CompiledMuJoCoIpcArtifact
+from scene_repro_test_utils import assert_authored_scene_matches
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -114,21 +115,13 @@ def test_scene_is_reproducible() -> None:
         generated = builder.build_scene(output)
         actual = json.loads(generated.read_text())
         expected = json.loads(SCENE.read_text())
-        # Quaternion decomposition can differ by a few float32 ULPs across
-        # builds. Degree-valued rotations need relative tolerance as well.
-        # Only these transform fields permit roundoff; other data stays exact.
-        tolerance = 8 * np.finfo(np.float32).eps
-        for new, old in zip(actual["__NODES__"], expected["__NODES__"], strict=True):
-            for key in ("scale", "rotation_degrees"):
-                if key in old["properties"] and key in new["properties"]:
-                    lhs = new["properties"][key]["matrix_data"]["storage"]
-                    rhs = old["properties"][key]["matrix_data"]["storage"]
-                    np.testing.assert_allclose(
-                        lhs, rhs, rtol=tolerance, atol=tolerance,
-                        err_msg=f"{old['name']}/{key}",
-                    )
-                    new["properties"][key]["matrix_data"]["storage"] = rhs
-        assert actual == expected
+        assert_authored_scene_matches(
+            actual,
+            expected,
+            f32_derived_node_properties=frozenset({"scale", "rotation_degrees"}),
+            f32_rotation_use_matrix=False,
+            f64_derived_transform_properties=frozenset({"scale", "rotation_degrees"}),
+        )
         assert {
             path.name for path in output.iterdir() if path.is_file()
         } == {

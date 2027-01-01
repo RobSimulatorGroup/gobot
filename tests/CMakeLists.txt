@@ -851,6 +851,16 @@ set_tests_properties(test_python_libuipc_provider
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
 )
 add_test(
+        NAME test_python_scene_repro_test_utils
+        COMMAND ${Python3_EXECUTABLE} -S
+                ${CMAKE_CURRENT_SOURCE_DIR}/python/test_scene_repro_test_utils.py
+)
+set_tests_properties(test_python_scene_repro_test_utils
+        PROPERTIES
+            ENVIRONMENT "${GOBOT_PYTHON_TEST_ENV}"
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
+add_test(
         NAME test_python_libuipc_examples
         COMMAND ${Python3_EXECUTABLE} -S
                 ${CMAKE_CURRENT_SOURCE_DIR}/python/test_libuipc_examples.py

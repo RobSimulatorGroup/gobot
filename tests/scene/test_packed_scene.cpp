@@ -2587,10 +2587,11 @@ TEST(TestPackedScene, p13d_override_rejects_non_finite_and_overflow_numeric_valu
     auto* src_cam = Object::New<Camera3D>();
     src_cam->SetName("Cam");
     src_cam->SetFovy(75.0);
+    src_cam->SetImageWidth(640);
     src_root->AddChild(src_cam);
     auto* src_light = Object::New<DirectionalLight3D>();
     src_light->SetName("Sun");
-    src_light->SetIntensity(2.0f);
+    src_light->SetIntensity(static_cast<RealType>(2.0));
     src_root->AddChild(src_light);
     auto* src_mesh = Object::New<MeshInstance3D>();
     src_mesh->SetName("Mesh");
@@ -2641,9 +2642,75 @@ TEST(TestPackedScene, p13d_override_rejects_non_finite_and_overflow_numeric_valu
     EXPECT_FLOAT_EQ(mesh->GetSurfaceColor().red(), 0.2f);
     EXPECT_FALSE(inst->HasPropertyOverride(NodePath("Mesh"), "surface_color"));
 
-    EXPECT_FALSE(inst->SetPropertyOverride(NodePath("Sun"), "intensity", Variant(1.0e60)));
-    EXPECT_FLOAT_EQ(light->GetIntensity(), 2.0f);
+    // Fixed-width int32_t overflow (4294967296 -> image_width) is rejected atomically in both f32 and f64.
+    EXPECT_FALSE(inst->SetPropertyOverride(
+            NodePath("Cam"), "image_width", Variant(std::int64_t{4294967296LL})));
+    EXPECT_FALSE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            cam->GetInstanceId(), "image_width", Variant(std::int64_t{4294967296LL}))));
+    EXPECT_FALSE(stack.CanUndo());
+    EXPECT_EQ(cam->GetImageWidth(), 640);
+    EXPECT_FALSE(inst->HasPropertyOverride(NodePath("Cam"), "image_width"));
+
+    // Non-finite values on DirectionalLight3D::intensity are always rejected atomically.
+    EXPECT_FALSE(inst->SetPropertyOverride(NodePath("Sun"), "intensity", Variant(nan_val)));
+    EXPECT_FALSE(inst->SetPropertyOverride(NodePath("Sun"), "intensity", Variant(inf_val)));
+    EXPECT_FALSE(inst->SetPropertyOverride(NodePath("Sun"), "intensity", Variant(-inf_val)));
+    EXPECT_FALSE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+            light->GetInstanceId(), "intensity", Variant(inf_val))));
+    EXPECT_FALSE(stack.CanUndo());
+    EXPECT_DOUBLE_EQ(static_cast<double>(light->GetIntensity()), 2.0);
     EXPECT_FALSE(inst->HasPropertyOverride(NodePath("Sun"), "intensity"));
+
+    // DirectionalLight3D::intensity is RealType: 1e60 overflows float in f32 (rejected atomically)
+    // but is a valid finite double in f64 (accepted with exact readback, atomic failure isolation, and Undo/Redo).
+    if constexpr (std::is_same_v<RealType, float>) {
+        EXPECT_FALSE(inst->SetPropertyOverride(NodePath("Sun"), "intensity", Variant(1.0e60)));
+        EXPECT_FALSE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                light->GetInstanceId(), "intensity", Variant(1.0e60))));
+        EXPECT_FALSE(stack.CanUndo());
+        EXPECT_DOUBLE_EQ(static_cast<double>(light->GetIntensity()), 2.0);
+        EXPECT_FALSE(inst->HasPropertyOverride(NodePath("Sun"), "intensity"));
+    } else {
+        ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                light->GetInstanceId(), "intensity", Variant(1.0e60))));
+        EXPECT_TRUE(std::isfinite(light->GetIntensity()));
+        EXPECT_DOUBLE_EQ(light->GetIntensity(), 1.0e60);
+        PropertyOverride intensity_rec;
+        ASSERT_TRUE(inst->TryGetPropertyOverrideRecord(NodePath("Sun"), "intensity", &intensity_rec));
+        EXPECT_EQ(intensity_rec.status, PropertyOverrideStatus::Applied);
+        EXPECT_DOUBLE_EQ(intensity_rec.value.get_value<double>(), 1.0e60);
+
+        // A rejected non-finite edit leaves the valid f64 value and undo stack intact.
+        EXPECT_FALSE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
+                light->GetInstanceId(), "intensity", Variant(nan_val))));
+        EXPECT_DOUBLE_EQ(light->GetIntensity(), 1.0e60);
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_DOUBLE_EQ(light->GetIntensity(), 2.0);
+        EXPECT_FALSE(inst->HasPropertyOverride(NodePath("Sun"), "intensity"));
+
+        ASSERT_TRUE(stack.Redo());
+        EXPECT_DOUBLE_EQ(light->GetIntensity(), 1.0e60);
+        EXPECT_TRUE(inst->HasPropertyOverride(NodePath("Sun"), "intensity"));
+
+        ASSERT_TRUE(stack.Undo());
+        EXPECT_DOUBLE_EQ(light->GetIntensity(), 2.0);
+        EXPECT_FALSE(inst->HasPropertyOverride(NodePath("Sun"), "intensity"));
+
+        // Direct override + Pack/Instantiate roundtrip preserves exact large finite double.
+        ASSERT_TRUE(inst->SetPropertyOverride(NodePath("Sun"), "intensity", Variant(1.0e60)));
+        EXPECT_DOUBLE_EQ(light->GetIntensity(), 1.0e60);
+        auto repacked = MakeRef<PackedScene>();
+        ASSERT_TRUE(repacked->Pack(inst));
+        auto* reloaded = Object::PointerCastTo<Node3D>(repacked->Instantiate());
+        ASSERT_NE(reloaded, nullptr);
+        auto* reloaded_light = Object::PointerCastTo<DirectionalLight3D>(reloaded->GetNodeOrNull(NodePath("Sun")));
+        ASSERT_NE(reloaded_light, nullptr);
+        EXPECT_DOUBLE_EQ(reloaded_light->GetIntensity(), 1.0e60);
+        Object::Delete(reloaded);
+        ASSERT_TRUE(inst->ClearPropertyOverride(NodePath("Sun"), "intensity"));
+        light->SetIntensity(2.0);
+    }
 
     // 4. SetNode3DTransformCommand also rejects non-finite transforms before touching node state.
     Affine3 bad_transform = Affine3::Identity();
