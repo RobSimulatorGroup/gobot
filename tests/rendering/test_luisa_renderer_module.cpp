@@ -998,4 +998,270 @@ TEST(LuisaRendererGpu, ViewportDepthPrepassWritesAlphaMaskedDepthBuffer) {
     EXPECT_LT(depth_buffer[left_px], depth_buffer[right_px]);
 }
 
+TEST(LuisaRendererGpu, ExtremePhotometricAndExposureSaturateWithoutNanAndPreserveDouble) {
+    const char* run_gpu_test = std::getenv("GOBOT_RUN_LUISA_GPU_TEST");
+    if (run_gpu_test == nullptr || std::string{run_gpu_test} != "1") {
+        GTEST_SKIP() << "Set GOBOT_RUN_LUISA_GPU_TEST=1 on a CUDA runner.";
+    }
+    ASSERT_EQ(setenv("GOBOT_LUISA_RENDERER_LIBRARY", GOBOT_TEST_LUISA_MODULE_PATH, 1), 0);
+
+    HeadlessRenderContext context;
+    ASSERT_TRUE(context.Initialize()) << context.GetLastError();
+    RenderServer* render_server = RenderServer::GetInstance();
+    ASSERT_NE(render_server, nullptr);
+
+    auto delete_node = [](Node3D* node) {
+        if (node != nullptr) {
+            Object::Delete(node);
+        }
+    };
+    std::unique_ptr<Node3D, decltype(delete_node)> root(Object::New<Node3D>(), delete_node);
+    root->SetName("World");
+
+    auto* env = Object::New<Environment3D>();
+    env->SetSkyColor({0.4f, 0.5f, 0.6f, 1.0f});
+    env->SetGroundColor({0.1f, 0.1f, 0.1f, 1.0f});
+    env->SetAmbientIntensity(0.2);
+    env->SetExposure(1.0);
+    env->SetEnvironmentIntensity(1.0);
+    root->AddChild(env);
+
+    auto* light = Object::New<DirectionalLight3D>();
+    light->SetName("Sun");
+    light->SetColor({1.0f, 1.0f, 1.0f, 1.0f});
+    light->SetIntensity(1.5);
+    light->SetShadowEnabled(false);
+    light->SetQuaternion(Quaternion(AngleAxis(Math_PI * 0.5, Vector3::UnitX())));
+    root->AddChild(light);
+
+    auto quad_mesh = MakeRef<ArrayMesh>();
+    MeshSurfaceData surface;
+    surface.vertices = {{-2.0, 0.0, -2.0}, {2.0, 0.0, -2.0}, {2.0, 0.0, 2.0}, {-2.0, 0.0, 2.0}};
+    surface.indices = {0, 1, 2, 0, 2, 3};
+    surface.normals = {{0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}};
+    surface.tangents = {{1.0, 0.0, 0.0, 1.0}, {1.0, 0.0, 0.0, 1.0},
+                        {1.0, 0.0, 0.0, 1.0}, {1.0, 0.0, 0.0, 1.0}};
+    surface.uv0 = {{0.0, 0.0}, {1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}};
+    quad_mesh->SetSurfaces({surface});
+
+    auto normal_img = MakeRef<Image>(2, 2, false, ImageFormat::RGBA8);
+    for (int y = 0; y < 2; ++y) {
+        for (int x = 0; x < 2; ++x) {
+            normal_img->SetPixel(x, y, Color{0.5f, 0.5f, 1.0f, 1.0f});
+        }
+    }
+    auto material = MakeRef<PBRMaterial3D>();
+    material->SetAlbedo({0.8f, 0.8f, 0.8f, 1.0f});
+    material->SetRoughness(0.6);
+    material->SetNormalTexture(MakeRef<Texture2D>(normal_img));
+    material->SetDoubleSided(true);
+
+    auto* quad_node = Object::New<MeshInstance3D>();
+    quad_node->SetName("Quad");
+    quad_node->SetMesh(quad_mesh);
+    quad_node->SetMaterial(material);
+    root->AddChild(quad_node);
+
+    constexpr int width = 33;
+    constexpr int height = 33;
+    Camera3D camera;
+    camera.SetPerspective(55.0, 0.1, 20.0);
+    camera.SetAspect(1.0);
+    camera.SetViewMatrix({0.0, -3.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
+    const RenderViewSnapshot view = CaptureRenderViewSnapshot(camera);
+
+    RenderProductDesc desc;
+    desc.width = width;
+    desc.height = height;
+    desc.device = RenderDevice::Cuda;
+    desc.mode = RenderProductMode::Minimal;
+    desc.outputs = {RenderOutputType::Rgb, RenderOutputType::LinearDepth, RenderOutputType::WorldNormal};
+    RenderProduct product(desc);
+
+    const std::size_t center = static_cast<std::size_t>(height / 2) * width + (width / 2);
+    auto capture_product = [&](std::array<std::uint8_t, 3>* out_center_rgb,
+                               bool expect_unperturbed_normal = true) {
+        const auto frame = product.Capture(CaptureRenderSceneSnapshot(root.get()), view);
+        ASSERT_NE(frame, nullptr);
+        std::vector<std::uint8_t> rgb(static_cast<std::size_t>(width) * height * 3u);
+        std::vector<float> depth(static_cast<std::size_t>(width) * height);
+        std::vector<float> normal(static_cast<std::size_t>(width) * height * 3u);
+        ASSERT_TRUE(frame->Get(RenderOutputType::Rgb)->CopyToHost(rgb.data(), rgb.size()));
+        ASSERT_TRUE(frame->Get(RenderOutputType::LinearDepth)
+                            ->CopyToHost(depth.data(), depth.size() * sizeof(float)));
+        ASSERT_TRUE(frame->Get(RenderOutputType::WorldNormal)
+                            ->CopyToHost(normal.data(), normal.size() * sizeof(float)));
+        EXPECT_TRUE(std::isfinite(depth[center]));
+        EXPECT_NEAR(depth[center], 3.0f, 1.0e-2f);
+        const float nx = normal[center * 3u + 0u];
+        const float ny = normal[center * 3u + 1u];
+        const float nz = normal[center * 3u + 2u];
+        EXPECT_TRUE(std::isfinite(nx));
+        EXPECT_TRUE(std::isfinite(ny));
+        EXPECT_TRUE(std::isfinite(nz));
+        EXPECT_NEAR(std::sqrt(nx * nx + ny * ny + nz * nz), 1.0f, 1.0e-2f);
+        EXPECT_LT(ny, 0.0f);
+        if (expect_unperturbed_normal) {
+            EXPECT_NEAR(ny, -1.0f, 1.0e-2f);
+        }
+        *out_center_rgb = {rgb[center * 3u + 0u], rgb[center * 3u + 1u], rgb[center * 3u + 2u]};
+    };
+
+    const RealType extreme = sizeof(RealType) == 8
+                                     ? static_cast<RealType>(1.0e60)
+                                     : static_cast<RealType>(1.0e20);
+
+    // 1. Product kernel normal baseline: mid-tone lit surface.
+    std::array<std::uint8_t, 3> baseline_rgb{};
+    capture_product(&baseline_rgb);
+    EXPECT_GT(baseline_rgb[0], 40u);
+    EXPECT_LT(baseline_rgb[0], 245u);
+    EXPECT_GT(baseline_rgb[1], 40u);
+    EXPECT_LT(baseline_rgb[1], 245u);
+    EXPECT_GT(baseline_rgb[2], 40u);
+    EXPECT_LT(baseline_rgb[2], 245u);
+
+    // 2. Product kernel: extreme intensity + normal exposure -> saturated bright white.
+    light->SetIntensity(extreme);
+    std::array<std::uint8_t, 3> extreme_light_rgb{};
+    capture_product(&extreme_light_rgb);
+    EXPECT_EQ(light->GetIntensity(), extreme);
+    EXPECT_GE(extreme_light_rgb[0], 252u);
+    EXPECT_GE(extreme_light_rgb[1], 252u);
+    EXPECT_GE(extreme_light_rgb[2], 252u);
+
+    // 3. Product kernel: normal intensity + extreme exposure -> saturated bright white.
+    light->SetIntensity(1.5);
+    env->SetExposure(extreme);
+    std::array<std::uint8_t, 3> extreme_exposure_rgb{};
+    capture_product(&extreme_exposure_rgb);
+    EXPECT_EQ(env->GetExposure(), extreme);
+    EXPECT_GE(extreme_exposure_rgb[0], 252u);
+    EXPECT_GE(extreme_exposure_rgb[1], 252u);
+    EXPECT_GE(extreme_exposure_rgb[2], 252u);
+
+    // 4. Product kernel: combined extreme intensity + exposure + ambient + env + normal_scale.
+    light->SetIntensity(extreme);
+    env->SetExposure(extreme);
+    env->SetAmbientIntensity(extreme);
+    env->SetEnvironmentIntensity(extreme);
+    material->SetNormalScale(extreme);
+    std::array<std::uint8_t, 3> combined_white_rgb{};
+    capture_product(&combined_white_rgb, false);
+    EXPECT_EQ(light->GetIntensity(), extreme);
+    EXPECT_EQ(env->GetExposure(), extreme);
+    EXPECT_EQ(env->GetAmbientIntensity(), extreme);
+    EXPECT_EQ(env->GetEnvironmentIntensity(), extreme);
+    EXPECT_EQ(material->GetNormalScale(), extreme);
+    EXPECT_GE(combined_white_rgb[0], 252u);
+    EXPECT_GE(combined_white_rgb[1], 252u);
+    EXPECT_GE(combined_white_rgb[2], 252u);
+
+    // 5. Product kernel: pure red extreme light + extreme exposure + zero ambient.
+    light->SetColor({1.0f, 0.0f, 0.0f, 1.0f});
+    env->SetAmbientIntensity(0.0);
+    std::array<std::uint8_t, 3> combined_red_rgb{};
+    capture_product(&combined_red_rgb, false);
+    EXPECT_GE(combined_red_rgb[0], 252u);
+    EXPECT_LE(combined_red_rgb[1], 2u);
+    EXPECT_LE(combined_red_rgb[2], 2u);
+
+    // 6. Product kernel: close PointLight3D with extreme intensity & range.
+    light->SetEnabled(false);
+    auto* point_light = Object::New<PointLight3D>();
+    point_light->SetName("ClosePoint");
+    point_light->SetPosition({0.0, -0.05, 0.0});
+    point_light->SetColor({0.0f, 1.0f, 0.0f, 1.0f});
+    point_light->SetIntensity(extreme);
+    point_light->SetRange(extreme);
+    root->AddChild(point_light);
+    material->SetNormalScale(1.0);
+    std::array<std::uint8_t, 3> point_green_rgb{};
+    capture_product(&point_green_rgb, true);
+    EXPECT_EQ(point_light->GetIntensity(), extreme);
+    EXPECT_EQ(point_light->GetRange(), extreme);
+    EXPECT_LE(point_green_rgb[0], 2u);
+    EXPECT_GE(point_green_rgb[1], 252u);
+    EXPECT_LE(point_green_rgb[2], 2u);
+    point_light->SetEnabled(false);
+    light->SetEnabled(true);
+
+    // 6. Product kernel: back-lit surface (n_dot_l == 0) with extreme light + moderate ambient.
+    light->SetColor({1.0f, 1.0f, 1.0f, 1.0f});
+    light->SetQuaternion(Quaternion(AngleAxis(-Math_PI * 0.5, Vector3::UnitX())));
+    env->SetAmbientIntensity(0.35);
+    env->SetExposure(1.0);
+    env->SetEnvironmentIntensity(1.0);
+    material->SetNormalScale(1.0);
+    std::array<std::uint8_t, 3> backlit_rgb{};
+    capture_product(&backlit_rgb);
+    EXPECT_GT(backlit_rgb[0], 25u);
+    EXPECT_LT(backlit_rgb[0], 220u);
+    EXPECT_GT(backlit_rgb[1], 25u);
+    EXPECT_LT(backlit_rgb[1], 220u);
+    EXPECT_GT(backlit_rgb[2], 25u);
+    EXPECT_LT(backlit_rgb[2], 220u);
+
+    // 8. Viewport path-tracer (trace_kernel + tone_kernel): verify normal baseline
+    //    produces mid-tone pixels and combined extreme intensity + exposure saturates
+    //    cleanly across multi-frame accumulation both without and with denoising.
+    const RID viewport = render_server->ViewportCreate();
+    render_server->ViewportSetSize(viewport, width, height);
+    light->SetQuaternion(Quaternion(AngleAxis(Math_PI * 0.5, Vector3::UnitX())));
+    light->SetColor({1.0f, 1.0f, 1.0f, 1.0f});
+    light->SetIntensity(1.5);
+    env->SetSkyColor({0.0f, 0.0f, 0.0f, 1.0f});
+    env->SetGroundColor({0.0f, 0.0f, 0.0f, 1.0f});
+    env->SetAmbientIntensity(0.0);
+    env->SetExposure(1.0);
+    env->SetEnvironmentIntensity(0.0);
+    {
+        SceneRendererSettings baseline_settings;
+        baseline_settings.mode = SceneRendererMode::ProgressivePathTracing;
+        baseline_settings.samples_per_frame = 1;
+        baseline_settings.max_accumulated_samples = 8;
+        baseline_settings.max_bounces = 2;
+        baseline_settings.denoise = false;
+        baseline_settings.adaptive_quality = false;
+        render_server->SetSceneRendererSettings(baseline_settings);
+        render_server->RenderSceneToViewport(viewport, root.get(), &camera);
+        ASSERT_EQ(render_server->GetSceneRendererStats().active_mode,
+                  SceneRendererMode::ProgressivePathTracing);
+        const std::vector<std::uint8_t> pt_base =
+                render_server->ReadViewportRgbPixels(viewport, true);
+        ASSERT_EQ(pt_base.size(), static_cast<std::size_t>(width) * height * 3u);
+        EXPECT_GT(pt_base[center * 3u + 0u], 40u);
+        EXPECT_LT(pt_base[center * 3u + 0u], 245u);
+    }
+
+    light->SetColor({1.0f, 0.0f, 0.0f, 1.0f});
+    light->SetIntensity(extreme);
+    env->SetExposure(extreme);
+
+    for (const bool denoise : {false, true}) {
+        SceneRendererSettings settings;
+        settings.mode = SceneRendererMode::ProgressivePathTracing;
+        settings.samples_per_frame = 1;
+        settings.max_accumulated_samples = 8;
+        settings.max_bounces = 2;
+        settings.denoise = denoise;
+        settings.adaptive_quality = false;
+        render_server->SetSceneRendererSettings(settings);
+
+        for (std::uint64_t sample = 1; sample <= 3; ++sample) {
+            render_server->RenderSceneToViewport(viewport, root.get(), &camera);
+            const SceneRendererStats stats = render_server->GetSceneRendererStats();
+            ASSERT_EQ(stats.active_mode, SceneRendererMode::ProgressivePathTracing) << stats.status;
+        }
+        const std::vector<std::uint8_t> pt_rgb =
+                render_server->ReadViewportRgbPixels(viewport, true);
+        ASSERT_EQ(pt_rgb.size(), static_cast<std::size_t>(width) * height * 3u);
+        EXPECT_GE(pt_rgb[center * 3u + 0u], 252u) << "denoise=" << denoise;
+        EXPECT_LE(pt_rgb[center * 3u + 1u], 2u) << "denoise=" << denoise;
+        EXPECT_LE(pt_rgb[center * 3u + 2u], 2u) << "denoise=" << denoise;
+    }
+
+    render_server->Free(viewport);
+}
+
 } // namespace gobot

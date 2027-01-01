@@ -32,6 +32,79 @@ void LuisaRenderer::CompileShaders() {
         Callable fresnel = [](Float cosine, Float3 f0) noexcept {
             return f0 + (1.0f - f0) * pow(clamp(1.0f - cosine, 0.0f, 1.0f), 5.0f);
         };
+        static constexpr float kMaxShaderRadiance = gobot::rendering::kMaxGpuShaderRadiance;
+        static constexpr float kMaxAccumulatedRadiance = 1.0e30f;
+        static constexpr float kAcesInputMax = gobot::rendering::kGpuAcesInputMax;
+
+        Callable safe_normalize = [](Float3 v, Float3 fallback) noexcept {
+            Float len2 = dot(v, v);
+            return ite((len2 > 1.0e-8f) & !isinf(len2) & !isnan(len2),
+                       v * rsqrt(len2),
+                       fallback);
+        };
+        Callable sanitize_radiance_scalar = [](Float c) noexcept {
+            Bool bad_or_nonpos = isnan(c) | (c <= 0.0f);
+            Bool huge = isinf(c) | (c > kMaxShaderRadiance);
+            return ite(bad_or_nonpos, 0.0f, ite(huge, kMaxShaderRadiance, c));
+        };
+        Callable sanitize_radiance = [sanitize_radiance_scalar](Float3 v) noexcept {
+            return make_float3(sanitize_radiance_scalar(v.x),
+                               sanitize_radiance_scalar(v.y),
+                               sanitize_radiance_scalar(v.z));
+        };
+        Callable sanitize_accumulated_scalar = [](Float c) noexcept {
+            Bool bad_or_nonpos = isnan(c) | (c <= 0.0f);
+            Bool huge = isinf(c) | (c > kMaxAccumulatedRadiance);
+            return ite(bad_or_nonpos, 0.0f, ite(huge, kMaxAccumulatedRadiance, c));
+        };
+        Callable sanitize_accumulated = [sanitize_accumulated_scalar](Float3 v) noexcept {
+            return make_float3(sanitize_accumulated_scalar(v.x),
+                               sanitize_accumulated_scalar(v.y),
+                               sanitize_accumulated_scalar(v.z));
+        };
+        Callable safe_expose_channel = [](Float r, Float e) noexcept {
+            Float result = def(0.0f);
+            $if (!isnan(r) & !isnan(e) & (r > 0.0f) & (e > 0.0f)) {
+                $if (isinf(r) | isinf(e)) {
+                    result = kAcesInputMax;
+                } $else {
+                    // ACES saturates to 1.0 around x = 7.2417; capping the exposed
+                    // input at kAcesInputMax (1024.0) before squaring prevents float32
+                    // Inf/Inf -> NaN while staying exact for all unsaturated values.
+                    Float max_r = kAcesInputMax / e;
+                    $if (r >= max_r) {
+                        result = kAcesInputMax;
+                    } $else {
+                        result = clamp(r * e, 0.0f, kAcesInputMax);
+                    };
+                };
+            };
+            return result;
+        };
+        Callable safe_expose_for_aces = [safe_expose_channel](Float3 radiance, Float exposure) noexcept {
+            return make_float3(safe_expose_channel(radiance.x, exposure),
+                               safe_expose_channel(radiance.y, exposure),
+                               safe_expose_channel(radiance.z, exposure));
+        };
+        Callable aces_film_channel = [](Float x) noexcept {
+            Float result = def(0.0f);
+            $if (!isnan(x) & (x > 0.0f)) {
+                $if (isinf(x) | (x >= kAcesInputMax)) {
+                    result = 1.0f;
+                } $else {
+                    result = clamp((x * (2.51f * x + 0.03f)) /
+                                   (x * (2.43f * x + 0.59f) + 0.14f),
+                                   0.0f,
+                                   1.0f);
+                };
+            };
+            return result;
+        };
+        Callable aces_film = [aces_film_channel](Float3 color) noexcept {
+            return make_float3(aces_film_channel(color.x),
+                               aces_film_channel(color.y),
+                               aces_film_channel(color.z));
+        };
         Callable direct_brdf = [&](Float3 normal,
                                    Float3 view,
                                    Float3 light,
@@ -40,29 +113,28 @@ void LuisaRenderer::CompileShaders() {
                                    Float metallic,
                                    Float roughness,
                                    Float specular_weight) noexcept {
-            Float3 half_vector = normalize(view + light);
+            Float3 result = def(make_float3(0.0f));
             Float n_dot_l = max(dot(normal, light), 0.0f);
-            Float n_dot_v = max(dot(normal, view), 0.0f);
-            Float n_dot_h = max(dot(normal, half_vector), 0.0f);
-            Float v_dot_h = max(dot(view, half_vector), 0.0f);
-            Float alpha = roughness * roughness;
-            Float alpha2 = alpha * alpha;
-            Float denominator = n_dot_h * n_dot_h * (alpha2 - 1.0f) + 1.0f;
-            Float distribution = alpha2 / max(constants::pi * denominator * denominator, 1.0e-4f);
-            Float k = (roughness + 1.0f) * (roughness + 1.0f) * 0.125f;
-            Float geometry_v = n_dot_v / max(n_dot_v * (1.0f - k) + k, 1.0e-4f);
-            Float geometry_l = n_dot_l / max(n_dot_l * (1.0f - k) + k, 1.0e-4f);
-            Float3 f0 = lerp(make_float3(0.02f + 0.06f * specular_weight), albedo, metallic);
-            Float3 f = fresnel(v_dot_h, f0);
-            Float3 specular = distribution * geometry_v * geometry_l * f /
-                              max(4.0f * n_dot_v * n_dot_l, 1.0e-4f);
-            Float3 diffuse = (1.0f - f) * (1.0f - metallic) * albedo * constants::inv_pi;
-            return (diffuse + specular) * radiance * n_dot_l;
-        };
-
-        Callable safe_normalize = [](Float3 v, Float3 fallback) noexcept {
-            Float len2 = dot(v, v);
-            return ite(len2 > 1.0e-8f, v * rsqrt(len2), fallback);
+            $if (n_dot_l > 0.0f) {
+                Float3 half_vector = safe_normalize(view + light, normal);
+                Float n_dot_v = max(dot(normal, view), 0.0f);
+                Float n_dot_h = max(dot(normal, half_vector), 0.0f);
+                Float v_dot_h = max(dot(view, half_vector), 0.0f);
+                Float alpha = roughness * roughness;
+                Float alpha2 = alpha * alpha;
+                Float denominator = n_dot_h * n_dot_h * (alpha2 - 1.0f) + 1.0f;
+                Float distribution = alpha2 / max(constants::pi * denominator * denominator, 1.0e-4f);
+                Float k = (roughness + 1.0f) * (roughness + 1.0f) * 0.125f;
+                Float geometry_v = n_dot_v / max(n_dot_v * (1.0f - k) + k, 1.0e-4f);
+                Float geometry_l = n_dot_l / max(n_dot_l * (1.0f - k) + k, 1.0e-4f);
+                Float3 f0 = lerp(make_float3(0.02f + 0.06f * specular_weight), albedo, metallic);
+                Float3 f = fresnel(v_dot_h, f0);
+                Float3 specular = distribution * geometry_v * geometry_l * f /
+                                  max(4.0f * n_dot_v * n_dot_l, 1.0e-4f);
+                Float3 diffuse = (1.0f - f) * (1.0f - metallic) * albedo * constants::inv_pi;
+                result = sanitize_radiance((diffuse + specular) * radiance * n_dot_l);
+            };
+            return result;
         };
         Callable direction_to_equirect_uv = [safe_normalize](Float3 direction,
                                                              Float3x3 rotation) noexcept {
@@ -80,17 +152,18 @@ void LuisaRenderer::CompileShaders() {
             Float3 world_tangent = (model * make_float4(tangent4.xyz(), 0.0f)).xyz();
             Float3 ortho_tangent = world_tangent - normal * dot(normal, world_tangent);
             Float ortho_len2 = dot(ortho_tangent, ortho_tangent);
-            $if (ortho_len2 > 1.0e-8f) {
+            $if ((ortho_len2 > 1.0e-8f) & !isinf(ortho_len2) & !isnan(ortho_len2)) {
                 Float3 t = ortho_tangent * rsqrt(ortho_len2);
                 Float3 raw_b = cross(normal, t);
                 Float b_len2 = dot(raw_b, raw_b);
-                $if (b_len2 > 1.0e-8f) {
+                $if ((b_len2 > 1.0e-8f) & !isinf(b_len2) & !isnan(b_len2)) {
                     Float handedness = ite(tangent4.w < 0.0f, -1.0f, 1.0f);
                     Float3 b = raw_b * rsqrt(b_len2) * handedness;
                     Float3 mapped = sampled_map * 2.0f - 1.0f;
-                    mapped = make_float3(mapped.xy() * normal_scale, mapped.z);
+                    Float safe_scale = ite(isnan(normal_scale), 1.0f, clamp(normal_scale, 0.0f, 1.0e6f));
+                    mapped = make_float3(mapped.xy() * safe_scale, mapped.z);
                     Float mapped_len2 = dot(mapped, mapped);
-                    $if (mapped_len2 > 1.0e-8f) {
+                    $if ((mapped_len2 > 1.0e-8f) & !isinf(mapped_len2) & !isnan(mapped_len2)) {
                         mapped *= rsqrt(mapped_len2);
                         result = safe_normalize(
                                 t * mapped.x + b * mapped.y + normal * mapped.z, normal);
@@ -195,9 +268,13 @@ void LuisaRenderer::CompileShaders() {
             Float2 ndc = (make_float2(pixel) + jitter) / resolution * 2.0f - 1.0f;
             Float4 near_h = inverse_view_projection * make_float4(ndc, -1.0f, 1.0f);
             Float4 far_h = inverse_view_projection * make_float4(ndc, 1.0f, 1.0f);
-            Float3 near_point = near_h.xyz() / near_h.w;
-            Float3 far_point = far_h.xyz() / far_h.w;
-            Var<Ray> ray = make_ray(camera_position, normalize(far_point - near_point));
+            Float near_w = ite(abs(near_h.w) > 1.0e-6f, near_h.w, 1.0f);
+            Float far_w = ite(abs(far_h.w) > 1.0e-6f, far_h.w, 1.0f);
+            Float3 near_point = near_h.xyz() / near_w;
+            Float3 far_point = far_h.xyz() / far_w;
+            Var<Ray> ray = make_ray(
+                    camera_position,
+                    safe_normalize(far_point - near_point, make_float3(0.0f, 0.0f, -1.0f)));
             Float3 throughput = def(make_float3(1.0f));
             Float3 radiance = def(make_float3(0.0f));
             Bool wrote_guide = def(false);
@@ -221,13 +298,15 @@ void LuisaRenderer::CompileShaders() {
                     $if (hit->miss()) {
                         Float3 direction = ray->direction();
                         Float sky_mix = clamp(direction.z * 0.5f + 0.5f, 0.0f, 1.0f);
-                        Float3 environment = lerp(ground_color, sky_color, sky_mix);
+                        Float3 environment = sanitize_radiance(lerp(ground_color, sky_color, sky_mix));
                         $if (environment_texture != kInvalidTexture) {
                             Float2 env_uv = direction_to_equirect_uv(direction, environment_rotation);
-                            environment = textures.tex2d(environment_texture).sample(env_uv).xyz() *
-                                          environment_intensity;
+                            Float3 env_sample = sanitize_radiance(
+                                    textures.tex2d(environment_texture).sample(env_uv).xyz());
+                            environment = sanitize_radiance(
+                                    env_sample * sanitize_radiance_scalar(environment_intensity));
                         };
-                        radiance += throughput * environment;
+                        radiance = sanitize_radiance(radiance + throughput * environment);
                         $break;
                     };
 
@@ -253,7 +332,7 @@ void LuisaRenderer::CompileShaders() {
                     albedo = material.albedo * vertex_color;
                     $if (material.textures0.x != kInvalidTexture) {
                         Float4 sampled = textures.tex2d(material.textures0.x).sample(uv);
-                        albedo *= make_float4(pow(max(sampled.xyz(), make_float3(0.0f)), 2.2f), sampled.w);
+                        albedo *= make_float4(pow(sanitize_radiance(sampled.xyz()), 2.2f), sampled.w);
                     };
 
                     Int alpha_mode = cast<int>(round(material.options.z));
@@ -294,10 +373,11 @@ void LuisaRenderer::CompileShaders() {
                         Float sampled_occ = textures.tex2d(material.textures0.w).sample(uv).x;
                         occlusion = lerp(1.0f, sampled_occ, clamp(material.options.x, 0.0f, 1.0f));
                     };
-                    emission = material.emissive.xyz();
+                    emission = sanitize_radiance(material.emissive.xyz());
                     $if (material.textures1.x != kInvalidTexture) {
-                        Float3 sampled = textures.tex2d(material.textures1.x).sample(uv).xyz();
-                        emission *= pow(max(sampled, make_float3(0.0f)), 2.2f);
+                        Float3 sampled = sanitize_radiance(
+                                textures.tex2d(material.textures1.x).sample(uv).xyz());
+                        emission = sanitize_radiance(emission * pow(sampled, 2.2f));
                     };
                     specular_weight = material.pbr.z;
                     found_surface = true;
@@ -306,7 +386,7 @@ void LuisaRenderer::CompileShaders() {
 
                 $if (!found_surface) { $break; };
 
-                radiance += throughput * emission;
+                radiance = sanitize_radiance(radiance + throughput * emission);
 
                 $if (!wrote_guide) {
                     guide.write(pixel, make_float4(normal, length(position - camera_position)));
@@ -318,7 +398,8 @@ void LuisaRenderer::CompileShaders() {
                     $if (light_index < light_count) {
                         Var<GpuLight> light = lights.read(light_index);
                         UInt light_type = cast<uint>(light.position_type.w);
-                        Float3 light_direction = light.direction_range.xyz();
+                        Float3 light_direction = safe_normalize(
+                                light.direction_range.xyz(), make_float3(0.0f, 0.0f, 1.0f));
                         Float max_distance = def(1.0e20f);
                         Float attenuation = def(1.0f);
                         $if (light_type != 0u) {
@@ -329,10 +410,13 @@ void LuisaRenderer::CompileShaders() {
                                     1.0f - max_distance / max(light.direction_range.w, 1.0e-3f),
                                     0.0f,
                                     1.0f);
+                            Float clamped_dist = min(max_distance, 1.0e15f);
                             attenuation = range_weight * range_weight /
-                                          max(max_distance * max_distance, 0.01f);
+                                          max(clamped_dist * clamped_dist, 0.01f);
                             $if (light_type == 2u) {
-                                Float cone = dot(-light_direction, normalize(light.direction_range.xyz()));
+                                Float cone = dot(-light_direction,
+                                                 safe_normalize(light.direction_range.xyz(),
+                                                                make_float3(0.0f, 0.0f, -1.0f)));
                                 attenuation *= smoothstep(light.spot_cosines.y,
                                                           light.spot_cosines.x,
                                                           cone);
@@ -347,16 +431,19 @@ void LuisaRenderer::CompileShaders() {
                                 light_direction,
                                 max_distance - 1.0e-3f);
                         $if (!occluded) {
-                            Float3 light_radiance = light.color_intensity.xyz() *
-                                                   light.color_intensity.w * attenuation;
-                            radiance += throughput * direct_brdf(normal,
-                                                                 view_direction,
-                                                                 light_direction,
-                                                                 light_radiance,
-                                                                 albedo.xyz(),
-                                                                 metallic,
-                                                                 roughness,
-                                                                 specular_weight);
+                            Float3 safe_light_color = sanitize_radiance(light.color_intensity.xyz());
+                            Float safe_light_intensity = sanitize_radiance_scalar(light.color_intensity.w);
+                            Float3 light_radiance = sanitize_radiance(
+                                    safe_light_color * (safe_light_intensity * attenuation));
+                            radiance = sanitize_radiance(
+                                    radiance + throughput * direct_brdf(normal,
+                                                                        view_direction,
+                                                                        light_direction,
+                                                                        light_radiance,
+                                                                        sanitize_radiance(albedo.xyz()),
+                                                                        metallic,
+                                                                        roughness,
+                                                                        specular_weight));
                         };
                     };
                 };
@@ -373,10 +460,12 @@ void LuisaRenderer::CompileShaders() {
                         diffuse_direction);
                 Bool choose_metal = random_float(state) < metallic;
                 Float3 next_direction = ite(choose_metal, glossy_direction, diffuse_direction);
-                Float3 f0 = lerp(make_float3(0.02f + 0.06f * specular_weight), albedo.xyz(), metallic);
-                throughput *= ite(choose_metal,
-                                  fresnel(max(dot(normal, next_direction), 0.0f), f0),
-                                  albedo.xyz() * occlusion);
+                Float3 safe_albedo = sanitize_radiance(albedo.xyz());
+                Float3 f0 = lerp(make_float3(0.02f + 0.06f * specular_weight), safe_albedo, metallic);
+                throughput = sanitize_radiance(
+                        throughput * ite(choose_metal,
+                                         fresnel(max(dot(normal, next_direction), 0.0f), f0),
+                                         safe_albedo * occlusion));
                 ray = make_ray(offset_ray_origin(position, normal), next_direction);
 
                 $if (depth >= 2u) {
@@ -386,16 +475,15 @@ void LuisaRenderer::CompileShaders() {
                 };
             };
 
-            Float3 safe_radiance = ite(
-                    any(isnan(radiance)) | any(isinf(radiance)),
-                    make_float3(0.0f),
-                    max(radiance, make_float3(0.0f)));
+            Float3 safe_radiance = sanitize_radiance(radiance);
             Float4 previous = accumulation.read(pixel);
-            accumulation.write(pixel, previous + make_float4(safe_radiance, 1.0f));
+            Float3 accumulated = sanitize_accumulated(previous.xyz() + safe_radiance);
+            accumulation.write(pixel, make_float4(accumulated, previous.w + 1.0f));
             seeds.write(pixel, make_uint4(state, 0u, 0u, 0u));
         };
 
-        Kernel2D tone_kernel = [](ImageFloat accumulation,
+        Kernel2D tone_kernel = [sanitize_radiance, safe_expose_for_aces, aces_film](
+                                  ImageFloat accumulation,
                                   ImageFloat guide,
                                   BufferUInt output,
                                   Float exposure,
@@ -403,7 +491,7 @@ void LuisaRenderer::CompileShaders() {
                                   UInt2 resolution) noexcept {
             UInt2 pixel = dispatch_id().xy();
             Float4 center_accum = accumulation.read(pixel);
-            Float3 color = center_accum.xyz() / max(center_accum.w, 1.0f);
+            Float3 color = sanitize_radiance(center_accum.xyz() / max(center_accum.w, 1.0f));
             $if ((denoise != 0u) & (center_accum.w < 128.0f)) {
                 Float4 center_guide = guide.read(pixel);
                 Float3 weighted = def(make_float3(0.0f));
@@ -421,21 +509,20 @@ void LuisaRenderer::CompileShaders() {
                                                  max(0.05f, center_guide.w * 0.03f));
                         Float spatial_weight = exp(-0.35f * dot(make_float2(offset), make_float2(offset)));
                         Float weight = normal_weight * depth_weight * spatial_weight;
-                        weighted += sample_accum.xyz() / max(sample_accum.w, 1.0f) * weight;
+                        Float3 sample_color = sanitize_radiance(
+                                sample_accum.xyz() / max(sample_accum.w, 1.0f));
+                        weighted += sample_color * weight;
                         total_weight += weight;
                     };
                 };
-                color = weighted / max(total_weight, 1.0e-4f);
+                color = sanitize_radiance(weighted / max(total_weight, 1.0e-4f));
             };
-            color *= exposure;
-            color = clamp((color * (2.51f * color + 0.03f)) /
-                          (color * (2.43f * color + 0.59f) + 0.14f),
-                          0.0f,
-                          1.0f);
-            color = pow(color, 1.0f / 2.2f);
-            UInt red = cast<uint>(round(color.x * 255.0f));
-            UInt green = cast<uint>(round(color.y * 255.0f));
-            UInt blue = cast<uint>(round(color.z * 255.0f));
+            Float3 exposed = safe_expose_for_aces(color, exposure);
+            color = aces_film(exposed);
+            color = pow(clamp(color, 0.0f, 1.0f), 1.0f / 2.2f);
+            UInt red = cast<uint>(round(clamp(color.x, 0.0f, 1.0f) * 255.0f));
+            UInt green = cast<uint>(round(clamp(color.y, 0.0f, 1.0f) * 255.0f));
+            UInt blue = cast<uint>(round(clamp(color.z, 0.0f, 1.0f) * 255.0f));
             UInt packed = red | (green << 8u) | (blue << 16u) | (255u << 24u);
             output.write(pixel.y * resolution.x + pixel.x, packed);
         };
@@ -475,9 +562,13 @@ void LuisaRenderer::CompileShaders() {
             Float2 ndc = make_float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
             Float4 near_h = inverse_view_projection * make_float4(ndc, -1.0f, 1.0f);
             Float4 far_h = inverse_view_projection * make_float4(ndc, 1.0f, 1.0f);
-            Float3 near_point = near_h.xyz() / near_h.w;
-            Float3 far_point = far_h.xyz() / far_h.w;
-            Var<Ray> ray = make_ray(camera_position, normalize(far_point - near_point));
+            Float near_w = ite(abs(near_h.w) > 1.0e-6f, near_h.w, 1.0f);
+            Float far_w = ite(abs(far_h.w) > 1.0e-6f, far_h.w, 1.0f);
+            Float3 near_point = near_h.xyz() / near_w;
+            Float3 far_point = far_h.xyz() / far_w;
+            Var<Ray> ray = make_ray(
+                    camera_position,
+                    safe_normalize(far_point - near_point, make_float3(0.0f, 0.0f, -1.0f)));
 
             Float3 radiance = def(make_float3(0.0f));
             Float transmittance = def(1.0f);
@@ -493,14 +584,16 @@ void LuisaRenderer::CompileShaders() {
                 $if (hit->miss()) {
                     Float3 direction = ray->direction();
                     Float sky_mix = clamp(direction.z * 0.5f + 0.5f, 0.0f, 1.0f);
-                    Float3 bg = lerp(ground_color, sky_color, sky_mix);
+                    Float3 bg = sanitize_radiance(lerp(ground_color, sky_color, sky_mix));
                     $if (environment_texture != kInvalidTexture) {
                         Float2 environment_uv = direction_to_equirect_uv(
                                 direction, environment_rotation);
-                        bg = textures.tex2d(environment_texture).sample(environment_uv).xyz() *
-                             environment_intensity;
+                        Float3 env_sample = sanitize_radiance(
+                                textures.tex2d(environment_texture).sample(environment_uv).xyz());
+                        bg = sanitize_radiance(
+                                env_sample * sanitize_radiance_scalar(environment_intensity));
                     };
-                    radiance += transmittance * bg;
+                    radiance = sanitize_radiance(radiance + transmittance * bg);
                     transmittance = 0.0f;
                     $break;
                 };
@@ -529,7 +622,7 @@ void LuisaRenderer::CompileShaders() {
                 $if (material.textures0.x != kInvalidTexture) {
                     Float4 sampled = textures.tex2d(material.textures0.x).sample(surface_uv);
                     albedo *= make_float4(
-                            pow(max(sampled.xyz(), make_float3(0.0f)), 2.2f), sampled.w);
+                            pow(sanitize_radiance(sampled.xyz()), 2.2f), sampled.w);
                 };
 
                 UInt rgb_mode = rgb_modes.read(hit.inst);
@@ -573,26 +666,34 @@ void LuisaRenderer::CompileShaders() {
                 };
 
                 Float sky_mix = clamp(normal.z * 0.5f + 0.5f, 0.0f, 1.0f);
-                Float3 environment = lerp(ground_color, sky_color, sky_mix);
+                Float3 environment = sanitize_radiance(lerp(ground_color, sky_color, sky_mix));
                 $if (environment_texture != kInvalidTexture) {
                     Float2 env_uv = direction_to_equirect_uv(normal, environment_rotation);
-                    environment = textures.tex2d(environment_texture).sample(env_uv).xyz() *
-                                  environment_intensity;
+                    Float3 env_sample = sanitize_radiance(
+                            textures.tex2d(environment_texture).sample(env_uv).xyz());
+                    environment = sanitize_radiance(
+                            env_sample * sanitize_radiance_scalar(environment_intensity));
                 };
-                Float3 surface_radiance = albedo.xyz() * environment * ambient_intensity * occlusion;
-                Float3 emission = material.emissive.xyz();
+                Float3 safe_albedo = sanitize_radiance(albedo.xyz());
+                Float3 ambient_raw = sanitize_radiance(safe_albedo * environment);
+                Float3 surface_radiance =
+                        sanitize_radiance(ambient_raw * sanitize_radiance_scalar(ambient_intensity)) *
+                        clamp(occlusion, 0.0f, 1.0f);
+                Float3 emission = sanitize_radiance(material.emissive.xyz());
                 $if (material.textures1.x != kInvalidTexture) {
-                    Float3 sampled = textures.tex2d(material.textures1.x).sample(surface_uv).xyz();
-                    emission *= pow(max(sampled, make_float3(0.0f)), 2.2f);
+                    Float3 sampled = sanitize_radiance(
+                            textures.tex2d(material.textures1.x).sample(surface_uv).xyz());
+                    emission = sanitize_radiance(emission * pow(sampled, 2.2f));
                 };
-                surface_radiance += emission;
+                surface_radiance = sanitize_radiance(surface_radiance + emission);
 
                 Float3 view_direction = -ray->direction();
                 $for (light_index, kMaxLights) {
                     $if (light_index < light_count) {
                         Var<GpuLight> light = lights.read(light_index);
                         UInt light_type = cast<uint>(light.position_type.w);
-                        Float3 light_direction = light.direction_range.xyz();
+                        Float3 light_direction = safe_normalize(
+                                light.direction_range.xyz(), make_float3(0.0f, 0.0f, 1.0f));
                         Float max_distance = def(1.0e20f);
                         Float attenuation = def(1.0f);
                         $if (light_type != 0u) {
@@ -603,11 +704,13 @@ void LuisaRenderer::CompileShaders() {
                                     1.0f - max_distance / max(light.direction_range.w, 1.0e-3f),
                                     0.0f,
                                     1.0f);
+                            Float clamped_dist = min(max_distance, 1.0e15f);
                             attenuation = range_weight * range_weight /
-                                          max(max_distance * max_distance, 0.01f);
+                                          max(clamped_dist * clamped_dist, 0.01f);
                             $if (light_type == 2u) {
                                 Float cone = dot(-light_direction,
-                                                 normalize(light.direction_range.xyz()));
+                                                 safe_normalize(light.direction_range.xyz(),
+                                                                make_float3(0.0f, 0.0f, -1.0f)));
                                 attenuation *= smoothstep(light.spot_cosines.y,
                                                           light.spot_cosines.x,
                                                           cone);
@@ -622,23 +725,26 @@ void LuisaRenderer::CompileShaders() {
                                 light_direction,
                                 max_distance - 1.0e-3f);
                         $if (!occluded) {
-                            Float3 light_radiance = light.color_intensity.xyz() *
-                                                   light.color_intensity.w * attenuation;
-                            surface_radiance += direct_brdf(normal,
-                                                            view_direction,
-                                                            light_direction,
-                                                            light_radiance,
-                                                            albedo.xyz(),
-                                                            metallic,
-                                                            roughness,
-                                                            material.pbr.z);
+                            Float3 safe_light_color = sanitize_radiance(light.color_intensity.xyz());
+                            Float safe_light_intensity = sanitize_radiance_scalar(light.color_intensity.w);
+                            Float3 light_radiance = sanitize_radiance(
+                                    safe_light_color * (safe_light_intensity * attenuation));
+                            surface_radiance = sanitize_radiance(
+                                    surface_radiance + direct_brdf(normal,
+                                                                   view_direction,
+                                                                   light_direction,
+                                                                   light_radiance,
+                                                                   safe_albedo,
+                                                                   metallic,
+                                                                   roughness,
+                                                                   material.pbr.z));
                         };
                     };
                 };
 
                 $if (alpha_mode == 2) {
                     Float alpha = clamp(albedo.w, 0.0f, 1.0f);
-                    radiance += transmittance * alpha * surface_radiance;
+                    radiance = sanitize_radiance(radiance + transmittance * alpha * surface_radiance);
                     transmittance *= (1.0f - alpha);
                     Float3 pass_normal = ite(dot(geo_normal, ray->direction()) >= 0.0f,
                                              safe_normalize(geo_normal, ray->direction()),
@@ -647,7 +753,7 @@ void LuisaRenderer::CompileShaders() {
                     $continue;
                 };
 
-                radiance += transmittance * surface_radiance;
+                radiance = sanitize_radiance(radiance + transmittance * surface_radiance);
                 transmittance = 0.0f;
                 normal_value = normal;
                 depth_value = max(-(view_matrix * make_float4(position, 1.0f)).z, 0.0f);
@@ -662,18 +768,12 @@ void LuisaRenderer::CompileShaders() {
                 geometry_coverage.write(linear_index, coverage_value);
             };
             $if ((output_mask & kRgbOutput) != 0u) {
-                Float3 safe_rgb = ite(
-                        any(isnan(radiance)) | any(isinf(radiance)),
-                        make_float3(0.0f),
-                        max(radiance * exposure, make_float3(0.0f)));
-                Float3 color = clamp((safe_rgb * (2.51f * safe_rgb + 0.03f)) /
-                                     (safe_rgb * (2.43f * safe_rgb + 0.59f) + 0.14f),
-                                     0.0f,
-                                     1.0f);
-                color = pow(color, 1.0f / 2.2f);
-                UInt red = cast<uint>(round(color.x * 255.0f));
-                UInt green = cast<uint>(round(color.y * 255.0f));
-                UInt blue = cast<uint>(round(color.z * 255.0f));
+                Float3 exposed = safe_expose_for_aces(sanitize_radiance(radiance), exposure);
+                Float3 color = aces_film(exposed);
+                color = pow(clamp(color, 0.0f, 1.0f), 1.0f / 2.2f);
+                UInt red = cast<uint>(round(clamp(color.x, 0.0f, 1.0f) * 255.0f));
+                UInt green = cast<uint>(round(clamp(color.y, 0.0f, 1.0f) * 255.0f));
+                UInt blue = cast<uint>(round(clamp(color.z, 0.0f, 1.0f) * 255.0f));
                 rgb.write(linear_index,
                           red | (green << 8u) | (blue << 16u) | (255u << 24u));
             };

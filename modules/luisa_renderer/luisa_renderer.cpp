@@ -258,58 +258,81 @@ Device CreateCudaDevice(Context& context, const BinaryIO* binary_io, std::size_t
     return context.create_device("cuda", &config);
 }
 
-float3x3 ToLuisaMatrix3(const gobot::Matrix3& matrix) {
+float3x3 ToLuisaDirectionMatrix3(const gobot::Matrix3& matrix) {
+    const Eigen::Matrix3f m = gobot::rendering::NarrowGpuDirectionMatrix3(matrix);
     return make_float3x3(
-            make_float3(static_cast<float>(matrix(0, 0)),
-                        static_cast<float>(matrix(1, 0)),
-                        static_cast<float>(matrix(2, 0))),
-            make_float3(static_cast<float>(matrix(0, 1)),
-                        static_cast<float>(matrix(1, 1)),
-                        static_cast<float>(matrix(2, 1))),
-            make_float3(static_cast<float>(matrix(0, 2)),
-                        static_cast<float>(matrix(1, 2)),
-                        static_cast<float>(matrix(2, 2))));
+            make_float3(m(0, 0), m(1, 0), m(2, 0)),
+            make_float3(m(0, 1), m(1, 1), m(2, 1)),
+            make_float3(m(0, 2), m(1, 2), m(2, 2)));
 }
 
-float4x4 ToLuisaMatrix(const gobot::Matrix4& matrix) {
+float4x4 ToLuisaMatrix4f(const Eigen::Matrix4f& m) {
     return make_float4x4(
-            make_float4(static_cast<float>(matrix(0, 0)),
-                        static_cast<float>(matrix(1, 0)),
-                        static_cast<float>(matrix(2, 0)),
-                        static_cast<float>(matrix(3, 0))),
-            make_float4(static_cast<float>(matrix(0, 1)),
-                        static_cast<float>(matrix(1, 1)),
-                        static_cast<float>(matrix(2, 1)),
-                        static_cast<float>(matrix(3, 1))),
-            make_float4(static_cast<float>(matrix(0, 2)),
-                        static_cast<float>(matrix(1, 2)),
-                        static_cast<float>(matrix(2, 2)),
-                        static_cast<float>(matrix(3, 2))),
-            make_float4(static_cast<float>(matrix(0, 3)),
-                        static_cast<float>(matrix(1, 3)),
-                        static_cast<float>(matrix(2, 3)),
-                        static_cast<float>(matrix(3, 3))));
+            make_float4(m(0, 0), m(1, 0), m(2, 0), m(3, 0)),
+            make_float4(m(0, 1), m(1, 1), m(2, 1), m(3, 1)),
+            make_float4(m(0, 2), m(1, 2), m(2, 2), m(3, 2)),
+            make_float4(m(0, 3), m(1, 3), m(2, 3), m(3, 3)));
 }
 
-std::array<float, 16> ToFloatMatrix(const gobot::Matrix4& matrix) {
+float4x4 ToLuisaAffineMatrix(const gobot::Matrix4& matrix) {
+    return ToLuisaMatrix4f(gobot::rendering::NarrowGpuAffineMatrix4(matrix));
+}
+
+float4x4 ToLuisaProjectiveMatrix(const gobot::Matrix4& matrix) {
+    return ToLuisaMatrix4f(gobot::rendering::NarrowGpuProjectiveMatrix4(matrix));
+}
+
+std::array<float, 16> ToFloatMatrixArray(const Eigen::Matrix4f& m) {
     std::array<float, 16> result{};
     for (int column = 0; column < 4; ++column) {
         for (int row = 0; row < 4; ++row) {
-            result[static_cast<std::size_t>(column * 4 + row)] =
-                    static_cast<float>(matrix(row, column));
+            result[static_cast<std::size_t>(column * 4 + row)] = m(row, column);
         }
     }
     return result;
 }
 
-float3 ToFloat3(const gobot::Vector3& value) {
-    return make_float3(static_cast<float>(value.x()),
-                       static_cast<float>(value.y()),
-                       static_cast<float>(value.z()));
+std::array<float, 16> ToFloatAffineMatrix(const gobot::Matrix4& matrix) {
+    return ToFloatMatrixArray(gobot::rendering::NarrowGpuAffineMatrix4(matrix));
 }
 
-float4 ToFloat4(const gobot::Color& value) {
-    return make_float4(value.red(), value.green(), value.blue(), value.alpha());
+std::array<float, 16> ToFloatProjectiveMatrix(const gobot::Matrix4& matrix) {
+    return ToFloatMatrixArray(gobot::rendering::NarrowGpuProjectiveMatrix4(matrix));
+}
+
+float3 ToLuisaPosition3(const gobot::Vector3& value) {
+    const Eigen::Vector3f safe = gobot::rendering::NarrowGpuPosition3(value);
+    return make_float3(safe.x(), safe.y(), safe.z());
+}
+
+float3 ToLuisaDirection3(const gobot::Vector3& value) {
+    const Eigen::Vector3f safe = gobot::rendering::NarrowGpuDirection3(value);
+    return make_float3(safe.x(), safe.y(), safe.z());
+}
+
+float3 ToLuisaVertexNormal(const gobot::Vector3& value) {
+    const Eigen::Vector3f safe = gobot::rendering::NarrowGpuVertexNormal(value);
+    return make_float3(safe.x(), safe.y(), safe.z());
+}
+
+float4 ToLuisaVertexTangent(const gobot::Vector4& value) {
+    const Eigen::Vector4f safe = gobot::rendering::NarrowGpuVertexTangent(value);
+    return make_float4(safe.x(), safe.y(), safe.z(), safe.w());
+}
+
+float2 ToLuisaUv2(const gobot::Vector2& value) {
+    const Eigen::Vector2f safe = gobot::rendering::NarrowGpuUv2(value);
+    return make_float2(safe.x(), safe.y());
+}
+
+float3 ToLuisaRgb3(const gobot::Color& value) {
+    const gobot::Color safe = gobot::rendering::SanitizeGpuColor(value);
+    return make_float3(safe.red(), safe.green(), safe.blue());
+}
+
+float4 ToLuisaColor4(const gobot::Color& value) {
+    const gobot::Color safe = gobot::rendering::SanitizeGpuColor(value);
+    return make_float4(safe.red(), safe.green(), safe.blue(), safe.alpha());
 }
 
 float ReadFloat(const std::uint8_t* data) {
@@ -325,7 +348,12 @@ std::vector<float4> ConvertImage(const gobot::ImageStorageData& image) {
         return static_cast<float>(image.data[pixel * channels + channel]) / 255.0f;
     };
     auto float_channel = [&](std::size_t pixel, std::size_t channel, std::size_t channels) {
-        return ReadFloat(image.data.data() + (pixel * channels + channel) * sizeof(float));
+        const float raw = ReadFloat(image.data.data() + (pixel * channels + channel) * sizeof(float));
+        return gobot::rendering::SanitizeGpuFloatChannel(
+                raw,
+                -gobot::rendering::kMaxGpuPhotometricScalar,
+                gobot::rendering::kMaxGpuPhotometricScalar,
+                0.0f);
     };
 
     for (std::size_t i = 0; i < pixel_count; ++i) {
@@ -532,7 +560,17 @@ gobot::LuisaRendererResult LuisaRenderer::Render(
         sample_count = static_cast<int>(std::min<std::uint64_t>(sample_count, remaining));
 
         const uint2 resolution = make_uint2(static_cast<uint>(target.width), static_cast<uint>(target.height));
-        const gobot::Matrix4 inverse_view_projection = view.camera.view_projection.inverse();
+        const float4x4 inverse_view_projection = ToLuisaMatrix4f(
+                gobot::rendering::ComputeSafeInverseViewProjection(view.camera.view_projection));
+        const float3x3 environment_rotation = ToLuisaDirectionMatrix3(
+                snapshot.environment.environment_rotation);
+        const float3 sky_color = ToLuisaRgb3(snapshot.environment.sky_color);
+        const float3 ground_color = ToLuisaRgb3(snapshot.environment.ground_color);
+        const float environment_intensity = gobot::rendering::NarrowGpuPhotometricScalar(
+                snapshot.environment.environment_intensity, 0.0f, 0.0f);
+        const float3 camera_position = ToLuisaPosition3(view.camera.world_position);
+        const float exposure = gobot::rendering::NarrowGpuPhotometricScalar(
+                snapshot.environment.exposure, 0.0f, 1.0f);
         if (!render_start_event_.Record(NativeStream(), error)) {
             return gobot::LuisaRendererResult::RecoverableError;
         }
@@ -547,16 +585,12 @@ gobot::LuisaRendererResult LuisaRenderer::Render(
                                       lights_,
                                       static_cast<uint>(active_light_count_),
                                       environment_texture_slot_,
-                                      ToLuisaMatrix3(snapshot.environment.environment_rotation),
-                                      make_float3(snapshot.environment.sky_color.red(),
-                                                  snapshot.environment.sky_color.green(),
-                                                  snapshot.environment.sky_color.blue()),
-                                      make_float3(snapshot.environment.ground_color.red(),
-                                                  snapshot.environment.ground_color.green(),
-                                                  snapshot.environment.ground_color.blue()),
-                                      static_cast<float>(snapshot.environment.environment_intensity),
-                                      ToLuisaMatrix(inverse_view_projection),
-                                      ToFloat3(view.camera.world_position),
+                                      environment_rotation,
+                                      sky_color,
+                                      ground_color,
+                                      environment_intensity,
+                                      inverse_view_projection,
+                                      camera_position,
                                       static_cast<uint>(settings.max_bounces),
                                       static_cast<uint>(accumulated_samples_ + sample))
                                 .dispatch(resolution);
@@ -565,7 +599,7 @@ gobot::LuisaRendererResult LuisaRenderer::Render(
         *stream_ << tone_shader_(accumulation_,
                                  guide_,
                                  presentation_,
-                                 static_cast<float>(snapshot.environment.exposure),
+                                 exposure,
                                  settings.denoise ? 1u : 0u,
                                  resolution)
                             .dispatch(resolution);

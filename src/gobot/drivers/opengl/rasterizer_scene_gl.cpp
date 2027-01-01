@@ -10,6 +10,7 @@
 #include "gobot/drivers/opengl/texture_storage.hpp"
 #include "gobot/error_macros.hpp"
 #include "gobot/log.hpp"
+#include "gobot/rendering/gpu_numeric_guard.hpp"
 #include "glsl_shader_hpp/default_mesh_frag.hpp"
 #include "glsl_shader_hpp/default_mesh_vert.hpp"
 
@@ -45,13 +46,22 @@ namespace {
 
 void LuisaModuleAnchor() {}
 
-void UploadMatrix4(GLint location, const Matrix4& value) {
-    const Eigen::Matrix4f float_value = value.template cast<float>();
+void UploadAffineMatrix4(GLint location, const Matrix4& value) {
+    const Eigen::Matrix4f float_value = rendering::NarrowGpuAffineMatrix4(value);
     glUniformMatrix4fv(location, 1, GL_FALSE, float_value.data());
 }
 
-void UploadMatrix3(GLint location, const Matrix3& value) {
-    const Eigen::Matrix3f float_value = value.template cast<float>();
+void UploadProjectiveMatrix4(GLint location, const Matrix4& value) {
+    const Eigen::Matrix4f float_value = rendering::NarrowGpuProjectiveMatrix4(value);
+    glUniformMatrix4fv(location, 1, GL_FALSE, float_value.data());
+}
+
+void UploadMatrix3(GLint location, const Eigen::Matrix3f& float_value) {
+    glUniformMatrix3fv(location, 1, GL_FALSE, float_value.data());
+}
+
+void UploadDirectionMatrix3(GLint location, const Matrix3& value) {
+    const Eigen::Matrix3f float_value = rendering::NarrowGpuDirectionMatrix3(value);
     glUniformMatrix3fv(location, 1, GL_FALSE, float_value.data());
 }
 
@@ -166,12 +176,23 @@ bool ResolveImageFormat(ImageFormat format, GLenum* internal_format, GLenum* pix
     }
 }
 
-void PackVector3(const std::vector<Vector3>& source, std::vector<float>* destination) {
+void PackPositionVector3(const std::vector<Vector3>& source, std::vector<float>* destination) {
     destination->reserve(source.size() * 3);
     for (const Vector3& value : source) {
-        destination->push_back(static_cast<float>(value.x()));
-        destination->push_back(static_cast<float>(value.y()));
-        destination->push_back(static_cast<float>(value.z()));
+        const Eigen::Vector3f safe = rendering::NarrowGpuPosition3(value);
+        destination->push_back(safe.x());
+        destination->push_back(safe.y());
+        destination->push_back(safe.z());
+    }
+}
+
+void PackNormalVector3(const std::vector<Vector3>& source, std::vector<float>* destination) {
+    destination->reserve(source.size() * 3);
+    for (const Vector3& value : source) {
+        const Eigen::Vector3f safe = rendering::NarrowGpuVertexNormal(value);
+        destination->push_back(safe.x());
+        destination->push_back(safe.y());
+        destination->push_back(safe.z());
     }
 }
 
@@ -441,7 +462,7 @@ void GLRasterizerScene::RenderScene(const RID& render_target,
     glDepthFunc(GL_LESS);
     glDepthMask(GL_TRUE);
     glFrontFace(GL_CCW);
-    const Color& clear_color = scene.environment.clear_color;
+    const Color clear_color = rendering::SanitizeGpuColor(scene.environment.clear_color);
     glClear(GL_DEPTH_BUFFER_BIT);
     if (RenderOutputMaskContains(rt->output_mask, RenderOutputType::Rgb)) {
         const std::array<float, 4> value = {
@@ -612,31 +633,31 @@ void GLRasterizerScene::RenderOverlayMeshes(const RID& render_target,
             glCullFace(GL_BACK);
         }
 
-        const Matrix3 linear = item.model.template block<3, 3>(0, 0);
-        Matrix3 normal_matrix = Matrix3::Identity();
-        if (std::abs(linear.determinant()) > CMP_EPSILON) {
-            normal_matrix = linear.inverse().transpose();
-        }
-        UploadMatrix4(default_uniforms_.model, item.model);
+        const Eigen::Matrix3f normal_matrix = rendering::ComputeSafeNormalMatrix3(item.model);
+        UploadAffineMatrix4(default_uniforms_.model, item.model);
         UploadMatrix3(default_uniforms_.normal_matrix, normal_matrix);
         glUniform1ui(default_uniforms_.instance_id, 0u);
         glUniform1ui(default_uniforms_.semantic_id, 0u);
+        const Color safe_albedo = rendering::SanitizeGpuColor(material.albedo);
+        const Color safe_emissive = rendering::SanitizeGpuColor(material.emissive);
         glUniform4f(default_uniforms_.color,
-                    material.albedo.red(),
-                    material.albedo.green(),
-                    material.albedo.blue(),
-                    material.albedo.alpha());
-        glUniform1f(default_uniforms_.metallic, static_cast<float>(material.metallic));
-        glUniform1f(default_uniforms_.roughness, static_cast<float>(material.roughness));
-        glUniform1f(default_uniforms_.specular, static_cast<float>(material.specular));
-        glUniform1f(default_uniforms_.normal_scale, static_cast<float>(material.normal_scale));
-        glUniform1f(default_uniforms_.occlusion_strength, static_cast<float>(material.occlusion_strength));
+                    safe_albedo.red(),
+                    safe_albedo.green(),
+                    safe_albedo.blue(),
+                    safe_albedo.alpha());
+        glUniform1f(default_uniforms_.metallic, rendering::NarrowGpuUnitScalar(material.metallic, 0.0f));
+        glUniform1f(default_uniforms_.roughness, rendering::NarrowGpuUnitScalar(material.roughness, 0.5f));
+        glUniform1f(default_uniforms_.specular, rendering::NarrowGpuUnitScalar(material.specular, 0.5f));
+        glUniform1f(default_uniforms_.normal_scale, rendering::NarrowGpuNormalScale(material.normal_scale));
+        glUniform1f(default_uniforms_.occlusion_strength,
+                    rendering::NarrowGpuUnitScalar(material.occlusion_strength, 1.0f));
         glUniform3f(default_uniforms_.emissive,
-                    material.emissive.red(),
-                    material.emissive.green(),
-                    material.emissive.blue());
+                    safe_emissive.red(),
+                    safe_emissive.green(),
+                    safe_emissive.blue());
         glUniform1i(default_uniforms_.alpha_mode, static_cast<int>(alpha_mode));
-        glUniform1f(default_uniforms_.alpha_cutoff, static_cast<float>(material.alpha_cutoff));
+        glUniform1f(default_uniforms_.alpha_cutoff,
+                    rendering::NarrowGpuUnitScalar(material.alpha_cutoff, 0.5f));
 
         const std::array<RenderTextureSnapshot, 5> textures = {
                 material.albedo_texture,
@@ -854,7 +875,7 @@ void GLRasterizerScene::RenderDepthPrepass(const RenderTarget& target,
     glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
     glClear(GL_DEPTH_BUFFER_BIT);
     glUseProgram(shadow_pass_.program);
-    UploadMatrix4(shadow_pass_.light_view_projection, view.camera.view_projection);
+    UploadProjectiveMatrix4(shadow_pass_.light_view_projection, view.camera.view_projection);
     for (const PreparedRenderItem& prepared : draw_lists.opaque) {
         DrawShadowItem(*prepared.item, false);
     }
@@ -979,35 +1000,44 @@ void GLRasterizerScene::UploadFrameUniforms(const RenderSceneSnapshot& scene,
                                             const RenderViewSnapshot& view) {
     const RenderCameraSnapshot& camera = view.camera;
     const RenderEnvironmentSnapshot& environment = scene.environment;
-    UploadMatrix4(default_uniforms_.view_projection, camera.view_projection);
-    UploadMatrix4(default_uniforms_.view, camera.view);
+    UploadProjectiveMatrix4(default_uniforms_.view_projection, camera.view_projection);
+    UploadAffineMatrix4(default_uniforms_.view, camera.view);
+    const Eigen::Vector3f camera_pos = rendering::NarrowGpuPosition3(camera.world_position);
     glUniform3f(default_uniforms_.camera_position,
-                static_cast<float>(camera.world_position.x()),
-                static_cast<float>(camera.world_position.y()),
-                static_cast<float>(camera.world_position.z()));
+                camera_pos.x(),
+                camera_pos.y(),
+                camera_pos.z());
+    const Eigen::Vector3f dir_light_dir = rendering::NarrowGpuDirection3(
+            environment.directional_light_direction);
     glUniform3f(default_uniforms_.light_direction,
-                static_cast<float>(environment.directional_light_direction.x()),
-                static_cast<float>(environment.directional_light_direction.y()),
-                static_cast<float>(environment.directional_light_direction.z()));
+                dir_light_dir.x(),
+                dir_light_dir.y(),
+                dir_light_dir.z());
+    const Color dir_light_color = rendering::SanitizeGpuColor(environment.directional_light_color);
     glUniform3f(default_uniforms_.light_color,
-                environment.directional_light_color.red(),
-                environment.directional_light_color.green(),
-                environment.directional_light_color.blue());
-    glUniform1f(default_uniforms_.light_intensity, static_cast<float>(environment.directional_light_intensity));
+                dir_light_color.red(),
+                dir_light_color.green(),
+                dir_light_color.blue());
+    glUniform1f(default_uniforms_.light_intensity,
+                rendering::NarrowGpuPhotometricScalar(environment.directional_light_intensity, 0.0f, 0.0f));
+    const Color sky_color = rendering::SanitizeGpuColor(environment.sky_color);
     glUniform3f(default_uniforms_.sky_color,
-                environment.sky_color.red(),
-                environment.sky_color.green(),
-                environment.sky_color.blue());
+                sky_color.red(),
+                sky_color.green(),
+                sky_color.blue());
+    const Color ground_color = rendering::SanitizeGpuColor(environment.ground_color);
     glUniform3f(default_uniforms_.ground_color,
-                environment.ground_color.red(),
-                environment.ground_color.green(),
-                environment.ground_color.blue());
-    glUniform1f(default_uniforms_.ambient_intensity, static_cast<float>(environment.ambient_intensity));
-    glUniform1f(default_uniforms_.exposure, static_cast<float>(environment.exposure));
-    UploadMatrix3(default_uniforms_.environment_rotation,
-                  environment.environment_rotation);
+                ground_color.red(),
+                ground_color.green(),
+                ground_color.blue());
+    glUniform1f(default_uniforms_.ambient_intensity,
+                rendering::NarrowGpuPhotometricScalar(environment.ambient_intensity, 0.0f, 0.0f));
+    glUniform1f(default_uniforms_.exposure,
+                rendering::NarrowGpuPhotometricScalar(environment.exposure, 0.0f, 1.0f));
+    UploadDirectionMatrix3(default_uniforms_.environment_rotation,
+                           environment.environment_rotation);
     glUniform1f(default_uniforms_.environment_intensity,
-                static_cast<float>(environment.environment_intensity));
+                rendering::NarrowGpuPhotometricScalar(environment.environment_intensity, 0.0f, 0.0f));
     const GLuint environment_texture = GetOrCreateTexture(environment.environment_texture, false);
     glBindTextureUnit(5, environment_texture);
     glUniform1i(default_uniforms_.has_environment_texture, environment_texture != 0);
@@ -1016,26 +1046,27 @@ void GLRasterizerScene::UploadFrameUniforms(const RenderSceneSnapshot& scene,
     glUniform1i(default_uniforms_.light_count, static_cast<GLint>(light_count));
     for (std::size_t i = 0; i < light_count; ++i) {
         const RenderLightSnapshot& light = scene.lights[i];
+        const Eigen::Vector3f light_pos = rendering::NarrowGpuPosition3(light.position);
+        const Eigen::Vector3f light_dir = rendering::NarrowGpuDirection3(light.direction);
+        const Color light_color = rendering::SanitizeGpuColor(light.color);
         glUniform4f(default_uniforms_.light_position_type[i],
-                    static_cast<float>(light.position.x()),
-                    static_cast<float>(light.position.y()),
-                    static_cast<float>(light.position.z()),
+                    light_pos.x(),
+                    light_pos.y(),
+                    light_pos.z(),
                     static_cast<float>(light.type));
         glUniform4f(default_uniforms_.light_direction_range[i],
-                    static_cast<float>(light.direction.x()),
-                    static_cast<float>(light.direction.y()),
-                    static_cast<float>(light.direction.z()),
-                    static_cast<float>(light.range));
+                    light_dir.x(),
+                    light_dir.y(),
+                    light_dir.z(),
+                    rendering::NarrowGpuPositiveDistance(light.range, 1.0e-3f, 10.0f));
         glUniform4f(default_uniforms_.light_color_intensity[i],
-                    light.color.red(),
-                    light.color.green(),
-                    light.color.blue(),
-                    static_cast<float>(light.intensity));
-        const RealType inner_radians = light.inner_angle * Math_PI / 180.0;
-        const RealType outer_radians = light.outer_angle * Math_PI / 180.0;
-        glUniform2f(default_uniforms_.light_spot_cosines[i],
-                    static_cast<float>(std::cos(inner_radians)),
-                    static_cast<float>(std::cos(outer_radians)));
+                    light_color.red(),
+                    light_color.green(),
+                    light_color.blue(),
+                    rendering::NarrowGpuPhotometricScalar(light.intensity, 0.0f, 0.0f));
+        const auto [inner_cos, outer_cos] = rendering::NarrowGpuSpotCosines(
+                light.inner_angle, light.outer_angle);
+        glUniform2f(default_uniforms_.light_spot_cosines[i], inner_cos, outer_cos);
     }
 }
 
@@ -1058,15 +1089,16 @@ GLRasterizerScene::MeshCacheEntry* GLRasterizerScene::GetOrCreateMesh(const Visu
 
     std::vector<float> vertices;
     std::vector<float> normals;
-    PackVector3(surface->vertices, &vertices);
-    PackVector3(surface->normals, &normals);
+    PackPositionVector3(surface->vertices, &vertices);
+    PackNormalVector3(surface->normals, &normals);
 
     std::vector<float> colors;
     colors.reserve(surface->vertices.size() * 4);
     for (std::size_t i = 0; i < surface->vertices.size(); ++i) {
-        const Color color = surface->colors.size() == surface->vertices.size()
-                                    ? surface->colors[i]
-                                    : Color{1.0f, 1.0f, 1.0f, 1.0f};
+        const Color color = rendering::SanitizeGpuColor(
+                surface->colors.size() == surface->vertices.size()
+                        ? surface->colors[i]
+                        : Color{1.0f, 1.0f, 1.0f, 1.0f});
         colors.insert(colors.end(), {color.red(), color.green(), color.blue(), color.alpha()});
     }
 
@@ -1076,11 +1108,9 @@ GLRasterizerScene::MeshCacheEntry* GLRasterizerScene::GetOrCreateMesh(const Visu
         const Vector4 tangent = surface->tangents.size() == surface->vertices.size()
                                         ? surface->tangents[i]
                                         : Vector4{1.0, 0.0, 0.0, 1.0};
+        const Eigen::Vector4f safe_tangent = rendering::NarrowGpuVertexTangent(tangent);
         tangents.insert(tangents.end(),
-                        {static_cast<float>(tangent.x()),
-                         static_cast<float>(tangent.y()),
-                         static_cast<float>(tangent.z()),
-                         static_cast<float>(tangent.w())});
+                        {safe_tangent.x(), safe_tangent.y(), safe_tangent.z(), safe_tangent.w()});
     }
 
     std::vector<float> uv;
@@ -1089,7 +1119,8 @@ GLRasterizerScene::MeshCacheEntry* GLRasterizerScene::GetOrCreateMesh(const Visu
         const Vector2 value = surface->uv0.size() == surface->vertices.size()
                                       ? surface->uv0[i]
                                       : Vector2::Zero();
-        uv.insert(uv.end(), {static_cast<float>(value.x()), static_cast<float>(value.y())});
+        const Eigen::Vector2f safe_uv = rendering::NarrowGpuUv2(value);
+        uv.insert(uv.end(), {safe_uv.x(), safe_uv.y()});
     }
 
     if (inserted) {
@@ -1262,31 +1293,31 @@ bool GLRasterizerScene::DrawVisualItem(const VisualMeshRenderItem& item) {
         glCullFace(GL_BACK);
     }
 
-    const Matrix3 linear = item.model.template block<3, 3>(0, 0);
-    Matrix3 normal_matrix = Matrix3::Identity();
-    if (std::abs(linear.determinant()) > CMP_EPSILON) {
-        normal_matrix = linear.inverse().transpose();
-    }
-    UploadMatrix4(default_uniforms_.model, item.model);
+    const Eigen::Matrix3f normal_matrix = rendering::ComputeSafeNormalMatrix3(item.model);
+    UploadAffineMatrix4(default_uniforms_.model, item.model);
     UploadMatrix3(default_uniforms_.normal_matrix, normal_matrix);
     glUniform1ui(default_uniforms_.instance_id, item.instance_id);
     glUniform1ui(default_uniforms_.semantic_id, item.semantic_id);
+    const Color safe_albedo = rendering::SanitizeGpuColor(material.albedo);
+    const Color safe_emissive = rendering::SanitizeGpuColor(material.emissive);
     glUniform4f(default_uniforms_.color,
-                material.albedo.red(),
-                material.albedo.green(),
-                material.albedo.blue(),
-                material.albedo.alpha());
-    glUniform1f(default_uniforms_.metallic, static_cast<float>(material.metallic));
-    glUniform1f(default_uniforms_.roughness, static_cast<float>(material.roughness));
-    glUniform1f(default_uniforms_.specular, static_cast<float>(material.specular));
-    glUniform1f(default_uniforms_.normal_scale, static_cast<float>(material.normal_scale));
-    glUniform1f(default_uniforms_.occlusion_strength, static_cast<float>(material.occlusion_strength));
+                safe_albedo.red(),
+                safe_albedo.green(),
+                safe_albedo.blue(),
+                safe_albedo.alpha());
+    glUniform1f(default_uniforms_.metallic, rendering::NarrowGpuUnitScalar(material.metallic, 0.0f));
+    glUniform1f(default_uniforms_.roughness, rendering::NarrowGpuUnitScalar(material.roughness, 0.5f));
+    glUniform1f(default_uniforms_.specular, rendering::NarrowGpuUnitScalar(material.specular, 0.5f));
+    glUniform1f(default_uniforms_.normal_scale, rendering::NarrowGpuNormalScale(material.normal_scale));
+    glUniform1f(default_uniforms_.occlusion_strength,
+                rendering::NarrowGpuUnitScalar(material.occlusion_strength, 1.0f));
     glUniform3f(default_uniforms_.emissive,
-                material.emissive.red(),
-                material.emissive.green(),
-                material.emissive.blue());
+                safe_emissive.red(),
+                safe_emissive.green(),
+                safe_emissive.blue());
     glUniform1i(default_uniforms_.alpha_mode, static_cast<int>(alpha_mode));
-    glUniform1f(default_uniforms_.alpha_cutoff, static_cast<float>(material.alpha_cutoff));
+    glUniform1f(default_uniforms_.alpha_cutoff,
+                rendering::NarrowGpuUnitScalar(material.alpha_cutoff, 0.5f));
 
     const std::array<RenderTextureSnapshot, 5> textures = {
             material.albedo_texture,

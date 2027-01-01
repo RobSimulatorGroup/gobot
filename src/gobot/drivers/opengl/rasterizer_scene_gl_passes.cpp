@@ -2,6 +2,7 @@
 
 #include "gobot/drivers/opengl/texture_storage.hpp"
 #include "gobot/log.hpp"
+#include "gobot/rendering/gpu_numeric_guard.hpp"
 #include "glsl_shader_hpp/fullscreen_triangle_vert.hpp"
 #include "glsl_shader_hpp/fxaa_frag.hpp"
 #include "glsl_shader_hpp/shadow_depth_frag.hpp"
@@ -16,8 +17,13 @@
 namespace gobot::opengl {
 namespace {
 
-void UploadMatrix4(GLint location, const Matrix4& value) {
-    const Eigen::Matrix4f float_value = value.template cast<float>();
+void UploadAffineMatrix4(GLint location, const Matrix4& value) {
+    const Eigen::Matrix4f float_value = rendering::NarrowGpuAffineMatrix4(value);
+    glUniformMatrix4fv(location, 1, GL_FALSE, float_value.data());
+}
+
+void UploadProjectiveMatrix4(GLint location, const Matrix4& value) {
+    const Eigen::Matrix4f float_value = rendering::NarrowGpuProjectiveMatrix4(value);
     glUniformMatrix4fv(location, 1, GL_FALSE, float_value.data());
 }
 
@@ -315,8 +321,8 @@ bool GLRasterizerScene::RenderDirectionalShadow(const RenderSceneSnapshot& scene
     glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
     glClear(GL_DEPTH_BUFFER_BIT);
     glUseProgram(shadow_pass_.program);
-    UploadMatrix4(shadow_pass_.light_view_projection,
-                  shadow_pass_.view_projection);
+    UploadProjectiveMatrix4(shadow_pass_.light_view_projection,
+                            shadow_pass_.view_projection);
     for (const PreparedRenderItem& prepared : draw_lists.shadow_casters) {
         stats_.shadow_draw_calls += DrawShadowItem(*prepared.item) ? 1u : 0u;
     }
@@ -342,10 +348,11 @@ bool GLRasterizerScene::DrawShadowItem(const VisualMeshRenderItem& item, bool al
         glEnable(GL_CULL_FACE);
         glCullFace(GL_BACK);
     }
-    UploadMatrix4(shadow_pass_.model, item.model);
-    glUniform1f(shadow_pass_.alpha, material.albedo.alpha());
+    UploadAffineMatrix4(shadow_pass_.model, item.model);
+    glUniform1f(shadow_pass_.alpha,
+                rendering::SanitizeGpuFloatChannel(material.albedo.alpha(), 0.0f, 1.0f, 1.0f));
     glUniform1f(shadow_pass_.alpha_cutoff,
-                use_alpha_mask ? static_cast<float>(material.alpha_cutoff) : -1.0f);
+                use_alpha_mask ? rendering::NarrowGpuUnitScalar(material.alpha_cutoff, 0.5f) : -1.0f);
     const GLuint albedo_texture = use_alpha_mask ? GetOrCreateTexture(material.albedo_texture) : 0;
     glBindTextureUnit(0, albedo_texture);
     glUniform1i(shadow_pass_.has_albedo_texture, use_alpha_mask && albedo_texture != 0 ? 1 : 0);
@@ -361,11 +368,11 @@ void GLRasterizerScene::UploadShadowUniforms() {
     if (!shadow_pass_.active) return;
 
     glBindTextureUnit(6, shadow_pass_.depth_texture);
-    UploadMatrix4(default_uniforms_.shadow_view_projection,
-                  shadow_pass_.view_projection);
-    glUniform1f(default_uniforms_.shadow_bias, static_cast<float>(shadow_pass_.bias));
+    UploadProjectiveMatrix4(default_uniforms_.shadow_view_projection,
+                            shadow_pass_.view_projection);
+    glUniform1f(default_uniforms_.shadow_bias, rendering::NarrowGpuShadowBias(shadow_pass_.bias));
     glUniform1f(default_uniforms_.shadow_normal_bias,
-                static_cast<float>(shadow_pass_.normal_bias));
+                rendering::NarrowGpuShadowBias(shadow_pass_.normal_bias));
     const float inverse_resolution = 1.0f / static_cast<float>(shadow_pass_.resolution);
     glUniform2f(default_uniforms_.shadow_texel_size, inverse_resolution, inverse_resolution);
     glUniform1i(default_uniforms_.shadow_filter_radius, shadow_pass_.filter_radius);

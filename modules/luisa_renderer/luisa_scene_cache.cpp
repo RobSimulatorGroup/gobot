@@ -42,15 +42,11 @@ GeometryResource* LuisaRenderer::EnsureGeometry(const gobot::VisualMeshRenderIte
                                                  ? surface->colors[i]
                                                  : gobot::Color{1.0f, 1.0f, 1.0f, 1.0f};
             vertices.push_back({
-                    ToFloat3(surface->vertices[i]),
-                    ToFloat3(normal),
-                    make_float4(static_cast<float>(tangent.x()),
-                                static_cast<float>(tangent.y()),
-                                static_cast<float>(tangent.z()),
-                                static_cast<float>(tangent.w())),
-                    make_float2(static_cast<float>(uv.x()),
-                                static_cast<float>(uv.y())),
-                    ToFloat4(color)});
+                    ToLuisaPosition3(surface->vertices[i]),
+                    ToLuisaVertexNormal(normal),
+                    ToLuisaVertexTangent(tangent),
+                    ToLuisaUv2(uv),
+                    ToLuisaColor4(color)});
         }
         if (vertices.empty() || surface->indices.empty() || surface->indices.size() % 3 != 0) {
             *error = "Render snapshot contains empty geometry.";
@@ -117,18 +113,16 @@ std::uint32_t LuisaRenderer::BindTexture(const gobot::RenderTextureSnapshot& tex
     }
 
 GpuMaterial LuisaRenderer::MakeMaterial(const gobot::RenderMaterialSnapshot& material) {
+        const float3 safe_emissive = ToLuisaRgb3(material.emissive);
         return {
-                ToFloat4(material.albedo),
-                make_float4(material.emissive.red(),
-                            material.emissive.green(),
-                            material.emissive.blue(),
-                            0.0f),
-                make_float4(static_cast<float>(material.metallic),
-                            static_cast<float>(material.roughness),
-                            static_cast<float>(material.specular),
-                            static_cast<float>(material.normal_scale)),
-                make_float4(static_cast<float>(material.occlusion_strength),
-                            static_cast<float>(material.alpha_cutoff),
+                ToLuisaColor4(material.albedo),
+                make_float4(safe_emissive.x, safe_emissive.y, safe_emissive.z, 0.0f),
+                make_float4(gobot::rendering::NarrowGpuUnitScalar(material.metallic, 0.0f),
+                            gobot::rendering::NarrowGpuUnitScalar(material.roughness, 0.5f),
+                            gobot::rendering::NarrowGpuUnitScalar(material.specular, 0.5f),
+                            gobot::rendering::NarrowGpuNormalScale(material.normal_scale)),
+                make_float4(gobot::rendering::NarrowGpuUnitScalar(material.occlusion_strength, 1.0f),
+                            gobot::rendering::NarrowGpuUnitScalar(material.alpha_cutoff, 0.5f),
                             static_cast<float>(material.alpha_mode),
                             material.double_sided ? 1.0f : 0.0f),
                 make_uint4(BindTexture(material.albedo_texture),
@@ -182,7 +176,7 @@ bool LuisaRenderer::RebuildTopology(const gobot::RenderSceneSnapshot& snapshot,
                     (snapshot.visual_meshes[i].cast_shadow ? kShadowVisibility : 0u) |
                     kAovVisibility);
             accel_.emplace_back(geometry->mesh,
-                                ToLuisaMatrix(snapshot.visual_meshes[i].model),
+                                ToLuisaAffineMatrix(snapshot.visual_meshes[i].model),
                                 visibility,
                                 snapshot.visual_meshes[i].material.alpha_mode == gobot::AlphaMode::Opaque,
                                 static_cast<uint>(i));
@@ -195,7 +189,7 @@ bool LuisaRenderer::RebuildTopology(const gobot::RenderSceneSnapshot& snapshot,
 
 void LuisaRenderer::UpdateTransforms(const gobot::RenderSceneSnapshot& snapshot) {
         for (std::size_t i = 0; i < snapshot.visual_meshes.size(); ++i) {
-            accel_.set_transform_on_update(i, ToLuisaMatrix(snapshot.visual_meshes[i].model));
+            accel_.set_transform_on_update(i, ToLuisaAffineMatrix(snapshot.visual_meshes[i].model));
         }
         *stream_ << accel_.build(AccelBuildRequest::PREFER_UPDATE) << synchronize();
     }
@@ -228,15 +222,17 @@ void LuisaRenderer::UpdateMaterialsAndLighting(const gobot::RenderSceneSnapshot&
         std::vector<GpuLight> host_lights;
         host_lights.reserve(std::max<std::size_t>(1, snapshot.lights.size()));
         for (const gobot::RenderLightSnapshot& light : snapshot.lights) {
-            const float inner = std::cos(static_cast<float>(light.inner_angle * M_PI / 180.0));
-            const float outer = std::cos(static_cast<float>(light.outer_angle * M_PI / 180.0));
+            const auto [inner, outer] = gobot::rendering::NarrowGpuSpotCosines(
+                    light.inner_angle, light.outer_angle);
+            const float3 safe_color = ToLuisaRgb3(light.color);
             host_lights.push_back({
-                    make_float4(ToFloat3(light.position), static_cast<float>(light.type)),
-                    make_float4(ToFloat3(light.direction), static_cast<float>(light.range)),
-                    make_float4(light.color.red(),
-                                light.color.green(),
-                                light.color.blue(),
-                                static_cast<float>(light.intensity)),
+                    make_float4(ToLuisaPosition3(light.position), static_cast<float>(light.type)),
+                    make_float4(ToLuisaDirection3(light.direction),
+                                gobot::rendering::NarrowGpuPositiveDistance(light.range, 1.0e-3f, 10.0f)),
+                    make_float4(safe_color.x,
+                                safe_color.y,
+                                safe_color.z,
+                                gobot::rendering::NarrowGpuPhotometricScalar(light.intensity, 0.0f, 0.0f)),
                     make_float4(inner, outer, 0.0f, 0.0f)});
         }
         active_light_count_ = std::min<std::size_t>(host_lights.size(), kMaxLights);

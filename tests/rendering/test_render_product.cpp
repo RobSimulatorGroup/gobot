@@ -1,12 +1,15 @@
 #include <gtest/gtest.h>
 
+#include <gobot/rendering/gpu_numeric_guard.hpp>
 #include <gobot/rendering/headless_render_context.hpp>
 #include <gobot/rendering/render_product.hpp>
 #include <gobot/rendering/render_server.hpp>
 #include <gobot/drivers/opengl/material_storage_gl.hpp>
 #include <gobot/drivers/opengl/texture_storage.hpp>
 #include <gobot/scene/camera_3d.hpp>
+#include <gobot/scene/environment_3d.hpp>
 #include <gobot/scene/gaussian_splat_3d.hpp>
+#include <gobot/scene/light_3d.hpp>
 #include <gobot/scene/mesh_instance_3d.hpp>
 #include <gobot/scene/node_3d.hpp>
 #include <gobot/scene/scene_command.hpp>
@@ -15,11 +18,14 @@
 #include <gobot/scene/resources/gaussian_splat.hpp>
 #include <gobot/scene/resources/material.hpp>
 #include <gobot/scene/resources/texture.hpp>
+#include "glsl_shader_hpp/default_mesh_frag.hpp"
+#include "glsl_shader_hpp/default_mesh_vert.hpp"
 
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 
 namespace gobot {
@@ -371,6 +377,506 @@ TEST(RenderProduct, opengl_headless_context_restores_previous_rasterizer_on_shut
     EXPECT_EQ(frame->Get(RenderOutputType::Rgb)->GetByteSize(), 6u * 8u * 3u);
 
     Object::Delete(root);
+}
+
+TEST(RenderProduct, gpu_numeric_guard_categories_and_aces_overflow_safety) {
+    using namespace rendering;
+
+    const RealType nan_real = std::numeric_limits<RealType>::quiet_NaN();
+    const RealType inf_real = std::numeric_limits<RealType>::infinity();
+    const RealType huge_real = sizeof(RealType) == 8
+                                       ? static_cast<RealType>(1.0e60)
+                                       : static_cast<RealType>(1.0e30);
+
+    // 1. Photometric scalars: saturate positive overflow (never collapse to black),
+    //    use explicit semantic fallbacks for NaN, preserve normal values.
+    EXPECT_FLOAT_EQ(NarrowGpuPhotometricScalar(static_cast<RealType>(2.5), 0.0f, 0.0f), 2.5f);
+    EXPECT_FLOAT_EQ(NarrowGpuPhotometricScalar(huge_real, 0.0f, 0.0f), kMaxGpuPhotometricScalar);
+    EXPECT_FLOAT_EQ(NarrowGpuPhotometricScalar(inf_real, 0.0f, 0.0f), kMaxGpuPhotometricScalar);
+    EXPECT_FLOAT_EQ(NarrowGpuPhotometricScalar(static_cast<RealType>(-5.0), 0.0f, 1.0f), 0.0f);
+    EXPECT_FLOAT_EQ(NarrowGpuPhotometricScalar(nan_real, 0.0f, 0.0f), 0.0f);
+    EXPECT_FLOAT_EQ(NarrowGpuPhotometricScalar(nan_real, 0.0f, 1.0f), 1.0f);
+
+    // 2. Coordinates / distances / normal_scale: sign-preserving coordinate saturation
+    //    so length^2 stays finite; normal_scale stays below dot() overflow.
+    EXPECT_FLOAT_EQ(NarrowGpuCoordinate(huge_real), kMaxGpuCoordinate);
+    EXPECT_FLOAT_EQ(NarrowGpuCoordinate(-huge_real), -kMaxGpuCoordinate);
+    EXPECT_FLOAT_EQ(NarrowGpuCoordinate(nan_real), 0.0f);
+    EXPECT_TRUE(std::isfinite(NarrowGpuPosition3({huge_real, -huge_real, huge_real}).squaredNorm()));
+    EXPECT_FLOAT_EQ(NarrowGpuNormalScale(huge_real), kMaxGpuNormalScale);
+    EXPECT_FLOAT_EQ(NarrowGpuNormalScale(nan_real), 1.0f);
+
+    // 3. Directions / vertex normals / tangents: preserve zero tangent sentinel and
+    //    normalize overflowing directions in double without Inf/NaN.
+    const Eigen::Vector3f huge_dir = NarrowGpuDirection3({huge_real, 0.0, 0.0});
+    EXPECT_NEAR(huge_dir.x(), 1.0f, 1.0e-6f);
+    EXPECT_FLOAT_EQ(huge_dir.y(), 0.0f);
+    EXPECT_FLOAT_EQ(huge_dir.z(), 0.0f);
+    EXPECT_EQ(NarrowGpuVertexNormal(Vector3::Zero()), Eigen::Vector3f::Zero());
+    EXPECT_EQ(NarrowGpuVertexTangent(Vector4::Zero()), Eigen::Vector4f::Zero());
+    const Eigen::Vector3f rescaled_normal = NarrowGpuVertexNormal({0.0, -huge_real, 0.0});
+    EXPECT_NEAR(rescaled_normal.y(), -1.0f, 1.0e-6f);
+
+    // 4. Matrices: separate affine, projective, and direction matrix strategies.
+    Matrix4 affine = Matrix4::Identity();
+    affine(0, 0) = 0.0;
+    affine(0, 1) = -1.0;
+    affine(1, 0) = 1.0;
+    affine(1, 1) = 0.0;
+    affine(0, 3) = huge_real;
+    affine(1, 3) = -huge_real;
+    const Eigen::Matrix4f safe_affine = NarrowGpuAffineMatrix4(affine);
+    EXPECT_TRUE(safe_affine.allFinite());
+    EXPECT_FLOAT_EQ(safe_affine(0, 1), -1.0f);
+    EXPECT_FLOAT_EQ(safe_affine(1, 0), 1.0f);
+    EXPECT_FLOAT_EQ(safe_affine(0, 3), kMaxGpuCoordinate);
+    EXPECT_FLOAT_EQ(safe_affine(1, 3), -kMaxGpuCoordinate);
+
+    Matrix4 nan_matrix = Matrix4::Identity();
+    nan_matrix(0, 0) = nan_real;
+    EXPECT_TRUE(NarrowGpuAffineMatrix4(nan_matrix).isApprox(Eigen::Matrix4f::Identity()));
+    EXPECT_TRUE(NarrowGpuProjectiveMatrix4(nan_matrix).isApprox(Eigen::Matrix4f::Identity()));
+
+    Matrix4 projective = Matrix4::Identity();
+    projective *= huge_real;
+    projective(3, 3) = huge_real * static_cast<RealType>(0.5);
+    const Eigen::Matrix4f safe_proj = NarrowGpuProjectiveMatrix4(projective);
+    EXPECT_TRUE(safe_proj.allFinite());
+    const Eigen::Vector4f clip = safe_proj * Eigen::Vector4f{2.0f, -3.0f, 4.0f, 1.0f};
+    EXPECT_NEAR(clip.x() / clip.w(), 4.0f, 1.0e-5f);
+    EXPECT_NEAR(clip.y() / clip.w(), -6.0f, 1.0e-5f);
+    EXPECT_NEAR(clip.z() / clip.w(), 8.0f, 1.0e-5f);
+
+    if (sizeof(RealType) == 8) {
+        const RealType tiny_real = static_cast<RealType>(1.0e-60);
+        Matrix3 tiny_dir_mat = Matrix3::Zero();
+        tiny_dir_mat(0, 1) = -tiny_real;
+        tiny_dir_mat(1, 0) = tiny_real;
+        tiny_dir_mat(2, 2) = tiny_real;
+        const Eigen::Matrix3f safe_dir_mat = NarrowGpuDirectionMatrix3(tiny_dir_mat);
+        EXPECT_TRUE(safe_dir_mat.allFinite());
+        EXPECT_NEAR(safe_dir_mat(0, 1), -1.0f, 1.0e-6f);
+        EXPECT_NEAR(safe_dir_mat(1, 0), 1.0f, 1.0e-6f);
+        EXPECT_NEAR(safe_dir_mat(2, 2), 1.0f, 1.0e-6f);
+    }
+
+    EXPECT_TRUE(ComputeSafeInverseViewProjection(Matrix4::Zero()).isApprox(Eigen::Matrix4f::Identity()));
+
+    // 5. Exposure + ACES reference parity and overflow immunity (including 1e12 * 1e12 = 1e24).
+    const float float_max = std::numeric_limits<float>::max();
+    const float float_inf = std::numeric_limits<float>::infinity();
+    const float float_nan = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_FLOAT_EQ(AcesFilmChannelFloat32(SafeExposeForAcesFloat32(1.0e12f, 1.0e12f)), 1.0f);
+    EXPECT_FLOAT_EQ(AcesFilmChannelFloat32(SafeExposeForAcesFloat32(1.8e19f, 1.0f)), 1.0f);
+    EXPECT_FLOAT_EQ(AcesFilmChannelFloat32(SafeExposeForAcesFloat32(float_max, float_max)), 1.0f);
+    EXPECT_FLOAT_EQ(AcesFilmChannelFloat32(SafeExposeForAcesFloat32(float_inf, 1.0f)), 1.0f);
+    EXPECT_FLOAT_EQ(AcesFilmChannelFloat32(SafeExposeForAcesFloat32(float_inf, 0.0f)), 0.0f);
+    EXPECT_FLOAT_EQ(AcesFilmChannelFloat32(SafeExposeForAcesFloat32(0.0f, float_inf)), 0.0f);
+    EXPECT_FLOAT_EQ(AcesFilmChannelFloat32(SafeExposeForAcesFloat32(float_nan, 1.0f)), 0.0f);
+    EXPECT_FLOAT_EQ(AcesFilmChannelFloat32(SafeExposeForAcesFloat32(1.0f, float_nan)), 0.0f);
+
+    // Physical reciprocity: 1e12 * 1e-12 = 1.0 stays exact.
+    const float reciprocal_x = SafeExposeForAcesFloat32(1.0e12f, 1.0e-12f);
+    EXPECT_NEAR(reciprocal_x, 1.0f, 1.0e-5f);
+    const float expected_at_1 = (1.0f * (2.51f * 1.0f + 0.03f)) /
+                                (1.0f * (2.43f * 1.0f + 0.59f) + 0.14f);
+    EXPECT_NEAR(AcesFilmChannelFloat32(reciprocal_x), expected_at_1, 1.0e-5f);
+
+    // Normal unsaturated inputs remain bit-identical to original ACES formula.
+    for (const float x : {0.0f, 0.1f, 0.5f, 1.0f, 2.0f, 5.0f, 7.0f}) {
+        const float reference = std::clamp(
+                (x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f), 0.0f, 1.0f);
+        EXPECT_FLOAT_EQ(AcesFilmChannelFloat32(SafeExposeForAcesFloat32(x, 1.0f)), reference);
+    }
+}
+
+TEST(RenderProduct, opengl_extreme_photometric_and_exposure_saturate_without_nan_and_preserve_double) {
+    if (std::getenv("GOBOT_RUN_RENDER_GPU_TEST") == nullptr) {
+        GTEST_SKIP() << "Set GOBOT_RUN_RENDER_GPU_TEST=1 on an EGL runner.";
+    }
+    HeadlessRenderContext context;
+    ASSERT_TRUE(context.Initialize()) << context.GetLastError();
+
+    auto delete_node = [](Node3D* node) {
+        if (node != nullptr) Object::Delete(node);
+    };
+    std::unique_ptr<Node3D, decltype(delete_node)> root(Object::New<Node3D>(), delete_node);
+    root->SetName("World");
+
+    auto* env = Object::New<Environment3D>();
+    env->SetSkyColor({0.4f, 0.5f, 0.6f, 1.0f});
+    env->SetGroundColor({0.1f, 0.1f, 0.1f, 1.0f});
+    env->SetAmbientIntensity(0.2);
+    env->SetExposure(1.0);
+    env->SetEnvironmentIntensity(1.0);
+    root->AddChild(env);
+
+    auto* light = Object::New<DirectionalLight3D>();
+    light->SetName("Sun");
+    light->SetColor({1.0f, 1.0f, 1.0f, 1.0f});
+    light->SetIntensity(1.5);
+    light->SetShadowEnabled(false);
+    // +90 deg around X maps local +Z (to-light) to -Y (facing the quad front).
+    light->SetQuaternion(Quaternion(AngleAxis(Math_PI * 0.5, Vector3::UnitX())));
+    root->AddChild(light);
+
+    auto quad_mesh = MakeRef<ArrayMesh>();
+    MeshSurfaceData surface;
+    surface.vertices = {{-2.0, 0.0, -2.0}, {2.0, 0.0, -2.0}, {2.0, 0.0, 2.0}, {-2.0, 0.0, 2.0}};
+    surface.indices = {0, 1, 2, 0, 2, 3};
+    surface.normals = {{0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}};
+    surface.tangents = {{1.0, 0.0, 0.0, 1.0}, {1.0, 0.0, 0.0, 1.0},
+                        {1.0, 0.0, 0.0, 1.0}, {1.0, 0.0, 0.0, 1.0}};
+    surface.uv0 = {{0.0, 0.0}, {1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}};
+    quad_mesh->SetSurfaces({surface});
+
+    auto normal_img = MakeRef<Image>(2, 2, false, ImageFormat::RGBA8);
+    for (int y = 0; y < 2; ++y) {
+        for (int x = 0; x < 2; ++x) {
+            normal_img->SetPixel(x, y, Color{0.5f, 0.5f, 1.0f, 1.0f});
+        }
+    }
+    auto material = MakeRef<PBRMaterial3D>();
+    material->SetAlbedo({0.8f, 0.8f, 0.8f, 1.0f});
+    material->SetRoughness(0.6);
+    material->SetNormalTexture(MakeRef<Texture2D>(normal_img));
+    material->SetDoubleSided(true);
+
+    auto* quad_node = Object::New<MeshInstance3D>();
+    quad_node->SetName("Quad");
+    quad_node->SetMesh(quad_mesh);
+    quad_node->SetMaterial(material);
+    root->AddChild(quad_node);
+
+    constexpr int width = 33;
+    constexpr int height = 33;
+    Camera3D camera;
+    camera.SetPerspective(55.0, 0.1, 20.0);
+    camera.SetAspect(1.0);
+    camera.SetViewMatrix({0.0, -3.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
+    const RenderViewSnapshot view = CaptureRenderViewSnapshot(camera);
+
+    RenderProductDesc desc;
+    desc.width = width;
+    desc.height = height;
+    desc.device = RenderDevice::Cpu;
+    desc.outputs = {RenderOutputType::Rgb, RenderOutputType::LinearDepth, RenderOutputType::WorldNormal};
+    RenderProduct product(desc);
+
+    const std::size_t center = static_cast<std::size_t>(height / 2) * width + (width / 2);
+    auto capture_and_verify_aovs = [&](std::array<std::uint8_t, 3>* out_center_rgb,
+                                       bool expect_unperturbed_normal = true) {
+        const auto frame = product.Capture(CaptureRenderSceneSnapshot(root.get()), view);
+        ASSERT_NE(frame, nullptr);
+        const auto* rgb = static_cast<const std::uint8_t*>(frame->Get(RenderOutputType::Rgb)->GetData());
+        const auto* depth = static_cast<const float*>(frame->Get(RenderOutputType::LinearDepth)->GetData());
+        const auto* normal = static_cast<const float*>(frame->Get(RenderOutputType::WorldNormal)->GetData());
+        ASSERT_NE(rgb, nullptr);
+        ASSERT_NE(depth, nullptr);
+        ASSERT_NE(normal, nullptr);
+        EXPECT_TRUE(std::isfinite(depth[center]));
+        EXPECT_NEAR(depth[center], 3.0f, 1.0e-2f);
+        const float nx = normal[center * 3u + 0u];
+        const float ny = normal[center * 3u + 1u];
+        const float nz = normal[center * 3u + 2u];
+        EXPECT_TRUE(std::isfinite(nx));
+        EXPECT_TRUE(std::isfinite(ny));
+        EXPECT_TRUE(std::isfinite(nz));
+        EXPECT_NEAR(std::sqrt(nx * nx + ny * ny + nz * nz), 1.0f, 1.0e-2f);
+        EXPECT_LT(ny, 0.0f);
+        if (expect_unperturbed_normal) {
+            EXPECT_NEAR(ny, -1.0f, 1.0e-2f);
+        }
+        *out_center_rgb = {rgb[center * 3u + 0u], rgb[center * 3u + 1u], rgb[center * 3u + 2u]};
+    };
+
+    const RealType extreme = sizeof(RealType) == 8
+                                     ? static_cast<RealType>(1.0e60)
+                                     : static_cast<RealType>(1.0e20);
+
+    // 1. Normal baseline scene: mid-tone lit surface.
+    std::array<std::uint8_t, 3> baseline_rgb{};
+    capture_and_verify_aovs(&baseline_rgb);
+    EXPECT_GT(baseline_rgb[0], 40u);
+    EXPECT_LT(baseline_rgb[0], 245u);
+    EXPECT_GT(baseline_rgb[1], 40u);
+    EXPECT_LT(baseline_rgb[1], 245u);
+    EXPECT_GT(baseline_rgb[2], 40u);
+    EXPECT_LT(baseline_rgb[2], 245u);
+
+    // 2. Extreme light intensity + normal exposure: saturates bright white (not NaN/black).
+    light->SetIntensity(extreme);
+    std::array<std::uint8_t, 3> extreme_light_rgb{};
+    capture_and_verify_aovs(&extreme_light_rgb);
+    EXPECT_EQ(light->GetIntensity(), extreme);
+    EXPECT_GE(extreme_light_rgb[0], 252u);
+    EXPECT_GE(extreme_light_rgb[1], 252u);
+    EXPECT_GE(extreme_light_rgb[2], 252u);
+
+    // 3. Normal light + extreme exposure: saturates bright white (not NaN/black).
+    light->SetIntensity(1.5);
+    env->SetExposure(extreme);
+    std::array<std::uint8_t, 3> extreme_exposure_rgb{};
+    capture_and_verify_aovs(&extreme_exposure_rgb);
+    EXPECT_EQ(env->GetExposure(), extreme);
+    EXPECT_GE(extreme_exposure_rgb[0], 252u);
+    EXPECT_GE(extreme_exposure_rgb[1], 252u);
+    EXPECT_GE(extreme_exposure_rgb[2], 252u);
+
+    // 4. Combined extreme intensity + extreme exposure + extreme ambient + extreme normal_scale.
+    light->SetIntensity(extreme);
+    env->SetExposure(extreme);
+    env->SetAmbientIntensity(extreme);
+    env->SetEnvironmentIntensity(extreme);
+    material->SetNormalScale(extreme);
+    std::array<std::uint8_t, 3> combined_white_rgb{};
+    // Extreme normal_scale amplifies RGBA8 128/255 quantization residual while keeping
+    // the perturbed normal finite and unit-length (no dot-product overflow to NaN).
+    capture_and_verify_aovs(&combined_white_rgb, false);
+    EXPECT_EQ(light->GetIntensity(), extreme);
+    EXPECT_EQ(env->GetExposure(), extreme);
+    EXPECT_EQ(env->GetAmbientIntensity(), extreme);
+    EXPECT_EQ(env->GetEnvironmentIntensity(), extreme);
+    EXPECT_EQ(material->GetNormalScale(), extreme);
+    EXPECT_GE(combined_white_rgb[0], 252u);
+    EXPECT_GE(combined_white_rgb[1], 252u);
+    EXPECT_GE(combined_white_rgb[2], 252u);
+
+    // 5. Pure red extreme light + extreme exposure + zero ambient: red saturates, G/B stay 0.
+    light->SetColor({1.0f, 0.0f, 0.0f, 1.0f});
+    env->SetAmbientIntensity(0.0);
+    std::array<std::uint8_t, 3> combined_red_rgb{};
+    capture_and_verify_aovs(&combined_red_rgb, false);
+    EXPECT_GE(combined_red_rgb[0], 252u);
+    EXPECT_LE(combined_red_rgb[1], 2u);
+    EXPECT_LE(combined_red_rgb[2], 2u);
+
+    // 6. Close PointLight3D with extreme intensity & range (high 1/d^2 attenuation).
+    light->SetEnabled(false);
+    auto* point_light = Object::New<PointLight3D>();
+    point_light->SetName("ClosePoint");
+    point_light->SetPosition({0.0, -0.05, 0.0});
+    point_light->SetColor({0.0f, 1.0f, 0.0f, 1.0f});
+    point_light->SetIntensity(extreme);
+    point_light->SetRange(extreme);
+    root->AddChild(point_light);
+    material->SetNormalScale(1.0);
+    std::array<std::uint8_t, 3> point_green_rgb{};
+    capture_and_verify_aovs(&point_green_rgb, true);
+    EXPECT_EQ(point_light->GetIntensity(), extreme);
+    EXPECT_EQ(point_light->GetRange(), extreme);
+    EXPECT_LE(point_green_rgb[0], 2u);
+    EXPECT_GE(point_green_rgb[1], 252u);
+    EXPECT_LE(point_green_rgb[2], 2u);
+    point_light->SetEnabled(false);
+    light->SetEnabled(true);
+
+    // 6. Back-lit surface (n_dot_l == 0) with extreme light + moderate ambient:
+    //    must preserve ambient gray and never produce 0 * Inf = NaN -> black.
+    light->SetColor({1.0f, 1.0f, 1.0f, 1.0f});
+    light->SetQuaternion(Quaternion(AngleAxis(-Math_PI * 0.5, Vector3::UnitX())));
+    env->SetAmbientIntensity(0.35);
+    env->SetExposure(1.0);
+    env->SetEnvironmentIntensity(1.0);
+    material->SetNormalScale(1.0);
+    std::array<std::uint8_t, 3> backlit_rgb{};
+    capture_and_verify_aovs(&backlit_rgb);
+    EXPECT_GT(backlit_rgb[0], 25u);
+    EXPECT_LT(backlit_rgb[0], 220u);
+    EXPECT_GT(backlit_rgb[1], 25u);
+    EXPECT_LT(backlit_rgb[1], 220u);
+    EXPECT_GT(backlit_rgb[2], 25u);
+    EXPECT_LT(backlit_rgb[2], 220u);
+}
+
+TEST(RenderProduct, opengl_default_mesh_shader_float32_fbo_has_no_nan_under_extreme_uniforms) {
+    if (std::getenv("GOBOT_RUN_RENDER_GPU_TEST") == nullptr) {
+        GTEST_SKIP() << "Set GOBOT_RUN_RENDER_GPU_TEST=1 on an EGL runner.";
+    }
+    HeadlessRenderContext context;
+    ASSERT_TRUE(context.Initialize()) << context.GetLastError();
+
+    auto compile_shader = [](GLenum type, const char* src) -> GLuint {
+        GLuint s = glCreateShader(type);
+        glShaderSource(s, 1, &src, nullptr);
+        glCompileShader(s);
+        GLint ok = GL_FALSE;
+        glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+        if (ok != GL_TRUE) {
+            glDeleteShader(s);
+            return 0;
+        }
+        return s;
+    };
+
+    const GLuint vs = compile_shader(GL_VERTEX_SHADER, DEFAULT_MESH_VERT);
+    const GLuint fs = compile_shader(GL_FRAGMENT_SHADER, DEFAULT_MESH_FRAG);
+    ASSERT_NE(vs, 0u);
+    ASSERT_NE(fs, 0u);
+    const GLuint prog = glCreateProgram();
+    glAttachShader(prog, vs);
+    glAttachShader(prog, fs);
+    glLinkProgram(prog);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint linked = GL_FALSE;
+    glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+    ASSERT_EQ(linked, GL_TRUE);
+
+    constexpr int width = 8;
+    constexpr int height = 8;
+    GLuint fbo = 0;
+    GLuint color_tex = 0;
+    glCreateFramebuffers(1, &fbo);
+    glCreateTextures(GL_TEXTURE_2D, 1, &color_tex);
+    glTextureStorage2D(color_tex, 1, GL_RGBA32F, width, height);
+    glNamedFramebufferTexture(fbo, GL_COLOR_ATTACHMENT0, color_tex, 0);
+    const GLenum draw_buf = GL_COLOR_ATTACHMENT0;
+    glNamedFramebufferDrawBuffers(fbo, 1, &draw_buf);
+    ASSERT_EQ(glCheckNamedFramebufferStatus(fbo, GL_FRAMEBUFFER),
+              static_cast<GLenum>(GL_FRAMEBUFFER_COMPLETE));
+
+    const std::array<float, 12> verts = {
+            -1.0f, -1.0f, 0.0f, 1.0f, -1.0f, 0.0f, 1.0f, 1.0f, 0.0f, -1.0f, 1.0f, 0.0f};
+    const std::array<float, 12> norms = {
+            0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f};
+    const std::array<float, 16> cols = {
+            1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+            1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
+    const std::array<float, 16> tangs = {
+            1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f,
+            1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 1.0f};
+    const std::array<float, 8> uvs = {0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+    const std::array<std::uint32_t, 6> indices = {0, 1, 2, 0, 2, 3};
+
+    GLuint vao = 0;
+    std::array<GLuint, 6> buffers{};
+    glCreateVertexArrays(1, &vao);
+    glCreateBuffers(static_cast<GLsizei>(buffers.size()), buffers.data());
+    auto bind_attr = [&](GLuint loc, GLuint buf, const void* data, std::size_t bytes, GLint comps) {
+        glNamedBufferData(buf, static_cast<GLsizeiptr>(bytes), data, GL_STATIC_DRAW);
+        glVertexArrayVertexBuffer(vao, loc, buf, 0, comps * static_cast<GLsizei>(sizeof(float)));
+        glEnableVertexArrayAttrib(vao, loc);
+        glVertexArrayAttribFormat(vao, loc, comps, GL_FLOAT, GL_FALSE, 0);
+        glVertexArrayAttribBinding(vao, loc, loc);
+    };
+    bind_attr(0, buffers[0], verts.data(), sizeof(verts), 3);
+    bind_attr(1, buffers[1], norms.data(), sizeof(norms), 3);
+    bind_attr(2, buffers[2], cols.data(), sizeof(cols), 4);
+    bind_attr(3, buffers[3], tangs.data(), sizeof(tangs), 4);
+    bind_attr(4, buffers[4], uvs.data(), sizeof(uvs), 2);
+    glNamedBufferData(buffers[5], sizeof(indices), indices.data(), GL_STATIC_DRAW);
+    glVertexArrayElementBuffer(vao, buffers[5]);
+
+    const Eigen::Matrix4f id4 = Eigen::Matrix4f::Identity();
+    const Eigen::Matrix3f id3 = Eigen::Matrix3f::Identity();
+
+    auto run_float_pass = [&](float r_col,
+                              float g_col,
+                              float b_col,
+                              float light_intensity,
+                              float exposure,
+                              std::vector<float>* out_rgba) {
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glViewport(0, 0, width, height);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
+        const std::array<float, 4> clear_vals{0.0f, 0.0f, 0.0f, 1.0f};
+        glClearBufferfv(GL_COLOR, 0, clear_vals.data());
+
+        glUseProgram(prog);
+        glUniformMatrix4fv(glGetUniformLocation(prog, "u_model"), 1, GL_FALSE, id4.data());
+        glUniformMatrix3fv(glGetUniformLocation(prog, "u_normal_matrix"), 1, GL_FALSE, id3.data());
+        glUniformMatrix4fv(glGetUniformLocation(prog, "u_view_projection"), 1, GL_FALSE, id4.data());
+        glUniformMatrix4fv(glGetUniformLocation(prog, "u_view"), 1, GL_FALSE, id4.data());
+        glUniform3f(glGetUniformLocation(prog, "u_camera_position"), 0.0f, 0.0f, 2.0f);
+        glUniform4f(glGetUniformLocation(prog, "u_color"), 0.8f, 0.8f, 0.8f, 1.0f);
+        glUniform1f(glGetUniformLocation(prog, "u_metallic"), 0.0f);
+        glUniform1f(glGetUniformLocation(prog, "u_roughness"), 0.5f);
+        glUniform1f(glGetUniformLocation(prog, "u_specular"), 0.5f);
+        glUniform3f(glGetUniformLocation(prog, "u_sky_color"), 0.0f, 0.0f, 0.0f);
+        glUniform3f(glGetUniformLocation(prog, "u_ground_color"), 0.0f, 0.0f, 0.0f);
+        glUniform1f(glGetUniformLocation(prog, "u_ambient_intensity"), 0.0f);
+        glUniform1f(glGetUniformLocation(prog, "u_exposure"), exposure);
+        glUniform1f(glGetUniformLocation(prog, "u_normal_scale"), 1.0f);
+        glUniform1f(glGetUniformLocation(prog, "u_occlusion_strength"), 1.0f);
+        glUniform3f(glGetUniformLocation(prog, "u_emissive"), 0.0f, 0.0f, 0.0f);
+        glUniform1i(glGetUniformLocation(prog, "u_alpha_mode"), 0);
+        glUniform1f(glGetUniformLocation(prog, "u_alpha_cutoff"), 0.5f);
+        glUniform1i(glGetUniformLocation(prog, "u_has_albedo_texture"), 0);
+        glUniform1i(glGetUniformLocation(prog, "u_has_metallic_roughness_texture"), 0);
+        glUniform1i(glGetUniformLocation(prog, "u_has_normal_texture"), 0);
+        glUniform1i(glGetUniformLocation(prog, "u_has_occlusion_texture"), 0);
+        glUniform1i(glGetUniformLocation(prog, "u_has_emissive_texture"), 0);
+        glUniform1i(glGetUniformLocation(prog, "u_has_environment_texture"), 0);
+        glUniformMatrix3fv(glGetUniformLocation(prog, "u_environment_rotation"), 1, GL_FALSE, id3.data());
+        glUniform1f(glGetUniformLocation(prog, "u_environment_intensity"), 0.0f);
+        glUniform1i(glGetUniformLocation(prog, "u_has_shadow_map"), 0);
+        glUniform1i(glGetUniformLocation(prog, "u_shadow_light_index"), -1);
+        glUniform1i(glGetUniformLocation(prog, "u_light_count"), 1);
+        glUniform4f(glGetUniformLocation(prog, "u_light_position_type[0]"), 0.0f, 0.0f, 2.0f, 0.0f);
+        glUniform4f(glGetUniformLocation(prog, "u_light_direction_range[0]"), 0.0f, 0.0f, 1.0f, 10.0f);
+        glUniform4f(glGetUniformLocation(prog, "u_light_color_intensity[0]"),
+                    r_col, g_col, b_col, light_intensity);
+        glUniform2f(glGetUniformLocation(prog, "u_light_spot_cosines[0]"), 1.0f, 0.5f);
+
+        glBindVertexArray(vao);
+        glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, nullptr);
+        glBindVertexArray(0);
+        glUseProgram(0);
+
+        out_rgba->assign(static_cast<std::size_t>(width * height * 4), -1.0f);
+        glReadBuffer(GL_COLOR_ATTACHMENT0);
+        glReadPixels(0, 0, width, height, GL_RGBA, GL_FLOAT, out_rgba->data());
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    };
+
+    const float inf_f = std::numeric_limits<float>::infinity();
+    std::vector<float> pixels;
+    const std::size_t center = (static_cast<std::size_t>(height / 2) * width + (width / 2)) * 4u;
+
+    // 1. Codex exact repro: intensity = 1e12, exposure = 1e12 (radiance * exposure = 1e24).
+    run_float_pass(1.0f, 0.0f, 0.0f, 1.0e12f, 1.0e12f, &pixels);
+    for (float v : pixels) {
+        ASSERT_TRUE(std::isfinite(v));
+    }
+    EXPECT_NEAR(pixels[center + 0u], 1.0f, 1.0e-4f);
+    EXPECT_FLOAT_EQ(pixels[center + 1u], 0.0f);
+    EXPECT_FLOAT_EQ(pixels[center + 2u], 0.0f);
+
+    // 2. Direct extreme shader floats: 1e38 * 1e38 (without C++ upload clamp).
+    run_float_pass(1.0f, 0.0f, 0.0f, 1.0e38f, 1.0e38f, &pixels);
+    for (float v : pixels) {
+        ASSERT_TRUE(std::isfinite(v));
+    }
+    EXPECT_NEAR(pixels[center + 0u], 1.0f, 1.0e-4f);
+    EXPECT_FLOAT_EQ(pixels[center + 1u], 0.0f);
+    EXPECT_FLOAT_EQ(pixels[center + 2u], 0.0f);
+
+    // 3. Direct +Inf intensity with +Inf exposure -> saturated 1.0 (not NaN/0).
+    run_float_pass(1.0f, 1.0f, 1.0f, inf_f, inf_f, &pixels);
+    for (float v : pixels) {
+        ASSERT_TRUE(std::isfinite(v));
+    }
+    EXPECT_NEAR(pixels[center + 0u], 1.0f, 1.0e-4f);
+    EXPECT_NEAR(pixels[center + 1u], 1.0f, 1.0e-4f);
+    EXPECT_NEAR(pixels[center + 2u], 1.0f, 1.0e-4f);
+
+    // 4. Direct +Inf intensity with 0.0 exposure -> clean 0.0 (no Inf * 0 = NaN).
+    run_float_pass(1.0f, 1.0f, 1.0f, inf_f, 0.0f, &pixels);
+    for (float v : pixels) {
+        ASSERT_TRUE(std::isfinite(v));
+    }
+    EXPECT_FLOAT_EQ(pixels[center + 0u], 0.0f);
+    EXPECT_FLOAT_EQ(pixels[center + 1u], 0.0f);
+    EXPECT_FLOAT_EQ(pixels[center + 2u], 0.0f);
+
+    glDeleteBuffers(static_cast<GLsizei>(buffers.size()), buffers.data());
+    glDeleteVertexArrays(1, &vao);
+    glDeleteTextures(1, &color_tex);
+    glDeleteFramebuffers(1, &fbo);
+    glDeleteProgram(prog);
+    EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
 }
 
 } // namespace gobot

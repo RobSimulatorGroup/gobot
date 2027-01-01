@@ -43,7 +43,8 @@ gobot::LuisaRendererResult LuisaRenderer::CaptureRenderProduct(
         frame->geometry_coverage = device_->create_buffer<uint>(pixel_count);
     }
 
-    const gobot::Matrix4 inverse_view_projection = view.camera.view_projection.inverse();
+    const float4x4 inverse_view_projection = ToLuisaMatrix4f(
+            gobot::rendering::ComputeSafeInverseViewProjection(view.camera.view_projection));
     const uint2 resolution = make_uint2(static_cast<uint>(request.width),
                                         static_cast<uint>(request.height));
     *stream_ << product_shader_(frame->rgb ? frame->rgb : dummy_uint_,
@@ -62,21 +63,20 @@ gobot::LuisaRendererResult LuisaRenderer::CaptureRenderProduct(
                                 rgb_modes_,
                                 static_cast<uint>(active_light_count_),
                                 environment_texture_slot_,
-                                ToLuisaMatrix3(snapshot.environment.environment_rotation),
+                                ToLuisaDirectionMatrix3(snapshot.environment.environment_rotation),
                                 request.output_mask,
                                 gaussian_rgb_requested ? 1u : 0u,
-                                make_float3(snapshot.environment.sky_color.red(),
-                                            snapshot.environment.sky_color.green(),
-                                            snapshot.environment.sky_color.blue()),
-                                make_float3(snapshot.environment.ground_color.red(),
-                                            snapshot.environment.ground_color.green(),
-                                            snapshot.environment.ground_color.blue()),
-                                static_cast<float>(snapshot.environment.ambient_intensity),
-                                static_cast<float>(snapshot.environment.environment_intensity),
-                                static_cast<float>(snapshot.environment.exposure),
-                                ToLuisaMatrix(inverse_view_projection),
-                                ToLuisaMatrix(view.camera.view),
-                                ToFloat3(view.camera.world_position))
+                                ToLuisaRgb3(snapshot.environment.sky_color),
+                                ToLuisaRgb3(snapshot.environment.ground_color),
+                                gobot::rendering::NarrowGpuPhotometricScalar(
+                                        snapshot.environment.ambient_intensity, 0.0f, 0.0f),
+                                gobot::rendering::NarrowGpuPhotometricScalar(
+                                        snapshot.environment.environment_intensity, 0.0f, 0.0f),
+                                gobot::rendering::NarrowGpuPhotometricScalar(
+                                        snapshot.environment.exposure, 0.0f, 1.0f),
+                                inverse_view_projection,
+                                ToLuisaAffineMatrix(view.camera.view),
+                                ToLuisaPosition3(view.camera.world_position))
                             .dispatch(resolution);
 
     if (gaussian_rgb_requested) {

@@ -11,6 +11,7 @@
 #include "gobot/error_macros.hpp"
 #include "gobot/log.hpp"
 #include "gobot/physics/physics_types.hpp"
+#include "gobot/rendering/gpu_numeric_guard.hpp"
 #include "gobot/rendering/scene_render_items.hpp"
 #include "glsl_shader_hpp/debug_draw_frag.hpp"
 #include "glsl_shader_hpp/debug_draw_vert.hpp"
@@ -27,8 +28,13 @@ namespace gobot::opengl {
 
 namespace {
 
-void UploadMatrix4(GLint location, const Matrix4& value) {
-    const Eigen::Matrix4f float_value = value.template cast<float>();
+void UploadAffineMatrix4(GLint location, const Matrix4& value) {
+    const Eigen::Matrix4f float_value = rendering::NarrowGpuAffineMatrix4(value);
+    glUniformMatrix4fv(location, 1, GL_FALSE, float_value.data());
+}
+
+void UploadProjectiveMatrix4(GLint location, const Matrix4& value) {
+    const Eigen::Matrix4f float_value = rendering::NarrowGpuProjectiveMatrix4(value);
     glUniformMatrix4fv(location, 1, GL_FALSE, float_value.data());
 }
 
@@ -65,9 +71,10 @@ void FreeLineBuffer(GLRendererDebugDraw::LineBuffer& buffer) {
 }
 
 void PushWorldVertex(std::vector<float>& vertices, const Vector3& point) {
-    vertices.push_back(static_cast<float>(point.x()));
-    vertices.push_back(static_cast<float>(point.y()));
-    vertices.push_back(static_cast<float>(point.z()));
+    const Eigen::Vector3f safe = rendering::NarrowGpuPosition3(point);
+    vertices.push_back(safe.x());
+    vertices.push_back(safe.y());
+    vertices.push_back(safe.z());
 }
 
 struct SensorHitDebugStyle {
@@ -256,7 +263,7 @@ void DrawLineBuffer(GLRendererDebugDraw::LineBuffer& buffer,
     buffer.vertex_count = static_cast<GLsizei>(vertices.size() / 3);
 
     const Matrix4 model = Matrix4::Identity();
-    UploadMatrix4(glGetUniformLocation(program, "u_model"), model);
+    UploadAffineMatrix4(glGetUniformLocation(program, "u_model"), model);
     glUniform4f(glGetUniformLocation(program, "u_color"), red, green, blue, alpha);
     glUniform1i(glGetUniformLocation(program, "u_surface_shading"), GL_FALSE);
     glBindVertexArray(buffer.vao);
@@ -286,7 +293,7 @@ void DrawTriangleBuffer(GLRendererDebugDraw::LineBuffer& buffer,
     buffer.vertex_count = static_cast<GLsizei>(vertices.size() / 3);
 
     const Matrix4 model = Matrix4::Identity();
-    UploadMatrix4(glGetUniformLocation(program, "u_model"), model);
+    UploadAffineMatrix4(glGetUniformLocation(program, "u_model"), model);
     glUniform4f(glGetUniformLocation(program, "u_color"), red, green, blue, alpha);
     glUniform1i(glGetUniformLocation(program, "u_surface_shading"), surface_shading);
     glBindVertexArray(buffer.vao);
@@ -418,7 +425,7 @@ void GLRendererDebugDraw::DrawEditorGrid() {
     }
 
     const Matrix4 model = Matrix4::Identity();
-    UploadMatrix4(glGetUniformLocation(program_, "u_model"), model);
+    UploadAffineMatrix4(glGetUniformLocation(program_, "u_model"), model);
     glUniform4f(glGetUniformLocation(program_, "u_color"), 0.32f, 0.34f, 0.38f, 1.0f);
     glBindVertexArray(editor_grid_.vao);
     glDrawArrays(GL_LINES, 0, editor_grid_.vertex_count);
@@ -431,7 +438,7 @@ void GLRendererDebugDraw::DrawWorldAxes() {
     }
 
     const Matrix4 model = Matrix4::Identity();
-    UploadMatrix4(glGetUniformLocation(program_, "u_model"), model);
+    UploadAffineMatrix4(glGetUniformLocation(program_, "u_model"), model);
 
     glBindVertexArray(world_axes_.vao);
     glLineWidth(2.0f);
@@ -470,7 +477,7 @@ void GLRendererDebugDraw::DrawCollisionDebug(const std::vector<float>& vertices)
     collision_lines_.vertex_count = static_cast<GLsizei>(vertices.size() / 3);
 
     const Matrix4 model = Matrix4::Identity();
-    UploadMatrix4(glGetUniformLocation(program_, "u_model"), model);
+    UploadAffineMatrix4(glGetUniformLocation(program_, "u_model"), model);
     glUniform4f(glGetUniformLocation(program_, "u_color"), 0.15f, 0.95f, 0.72f, 0.85f);
     glBindVertexArray(collision_lines_.vao);
     glLineWidth(1.5f);
@@ -698,8 +705,8 @@ void GLRendererDebugDraw::RenderEditorDebug(const RID& render_target,
     glUseProgram(program_);
     const Matrix4 view = render_view.camera.view;
     const Matrix4 projection = render_view.camera.projection;
-    UploadMatrix4(glGetUniformLocation(program_, "u_view"), view);
-    UploadMatrix4(glGetUniformLocation(program_, "u_projection"), projection);
+    UploadAffineMatrix4(glGetUniformLocation(program_, "u_view"), view);
+    UploadProjectiveMatrix4(glGetUniformLocation(program_, "u_projection"), projection);
 
     DrawEditorGrid();
     DrawWorldAxes();
@@ -748,8 +755,8 @@ void GLRendererDebugDraw::RenderDebugArrows(const RID& render_target,
     glUseProgram(program_);
     const Matrix4 view = render_view.camera.view;
     const Matrix4 projection = render_view.camera.projection;
-    UploadMatrix4(glGetUniformLocation(program_, "u_view"), view);
-    UploadMatrix4(glGetUniformLocation(program_, "u_projection"), projection);
+    UploadAffineMatrix4(glGetUniformLocation(program_, "u_view"), view);
+    UploadProjectiveMatrix4(glGetUniformLocation(program_, "u_projection"), projection);
 
     for (const ArrowBatch& batch : BuildArrowBatches(arrows)) {
         DrawLineBuffer(debug_arrow_lines_,
@@ -844,8 +851,8 @@ void GLRendererDebugDraw::RenderDebugPrimitives(const RID& render_target,
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
     glUseProgram(program_);
-    UploadMatrix4(glGetUniformLocation(program_, "u_view"), view.camera.view);
-    UploadMatrix4(glGetUniformLocation(program_, "u_projection"), view.camera.projection);
+    UploadAffineMatrix4(glGetUniformLocation(program_, "u_view"), view.camera.view);
+    UploadProjectiveMatrix4(glGetUniformLocation(program_, "u_projection"), view.camera.projection);
 
     for (const PrimitiveBatch& batch : batches) {
         DrawLineBuffer(debug_primitive_lines_,
