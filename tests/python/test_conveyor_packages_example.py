@@ -14,6 +14,8 @@ import numpy as np
 from scipy.spatial import cKDTree
 import trimesh
 
+from scene_repro_test_utils import assert_authored_scene_matches
+
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLE = ROOT / "examples" / "conveyor_packages"
 SCENE = EXAMPLE / "conveyor_packages.jscn"
@@ -138,8 +140,12 @@ def _profile():
     )
 
 
-def _tetrahedral_mass(mesh: object, density: float) -> float:
-    vertices = np.asarray(mesh.vertices, dtype=np.float64)
+def _tetrahedral_mass(
+    mesh: object, density: float, *, quantize_f32: bool = False
+) -> float:
+    vertices = np.asarray(
+        mesh.vertices, dtype=np.float32 if quantize_f32 else np.float64
+    ).astype(np.float64, copy=False)
     tetrahedra = np.asarray(mesh.tetrahedra, dtype=np.int64)
     points = vertices[tetrahedra]
     signed_six_volumes = np.einsum(
@@ -150,8 +156,12 @@ def _tetrahedral_mass(mesh: object, density: float) -> float:
     return float(np.abs(signed_six_volumes).sum() / 6.0) * float(density)
 
 
-def _surface_mass(mesh: object, thickness: float, density: float) -> float:
-    vertices = np.asarray(mesh.vertices, dtype=np.float64)
+def _surface_mass(
+    mesh: object, thickness: float, density: float, *, quantize_f32: bool = False
+) -> float:
+    vertices = np.asarray(
+        mesh.vertices, dtype=np.float32 if quantize_f32 else np.float64
+    ).astype(np.float64, copy=False)
     triangles = np.asarray(mesh.triangles, dtype=np.int64)
     points = vertices[triangles]
     area = 0.5 * np.linalg.norm(
@@ -159,17 +169,6 @@ def _surface_mass(mesh: object, thickness: float, density: float) -> float:
         axis=1,
     ).sum()
     return float(area) * float(thickness) * float(density)
-
-
-def _sxyz_matrix(degrees: object) -> np.ndarray:
-    rx, ry, rz = np.deg2rad(np.asarray(degrees, dtype=np.float64))
-    cx, sx = math.cos(rx), math.sin(rx)
-    cy, sy = math.cos(ry), math.sin(ry)
-    cz, sz = math.cos(rz), math.sin(rz)
-    rot_x = np.array(((1.0, 0.0, 0.0), (0.0, cx, -sx), (0.0, sx, cx)))
-    rot_y = np.array(((cy, 0.0, sy), (0.0, 1.0, 0.0), (-sy, 0.0, cy)))
-    rot_z = np.array(((cz, -sz, 0.0), (sz, cz, 0.0), (0.0, 0.0, 1.0)))
-    return rot_z @ rot_y @ rot_x
 
 
 def test_scene_is_reproducible() -> None:
@@ -181,34 +180,16 @@ def test_scene_is_reproducible() -> None:
         generated = builder.build_scene(output)
         actual = json.loads(generated.read_text())
         expected = json.loads(SCENE.read_text())
-        # The home pose is solved with SciPy/NumPy and stored as float32.
-        # Different BLAS/SciPy/FMA builds can move the result by a few ULPs,
-        # which near gimbal lock shifts Euler components while keeping the
-        # rotation matrix identical. Only poses and joint states allow that
-        # roundoff; topology, materials, geometry, resource references and all
-        # other fields remain exact.
-        tolerance = 8 * np.finfo(np.float32).eps
-        for new, old in zip(actual["__NODES__"], expected["__NODES__"], strict=True):
-            for key in ("position", "rotation_degrees", "scale", "initial_position", "joint_position"):
-                if key not in new["properties"] or key not in old["properties"]:
-                    continue  # The exact comparison below still rejects missing fields.
-                lhs, rhs = new["properties"][key], old["properties"][key]
-                if isinstance(rhs, dict):
-                    if key == "rotation_degrees":
-                        np.testing.assert_allclose(
-                            _sxyz_matrix(lhs["matrix_data"]["storage"]),
-                            _sxyz_matrix(rhs["matrix_data"]["storage"]),
-                            rtol=tolerance, atol=tolerance, err_msg=f"{old['name']}/{key}")
-                    else:
-                        np.testing.assert_allclose(
-                            lhs["matrix_data"]["storage"], rhs["matrix_data"]["storage"],
-                            rtol=tolerance, atol=tolerance, err_msg=f"{old['name']}/{key}")
-                    lhs["matrix_data"]["storage"] = rhs["matrix_data"]["storage"]
-                else:
-                    np.testing.assert_allclose(lhs, rhs, rtol=tolerance, atol=tolerance,
-                                               err_msg=f"{old['name']}/{key}")
-                    new["properties"][key] = rhs
-        assert actual == expected
+        assert_authored_scene_matches(
+            actual,
+            expected,
+            f32_derived_node_properties=frozenset(
+                {"position", "rotation_degrees", "scale", "initial_position", "joint_position"}
+            ),
+            f32_rotation_use_matrix=True,
+            f64_derived_transform_properties=frozenset({"scale", "rotation_degrees"}),
+            f64_derived_joint_midpoint_properties=frozenset({"motion_reference_position"}),
+        )
         assert {
             path.name for path in output.iterdir() if path.is_file()
         } == {
@@ -1416,6 +1397,9 @@ def test_flip_push_schedule() -> None:
             phase_starts[segment.phase]
         ) == expected_scale
 
+    import gobot
+
+    is_f64 = gobot.get_build_real_precision() == "f64"
     for spec, expected_mass in zip(
         _builder().SOFT_PACKAGE_SPECS,
         profile.SOFT_PACKAGE_MASSES,
@@ -1426,6 +1410,11 @@ def test_flip_push_schedule() -> None:
                 spec["size"], spec["cells"], seam_thickness=spec.get("seam_thickness"), edge_refinement=spec.get("edge_refinement", 1.), underside_wrinkle=spec.get("underside_wrinkle", .018)
             )
             mass = _surface_mass(mesh, spec["thickness"], spec["density"])
+            quantized_mass = (
+                _surface_mass(mesh, spec["thickness"], spec["density"], quantize_f32=True)
+                if is_f64
+                else mass
+            )
         else:
             mesh = _builder()._soft_package_mesh(
                 spec["size"],
@@ -1433,7 +1422,19 @@ def test_flip_push_schedule() -> None:
                 side_rounding=float(spec.get("side_rounding", 0.0)),
             )
             mass = _tetrahedral_mass(mesh, spec["density"])
-        assert math.isclose(mass, expected_mass, rel_tol=1.0e-12)
+            quantized_mass = (
+                _tetrahedral_mass(mesh, spec["density"], quantize_f32=True)
+                if is_f64
+                else mass
+            )
+        if is_f64:
+            # Densities in conveyor_config.py were calibrated against float32-stored
+            # mesh vertices; verify both the f64 mass bound and exact 1e-12 calibration
+            # equivalence under float32 vertex quantization.
+            assert math.isclose(mass, expected_mass, rel_tol=1.0e-7)
+            assert math.isclose(quantized_mass, expected_mass, rel_tol=1.0e-12)
+        else:
+            assert math.isclose(mass, expected_mass, rel_tol=1.0e-12)
     assert math.isclose(
         sum(profile.SOFT_PACKAGE_MASSES[:2]),
         0.35,
