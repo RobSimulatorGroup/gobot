@@ -90,6 +90,9 @@ def test_deployment_preserves_actor_and_loads_from_relocated_project(checkpoint,
     source = torch.load(checkpoint, weights_only=True)
     deployed = torch.load(target, weights_only=True)
     assert set(deployed) == {'actor_state_dict', 'infos'}
+    assert deployed['infos']['deployment']['snapshot_precision'] == gobot.get_build_real_precision()
+    export_meta = json.loads((tmp_path / 'deployment' / 'export.json').read_text())
+    assert export_meta['snapshot_precision'] == gobot.get_build_real_precision()
     for name, value in source['actor_state_dict'].items():
         torch.testing.assert_close(value, deployed['actor_state_dict'][name], rtol=0, atol=0)
     project = tmp_path / 'relocated'
@@ -122,19 +125,104 @@ def test_deployment_preserves_actor_and_loads_from_relocated_project(checkpoint,
 def test_deployment_snapshot_tolerates_only_transform_roundoff():
     from copy import deepcopy
     from gobot.rl.policy import validate_physics_snapshot
-    original = dict(mass=1.0, global_transform=dict(matrix=[[1.0, 0.0], [0.0, 1.0]]))
+    original = dict(
+        mass=1.0,
+        inertia_orientation=[1.0, 0.0, 0.0, 0.0],
+        global_transform=dict(matrix=[[1.0, 0.0], [0.0, 1.0]]),
+    )
     rounded = deepcopy(original)
     rounded['global_transform']['matrix'][0][0] += float(np.finfo(np.float32).eps)
+    rounded['inertia_orientation'][1] += float(np.finfo(np.float32).eps)
     validate_physics_snapshot(original, rounded)
     for value in (0.001, float('nan'), float('inf')):
         changed = deepcopy(original)
         changed['global_transform']['matrix'][0][1] = value
         with pytest.raises(ValueError, match='deployment physics differs'):
             validate_physics_snapshot(original, changed)
+        changed_orient = deepcopy(original)
+        changed_orient['inertia_orientation'][1] = value
+        with pytest.raises(ValueError, match='inertia_orientation'):
+            validate_physics_snapshot(original, changed_orient)
     changed = deepcopy(original)
     changed['mass'] += 1.e-8
     with pytest.raises(ValueError, match='mass'):
         validate_physics_snapshot(original, changed)
+
+
+def test_tracking_deployment_precision_stable_id_and_legacy_f32_contract(checkpoint, tmp_path):
+    from copy import deepcopy
+    from gobot.rl.tracking.export import export
+    from gobot.rl.tracking.inference import validate_contract
+
+    target = export(checkpoint, tmp_path / 'deployment')
+    deployed = torch.load(target, weights_only=True)
+    assert deployed['infos']['deployment']['snapshot_precision'] == gobot.get_build_real_precision()
+
+    env, _, _ = load_policy(target, backend='mujoco-cpu', project_path=tmp_path)
+    try:
+        # Force deterministic f64 gravity on live snapshot so legacy f32 quantization
+        # and f64 no-downgrade assertions execute identically on f32 and f64 builds.
+        live_snapshot = deepcopy(env.batch.snapshot)
+        live_snapshot['gravity'] = [0.0, 0.0, -9.81]
+        env.batch.snapshot = live_snapshot
+
+        def bump_stable_ids(obj):
+            if isinstance(obj, dict):
+                for key, value in obj.items():
+                    if key == 'stable_id' and isinstance(value, int):
+                        obj[key] = value + 123456789
+                    else:
+                        bump_stable_ids(value)
+            elif isinstance(obj, list):
+                for item in obj:
+                    bump_stable_ids(item)
+
+        # 1. Legacy deployment (no snapshot_precision) with shifted stable_ids, f32 gravity,
+        # and tiny inertia_orientation rounding -> PASS.
+        legacy_info = deepcopy(deployed['infos'])
+        legacy_info['deployment'].pop('snapshot_precision', None)
+        bump_stable_ids(legacy_info['deployment']['physics_snapshot'])
+        legacy_info['deployment']['physics_snapshot']['gravity'] = [0.0, 0.0, float(np.float32(-9.81))]
+        legacy_info['deployment']['physics_snapshot']['robots'][0]['links'][0]['inertia_orientation'][1] += 5.0e-8
+        validate_contract(legacy_info, env)
+
+        # 2. Explicit snapshot_precision="f64" MUST NOT downgrade to legacy f32 quantization.
+        f64_info = deepcopy(legacy_info)
+        f64_info['deployment']['snapshot_precision'] = 'f64'
+        with pytest.raises(ValueError, match='gravity/2'):
+            validate_contract(f64_info, env)
+
+        # 3. Unknown snapshot_precision is rejected in both validate_contract() and load_policy().
+        for bad_precision in ('f16', 'float32', None, 32):
+            bad_info = deepcopy(legacy_info)
+            bad_info['deployment']['snapshot_precision'] = bad_precision
+            with pytest.raises(ValueError, match='unsupported snapshot_precision'):
+                validate_contract(bad_info, env)
+        bad_pt = tmp_path / 'bad_precision.pt'
+        bad_payload = deepcopy(deployed)
+        bad_payload['infos']['deployment']['snapshot_precision'] = 'f16'
+        torch.save(bad_payload, bad_pt)
+        (tmp_path / 'config.json').write_bytes((tmp_path / 'deployment' / 'config.json').read_bytes())
+        with pytest.raises(ValueError, match='unsupported snapshot_precision'):
+            load_policy(bad_pt, backend='mujoco-cpu', project_path=tmp_path)
+
+        # 4. Mass perturbation (+1e-8) and path change are strictly rejected even in legacy mode.
+        bad_mass = deepcopy(legacy_info)
+        bad_mass['deployment']['physics_snapshot']['robots'][0]['links'][0]['mass'] += 1.0e-8
+        with pytest.raises(ValueError, match='mass'):
+            validate_contract(bad_mass, env)
+        bad_path = deepcopy(legacy_info)
+        bad_path['deployment']['physics_snapshot']['robots'][0]['links'][0]['path'] += '/tampered'
+        with pytest.raises(ValueError, match='path'):
+            validate_contract(bad_path, env)
+
+        # 5. Authored scene digest mismatch is rejected BEFORE snapshot comparison.
+        bad_digest = deepcopy(bad_mass)
+        bad_digest['deployment']['scene_bundle_digest'] = 'sha256:tampered'
+        with pytest.raises(ValueError, match='authoring scene or assets'):
+            validate_contract(bad_digest, env)
+    finally:
+        env.close()
 
 
 def test_g1_track_project_is_portable(checkpoint, tmp_path):
