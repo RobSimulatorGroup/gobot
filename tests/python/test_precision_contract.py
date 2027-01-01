@@ -244,9 +244,9 @@ def test_cmake_accepts_legacy_precision_on_with_deprecation_warning(tmp_path: Pa
         )
         assert res.returncode == 0, res.stdout + res.stderr
         assert "deprecated" in res.stderr.lower(), res.stderr
-        assert "GOB_REAL_T_IS_DOUBLE" in res.stderr
+        assert res.stderr.count("GOB_REAL_T_IS_DOUBLE is deprecated") == 1, res.stderr
 
-    # Parent normal variable truthy value with clean cache also warns and succeeds.
+    # Parent normal variable truthy value with clean cache also warns once and succeeds.
     parent = tmp_path / "parent_truthy"
     parent.mkdir()
     (parent / "CMakeLists.txt").write_text(
@@ -267,7 +267,99 @@ def test_cmake_accepts_legacy_precision_on_with_deprecation_warning(tmp_path: Pa
     )
     assert parent_res.returncode == 0, parent_res.stdout + parent_res.stderr
     assert "deprecated" in parent_res.stderr.lower(), parent_res.stderr
-    assert "GOB_REAL_T_IS_DOUBLE" in parent_res.stderr
+    assert parent_res.stderr.count("GOB_REAL_T_IS_DOUBLE is deprecated") == 1, parent_res.stderr
+
+
+@pytest.mark.parametrize(
+    ("profile_label", "profile_args"),
+    [
+        ("desktop", ["-DGOB_BUILD_LIBUIPC=OFF"]),
+        ("control", ["-DGOB_BUILD_PROFILE=control"]),
+        ("dependencies", ["-DGOB_BUILD_DEPENDENCIES_ONLY=ON"]),
+    ],
+)
+@pytest.mark.parametrize(
+    ("tc_label", "tc_line"),
+    [
+        ("normal_off", "set(GOB_REAL_T_IS_DOUBLE OFF)\n"),
+        ("cache_off", 'set(GOB_REAL_T_IS_DOUBLE OFF CACHE BOOL "")\n'),
+        ("normal_invalid", "set(GOB_REAL_T_IS_DOUBLE f32)\n"),
+        ("cache_invalid", 'set(GOB_REAL_T_IS_DOUBLE f32 CACHE STRING "")\n'),
+    ],
+)
+def test_cmake_toolchain_rejects_off_and_invalid_values_on_first_configure(
+    tmp_path: Path,
+    profile_label: str,
+    profile_args: list[str],
+    tc_label: str,
+    tc_line: str,
+) -> None:
+    toolchain = tmp_path / f"{profile_label}_{tc_label}_toolchain.cmake"
+    toolchain.write_text(tc_line, encoding="utf-8")
+    build_dir = tmp_path / f"build_{profile_label}_{tc_label}"
+    res = _run_cmake(
+        [
+            "-S",
+            str(ROOT),
+            "-B",
+            str(build_dir),
+            *profile_args,
+            f"-DCMAKE_TOOLCHAIN_FILE={toolchain}",
+        ]
+    )
+    assert res.returncode != 0, (
+        f"Expected toolchain ({profile_label}/{tc_label}) to fail on first configure\n"
+        f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+    )
+    assert "GOB_REAL_T_IS_DOUBLE" in res.stderr, res.stderr
+
+
+def test_cmake_toolchain_valid_on_warns_once_and_off_overrides_cli_on(tmp_path: Path) -> None:
+    # 1. Toolchain setting valid ON (normal or cache) succeeds and emits exactly one
+    #    deprecation warning, even when combined with CLI -DGOB_REAL_T_IS_DOUBLE=ON.
+    for label, tc_line, extra_args in (
+        ("tc_normal_on", "set(GOB_REAL_T_IS_DOUBLE ON)\n", []),
+        ("tc_cache_on", 'set(GOB_REAL_T_IS_DOUBLE ON CACHE BOOL "")\n', []),
+        ("tc_normal_on_plus_cli_on", "set(GOB_REAL_T_IS_DOUBLE ON)\n", ["-DGOB_REAL_T_IS_DOUBLE=ON"]),
+    ):
+        toolchain = tmp_path / f"{label}.cmake"
+        toolchain.write_text(tc_line, encoding="utf-8")
+        res = _run_cmake(
+            [
+                "-S",
+                str(ROOT),
+                "-B",
+                str(tmp_path / f"build_{label}"),
+                "-DGOB_BUILD_PROFILE=control",
+                f"-DCMAKE_TOOLCHAIN_FILE={toolchain}",
+                *extra_args,
+            ]
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert "deprecated" in res.stderr.lower(), res.stderr
+        assert res.stderr.count("GOB_REAL_T_IS_DOUBLE is deprecated") == 1, res.stderr
+
+    # 2. Toolchain setting OFF (normal or FORCE cache) must STILL fail closed after
+    #    project() even when CLI passed -DGOB_REAL_T_IS_DOUBLE=ON.
+    for label, tc_line in (
+        ("tc_normal_off_overrides_cli_on", "set(GOB_REAL_T_IS_DOUBLE OFF)\n"),
+        ("tc_force_cache_off_overrides_cli_on", 'set(GOB_REAL_T_IS_DOUBLE OFF CACHE BOOL "" FORCE)\n'),
+    ):
+        toolchain = tmp_path / f"{label}.cmake"
+        toolchain.write_text(tc_line, encoding="utf-8")
+        res = _run_cmake(
+            [
+                "-S",
+                str(ROOT),
+                "-B",
+                str(tmp_path / f"build_{label}"),
+                "-DGOB_BUILD_PROFILE=control",
+                "-DGOB_REAL_T_IS_DOUBLE=ON",
+                f"-DCMAKE_TOOLCHAIN_FILE={toolchain}",
+            ]
+        )
+        assert res.returncode != 0, res.stdout + res.stderr
+        assert "GOB_REAL_T_IS_DOUBLE" in res.stderr, res.stderr
 
 
 def test_python_build_precision_and_node_properties_are_float64() -> None:
