@@ -432,10 +432,115 @@ def test_real_checked_in_scenes_reject_physics_and_topology_tampering() -> None:
             )
 
 
+def test_derived_joint_state_opt_in_is_strictly_scoped() -> None:
+    expected = _make_minimal_scene()
+    expected["__NODES__"].append(
+        {
+            "name": "openarm_left_joint6",
+            "type": "Joint3D",
+            "parent": 1,
+            "properties": {
+                "initial_position": -0.018419338390231133,
+                "joint_position": -0.018419338390231133,
+            },
+        }
+    )
+    expected["__NODES__"].append(
+        {
+            "name": "left_index_MCP_FE",
+            "type": "Joint3D",
+            "parent": 1,
+            "properties": {
+                "initial_position": 0.25,
+                "joint_position": 0.25,
+            },
+        }
+    )
+    expected["__NODES__"][1]["properties"]["initial_position"] = -0.018419338390231133
+
+    # Positive: cross-runner SciPy/BLAS IK shift (~5.17e-9 rad) on opted-in arm Joint3D passes.
+    arm_shifted = copy.deepcopy(expected)
+    arm_shifted["__NODES__"][3]["properties"]["initial_position"] = -0.0184193332201008
+    arm_shifted["__NODES__"][3]["properties"]["joint_position"] = -0.0184193332201008
+    assert_authored_scene_matches(
+        arm_shifted,
+        expected,
+        build_precision="f64",
+        f64_derived_joint_state_properties=frozenset({"initial_position", "joint_position"}),
+        f64_derived_joint_state_node_names=frozenset({"openarm_left_joint6"}),
+    )
+
+    # Negative 1: same shift fails without explicit opt-in.
+    _expect_fails(
+        lambda: assert_authored_scene_matches(arm_shifted, expected, build_precision="f64"),
+        label="unopted IK joint_state shift",
+    )
+
+    # Negative 2: same shift on a non-whitelisted Joint3D (e.g. finger joint) fails.
+    finger_shifted = copy.deepcopy(expected)
+    finger_shifted["__NODES__"][4]["properties"]["initial_position"] = 0.25 + 5.0e-7
+    _expect_fails(
+        lambda: assert_authored_scene_matches(
+            finger_shifted,
+            expected,
+            build_precision="f64",
+            f64_derived_joint_state_properties=frozenset({"initial_position", "joint_position"}),
+            f64_derived_joint_state_node_names=frozenset({"openarm_left_joint6"}),
+        ),
+        label="non-whitelisted finger joint shift",
+    )
+
+    # Negative 3: shift on a non-Joint3D node fails even if property name matches.
+    link_shifted = copy.deepcopy(expected)
+    link_shifted["__NODES__"][1]["properties"]["initial_position"] = -0.0184193332201008
+    _expect_fails(
+        lambda: assert_authored_scene_matches(
+            link_shifted,
+            expected,
+            build_precision="f64",
+            f64_derived_joint_state_properties=frozenset({"initial_position"}),
+            f64_derived_joint_state_node_names=frozenset({"link1", "openarm_left_joint6"}),
+        ),
+        label="non-Joint3D node with initial_position shift",
+    )
+
+    # Negative 4: drift exceeding 8 * eps_f32 on opted-in arm Joint3D fails.
+    too_far = copy.deepcopy(expected)
+    too_far["__NODES__"][3]["properties"]["initial_position"] = (
+        -0.018419338390231133 + 10.0 * DERIVED_TRANSFORM_TOL
+    )
+    _expect_fails(
+        lambda: assert_authored_scene_matches(
+            too_far,
+            expected,
+            build_precision="f64",
+            f64_derived_joint_state_properties=frozenset({"initial_position", "joint_position"}),
+            f64_derived_joint_state_node_names=frozenset({"openarm_left_joint6"}),
+        ),
+        label="IK joint_state drift exceeding bound",
+    )
+
+    # Negative 5: NaN, Inf, and non-zero float32 underflow fail even when opted in.
+    for bad in (float("nan"), float("inf"), 1.0e-50):
+        bad_scene = copy.deepcopy(expected)
+        bad_scene["__NODES__"][3]["properties"]["initial_position"] = bad
+        _expect_fails(
+            lambda s=bad_scene: assert_authored_scene_matches(
+                s,
+                expected,
+                build_precision="f64",
+                f64_derived_joint_state_properties=frozenset({"initial_position"}),
+                f64_derived_joint_state_node_names=frozenset({"openarm_left_joint6"}),
+            ),
+            label=f"IK joint_state invalid value {bad!r}",
+        )
+
+
 def main() -> int:
     test_precision_contract_ordinary_floats_and_strict_types()
     test_non_finite_overflow_and_underflow_are_rejected()
     test_derived_scale_rotation_and_joint_midpoint_rules()
+    test_derived_joint_state_opt_in_is_strictly_scoped()
     test_real_checked_in_scenes_reject_physics_and_topology_tampering()
     return 0
 

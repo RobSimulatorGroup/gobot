@@ -29,6 +29,7 @@ def main():
         assert core_path.is_relative_to(Path(expected_build_dir).resolve()), core_path
     assert gobot.__version__ == gobot._core.__version__
     assert gobot.version() == gobot.__version__
+    assert gobot.get_build_real_precision() == "f64"
     assert gobot.SCENE_DOCUMENT_VERSION == 1
     assert gobot.scene.SCENE_DOCUMENT_VERSION == gobot.SCENE_DOCUMENT_VERSION
     assert gobot._core.SCENE_DOCUMENT_VERSION == gobot.SCENE_DOCUMENT_VERSION

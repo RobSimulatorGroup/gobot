@@ -130,21 +130,46 @@ NVIDIA driver for GPU features, but no SDK checkouts or CUDA compiler.
 
 ### Precision and wheel artifacts
 
-Default CMake and wheel builds compile with single precision
-(`GOB_REAL_T_IS_DOUBLE=OFF`, `RealType=f32`). Production read-only
-`SceneBundle` exports require a double-precision (`f64`) build
-(`-DGOB_REAL_T_IS_DOUBLE=ON`):
+Gobot builds exclusively in IEEE-754 double precision (`RealType = double`,
+`build_real_precision = "f64"`) across standalone CMake builds, editable
+installs, and official release wheels. There is a single official wheel artifact
+per Python version; production read-only `SceneBundle` exports work directly out
+of the default build without extra CMake precision flags.
 
-```bash
-CMAKE_ARGS="-DGOB_REAL_T_IS_DOUBLE=ON" \
-  uv run --with build python -m build --wheel --outdir dist-f64
-```
+GPU rendering (OpenGL/Luisa shaders and DLPack `RenderBuffer`) and
+high-throughput RL batch buffers (`LocomotionBatchView`, `apply_link_poses`,
+Warp/PyTorch batch tensors) remain explicitly `float32` at their boundaries.
 
-Both `f32` and `f64` builds emit the same distribution version and wheel tag
-unless separated by output directory or release metadata. Keep default `f32`
-wheels and standalone `f64` wheel artifacts in distinct directories, and use
-`gobot-scene-export info --json` as the runtime capability check in deployed
-environments.
+Legacy `GOB_REAL_T_IS_DOUBLE` migration behavior:
+
+- Passing `-DGOB_REAL_T_IS_DOUBLE=OFF` (or any non-truthy value), or
+  reconfiguring an existing build directory whose `CMakeCache.txt` still holds
+  `GOB_REAL_T_IS_DOUBLE=OFF`, fails at configure time with `FATAL_ERROR`. Clear
+  the old build directory and reconfigure cleanly.
+- Legacy scripts that still pass `-DGOB_REAL_T_IS_DOUBLE=ON` continue to
+  configure with a CMake `DEPRECATION` warning; remove the flag when updating
+  automation.
+- Runtime inspection APIs (`gobot.get_build_real_precision()`,
+  `gobot-scene-export info --json`, `gobot-bundle-run info --json`) remain
+  available and report `build_real_precision == "f64"`,
+  `is_double_precision_build == true`, and `real_t_bytes == 8`.
+
+Python `dtype` migration notes (for callers upgrading from historical `f32`
+builds):
+
+- Authoritative scene/physics/kinematics arrays returned by
+  `get_physics_state_view()`, `get_batch_robot_state()`,
+  `get_runtime_pose_target()`, and pybind11 Eigen properties (`Node3D.position`,
+  `scale`, etc.) now return `numpy.float64` (matching `python/gobot/_core.pyi`).
+- Force-cast input setters (`set_batch_joint_*_targets`,
+  `set_batch_link_velocities`, `set_runtime_pose_target`,
+  `apply_deformable_vertices`) continue to accept both `numpy.float32` and
+  `numpy.float64`.
+- GPU/RL batch interfaces (`LocomotionBatchView`, `apply_link_poses`,
+  `RenderBuffer(Float32)`, and Warp/PyTorch RL tensors) remain `float32`.
+- Historical `f32`-authored `.jscn` scenes, `f32` preview Scene Bundles (via
+  explicit `--allow-f32` / `allow_f32_preview=True`), and published official RL
+  checkpoints remain supported.
 
 ## Scene Bundle Export CLI
 
@@ -183,15 +208,13 @@ Two optional environment variables override launcher discovery when needed:
 - `GOBOT_SCENE_EXPORT_EXECUTABLE`: explicit path to a `gobot_scene_export`
   executable.
 
-Precision contract on `f32` builds:
+Precision contract:
 
-- `info`, `verify-bundle` (including `--against-project`), and `diff-bundles`
-  operate directly on strict `f64` bundles from an `f32` build.
-- `export` and `validate` fail closed by default (`precision_mismatch`, exit
-  code `1`) on `f32` builds so single-precision exports are never mistaken for
-  production `f64` bundles. Pass `--allow-f32` only for explicitly tagged
-  non-production preview bundles (`allow_f32_preview=true`), which strict `f64`
-  consumers reject by default.
+- `info`, `export`, `validate`, `verify-bundle` (including `--against-project`),
+  and `diff-bundles` operate in strict `f64` precision by default.
+- Historical non-production `f32` preview bundles (`allow_f32_preview=true`) are
+  rejected by default (`precision_mismatch`, exit code `1`) by strict `f64`
+  consumers unless explicitly opted in with `--allow-f32`.
 
 ## Scene Bundle Runtime CLI & Headless Python Runtime
 

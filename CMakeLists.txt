@@ -1,5 +1,46 @@
 cmake_minimum_required (VERSION 3.16)
 
+# GOB_REAL_T_IS_DOUBLE has been removed: Gobot now builds exclusively in
+# IEEE-754 double precision (RealType = double). Independently validate both
+# normal/effective variable scope and CACHE scope so a parent project setting
+# `set(GOB_REAL_T_IS_DOUBLE ON)` cannot shadow a stale `OFF` cache entry.
+# Re-invoked immediately after each profile's `project()` so values introduced
+# via `CMAKE_TOOLCHAIN_FILE` or project-include hooks cannot bypass the guard.
+function(gobot_check_legacy_real_t_precision_guard)
+    set(_gobot_legacy_real_t_guard_deprecated FALSE)
+    if(DEFINED GOB_REAL_T_IS_DOUBLE)
+        string(TOUPPER "${GOB_REAL_T_IS_DOUBLE}" _gobot_real_t_var_upper)
+        if(NOT _gobot_real_t_var_upper MATCHES "^(ON|TRUE|YES|Y|1)$")
+            message(FATAL_ERROR
+                "GOB_REAL_T_IS_DOUBLE has been removed; Gobot now builds exclusively in double precision (RealType = double). "
+                "Refusing unsupported value GOB_REAL_T_IS_DOUBLE='${GOB_REAL_T_IS_DOUBLE}'. "
+                "Remove GOB_REAL_T_IS_DOUBLE from your CMake arguments/scripts/toolchain and reconfigure in a clean build directory.")
+        endif()
+        set(_gobot_legacy_real_t_guard_deprecated TRUE)
+    endif()
+    if(DEFINED CACHE{GOB_REAL_T_IS_DOUBLE})
+        string(TOUPPER "$CACHE{GOB_REAL_T_IS_DOUBLE}" _gobot_real_t_cache_upper)
+        if(NOT _gobot_real_t_cache_upper MATCHES "^(ON|TRUE|YES|Y|1)$")
+            message(FATAL_ERROR
+                "GOB_REAL_T_IS_DOUBLE has been removed; Gobot now builds exclusively in double precision (RealType = double). "
+                "Detected stale or unsupported cache entry CACHE{GOB_REAL_T_IS_DOUBLE}='$CACHE{GOB_REAL_T_IS_DOUBLE}'. "
+                "Clear the old build directory (or remove GOB_REAL_T_IS_DOUBLE from CMakeCache.txt) and reconfigure cleanly.")
+        endif()
+        set(_gobot_legacy_real_t_guard_deprecated TRUE)
+    endif()
+    if(_gobot_legacy_real_t_guard_deprecated)
+        get_property(_gobot_already_warned GLOBAL PROPERTY _GOBOT_LEGACY_REAL_T_DEPRECATION_EMITTED)
+        if(NOT _gobot_already_warned)
+            set_property(GLOBAL PROPERTY _GOBOT_LEGACY_REAL_T_DEPRECATION_EMITTED TRUE)
+            message(DEPRECATION
+                "GOB_REAL_T_IS_DOUBLE is deprecated and no longer required: Gobot now builds exclusively in double precision (RealType = double). "
+                "Remove -DGOB_REAL_T_IS_DOUBLE=ON from your build scripts.")
+        endif()
+    endif()
+endfunction()
+
+gobot_check_legacy_real_t_precision_guard()
+
 set(GOB_BUILD_PROFILE "desktop" CACHE STRING
     "Gobot build profile: desktop (full engine/editor/python) or control (standalone f64 robotics control SDK)")
 set_property(CACHE GOB_BUILD_PROFILE PROPERTY STRINGS desktop control)
@@ -20,12 +61,14 @@ if(GOB_BUILD_DEPENDENCIES_ONLY)
         message(FATAL_ERROR "The Gobot dependency build requires CMake 3.27 or newer.")
     endif()
     project(gobot_dependencies NONE)
+    gobot_check_legacy_real_t_precision_guard()
     include(cmake/GobotDependencies.cmake)
     return()
 endif()
 
 if(GOB_BUILD_PROFILE STREQUAL "control")
     project(gobot VERSION 0.1.20 LANGUAGES C CXX)
+    gobot_check_legacy_real_t_precision_guard()
     include(cmake/GobotControlProfile.cmake)
     return()
 endif()
@@ -53,6 +96,7 @@ if(GOB_BUILD_LIBUIPC)
 endif()
 
 project (gobot VERSION 0.1.20)
+gobot_check_legacy_real_t_precision_guard()
 
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 
@@ -74,7 +118,6 @@ option(GOB_BUNDLE_OPENUSD_RUNTIME
        ON)
 option(GOB_BUILD_ASSIMP "build mesh import support through Assimp" ON)
 option(GOB_BUILD_MUJOCO "build MuJoCo CPU physics backend support" ON)
-option(GOB_REAL_T_IS_DOUBLE "build Gobot and optional physics SDKs with double precision" OFF)
 option(GOB_BUILD_EGL "build EGL headless OpenGL rendering support" ON)
 option(GOB_BUILD_LUISA_RENDERER "build the optional LuisaCompute CUDA viewport renderer module" OFF)
 option(GOB_BUILD_GSPLAT_INFERENCE "build Gaussian Splatting inference support into the Luisa renderer" ON)
@@ -783,9 +826,6 @@ list(REMOVE_ITEM SOURCE_SCENE ${SOURCE_EDITOR_SCENE})
 add_library(gobot_public_abi INTERFACE)
 target_compile_features(gobot_public_abi INTERFACE cxx_std_20)
 target_link_libraries(gobot_public_abi INTERFACE Eigen3::Eigen)
-if(GOB_REAL_T_IS_DOUBLE)
-    target_compile_definitions(gobot_public_abi INTERFACE REAL_T_IS_DOUBLE=1)
-endif()
 # Keep the x86-64 AVX2/FMA ABI baseline consistent across libgobot, modules, and
 # pre-audited official scene digests (e.g. G1 SuperMimic assets). Set
 # -DGOB_ENABLE_X86_AVX2=OFF for generic x86-64 CPUs without AVX2/FMA.
