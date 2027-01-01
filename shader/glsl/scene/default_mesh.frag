@@ -278,9 +278,7 @@ void main() {
             if (isnan(distance_to_light) || isinf(distance_to_light)) {
                 continue;
             }
-            light_dir = distance_to_light > 0.0001
-                    ? to_light / distance_to_light
-                    : vec3(0.0, 0.0, 1.0);
+            light_dir = to_light / max(distance_to_light, 0.0001);
             float range = max(u_light_direction_range[i].w, 0.001);
             float range_weight = clamp(1.0 - distance_to_light / range, 0.0, 1.0);
             float clamped_dist = min(distance_to_light, 1.0e15);

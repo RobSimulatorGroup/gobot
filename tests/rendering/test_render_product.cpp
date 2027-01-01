@@ -21,6 +21,7 @@
 #include "glsl_shader_hpp/default_mesh_frag.hpp"
 #include "glsl_shader_hpp/default_mesh_vert.hpp"
 
+#include <cfenv>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -423,9 +424,12 @@ TEST(RenderProduct, gpu_numeric_guard_categories_and_aces_overflow_safety) {
     affine(0, 1) = -1.0;
     affine(1, 0) = 1.0;
     affine(1, 1) = 0.0;
-    affine(0, 3) = huge_real;
-    affine(1, 3) = -huge_real;
+    volatile RealType runtime_huge = huge_real;
+    affine(0, 3) = runtime_huge;
+    affine(1, 3) = -runtime_huge;
+    std::feclearexcept(FE_ALL_EXCEPT);
     const Eigen::Matrix4f safe_affine = NarrowGpuAffineMatrix4(affine);
+    EXPECT_EQ(std::fetestexcept(FE_OVERFLOW), 0);
     EXPECT_TRUE(safe_affine.allFinite());
     EXPECT_FLOAT_EQ(safe_affine(0, 1), -1.0f);
     EXPECT_FLOAT_EQ(safe_affine(1, 0), 1.0f);
@@ -447,6 +451,21 @@ TEST(RenderProduct, gpu_numeric_guard_categories_and_aces_overflow_safety) {
     EXPECT_NEAR(clip.y() / clip.w(), -6.0f, 1.0e-5f);
     EXPECT_NEAR(clip.z() / clip.w(), 8.0f, 1.0e-5f);
 
+    // Scale-invariant normal matrix: small or extreme uniform scale with rotation
+    // must preserve transformed normal direction rather than collapsing to Identity.
+    for (const double scale_d : {0.01, 1.0, 1.0e10}) {
+        Matrix4 rotated_model = Matrix4::Identity();
+        rotated_model.block<3, 3>(0, 0) =
+                AngleAxis(Math_PI * 0.5, Vector3::UnitZ()).toRotationMatrix() *
+                static_cast<RealType>(scale_d);
+        const Eigen::Matrix3f normal_mat = ComputeSafeNormalMatrix3(rotated_model);
+        EXPECT_TRUE(normal_mat.allFinite());
+        const Eigen::Vector3f transformed = (normal_mat * Eigen::Vector3f{1.0f, 0.0f, 0.0f}).normalized();
+        EXPECT_NEAR(transformed.x(), 0.0f, 1.0e-5f);
+        EXPECT_NEAR(transformed.y(), 1.0f, 1.0e-5f);
+        EXPECT_NEAR(transformed.z(), 0.0f, 1.0e-5f);
+    }
+
     if (sizeof(RealType) == 8) {
         const RealType tiny_real = static_cast<RealType>(1.0e-60);
         Matrix3 tiny_dir_mat = Matrix3::Zero();
@@ -458,9 +477,94 @@ TEST(RenderProduct, gpu_numeric_guard_categories_and_aces_overflow_safety) {
         EXPECT_NEAR(safe_dir_mat(0, 1), -1.0f, 1.0e-6f);
         EXPECT_NEAR(safe_dir_mat(1, 0), 1.0f, 1.0e-6f);
         EXPECT_NEAR(safe_dir_mat(2, 2), 1.0f, 1.0e-6f);
+
+        for (const double extreme_scale : {1.0e100, 1.0e-100}) {
+            Matrix4 scaled_model = Matrix4::Identity();
+            scaled_model.block<3, 3>(0, 0) =
+                    AngleAxis(Math_PI * 0.5, Vector3::UnitZ()).toRotationMatrix() *
+                    static_cast<RealType>(extreme_scale);
+            const Eigen::Matrix3f normal_mat = ComputeSafeNormalMatrix3(scaled_model);
+            EXPECT_TRUE(normal_mat.allFinite());
+            const Eigen::Vector3f transformed =
+                    (normal_mat * Eigen::Vector3f{1.0f, 0.0f, 0.0f}).normalized();
+            EXPECT_NEAR(transformed.x(), 0.0f, 1.0e-5f);
+            EXPECT_NEAR(transformed.y(), 1.0f, 1.0e-5f);
+            EXPECT_NEAR(transformed.z(), 0.0f, 1.0e-5f);
+        }
     }
 
+    // Scale-invariant inverse view-projection & homogeneous ray unprojection:
+    // non-origin camera, ultra-far clip plane (|far_h.w| << 1e-6), infinite far plane
+    // (far_h.w == 0), and arbitrarily scaled equivalent VP matrices.
     EXPECT_TRUE(ComputeSafeInverseViewProjection(Matrix4::Zero()).isApprox(Eigen::Matrix4f::Identity()));
+    EXPECT_TRUE(ComputeSafeInverseViewProjection(nan_matrix).isApprox(Eigen::Matrix4f::Identity()));
+    {
+        Camera3D cam;
+        cam.SetAspect(1.0);
+        cam.SetViewMatrix({10.0, -3.0, 0.0}, {10.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
+        for (const double far_plane : {20.0, 2000000.0}) {
+            cam.SetPerspective(55.0, 2.0, far_plane);
+            const RenderViewSnapshot cam_view = CaptureRenderViewSnapshot(cam);
+            const Matrix4d vp_d = cam_view.camera.view_projection.template cast<double>();
+            const Matrix4d inv_ref_d = vp_d.inverse();
+            const Vector4d ref_near = inv_ref_d * Vector4d{0.5, -0.5, -1.0, 1.0};
+            const Vector4d ref_far = inv_ref_d * Vector4d{0.5, -0.5, 1.0, 1.0};
+            const Vector3d ref_offcenter =
+                    (ref_far.head<3>() / ref_far.w() - ref_near.head<3>() / ref_near.w()).normalized();
+
+            std::vector<double> scale_factors = {1.0, 1.0e7, -1.0e7};
+            if (sizeof(RealType) == 8) {
+                scale_factors.push_back(1.0e100);
+                scale_factors.push_back(1.0e-100);
+                scale_factors.push_back(-1.0e100);
+            }
+            for (const double factor : scale_factors) {
+                const Matrix4 scaled_vp =
+                        cam_view.camera.view_projection * static_cast<RealType>(factor);
+                const Eigen::Matrix4f inv_vp = ComputeSafeInverseViewProjection(scaled_vp);
+                EXPECT_TRUE(inv_vp.allFinite()) << "far=" << far_plane << " factor=" << factor;
+                EXPECT_FALSE(inv_vp.isIdentity()) << "far=" << far_plane << " factor=" << factor;
+                const Eigen::Vector3f center_dir =
+                        UnprojectRayDirectionFloat32(inv_vp, Eigen::Vector2f{0.0f, 0.0f});
+                EXPECT_NEAR(center_dir.x(), 0.0f, 1.0e-4f)
+                        << "far=" << far_plane << " factor=" << factor;
+                EXPECT_NEAR(center_dir.y(), 1.0f, 1.0e-4f)
+                        << "far=" << far_plane << " factor=" << factor;
+                EXPECT_NEAR(center_dir.z(), 0.0f, 1.0e-4f)
+                        << "far=" << far_plane << " factor=" << factor;
+                const Eigen::Vector3f offcenter_dir =
+                        UnprojectRayDirectionFloat32(inv_vp, Eigen::Vector2f{0.5f, -0.5f});
+                EXPECT_NEAR(offcenter_dir.x(), static_cast<float>(ref_offcenter.x()), 1.0e-3f)
+                        << "far=" << far_plane << " factor=" << factor;
+                EXPECT_NEAR(offcenter_dir.y(), static_cast<float>(ref_offcenter.y()), 1.0e-3f)
+                        << "far=" << far_plane << " factor=" << factor;
+                EXPECT_NEAR(offcenter_dir.z(), static_cast<float>(ref_offcenter.z()), 1.0e-3f)
+                        << "far=" << far_plane << " factor=" << factor;
+            }
+        }
+
+        // Infinite far plane (far_h.w == 0): projective formula must still yield (0, 1, 0).
+        cam.SetPerspective(55.0, 2.0, 20.0);
+        const RenderViewSnapshot base_view = CaptureRenderViewSnapshot(cam);
+        Matrix4 inf_proj = base_view.camera.projection;
+        inf_proj(2, 2) = static_cast<RealType>(-1.0);
+        inf_proj(2, 3) = static_cast<RealType>(-4.0);
+        const Matrix4 inf_vp = inf_proj * base_view.camera.view;
+        const Eigen::Matrix4f inv_inf_vp = ComputeSafeInverseViewProjection(inf_vp);
+        EXPECT_TRUE(inv_inf_vp.allFinite());
+        EXPECT_FALSE(inv_inf_vp.isIdentity());
+        const Eigen::Vector3f inf_center =
+                UnprojectRayDirectionFloat32(inv_inf_vp, Eigen::Vector2f{0.0f, 0.0f});
+        EXPECT_NEAR(inf_center.x(), 0.0f, 1.0e-4f);
+        EXPECT_NEAR(inf_center.y(), 1.0f, 1.0e-4f);
+        EXPECT_NEAR(inf_center.z(), 0.0f, 1.0e-4f);
+
+        // Degenerate zero inverse matrix returns explicit fallback without NaN.
+        const Eigen::Vector3f zero_fallback =
+                UnprojectRayDirectionFloat32(Eigen::Matrix4f::Zero(), Eigen::Vector2f{0.0f, 0.0f});
+        EXPECT_TRUE(zero_fallback.allFinite());
+        EXPECT_FLOAT_EQ(zero_fallback.z(), -1.0f);
+    }
 
     // 5. Exposure + ACES reference parity and overflow immunity (including 1e12 * 1e12 = 1e24).
     const float float_max = std::numeric_limits<float>::max();
@@ -877,6 +981,102 @@ TEST(RenderProduct, opengl_default_mesh_shader_float32_fbo_has_no_nan_under_extr
     glDeleteFramebuffers(1, &fbo);
     glDeleteProgram(prog);
     EXPECT_EQ(glGetError(), static_cast<GLenum>(GL_NO_ERROR));
+}
+
+TEST(RenderProduct, opengl_near_point_light_preserves_direction_across_distance_threshold) {
+    if (std::getenv("GOBOT_RUN_RENDER_GPU_TEST") == nullptr) {
+        GTEST_SKIP() << "Set GOBOT_RUN_RENDER_GPU_TEST=1 on an EGL runner.";
+    }
+    HeadlessRenderContext context;
+    ASSERT_TRUE(context.Initialize()) << context.GetLastError();
+
+    auto delete_node = [](Node3D* node) {
+        if (node != nullptr) Object::Delete(node);
+    };
+    std::unique_ptr<Node3D, decltype(delete_node)> root(Object::New<Node3D>(), delete_node);
+    root->SetName("World");
+
+    auto* env = Object::New<Environment3D>();
+    env->SetSkyColor({0.0f, 0.0f, 0.0f, 1.0f});
+    env->SetGroundColor({0.0f, 0.0f, 0.0f, 1.0f});
+    env->SetAmbientIntensity(0.0);
+    env->SetExposure(1.0);
+    env->SetEnvironmentIntensity(0.0);
+    root->AddChild(env);
+
+    auto quad_mesh = MakeRef<ArrayMesh>();
+    MeshSurfaceData surface;
+    surface.vertices = {{-2.0, 0.0, -2.0}, {2.0, 0.0, -2.0}, {2.0, 0.0, 2.0}, {-2.0, 0.0, 2.0}};
+    surface.indices = {0, 1, 2, 0, 2, 3};
+    surface.normals = {{0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}, {0.0, -1.0, 0.0}};
+    surface.uv0 = {{0.0, 0.0}, {1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0}};
+    quad_mesh->SetSurfaces({surface});
+
+    auto material = MakeRef<PBRMaterial3D>();
+    material->SetAlbedo({0.8f, 0.8f, 0.8f, 1.0f});
+    material->SetRoughness(0.6);
+    material->SetNormalScale(0.0);
+    material->SetDoubleSided(true);
+
+    auto* quad_node = Object::New<MeshInstance3D>();
+    quad_node->SetName("Quad");
+    quad_node->SetMesh(quad_mesh);
+    quad_node->SetMaterial(material);
+    root->AddChild(quad_node);
+
+    auto* point_light = Object::New<PointLight3D>();
+    point_light->SetName("NearGreenPoint");
+    point_light->SetColor({0.0f, 1.0f, 0.0f, 1.0f});
+    // Use unsaturated intensity (attenuation at <0.1m is 1/0.01 = 100x) so
+    // directional falloff across 110um / 90um / 50um stays in linear mid-tones.
+    point_light->SetIntensity(0.004);
+    point_light->SetRange(5.0);
+    root->AddChild(point_light);
+
+    constexpr int width = 33;
+    constexpr int height = 33;
+    Camera3D camera;
+    camera.SetPerspective(55.0, 0.1, 20.0);
+    camera.SetAspect(1.0);
+    camera.SetViewMatrix({0.0, -3.0, 0.0}, {0.0, 0.0, 0.0}, {0.0, 0.0, 1.0});
+    const RenderViewSnapshot view = CaptureRenderViewSnapshot(camera);
+
+    RenderProductDesc desc;
+    desc.width = width;
+    desc.height = height;
+    desc.device = RenderDevice::Cpu;
+    desc.outputs = {RenderOutputType::Rgb, RenderOutputType::LinearDepth};
+    RenderProduct product(desc);
+
+    const std::size_t center = static_cast<std::size_t>(height / 2) * width + (width / 2);
+    auto sample_green = [&](double y_pos) -> std::uint8_t {
+        point_light->SetPosition({0.0, static_cast<RealType>(y_pos), 0.0});
+        const auto frame = product.Capture(CaptureRenderSceneSnapshot(root.get()), view);
+        EXPECT_NE(frame, nullptr);
+        if (!frame) return 0u;
+        const auto* rgb = static_cast<const std::uint8_t*>(frame->Get(RenderOutputType::Rgb)->GetData());
+        const auto* depth = static_cast<const float*>(frame->Get(RenderOutputType::LinearDepth)->GetData());
+        EXPECT_TRUE(std::isfinite(depth[center]));
+        EXPECT_NEAR(depth[center], 3.0f, 1.0e-2f);
+        EXPECT_EQ(rgb[center * 3u + 0u], 0u);
+        EXPECT_EQ(rgb[center * 3u + 2u], 0u);
+        return rgb[center * 3u + 1u];
+    };
+
+    // Distance straddling 1e-4 threshold: direction must remain -Y (never snap to +Z).
+    const std::uint8_t green_110um = sample_green(-0.00011);
+    const std::uint8_t green_90um = sample_green(-0.00009);
+    const std::uint8_t green_50um = sample_green(-0.00005);
+    const std::uint8_t green_behind = sample_green(0.00005);
+    const std::uint8_t green_zero = sample_green(0.0);
+
+    EXPECT_GT(green_110um, 70u);
+    EXPECT_GT(green_90um, 60u);
+    EXPECT_LE(green_90um, green_110um);
+    EXPECT_GT(green_50um, 35u);
+    EXPECT_LT(green_50um, green_90um);
+    EXPECT_EQ(green_behind, 0u);
+    EXPECT_EQ(green_zero, 0u);
 }
 
 } // namespace gobot

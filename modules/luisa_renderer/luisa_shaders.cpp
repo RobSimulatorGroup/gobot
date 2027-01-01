@@ -42,6 +42,43 @@ void LuisaRenderer::CompileShaders() {
                        v * rsqrt(len2),
                        fallback);
         };
+        Callable scale_safe_normalize = [](Float3 v, Float3 fallback) noexcept {
+            Float max_abs = max(abs(v.x), max(abs(v.y), abs(v.z)));
+            Float3 result = def(fallback);
+            $if ((max_abs > 0.0f) & !isinf(max_abs) & !isnan(max_abs)) {
+                Float3 scaled = v / max_abs;
+                Float len2 = dot(scaled, scaled);
+                $if ((len2 > 0.0f) & !isinf(len2) & !isnan(len2)) {
+                    result = scaled * rsqrt(len2);
+                };
+            };
+            return result;
+        };
+        Callable unproject_ray_direction = [scale_safe_normalize](
+                                                   Float4x4 inverse_view_projection,
+                                                   Float2 ndc) noexcept {
+            Float4 near_h = inverse_view_projection * make_float4(ndc, -1.0f, 1.0f);
+            Float4 far_h = inverse_view_projection * make_float4(ndc, 1.0f, 1.0f);
+            Float3 result = def(make_float3(0.0f, 0.0f, -1.0f));
+            Bool valid_h = all(!isnan(near_h)) & all(!isinf(near_h)) &
+                           all(!isnan(far_h)) & all(!isinf(far_h));
+            $if (valid_h) {
+                Float near_max = max(max(abs(near_h.x), abs(near_h.y)),
+                                     max(abs(near_h.z), abs(near_h.w)));
+                Float far_max = max(max(abs(far_h.x), abs(far_h.y)),
+                                    max(abs(far_h.z), abs(far_h.w)));
+                $if ((near_max > 0.0f) & (far_max > 0.0f)) {
+                    Float4 near_n = near_h / near_max;
+                    Float4 far_n = far_h / far_max;
+                    Float3 dir = near_n.w * far_n.xyz() - far_n.w * near_n.xyz();
+                    Bool opposite_w_sign = ((near_n.w > 0.0f) & (far_n.w < 0.0f)) |
+                                           ((near_n.w < 0.0f) & (far_n.w > 0.0f));
+                    dir = ite(opposite_w_sign, -dir, dir);
+                    result = scale_safe_normalize(dir, make_float3(0.0f, 0.0f, -1.0f));
+                };
+            };
+            return result;
+        };
         Callable sanitize_radiance_scalar = [](Float c) noexcept {
             Bool bad_or_nonpos = isnan(c) | (c <= 0.0f);
             Bool huge = isinf(c) | (c > kMaxShaderRadiance);
@@ -266,15 +303,9 @@ void LuisaRenderer::CompileShaders() {
             UInt state = seeds.read(pixel).x ^ tea(frame_index, pixel.x + pixel.y * dispatch_size().x);
             Float2 jitter = make_float2(random_float(state), random_float(state));
             Float2 ndc = (make_float2(pixel) + jitter) / resolution * 2.0f - 1.0f;
-            Float4 near_h = inverse_view_projection * make_float4(ndc, -1.0f, 1.0f);
-            Float4 far_h = inverse_view_projection * make_float4(ndc, 1.0f, 1.0f);
-            Float near_w = ite(abs(near_h.w) > 1.0e-6f, near_h.w, 1.0f);
-            Float far_w = ite(abs(far_h.w) > 1.0e-6f, far_h.w, 1.0f);
-            Float3 near_point = near_h.xyz() / near_w;
-            Float3 far_point = far_h.xyz() / far_w;
             Var<Ray> ray = make_ray(
                     camera_position,
-                    safe_normalize(far_point - near_point, make_float3(0.0f, 0.0f, -1.0f)));
+                    unproject_ray_direction(inverse_view_projection, ndc));
             Float3 throughput = def(make_float3(1.0f));
             Float3 radiance = def(make_float3(0.0f));
             Bool wrote_guide = def(false);
@@ -405,21 +436,27 @@ void LuisaRenderer::CompileShaders() {
                         $if (light_type != 0u) {
                             Float3 to_light = light.position_type.xyz() - position;
                             max_distance = length(to_light);
-                            light_direction = to_light / max(max_distance, 1.0e-4f);
-                            Float range_weight = clamp(
-                                    1.0f - max_distance / max(light.direction_range.w, 1.0e-3f),
-                                    0.0f,
-                                    1.0f);
-                            Float clamped_dist = min(max_distance, 1.0e15f);
-                            attenuation = range_weight * range_weight /
-                                          max(clamped_dist * clamped_dist, 0.01f);
-                            $if (light_type == 2u) {
-                                Float cone = dot(-light_direction,
-                                                 safe_normalize(light.direction_range.xyz(),
-                                                                make_float3(0.0f, 0.0f, -1.0f)));
-                                attenuation *= smoothstep(light.spot_cosines.y,
-                                                          light.spot_cosines.x,
-                                                          cone);
+                            $if (isnan(max_distance) | isinf(max_distance)) {
+                                attenuation = 0.0f;
+                                max_distance = 0.0f;
+                                light_direction = make_float3(0.0f);
+                            } $else {
+                                light_direction = to_light / max(max_distance, 1.0e-4f);
+                                Float range_weight = clamp(
+                                        1.0f - max_distance / max(light.direction_range.w, 1.0e-3f),
+                                        0.0f,
+                                        1.0f);
+                                Float clamped_dist = min(max_distance, 1.0e15f);
+                                attenuation = range_weight * range_weight /
+                                              max(clamped_dist * clamped_dist, 0.01f);
+                                $if (light_type == 2u) {
+                                    Float cone = dot(-light_direction,
+                                                     safe_normalize(light.direction_range.xyz(),
+                                                                    make_float3(0.0f, 0.0f, -1.0f)));
+                                    attenuation *= smoothstep(light.spot_cosines.y,
+                                                              light.spot_cosines.x,
+                                                              cone);
+                                };
                             };
                         };
                         Bool occluded = is_shadow_occluded(
@@ -560,15 +597,9 @@ void LuisaRenderer::CompileShaders() {
             Float2 resolution = make_float2(resolution_u);
             Float2 uv = (make_float2(pixel) + 0.5f) / resolution;
             Float2 ndc = make_float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);
-            Float4 near_h = inverse_view_projection * make_float4(ndc, -1.0f, 1.0f);
-            Float4 far_h = inverse_view_projection * make_float4(ndc, 1.0f, 1.0f);
-            Float near_w = ite(abs(near_h.w) > 1.0e-6f, near_h.w, 1.0f);
-            Float far_w = ite(abs(far_h.w) > 1.0e-6f, far_h.w, 1.0f);
-            Float3 near_point = near_h.xyz() / near_w;
-            Float3 far_point = far_h.xyz() / far_w;
             Var<Ray> ray = make_ray(
                     camera_position,
-                    safe_normalize(far_point - near_point, make_float3(0.0f, 0.0f, -1.0f)));
+                    unproject_ray_direction(inverse_view_projection, ndc));
 
             Float3 radiance = def(make_float3(0.0f));
             Float transmittance = def(1.0f);
@@ -699,21 +730,27 @@ void LuisaRenderer::CompileShaders() {
                         $if (light_type != 0u) {
                             Float3 to_light = light.position_type.xyz() - position;
                             max_distance = length(to_light);
-                            light_direction = to_light / max(max_distance, 1.0e-4f);
-                            Float range_weight = clamp(
-                                    1.0f - max_distance / max(light.direction_range.w, 1.0e-3f),
-                                    0.0f,
-                                    1.0f);
-                            Float clamped_dist = min(max_distance, 1.0e15f);
-                            attenuation = range_weight * range_weight /
-                                          max(clamped_dist * clamped_dist, 0.01f);
-                            $if (light_type == 2u) {
-                                Float cone = dot(-light_direction,
-                                                 safe_normalize(light.direction_range.xyz(),
-                                                                make_float3(0.0f, 0.0f, -1.0f)));
-                                attenuation *= smoothstep(light.spot_cosines.y,
-                                                          light.spot_cosines.x,
-                                                          cone);
+                            $if (isnan(max_distance) | isinf(max_distance)) {
+                                attenuation = 0.0f;
+                                max_distance = 0.0f;
+                                light_direction = make_float3(0.0f);
+                            } $else {
+                                light_direction = to_light / max(max_distance, 1.0e-4f);
+                                Float range_weight = clamp(
+                                        1.0f - max_distance / max(light.direction_range.w, 1.0e-3f),
+                                        0.0f,
+                                        1.0f);
+                                Float clamped_dist = min(max_distance, 1.0e15f);
+                                attenuation = range_weight * range_weight /
+                                              max(clamped_dist * clamped_dist, 0.01f);
+                                $if (light_type == 2u) {
+                                    Float cone = dot(-light_direction,
+                                                     safe_normalize(light.direction_range.xyz(),
+                                                                    make_float3(0.0f, 0.0f, -1.0f)));
+                                    attenuation *= smoothstep(light.spot_cosines.y,
+                                                              light.spot_cosines.x,
+                                                              cone);
+                                };
                             };
                         };
                         Bool occluded = is_shadow_occluded(

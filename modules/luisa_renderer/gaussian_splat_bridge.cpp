@@ -5,6 +5,7 @@
 #endif
 
 #include <cmath>
+#include <limits>
 
 namespace gobot::luisa_renderer {
 
@@ -58,10 +59,23 @@ bool LuisaRenderer::EnqueueGaussianToBuffer(const gobot::RenderSceneSnapshot& sn
     const gobot::Vector3 scales{
             linear.col(0).norm(), linear.col(1).norm(), linear.col(2).norm()};
     const double mean_scale_d = static_cast<double>(scales.mean());
-    if (!std::isfinite(mean_scale_d) || !(mean_scale_d > 0.0) ||
+    if (!std::isfinite(mean_scale_d) ||
+        mean_scale_d < static_cast<double>(std::numeric_limits<float>::min()) ||
         mean_scale_d > static_cast<double>(gobot::rendering::kMaxGpuCoordinate) ||
         (scales.array() - scales.mean()).abs().maxCoeff() > 1e-5 * scales.mean()) {
         *error = "GaussianSplat3D requires a finite positive uniform world scale within GPU float32 bounds.";
+        return false;
+    }
+    const float mean_scale_f = static_cast<float>(mean_scale_d);
+    if (!std::isfinite(mean_scale_f) || !(mean_scale_f > 0.0f)) {
+        *error = "GaussianSplat3D requires a positive uniform world scale representable in GPU float32.";
+        return false;
+    }
+    const Eigen::Matrix4f narrowed_model = gobot::rendering::NarrowGpuAffineMatrix4(item.model);
+    if (!narrowed_model.allFinite() ||
+        !(narrowed_model.block<3, 3>(0, 0).cwiseAbs().maxCoeff() >=
+          std::numeric_limits<float>::min())) {
+        *error = "GaussianSplat3D narrowed GPU world transform has degenerate scale.";
         return false;
     }
     const gobot::Matrix3 rotation = linear / scales.mean();

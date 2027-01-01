@@ -175,6 +175,23 @@ inline constexpr float kMaxGpuShadowBias = 1.0e6f;
             NarrowGpuCoordinate(value.y())};
 }
 
+namespace detail {
+
+template <int Rows, int Cols>
+[[nodiscard]] inline Eigen::Matrix<double, Rows, Cols> ScaleByMaxAbs(
+        const Eigen::Matrix<double, Rows, Cols>& matrix,
+        double max_abs) noexcept {
+    Eigen::Matrix<double, Rows, Cols> scaled;
+    for (int r = 0; r < Rows; ++r) {
+        for (int c = 0; c < Cols; ++c) {
+            scaled(r, c) = matrix(r, c) / max_abs;
+        }
+    }
+    return scaled;
+}
+
+} // namespace detail
+
 [[nodiscard]] inline Eigen::Vector3f NarrowGpuDirection3(
         const Vector3& value,
         const Eigen::Vector3f& fallback = Eigen::Vector3f{0.0f, 0.0f, 1.0f}) noexcept {
@@ -183,15 +200,15 @@ inline constexpr float kMaxGpuShadowBias = 1.0e6f;
         return fallback;
     }
     const double max_abs = d.cwiseAbs().maxCoeff();
-    if (!(max_abs > 0.0)) {
+    if (!(max_abs > 0.0) || !std::isfinite(max_abs)) {
         return fallback;
     }
-    const Vector3d scaled = d / max_abs;
+    const Vector3d scaled = detail::ScaleByMaxAbs(d, max_abs);
     const double norm = scaled.norm();
     if (!(norm > 0.0) || !std::isfinite(norm)) {
         return fallback;
     }
-    return (scaled / norm).template cast<float>();
+    return detail::ScaleByMaxAbs(scaled, norm).template cast<float>();
 }
 
 // Preserves normal-range finite vertex normals verbatim (including zero normals
@@ -206,12 +223,12 @@ inline constexpr float kMaxGpuShadowBias = 1.0e6f;
     if (max_abs <= static_cast<double>(kMaxGpuCoordinate)) {
         return d.template cast<float>();
     }
-    const Vector3d scaled = d / max_abs;
+    const Vector3d scaled = detail::ScaleByMaxAbs(d, max_abs);
     const double norm = scaled.norm();
     if (!(norm > 0.0) || !std::isfinite(norm)) {
         return Eigen::Vector3f::Zero();
     }
-    return (scaled / norm).template cast<float>();
+    return detail::ScaleByMaxAbs(scaled, norm).template cast<float>();
 }
 
 // Preserves normal-range finite vertex tangents verbatim (including zero
@@ -265,37 +282,46 @@ inline constexpr float kMaxGpuShadowBias = 1.0e6f;
          max_abs <= static_cast<double>(kMaxGpuMatrixEntry))) {
         return d.template cast<float>();
     }
-    return (d / max_abs).template cast<float>();
+    return detail::ScaleByMaxAbs(d, max_abs).template cast<float>();
 }
 
 [[nodiscard]] inline Eigen::Matrix3f ComputeSafeNormalMatrix3(const Matrix4& model) noexcept {
-    const Matrix3 linear = model.template block<3, 3>(0, 0);
-    if (!linear.allFinite()) {
+    const Matrix3d linear_d = model.template block<3, 3>(0, 0).template cast<double>();
+    if (!linear_d.allFinite()) {
         return Eigen::Matrix3f::Identity();
     }
-    const Matrix3d linear_d = linear.template cast<double>();
-    const double det = linear_d.determinant();
-    if (!std::isfinite(det) || std::abs(det) <= static_cast<double>(CMP_EPSILON)) {
+    const double linear_max = linear_d.cwiseAbs().maxCoeff();
+    if (!(linear_max > 0.0) || !std::isfinite(linear_max)) {
         return Eigen::Matrix3f::Identity();
     }
-    const Matrix3d inverse_transpose = linear_d.inverse().transpose();
-    if (!inverse_transpose.allFinite()) {
+    const Matrix3d scaled_linear = detail::ScaleByMaxAbs(linear_d, linear_max);
+    const double det = scaled_linear.determinant();
+    if (!std::isfinite(det) || std::abs(det) <= 1.0e-12) {
         return Eigen::Matrix3f::Identity();
     }
-    const double max_abs = inverse_transpose.cwiseAbs().maxCoeff();
-    if (max_abs == 0.0) {
+    const Matrix3d inv_scaled_t = scaled_linear.inverse().transpose();
+    if (!inv_scaled_t.allFinite()) {
         return Eigen::Matrix3f::Identity();
     }
-    if (max_abs >= static_cast<double>(kMinGpuRescaleThreshold) &&
-        max_abs <= static_cast<double>(kMaxGpuMatrixEntry)) {
-        return inverse_transpose.template cast<float>();
+    const double inv_max = inv_scaled_t.cwiseAbs().maxCoeff();
+    if (!(inv_max > 0.0) || !std::isfinite(inv_max)) {
+        return Eigen::Matrix3f::Identity();
     }
-    return (inverse_transpose / max_abs).template cast<float>();
+    if (linear_max >= static_cast<double>(kMinGpuRescaleThreshold) &&
+        linear_max <= static_cast<double>(kMaxGpuMatrixEntry)) {
+        const double unscaled_max = inv_max / linear_max;
+        if (unscaled_max >= static_cast<double>(kMinGpuRescaleThreshold) &&
+            unscaled_max <= static_cast<double>(kMaxGpuMatrixEntry)) {
+            return detail::ScaleByMaxAbs(inv_scaled_t, linear_max).template cast<float>();
+        }
+    }
+    return detail::ScaleByMaxAbs(inv_scaled_t, inv_max).template cast<float>();
 }
 
 // Affine Matrix4 (model, view): preserves linear 3x3 when representable and
-// saturates only overflowing translations; falls back to identity if non-finite
-// or if the linear block itself overflows float32 bounds.
+// saturates only overflowing translations in double before casting to float32
+// (avoiding intermediate float32 FE_OVERFLOW); falls back to identity if
+// non-finite or if the linear/bottom block itself overflows float32 bounds.
 [[nodiscard]] inline Eigen::Matrix4f NarrowGpuAffineMatrix4(const Matrix4& matrix) noexcept {
     const Matrix4d d = matrix.template cast<double>();
     if (!d.allFinite()) {
@@ -308,18 +334,19 @@ inline constexpr float kMaxGpuShadowBias = 1.0e6f;
     const double linear_max = d.block<3, 3>(0, 0).cwiseAbs().maxCoeff();
     const double bottom_max = d.row(3).cwiseAbs().maxCoeff();
     if (linear_max <= limit && bottom_max <= limit) {
-        Eigen::Matrix4f result = d.template cast<float>();
-        result(0, 3) = NarrowGpuCoordinate(static_cast<RealType>(d(0, 3)));
-        result(1, 3) = NarrowGpuCoordinate(static_cast<RealType>(d(1, 3)));
-        result(2, 3) = NarrowGpuCoordinate(static_cast<RealType>(d(2, 3)));
-        return result;
+        const double coord_limit = static_cast<double>(kMaxGpuCoordinate);
+        Matrix4d clamped = d;
+        clamped(0, 3) = std::clamp(d(0, 3), -coord_limit, coord_limit);
+        clamped(1, 3) = std::clamp(d(1, 3), -coord_limit, coord_limit);
+        clamped(2, 3) = std::clamp(d(2, 3), -coord_limit, coord_limit);
+        return clamped.template cast<float>();
     }
     return Eigen::Matrix4f::Identity();
 }
 
 // Projective Matrix4 (projection, view_projection, inverse_view_projection,
 // light_view_projection): homogeneous coordinates clip.xyz / clip.w are
-// invariant under positive scalar multiplication, so uniform rescaling in
+// invariant under non-zero scalar multiplication, so uniform rescaling in
 // double preserves exact projection/unprojection when entries exceed float32.
 [[nodiscard]] inline Eigen::Matrix4f NarrowGpuProjectiveMatrix4(const Matrix4& matrix) noexcept {
     const Matrix4d d = matrix.template cast<double>();
@@ -332,32 +359,77 @@ inline constexpr float kMaxGpuShadowBias = 1.0e6f;
          max_abs <= static_cast<double>(kMaxGpuMatrixEntry))) {
         return d.template cast<float>();
     }
-    return (d / max_abs).template cast<float>();
+    return detail::ScaleByMaxAbs(d, max_abs).template cast<float>();
 }
 
+// Scale-invariant projective inverse of view_projection: normalizes overall
+// matrix scale before determinant/inversion so equivalent scaled VP matrices
+// (e.g. VP * 1e100 or VP * 1e-100) never spuriously fall back to Identity, and
+// returns a unit-infinity-norm float32 matrix preserving exact homogeneous rays.
 [[nodiscard]] inline Eigen::Matrix4f ComputeSafeInverseViewProjection(
         const Matrix4& view_projection) noexcept {
     const Matrix4d vp_d = view_projection.template cast<double>();
     if (!vp_d.allFinite()) {
         return Eigen::Matrix4f::Identity();
     }
-    const double det = vp_d.determinant();
-    if (!std::isfinite(det) || std::abs(det) <= 0.0) {
+    const double vp_max = vp_d.cwiseAbs().maxCoeff();
+    if (!(vp_max > 0.0) || !std::isfinite(vp_max)) {
         return Eigen::Matrix4f::Identity();
     }
-    const Matrix4d inv_d = vp_d.inverse();
-    if (!inv_d.allFinite()) {
+    const Matrix4d scaled_vp = detail::ScaleByMaxAbs(vp_d, vp_max);
+    const double det = scaled_vp.determinant();
+    if (!std::isfinite(det) || det == 0.0) {
         return Eigen::Matrix4f::Identity();
     }
-    const double max_abs = inv_d.cwiseAbs().maxCoeff();
-    if (max_abs == 0.0) {
+    const Matrix4d inv_scaled = scaled_vp.inverse();
+    if (!inv_scaled.allFinite()) {
         return Eigen::Matrix4f::Identity();
     }
-    if (max_abs >= static_cast<double>(kMinGpuRescaleThreshold) &&
-        max_abs <= static_cast<double>(kMaxGpuMatrixEntry)) {
-        return inv_d.template cast<float>();
+    const double inv_max = inv_scaled.cwiseAbs().maxCoeff();
+    if (!(inv_max > 0.0) || !std::isfinite(inv_max)) {
+        return Eigen::Matrix4f::Identity();
     }
-    return (inv_d / max_abs).template cast<float>();
+    return detail::ScaleByMaxAbs(inv_scaled, inv_max).template cast<float>();
+}
+
+// Reference float32 projective ray unprojection matching Luisa trace_kernel and
+// product_kernel. Preserves exact ray directions across arbitrary non-zero
+// homogeneous w (including ultra-far clip planes where |w| << 1e-6 and infinite
+// far planes where w == 0) without dividing by small w or collapsing direction.
+[[nodiscard]] inline Eigen::Vector3f UnprojectRayDirectionFloat32(
+        const Eigen::Matrix4f& inverse_view_projection,
+        const Eigen::Vector2f& ndc,
+        const Eigen::Vector3f& fallback = Eigen::Vector3f{0.0f, 0.0f, -1.0f}) noexcept {
+    const Eigen::Vector4f near_h =
+            inverse_view_projection * Eigen::Vector4f{ndc.x(), ndc.y(), -1.0f, 1.0f};
+    const Eigen::Vector4f far_h =
+            inverse_view_projection * Eigen::Vector4f{ndc.x(), ndc.y(), 1.0f, 1.0f};
+    if (!near_h.allFinite() || !far_h.allFinite()) {
+        return fallback;
+    }
+    const float near_max = near_h.cwiseAbs().maxCoeff();
+    const float far_max = far_h.cwiseAbs().maxCoeff();
+    if (!(near_max > 0.0f) || !(far_max > 0.0f)) {
+        return fallback;
+    }
+    const Eigen::Vector4f near_n = near_h / near_max;
+    const Eigen::Vector4f far_n = far_h / far_max;
+    Eigen::Vector3f dir = near_n.w() * far_n.head<3>() - far_n.w() * near_n.head<3>();
+    const bool opposite_w_sign = ((near_n.w() > 0.0f) && (far_n.w() < 0.0f)) ||
+                                 ((near_n.w() < 0.0f) && (far_n.w() > 0.0f));
+    if (opposite_w_sign) {
+        dir = -dir;
+    }
+    const float dir_max = dir.cwiseAbs().maxCoeff();
+    if (!(dir_max > 0.0f) || !std::isfinite(dir_max)) {
+        return fallback;
+    }
+    const Eigen::Vector3f scaled_dir = dir / dir_max;
+    const float len2 = scaled_dir.squaredNorm();
+    if (!(len2 > 0.0f) || !std::isfinite(len2)) {
+        return fallback;
+    }
+    return scaled_dir / std::sqrt(len2);
 }
 
 // Reference float32 exposure + ACES helpers matching GLSL default_mesh.frag
