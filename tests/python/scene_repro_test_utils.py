@@ -239,6 +239,34 @@ def _assert_derived_joint_midpoint_one_ulp_matches(
         )
 
 
+def _assert_derived_joint_state_matches(
+    actual_node: dict[str, Any],
+    actual: Any,
+    expected: Any,
+    path: str,
+    *,
+    allowed_node_names: frozenset[str] | None,
+) -> None:
+    a = _assert_finite_float(actual, path, "actual")
+    b = _assert_finite_float(expected, path, "expected")
+    node_name = actual_node.get("name")
+    if actual_node.get("type") != "Joint3D" or (
+        allowed_node_names is not None and node_name not in allowed_node_names
+    ):
+        _assert_f64_ordinary_float_matches(a, b, path)
+        return
+    if a == b:
+        return
+    _assert_valid_float32_quantization(a, path)
+    if not math.isclose(
+        a, b, rel_tol=DERIVED_TRANSFORM_TOL, abs_tol=DERIVED_TRANSFORM_TOL
+    ):
+        raise AssertionError(
+            f"{path}: derived joint state diff exceeds {DERIVED_TRANSFORM_TOL:.3e} "
+            f"(actual={a!r}, expected={b!r}, diff={abs(a - b):.3e})"
+        )
+
+
 def _assert_f32_derived_node_property_matches(
     key: str,
     actual: Any,
@@ -295,6 +323,8 @@ def assert_authored_scene_matches(
         {"scale", "rotation_degrees"}
     ),
     f64_derived_joint_midpoint_properties: frozenset[str] = frozenset(),
+    f64_derived_joint_state_properties: frozenset[str] = frozenset(),
+    f64_derived_joint_state_node_names: frozenset[str] | None = None,
 ) -> None:
     """Compare a generated .jscn document against a checked-in f32 baseline.
 
@@ -307,9 +337,10 @@ def assert_authored_scene_matches(
       quantization equivalence ``float(np.float32(actual)) == expected`` (with
       NaN, Inf, float32 overflow, and non-zero underflow to zero rejected).
       Only derived node ``scale`` (bounded ``8 * eps_f32``), ``rotation_degrees``
-      (SO(3) matrix equivalence within ``8 * eps_f32``), and opted-in URDF
-      joint limit midpoint fields (at most 1 float32 ULP) receive derived
-      handling.
+      (SO(3) matrix equivalence within ``8 * eps_f32``), opted-in URDF joint
+      limit midpoint fields (at most 1 float32 ULP), and explicitly scoped
+      solver-derived ``Joint3D`` state fields (bounded ``8 * eps_f32`` for
+      cross-runner BLAS/SciPy IK roundoff) receive derived handling.
     """
     precision = _resolve_build_precision(build_precision)
 
@@ -406,6 +437,14 @@ def assert_authored_scene_matches(
                     elif prop_key in f64_derived_joint_midpoint_properties:
                         _assert_derived_joint_midpoint_one_ulp_matches(
                             node_a, val_a, val_b, prop_path
+                        )
+                    elif prop_key in f64_derived_joint_state_properties:
+                        _assert_derived_joint_state_matches(
+                            node_a,
+                            val_a,
+                            val_b,
+                            prop_path,
+                            allowed_node_names=f64_derived_joint_state_node_names,
                         )
                     else:
                         compare_value(val_a, val_b, prop_path)

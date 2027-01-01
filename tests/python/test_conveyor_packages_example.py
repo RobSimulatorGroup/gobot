@@ -180,6 +180,15 @@ def test_scene_is_reproducible() -> None:
         generated = builder.build_scene(output)
         actual = json.loads(generated.read_text())
         expected = json.loads(SCENE.read_text())
+        # The 14 OpenArm arm joints' home pose is solved with SciPy least_squares
+        # (ftol=1e-5); different BLAS/SciPy/FMA builds across runners can shift
+        # those IK angles by a few float32 ULPs while keeping all finger joints,
+        # limits, masses, topology, and other properties exact.
+        ik_arm_joints = frozenset(
+            f"openarm_{side}_joint{index}"
+            for side in ("left", "right")
+            for index in range(1, 8)
+        )
         assert_authored_scene_matches(
             actual,
             expected,
@@ -189,6 +198,8 @@ def test_scene_is_reproducible() -> None:
             f32_rotation_use_matrix=True,
             f64_derived_transform_properties=frozenset({"scale", "rotation_degrees"}),
             f64_derived_joint_midpoint_properties=frozenset({"motion_reference_position"}),
+            f64_derived_joint_state_properties=frozenset({"initial_position", "joint_position"}),
+            f64_derived_joint_state_node_names=ik_arm_joints,
         )
         assert {
             path.name for path in output.iterdir() if path.is_file()
