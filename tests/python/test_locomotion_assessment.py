@@ -222,7 +222,9 @@ def test_deployment_checks_authored_assets_and_runtime_robot_snapshot():
         # Text hashes can differ across compilers while all source bytes match.
         original = replace(original, scene_digest='training-compiler-digest')
         deployed = deployment_manifest(original, env, cfg)
+        import gobot
         assert deployed.extras['scene_digest_kind'] == 'robot_snapshot_v1'
+        assert deployed.extras['snapshot_precision'] == gobot.get_build_real_precision()
         assert deployed.extras['training_robot_digest'] == original.scene_digest
         validate_policy(deployed, env, cfg)
         wrong_source = replace(original, extras={**original.extras, 'training_scene_digest': 'different'})
@@ -235,6 +237,121 @@ def test_deployment_checks_authored_assets_and_runtime_robot_snapshot():
         extras['robot_snapshot']['links'][0]['mass'] += 1.e-8
         with pytest.raises(ValueError, match='mass'):
             validate_policy(replace(deployed, extras=extras), env, cfg)
+    finally:
+        env.close()
+
+
+def test_robot_snapshot_v1_precision_contract_and_digest_order():
+    from copy import deepcopy
+    from dataclasses import replace
+    from types import SimpleNamespace
+    import gobot
+    from gobot.rl.locomotion.manifest import (
+        build_policy_manifest,
+        deployment_manifest,
+        validate_obs_expansion_source,
+        validate_policy,
+    )
+    from gobot.rl.locomotion.training import agent_config
+    from gobot.rl.rsl_rl import RslRlVecEnvWrapper
+
+    experiment = Experiment(robot='g1', stage='flat')
+    cfg = task_config(experiment, play=True)
+    env = make_velocity_env(cfg, num_envs=1, backend='mujoco-cpu', device='cpu')
+    try:
+        original = build_policy_manifest(
+            RslRlVecEnvWrapper(env),
+            cfg,
+            agent_config(experiment),
+            Path(cfg.project_path),
+        )
+        deployed = deployment_manifest(original, env, cfg)
+        assert deployed.extras['snapshot_precision'] == gobot.get_build_real_precision()
+        validate_policy(deployed, env, cfg)
+
+        # Construct a deterministic f64 runtime snapshot proxy so cross-precision checks
+        # run identically on both f32 and f64 native builds without mutating AppContext.
+        f64_raw_snapshot = deepcopy(env.context.compile_physics_scene_snapshot())
+        f64_robot = next(item for item in f64_raw_snapshot['robots'] if item['name'] == cfg.robot_name)
+        f64_robot['joints'][0]['limit_impedance'] = [0.9, 0.95, 0.001, 0.5, 2.0]
+        f64_robot['joints'][0]['armature'] = 0.003609725
+        f64_robot['links'][0]['shapes'][0]['material']['contact_impedance'] = [0.9, 0.95, 0.001, 0.5, 2.0]
+
+        class _SnapshotEnvProxy:
+            def __init__(self, inner, raw_snapshot):
+                self._inner = inner
+                self.context = SimpleNamespace(compile_physics_scene_snapshot=lambda: deepcopy(raw_snapshot))
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        proxy_env = _SnapshotEnvProxy(env, f64_raw_snapshot)
+
+        # Build a legacy f32-quantized robot_snapshot_v1 (no snapshot_precision marker).
+        legacy_extras = deepcopy(deployed.extras)
+        legacy_extras.pop('snapshot_precision', None)
+        snap = legacy_extras['robot_snapshot']
+        snap['joints'][0]['limit_impedance'] = [float(np.float32(v)) for v in (0.9, 0.95, 0.001, 0.5, 2.0)]
+        snap['joints'][0]['armature'] = float(np.float32(0.003609725))
+        snap['links'][0]['shapes'][0]['material']['contact_impedance'] = [
+            float(np.float32(v)) for v in (0.9, 0.95, 0.001, 0.5, 2.0)
+        ]
+        snap['links'][0]['inertia_orientation'][1] = float(snap['links'][0]['inertia_orientation'][1]) + 5.0e-8
+        legacy_manifest = replace(deployed, extras=legacy_extras)
+
+        # 1. Matching scene_digest + legacy format -> PASS.
+        validate_policy(legacy_manifest, proxy_env, cfg)
+
+        # 2. Explicit snapshot_precision="f32" + matching scene_digest -> PASS.
+        f32_tagged = replace(deployed, extras={**legacy_extras, 'snapshot_precision': 'f32'})
+        validate_policy(f32_tagged, proxy_env, cfg)
+
+        # 3. Explicit snapshot_precision="f64" MUST NEVER downgrade to legacy f32 quantization.
+        f64_tagged = replace(deployed, extras={**legacy_extras, 'snapshot_precision': 'f64'})
+        with pytest.raises(ValueError, match='limit_impedance/0|contact_impedance/0|armature'):
+            validate_policy(f64_tagged, proxy_env, cfg)
+
+        # 4. Unknown snapshot_precision marker is rejected even under allow_model_change=True.
+        for bad_precision in ('f16', 'float32', '', None, 64):
+            bad_manifest = replace(deployed, extras={**legacy_extras, 'snapshot_precision': bad_precision})
+            with pytest.raises(ValueError, match='unsupported snapshot_precision'):
+                validate_policy(bad_manifest, proxy_env, cfg)
+            with pytest.raises(ValueError, match='unsupported snapshot_precision'):
+                validate_policy(bad_manifest, proxy_env, cfg, allow_model_change=True)
+
+        # 5. Digest verification MUST run BEFORE snapshot comparison.
+        tampered_both_extras = deepcopy(legacy_extras)
+        tampered_both_extras['robot_snapshot']['links'][0]['mass'] += 10.0
+        tampered_both = replace(
+            legacy_manifest,
+            scene_digest='sha256:0000000000000000000000000000000000000000000000000000000000000000',
+            extras=tampered_both_extras,
+        )
+        with pytest.raises(RuntimeError, match='scene digest mismatch'):
+            validate_policy(tampered_both, proxy_env, cfg)
+
+        # 6. Empty scene_digest is rejected on robot_snapshot_v1 before snapshot comparison.
+        empty_digest = replace(legacy_manifest, scene_digest='')
+        with pytest.raises(ValueError, match='non-empty scene_digest'):
+            validate_policy(empty_digest, proxy_env, cfg)
+
+        # 7. allow_model_change=True with non-matching scene_digest MUST NOT auto-grant legacy f32 quantization.
+        changed_digest = replace(
+            legacy_manifest,
+            scene_digest='sha256:1111111111111111111111111111111111111111111111111111111111111111',
+        )
+        with pytest.raises(ValueError, match='limit_impedance/0|contact_impedance/0|armature'):
+            validate_policy(changed_digest, proxy_env, cfg, allow_model_change=True)
+
+        # 8. Mass / friction / gain perturbations remain strictly rejected even in legacy mode.
+        tampered_mass = deepcopy(legacy_extras)
+        tampered_mass['robot_snapshot']['links'][0]['mass'] += 1.0e-8
+        with pytest.raises(ValueError, match='mass'):
+            validate_policy(replace(legacy_manifest, extras=tampered_mass), proxy_env, cfg)
+
+        # 9. validate_obs_expansion_source checks scene_digest BEFORE snapshot comparison too.
+        with pytest.raises(ValueError, match='robot physics digest mismatch'):
+            validate_obs_expansion_source(tampered_both, proxy_env, cfg)
     finally:
         env.close()
 

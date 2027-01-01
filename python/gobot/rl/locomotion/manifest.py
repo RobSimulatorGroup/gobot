@@ -5,7 +5,13 @@ from dataclasses import asdict, replace
 import math
 import numpy as np
 import json
-from gobot.rl.policy import PolicyManifest, scene_bundle_digest, validate_physics_snapshot
+from gobot.rl.policy import (
+    PolicyManifest,
+    current_build_snapshot_precision,
+    resolve_snapshot_legacy_f32_quantization,
+    scene_bundle_digest,
+    validate_physics_snapshot,
+)
 from gobot.rl.rsl_rl import RslRlVecEnvWrapper
 from gobot.rl.spec import validate_spec_metadata
 from .gait_clock import BipedalGaitClockCfg, MANIFEST_IGNORED_CLOCK_KEYS
@@ -136,19 +142,38 @@ def validate_policy(
         resource = manifest.extras["robot_resource_path"]
         if resource != cfg.robot_resource_path:
             raise ValueError("policy robot resource differs from the runtime")
+        if not allow_model_change and not str(manifest.scene_digest or "").strip():
+            raise ValueError("robot_snapshot_v1 policy manifest requires a non-empty scene_digest")
         digest = scene_bundle_digest(Path(cfg.project_path), resource)
-        snapshot = env.context.compile_physics_scene_snapshot()
-        robot = next(item for item in snapshot["robots"] if item["name"] == cfg.robot_name)
-        validate_physics_snapshot(manifest.extras["robot_snapshot"], relative_robot_snapshot(robot))
     elif kind == "robot_physics_v1":
         from .robot_model import robot_physics_digest
         digest = robot_physics_digest(env.compiled_artifact, cfg.robot_name)
     else:
         digest = scene_bundle_digest(Path(cfg.project_path), cfg.scene_path)
-    manifest.validate_runtime(observation_spec=env.observation_spec, action_spec=env.action_spec,
-        joint_names=env.joint_names, physics_dt=env.physics_dt, decimation=env.decimation,
+    manifest.validate_runtime(
+        observation_spec=env.observation_spec,
+        action_spec=env.action_spec,
+        joint_names=env.joint_names,
+        physics_dt=env.physics_dt,
+        decimation=env.decimation,
         task_name=cfg.name,
-        scene_digest=None if allow_model_change else digest)
+        scene_digest=None if allow_model_change else digest,
+    )
+    if kind == "robot_snapshot_v1":
+        manifest_digest = str(manifest.scene_digest or "").strip()
+        scene_digest_verified = bool(manifest_digest) and manifest_digest == str(digest)
+        legacy_f32_quantization = resolve_snapshot_legacy_f32_quantization(
+            manifest.extras,
+            scene_digest_verified=scene_digest_verified,
+            legacy_format_supported=True,
+        )
+        snapshot = env.context.compile_physics_scene_snapshot()
+        robot = next(item for item in snapshot["robots"] if item["name"] == cfg.robot_name)
+        validate_physics_snapshot(
+            manifest.extras["robot_snapshot"],
+            relative_robot_snapshot(robot),
+            legacy_f32_quantization=legacy_f32_quantization,
+        )
     saved_gait = manifest.extras.get("natural_gait")
     if saved_gait is not None:
         # Reward weight does not affect inference; phase scheduling does.
@@ -234,9 +259,6 @@ def validate_obs_expansion_source(
         if resource != cfg.robot_resource_path:
             raise ValueError("policy robot resource differs from the runtime")
         digest = scene_bundle_digest(Path(cfg.project_path), resource)
-        snapshot = env.context.compile_physics_scene_snapshot()
-        robot = next(item for item in snapshot["robots"] if item["name"] == cfg.robot_name)
-        validate_physics_snapshot(extras["robot_snapshot"], relative_robot_snapshot(robot))
     elif kind == "robot_physics_v1":
         from .robot_model import robot_physics_digest
         digest = robot_physics_digest(env.compiled_artifact, cfg.robot_name)
@@ -253,6 +275,19 @@ def validate_obs_expansion_source(
         raise ValueError(
             f"obs-expansion robot physics digest mismatch: source={source_manifest.scene_digest}, "
             f"target={digest}"
+        )
+    if kind == "robot_snapshot_v1":
+        legacy_f32_quantization = resolve_snapshot_legacy_f32_quantization(
+            extras,
+            scene_digest_verified=True,
+            legacy_format_supported=True,
+        )
+        snapshot = env.context.compile_physics_scene_snapshot()
+        robot = next(item for item in snapshot["robots"] if item["name"] == cfg.robot_name)
+        validate_physics_snapshot(
+            extras["robot_snapshot"],
+            relative_robot_snapshot(robot),
+            legacy_f32_quantization=legacy_f32_quantization,
         )
 
     validate_spec_metadata(source_manifest.action_spec, env.action_spec, kind="action")
@@ -381,9 +416,13 @@ def deployment_manifest(manifest, env, cfg):
     snapshot = env.context.compile_physics_scene_snapshot()
     robot = next(item for item in snapshot["robots"] if item["name"] == cfg.robot_name)
     extras = dict(manifest.extras)
-    extras.update(scene_digest_kind="robot_snapshot_v1", robot_snapshot=relative_robot_snapshot(robot),
-                  robot_resource_path=cfg.robot_resource_path,
-                  training_robot_digest=manifest.scene_digest)
+    extras.update(
+        scene_digest_kind="robot_snapshot_v1",
+        robot_snapshot=relative_robot_snapshot(robot),
+        snapshot_precision=current_build_snapshot_precision(),
+        robot_resource_path=cfg.robot_resource_path,
+        training_robot_digest=manifest.scene_digest,
+    )
     return replace(manifest,
                    scene_digest=scene_bundle_digest(Path(cfg.project_path), cfg.robot_resource_path),
                    extras=extras)

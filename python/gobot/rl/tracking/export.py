@@ -9,7 +9,7 @@ from pathlib import Path
 
 import torch
 
-from gobot.rl.policy import scene_bundle_digest
+from gobot.rl.policy import current_build_snapshot_precision, scene_bundle_digest
 from .inference import load_policy
 
 
@@ -31,6 +31,7 @@ def export(checkpoint, output, *, project_path=None):
             schema=DEPLOYMENT_SCHEMA,
             source_checkpoint_sha256=hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
             scene_bundle_digest=scene_bundle_digest(env.project_path, env.scene_path),
+            snapshot_precision=current_build_snapshot_precision(),
             physics_snapshot=snapshot,
         )
         output.mkdir(parents=True)
