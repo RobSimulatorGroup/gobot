@@ -160,8 +160,8 @@ def validate_policy(
         scene_digest=None if allow_model_change else digest,
     )
     if kind == "robot_snapshot_v1":
-        manifest_digest = str(manifest.scene_digest or "").strip()
-        scene_digest_verified = bool(manifest_digest) and manifest_digest == str(digest)
+        manifest_digest = manifest.scene_digest
+        scene_digest_verified = bool(manifest_digest) and manifest_digest == digest
         legacy_f32_quantization = resolve_snapshot_legacy_f32_quantization(
             manifest.extras,
             scene_digest_verified=scene_digest_verified,

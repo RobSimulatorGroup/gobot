@@ -343,6 +343,23 @@ def test_robot_snapshot_v1_precision_contract_and_digest_order():
         with pytest.raises(ValueError, match='limit_impedance/0|contact_impedance/0|armature'):
             validate_policy(changed_digest, proxy_env, cfg, allow_model_change=True)
 
+        # 7b. Whitespace-padded or newline-suffixed scene_digest MUST NOT match via strip()
+        # and MUST NOT grant legacy f32 quantization under allow_model_change=True (or False).
+        for padded_digest in (
+            f' {legacy_manifest.scene_digest} ',
+            f' {legacy_manifest.scene_digest}',
+            f'{legacy_manifest.scene_digest} ',
+            f'{legacy_manifest.scene_digest}\n',
+        ):
+            for candidate in (legacy_manifest, f32_tagged):
+                padded_manifest = replace(candidate, scene_digest=padded_digest)
+                with pytest.raises(RuntimeError, match='scene digest mismatch'):
+                    validate_policy(padded_manifest, proxy_env, cfg)
+                with pytest.raises(ValueError, match='limit_impedance/0|contact_impedance/0|armature'):
+                    validate_policy(padded_manifest, proxy_env, cfg, allow_model_change=True)
+                with pytest.raises(ValueError, match='robot physics digest mismatch'):
+                    validate_obs_expansion_source(padded_manifest, proxy_env, cfg)
+
         # 8. Mass / friction / gain perturbations remain strictly rejected even in legacy mode.
         tampered_mass = deepcopy(legacy_extras)
         tampered_mass['robot_snapshot']['links'][0]['mass'] += 1.0e-8
