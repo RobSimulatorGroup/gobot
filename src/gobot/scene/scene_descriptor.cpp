@@ -36,6 +36,7 @@
 #include "gobot/core/math/rigid_transform.hpp"
 #include "gobot/core/sha256.hpp"
 #include "gobot/physics/physics_scene_compiler.hpp"
+#include "gobot/physics/physics_sensor_utils.hpp"
 #include "gobot/physics/physics_server.hpp"
 #include "gobot/scene/camera_3d.hpp"
 #include "gobot/scene/joint_3d.hpp"
@@ -635,6 +636,201 @@ std::string SensorTypeToString(PhysicsSensorType type) {
         case PhysicsSensorType::Unknown: break;
     }
     return "unknown";
+}
+
+bool ParseSensorTypeString(std::string_view value, PhysicsSensorType* out_type) {
+    if (value == "imu") { *out_type = PhysicsSensorType::IMU; return true; }
+    if (value == "angular_momentum") { *out_type = PhysicsSensorType::AngularMomentum; return true; }
+    if (value == "contact") { *out_type = PhysicsSensorType::Contact; return true; }
+    if (value == "raycast") { *out_type = PhysicsSensorType::RayCast; return true; }
+    if (value == "terrain_height") { *out_type = PhysicsSensorType::TerrainHeight; return true; }
+    if (value == "height_scanner") { *out_type = PhysicsSensorType::HeightScanner; return true; }
+    if (value == "unknown") { *out_type = PhysicsSensorType::Unknown; return true; }
+    return false;
+}
+
+std::string RayReductionModeToString(RayReductionMode mode) {
+    switch (mode) {
+        case RayReductionMode::None: return "none";
+        case RayReductionMode::Min: return "min";
+        case RayReductionMode::Max: return "max";
+        case RayReductionMode::Mean: return "mean";
+    }
+    return "none";
+}
+
+bool ParseRayReductionModeString(std::string_view value, RayReductionMode* out_mode) {
+    if (value == "none") { *out_mode = RayReductionMode::None; return true; }
+    if (value == "min") { *out_mode = RayReductionMode::Min; return true; }
+    if (value == "max") { *out_mode = RayReductionMode::Max; return true; }
+    if (value == "mean") { *out_mode = RayReductionMode::Mean; return true; }
+    return false;
+}
+
+std::string RayPatternModeToString(RayPatternMode mode) {
+    switch (mode) {
+        case RayPatternMode::Custom: return "custom";
+        case RayPatternMode::Grid: return "grid";
+    }
+    return "custom";
+}
+
+bool ParseRayPatternModeString(std::string_view value, RayPatternMode* out_mode) {
+    if (value == "custom") { *out_mode = RayPatternMode::Custom; return true; }
+    if (value == "grid") { *out_mode = RayPatternMode::Grid; return true; }
+    return false;
+}
+
+std::string RayAlignmentModeToString(RayAlignmentMode mode) {
+    switch (mode) {
+        case RayAlignmentMode::World: return "world";
+        case RayAlignmentMode::Base: return "base";
+        case RayAlignmentMode::Yaw: return "yaw";
+    }
+    return "world";
+}
+
+bool ParseRayAlignmentModeString(std::string_view value, RayAlignmentMode* out_mode) {
+    if (value == "world") { *out_mode = RayAlignmentMode::World; return true; }
+    if (value == "base") { *out_mode = RayAlignmentMode::Base; return true; }
+    if (value == "yaw") { *out_mode = RayAlignmentMode::Yaw; return true; }
+    return false;
+}
+
+bool IsSupportedBundleV1FeatureImpl(std::string_view feature) noexcept {
+    return feature == "sensor_noise_model_v1" ||
+           feature == "sensor_contact_v1" ||
+           feature == "sensor_raycast_v1" ||
+           feature == "loose_sensors_v1";
+}
+
+bool ValidateSensorDescriptorFields(const SensorDescriptor& s,
+                                    const std::string& ctx,
+                                    std::string* out_error) {
+    auto fail = [&](std::string msg) -> bool {
+        if (out_error != nullptr) {
+            *out_error = std::move(msg);
+        }
+        return false;
+    };
+
+    PhysicsSensorType parsed_type = PhysicsSensorType::Unknown;
+    if (!ParseSensorTypeString(s.type, &parsed_type)) {
+        return fail(ctx + ": unsupported sensor type '" + s.type + "'.");
+    }
+    if (!std::isfinite(s.sensor_period_s) || s.sensor_period_s < 0.0) {
+        return fail(ctx + ": sensor_period_s must be finite and non-negative.");
+    }
+    if (!std::isfinite(s.noise_stddev) || s.noise_stddev < 0.0) {
+        return fail(ctx + ": noise_stddev must be finite and non-negative.");
+    }
+
+    if (s.noise_model.has_value()) {
+        if (!s.has_noise_model) {
+            return fail(ctx + ": noise_model object present while has_noise_model is false.");
+        }
+        const SensorNoiseModelDescriptor& nm = *s.noise_model;
+        if (!std::isfinite(nm.white_noise_stddev) || nm.white_noise_stddev < 0.0 ||
+            !std::isfinite(nm.bias_mean) ||
+            !std::isfinite(nm.bias_stddev) || nm.bias_stddev < 0.0 ||
+            !std::isfinite(nm.random_walk_stddev) || nm.random_walk_stddev < 0.0 ||
+            !std::isfinite(nm.quantization_step) || nm.quantization_step < 0.0) {
+            return fail(ctx + ".noise_model contains negative or non-finite parameters.");
+        }
+        const double tol = 1.0e-12 * std::max(1.0, std::abs(s.noise_stddev));
+        if (std::abs(nm.white_noise_stddev - s.noise_stddev) > tol) {
+            return fail(ctx + ".noise_model.white_noise_stddev disagrees with sensor noise_stddev.");
+        }
+        if (nm.clip_min.has_value() && !std::isfinite(*nm.clip_min)) {
+            return fail(ctx + ".noise_model.clip_min must be finite when present.");
+        }
+        if (nm.clip_max.has_value() && !std::isfinite(*nm.clip_max)) {
+            return fail(ctx + ".noise_model.clip_max must be finite when present.");
+        }
+        if (nm.clip_min.has_value() && nm.clip_max.has_value() && *nm.clip_min > *nm.clip_max) {
+            return fail(ctx + ".noise_model clip_min must not exceed clip_max.");
+        }
+    }
+
+    if (s.contact.has_value()) {
+        if (parsed_type != PhysicsSensorType::Contact) {
+            return fail(ctx + ": contact descriptor is only valid when type == 'contact'.");
+        }
+        const ContactSensorDescriptor& c = *s.contact;
+        if (!std::isfinite(c.radius_m) || c.radius_m < 0.0 ||
+            !std::isfinite(c.min_threshold_n) || c.min_threshold_n < 0.0 ||
+            !std::isfinite(c.max_threshold_n) || c.max_threshold_n < 0.0) {
+            return fail(ctx + ".contact contains negative or non-finite parameters.");
+        }
+    }
+
+    if (s.raycast.has_value()) {
+        if (!IsRaycastPhysicsSensorType(parsed_type)) {
+            return fail(ctx + ": raycast descriptor is only valid for raycast/terrain_height/height_scanner.");
+        }
+        const RaycastSensorDescriptor& rc = *s.raycast;
+        for (std::size_t oi = 0; oi < rc.sample_offsets_m.size(); ++oi) {
+            const auto& pt = rc.sample_offsets_m[oi];
+            if (!std::isfinite(pt[0]) || !std::isfinite(pt[1]) || !std::isfinite(pt[2])) {
+                return fail(ctx + ".raycast.sample_offsets_m[" + std::to_string(oi) + "] must be finite.");
+            }
+        }
+        const double dir_norm = std::sqrt(
+                rc.ray_direction[0] * rc.ray_direction[0] +
+                rc.ray_direction[1] * rc.ray_direction[1] +
+                rc.ray_direction[2] * rc.ray_direction[2]);
+        if (!std::isfinite(rc.ray_direction[0]) || !std::isfinite(rc.ray_direction[1]) ||
+            !std::isfinite(rc.ray_direction[2]) || !std::isfinite(dir_norm) || dir_norm <= 1.0e-8) {
+            return fail(ctx + ".raycast.ray_direction must be finite and non-zero.");
+        }
+        if (!std::isfinite(rc.max_distance_m) || rc.max_distance_m <= 0.0) {
+            return fail(ctx + ".raycast.max_distance_m must be finite and strictly positive.");
+        }
+        RayReductionMode red = RayReductionMode::None;
+        RayPatternMode pat = RayPatternMode::Custom;
+        RayAlignmentMode align = RayAlignmentMode::World;
+        if (!ParseRayReductionModeString(rc.reduction_mode, &red)) {
+            return fail(ctx + ".raycast.reduction_mode has unsupported value '" + rc.reduction_mode + "'.");
+        }
+        if (!ParseRayPatternModeString(rc.pattern_mode, &pat)) {
+            return fail(ctx + ".raycast.pattern_mode has unsupported value '" + rc.pattern_mode + "'.");
+        }
+        if (!ParseRayAlignmentModeString(rc.ray_alignment, &align)) {
+            return fail(ctx + ".raycast.ray_alignment has unsupported value '" + rc.ray_alignment + "'.");
+        }
+        if (!std::isfinite(rc.grid_size_m[0]) || !std::isfinite(rc.grid_size_m[1]) ||
+            rc.grid_size_m[0] < 0.0 || rc.grid_size_m[1] < 0.0) {
+            return fail(ctx + ".raycast.grid_size_m must be finite and non-negative.");
+        }
+        if (!std::isfinite(rc.grid_resolution_m) || rc.grid_resolution_m < 0.0 ||
+            (pat == RayPatternMode::Grid && rc.grid_resolution_m <= 0.0)) {
+            return fail(ctx + ".raycast.grid_resolution_m must be finite and non-negative (strictly positive for grid).");
+        }
+    }
+
+    if (!s.channel_names.empty()) {
+        for (std::size_t ci = 0; ci < s.channel_names.size(); ++ci) {
+            if (s.channel_names[ci].empty()) {
+                return fail(ctx + ".channel_names[" + std::to_string(ci) + "] must not be empty.");
+            }
+        }
+        if (IsFixedDimensionPhysicsSensorType(parsed_type)) {
+            const std::vector<std::string> expected = GetFixedSensorChannelNames(parsed_type);
+            if (s.channel_names != expected) {
+                return fail(ctx + ".channel_names disagrees with canonical fixed-dimension channel contract.");
+            }
+        } else if (IsRaycastPhysicsSensorType(parsed_type) && s.raycast.has_value()) {
+            RayReductionMode red = RayReductionMode::None;
+            ParseRayReductionModeString(s.raycast->reduction_mode, &red);
+            const std::vector<std::string> expected = ResolvePhysicsSensorChannelNames(
+                    parsed_type, s.raycast->sample_offsets_m.size(), red);
+            if (s.channel_names != expected) {
+                return fail(ctx + ".channel_names disagrees with canonical raycast channel contract.");
+            }
+        }
+    }
+
+    return true;
 }
 
 std::string SolverToString(PhysicsSolverType solver) {
@@ -1659,6 +1855,58 @@ Json MaterialToJson(const PhysicsMaterialDescriptor& m) {
     };
 }
 
+Json SensorDescriptorToJson(const SensorDescriptor& s) {
+    Json sj = IdentityToJson(s.identity);
+    sj["enabled"] = s.enabled;
+    sj["has_noise_model"] = s.has_noise_model;
+    sj["link_name"] = s.link_name;
+    sj["local_pose"] = PoseToJson(s.local_pose);
+    sj["noise_stddev"] = s.noise_stddev;
+    sj["sensor_period_s"] = s.sensor_period_s;
+    sj["type"] = s.type;
+    sj["world_pose"] = PoseToJson(s.world_pose);
+    if (!s.channel_names.empty()) {
+        sj["channel_names"] = s.channel_names;
+    }
+    if (s.noise_model.has_value()) {
+        const SensorNoiseModelDescriptor& nm = *s.noise_model;
+        Json nmj = {
+                {"bias_mean", nm.bias_mean},
+                {"bias_stddev", nm.bias_stddev},
+                {"clip_max", nm.clip_max.has_value() ? Json(*nm.clip_max) : Json(nullptr)},
+                {"clip_min", nm.clip_min.has_value() ? Json(*nm.clip_min) : Json(nullptr)},
+                {"quantization_step", nm.quantization_step},
+                {"random_walk_stddev", nm.random_walk_stddev},
+                {"seed_offset", nm.seed_offset},
+                {"white_noise_stddev", nm.white_noise_stddev},
+        };
+        sj["noise_model"] = std::move(nmj);
+    }
+    if (s.contact.has_value()) {
+        const ContactSensorDescriptor& c = *s.contact;
+        sj["contact"] = {
+                {"max_threshold_n", c.max_threshold_n},
+                {"min_threshold_n", c.min_threshold_n},
+                {"radius_m", c.radius_m},
+        };
+    }
+    if (s.raycast.has_value()) {
+        const RaycastSensorDescriptor& rc = *s.raycast;
+        sj["raycast"] = {
+                {"grid_resolution_m", rc.grid_resolution_m},
+                {"grid_size_m", rc.grid_size_m},
+                {"max_distance_m", rc.max_distance_m},
+                {"pattern_mode", rc.pattern_mode},
+                {"ray_alignment", rc.ray_alignment},
+                {"ray_direction", rc.ray_direction},
+                {"ray_direction_world_space", rc.ray_direction_world_space},
+                {"reduction_mode", rc.reduction_mode},
+                {"sample_offsets_m", rc.sample_offsets_m},
+        };
+    }
+    return sj;
+}
+
 Json CollisionShapeToJson(const CollisionShapeDescriptor& s) {
     Json j = IdentityToJson(s.identity);
     j["box_size_m"] = s.box_size_m;
@@ -2111,6 +2359,10 @@ const char* ReadOnlySceneExtractor::GetBuildRealPrecision() noexcept {
 
 bool ReadOnlySceneExtractor::IsMuJoCoArtifactSupported() noexcept {
     return PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu);
+}
+
+bool ReadOnlySceneExtractor::IsSupportedBundleV1Feature(std::string_view feature) noexcept {
+    return IsSupportedBundleV1FeatureImpl(feature);
 }
 
 std::string ReadOnlySceneExtractor::ComputeSha256Hex(std::string_view data) {
@@ -2618,8 +2870,134 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
         }
 
         // Sensors
+        std::set<std::string> required_feature_set;
+        auto populate_sensor_descriptor = [&](const PhysicsSensorSnapshot& src_sensor,
+                                              SensorDescriptor* out_desc,
+                                              std::string* out_err) -> bool {
+            SensorDescriptor s;
+            const auto s_it = path_to_node.find(src_sensor.scene_path);
+            const Node* sensor_node = s_it != path_to_node.end() ? s_it->second : nullptr;
+            s.identity = BuildIdentity(sensor_node, scene_root, src_sensor.name, src_sensor.scene_path, src_sensor.stable_id);
+            if (!register_identity(s.identity, "Sensor3D")) {
+                return false;
+            }
+            s.type = SensorTypeToString(src_sensor.type);
+            s.link_name = src_sensor.link_name;
+            if (!AffineToPoseDescriptor(src_sensor.local_transform, &s.local_pose, &pose_err) ||
+                !AffineToPoseDescriptor(src_sensor.global_transform, &s.world_pose, &pose_err)) {
+                if (out_err) *out_err = "Sensor3D '" + src_sensor.scene_path + "' invalid pose: " + pose_err;
+                return false;
+            }
+            s.enabled = src_sensor.enabled;
+            s.sensor_period_s = static_cast<double>(src_sensor.sensor_period);
+            s.noise_stddev = static_cast<double>(src_sensor.noise_stddev);
+            s.has_noise_model = src_sensor.has_noise_model;
+            s.channel_names = !src_sensor.channel_names.empty()
+                                      ? src_sensor.channel_names
+                                      : ResolvePhysicsSensorChannelNames(src_sensor);
+
+            if (src_sensor.has_noise_model) {
+                SensorNoiseModelDescriptor nm;
+                nm.white_noise_stddev = static_cast<double>(src_sensor.noise_stddev);
+                nm.bias_mean = static_cast<double>(src_sensor.noise_bias_mean);
+                nm.bias_stddev = static_cast<double>(src_sensor.noise_bias_stddev);
+                nm.random_walk_stddev = static_cast<double>(src_sensor.noise_random_walk_stddev);
+                nm.quantization_step = static_cast<double>(src_sensor.noise_quantization_step);
+                const double cmin = static_cast<double>(src_sensor.noise_clip_min);
+                const double cmax = static_cast<double>(src_sensor.noise_clip_max);
+                if (std::isnan(cmin) || std::isnan(cmax) || cmin > cmax ||
+                    (std::isinf(cmin) && cmin > 0.0) || (std::isinf(cmax) && cmax < 0.0)) {
+                    if (out_err) {
+                        *out_err = "Sensor3D '" + src_sensor.scene_path + "' has invalid noise clip bounds.";
+                    }
+                    return false;
+                }
+                if (std::isfinite(cmin)) {
+                    nm.clip_min = cmin;
+                }
+                if (std::isfinite(cmax)) {
+                    nm.clip_max = cmax;
+                }
+                nm.seed_offset = src_sensor.noise_seed_offset;
+                s.noise_model = nm;
+                required_feature_set.insert("sensor_noise_model_v1");
+            }
+
+            if (src_sensor.type == PhysicsSensorType::Contact) {
+                ContactSensorDescriptor c;
+                c.radius_m = static_cast<double>(src_sensor.radius);
+                c.min_threshold_n = static_cast<double>(src_sensor.min_threshold);
+                c.max_threshold_n = static_cast<double>(src_sensor.max_threshold);
+                s.contact = c;
+                required_feature_set.insert("sensor_contact_v1");
+            } else if (IsRaycastPhysicsSensorType(src_sensor.type)) {
+                RaycastSensorDescriptor rc;
+                rc.sample_offsets_m.reserve(src_sensor.sample_offsets.size());
+                for (const Vector3& offset : src_sensor.sample_offsets) {
+                    rc.sample_offsets_m.push_back({
+                            static_cast<double>(offset.x()),
+                            static_cast<double>(offset.y()),
+                            static_cast<double>(offset.z())});
+                }
+                rc.ray_direction = {
+                        static_cast<double>(src_sensor.ray_direction.x()),
+                        static_cast<double>(src_sensor.ray_direction.y()),
+                        static_cast<double>(src_sensor.ray_direction.z())};
+                rc.ray_direction_world_space = src_sensor.ray_direction_world_space;
+                rc.max_distance_m = static_cast<double>(src_sensor.max_distance);
+                rc.reduction_mode = RayReductionModeToString(src_sensor.reduction_mode);
+                rc.pattern_mode = RayPatternModeToString(src_sensor.pattern_mode);
+                rc.grid_size_m = {
+                        static_cast<double>(src_sensor.grid_size.x()),
+                        static_cast<double>(src_sensor.grid_size.y())};
+                rc.grid_resolution_m = static_cast<double>(src_sensor.grid_resolution);
+                rc.ray_alignment = RayAlignmentModeToString(src_sensor.ray_alignment);
+                s.raycast = std::move(rc);
+                required_feature_set.insert("sensor_raycast_v1");
+            }
+
+            std::string sensor_err;
+            if (!ValidateSensorDescriptorFields(s, "Sensor3D '" + src_sensor.scene_path + "'", &sensor_err)) {
+                if (out_err) *out_err = std::move(sensor_err);
+                return false;
+            }
+            *out_desc = std::move(s);
+            return true;
+        };
+
         r.sensors.reserve(src_robot.sensors.size());
         for (const PhysicsSensorSnapshot& src_sensor : src_robot.sensors) {
+            SensorDescriptor s;
+            std::string sensor_err;
+            if (!populate_sensor_descriptor(src_sensor, &s, &sensor_err)) {
+                if (!result.error.empty()) {
+                    return result;
+                }
+                return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry, sensor_err);
+            }
+            r.sensors.push_back(std::move(s));
+        }
+
+        for (const std::string& feat : required_feature_set) {
+            if (std::find(desc.provenance.required_features.begin(),
+                          desc.provenance.required_features.end(),
+                          feat) == desc.provenance.required_features.end()) {
+                desc.provenance.required_features.push_back(feat);
+            }
+        }
+
+        r.collision_exclusions = src_robot.collision_exclusions;
+        desc.robots.push_back(std::move(r));
+    }
+
+    // Loose (world-attached) sensors
+    if (!compiled.snapshot.loose_sensors.empty()) {
+        std::set<std::string> loose_features(
+                desc.provenance.required_features.begin(),
+                desc.provenance.required_features.end());
+        loose_features.insert("loose_sensors_v1");
+        desc.loose_sensors.reserve(compiled.snapshot.loose_sensors.size());
+        for (const PhysicsSensorSnapshot& src_sensor : compiled.snapshot.loose_sensors) {
             SensorDescriptor s;
             const auto s_it = path_to_node.find(src_sensor.scene_path);
             const Node* sensor_node = s_it != path_to_node.end() ? s_it->second : nullptr;
@@ -2628,22 +3006,84 @@ ReadOnlySceneExportResult ReadOnlySceneExtractor::Extract(
                 return result;
             }
             s.type = SensorTypeToString(src_sensor.type);
-            s.link_name = src_sensor.link_name;
+            s.link_name.clear();
+            std::string pose_err;
             if (!AffineToPoseDescriptor(src_sensor.local_transform, &s.local_pose, &pose_err) ||
                 !AffineToPoseDescriptor(src_sensor.global_transform, &s.world_pose, &pose_err)) {
                 return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
-                            "Sensor3D '" + src_sensor.scene_path + "' invalid pose: " + pose_err);
+                            "Loose Sensor3D '" + src_sensor.scene_path + "' invalid pose: " + pose_err);
             }
             s.enabled = src_sensor.enabled;
             s.sensor_period_s = static_cast<double>(src_sensor.sensor_period);
             s.noise_stddev = static_cast<double>(src_sensor.noise_stddev);
             s.has_noise_model = src_sensor.has_noise_model;
-            r.sensors.push_back(std::move(s));
+            s.channel_names = !src_sensor.channel_names.empty()
+                                      ? src_sensor.channel_names
+                                      : ResolvePhysicsSensorChannelNames(src_sensor);
+            if (src_sensor.has_noise_model) {
+                SensorNoiseModelDescriptor nm;
+                nm.white_noise_stddev = static_cast<double>(src_sensor.noise_stddev);
+                nm.bias_mean = static_cast<double>(src_sensor.noise_bias_mean);
+                nm.bias_stddev = static_cast<double>(src_sensor.noise_bias_stddev);
+                nm.random_walk_stddev = static_cast<double>(src_sensor.noise_random_walk_stddev);
+                nm.quantization_step = static_cast<double>(src_sensor.noise_quantization_step);
+                const double cmin = static_cast<double>(src_sensor.noise_clip_min);
+                const double cmax = static_cast<double>(src_sensor.noise_clip_max);
+                if (std::isnan(cmin) || std::isnan(cmax) || cmin > cmax ||
+                    (std::isinf(cmin) && cmin > 0.0) || (std::isinf(cmax) && cmax < 0.0)) {
+                    return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry,
+                                "Loose Sensor3D '" + src_sensor.scene_path + "' has invalid noise clip bounds.");
+                }
+                if (std::isfinite(cmin)) nm.clip_min = cmin;
+                if (std::isfinite(cmax)) nm.clip_max = cmax;
+                nm.seed_offset = src_sensor.noise_seed_offset;
+                s.noise_model = nm;
+                loose_features.insert("sensor_noise_model_v1");
+            }
+            if (src_sensor.type == PhysicsSensorType::Contact) {
+                ContactSensorDescriptor c;
+                c.radius_m = static_cast<double>(src_sensor.radius);
+                c.min_threshold_n = static_cast<double>(src_sensor.min_threshold);
+                c.max_threshold_n = static_cast<double>(src_sensor.max_threshold);
+                s.contact = c;
+                loose_features.insert("sensor_contact_v1");
+            } else if (IsRaycastPhysicsSensorType(src_sensor.type)) {
+                RaycastSensorDescriptor rc;
+                rc.sample_offsets_m.reserve(src_sensor.sample_offsets.size());
+                for (const Vector3& offset : src_sensor.sample_offsets) {
+                    rc.sample_offsets_m.push_back({
+                            static_cast<double>(offset.x()),
+                            static_cast<double>(offset.y()),
+                            static_cast<double>(offset.z())});
+                }
+                rc.ray_direction = {
+                        static_cast<double>(src_sensor.ray_direction.x()),
+                        static_cast<double>(src_sensor.ray_direction.y()),
+                        static_cast<double>(src_sensor.ray_direction.z())};
+                rc.ray_direction_world_space = src_sensor.ray_direction_world_space;
+                rc.max_distance_m = static_cast<double>(src_sensor.max_distance);
+                rc.reduction_mode = RayReductionModeToString(src_sensor.reduction_mode);
+                rc.pattern_mode = RayPatternModeToString(src_sensor.pattern_mode);
+                rc.grid_size_m = {
+                        static_cast<double>(src_sensor.grid_size.x()),
+                        static_cast<double>(src_sensor.grid_size.y())};
+                rc.grid_resolution_m = static_cast<double>(src_sensor.grid_resolution);
+                rc.ray_alignment = RayAlignmentModeToString(src_sensor.ray_alignment);
+                s.raycast = std::move(rc);
+                loose_features.insert("sensor_raycast_v1");
+            }
+            std::string sensor_err;
+            if (!ValidateSensorDescriptorFields(s, "Loose Sensor3D '" + src_sensor.scene_path + "'", &sensor_err)) {
+                return fail(ReadOnlySceneExportErrorCode::NonFiniteOrInvalidGeometry, sensor_err);
+            }
+            desc.loose_sensors.push_back(std::move(s));
         }
-
-        r.collision_exclusions = src_robot.collision_exclusions;
-        desc.robots.push_back(std::move(r));
+        desc.provenance.required_features.assign(loose_features.begin(), loose_features.end());
     }
+    std::sort(desc.provenance.required_features.begin(), desc.provenance.required_features.end());
+    desc.provenance.required_features.erase(
+            std::unique(desc.provenance.required_features.begin(), desc.provenance.required_features.end()),
+            desc.provenance.required_features.end());
 
     // Terrains
     desc.terrains.reserve(compiled.snapshot.terrains.size());
@@ -3217,6 +3657,12 @@ Json ReadOnlySceneExtractor::ToJson(const ReadOnlySceneDescriptor& d) {
             {"source_scene_path", d.provenance.source_scene_path},
             {"staged_assets", std::move(staged_assets)},
     };
+    if (!d.provenance.required_features.empty()) {
+        std::vector<std::string> sorted_features = d.provenance.required_features;
+        std::sort(sorted_features.begin(), sorted_features.end());
+        sorted_features.erase(std::unique(sorted_features.begin(), sorted_features.end()), sorted_features.end());
+        provenance["required_features"] = std::move(sorted_features);
+    }
 
     Json conventions = {
             {"first_step_control_contract", d.conventions.first_step_control_contract},
@@ -3414,16 +3860,7 @@ Json ReadOnlySceneExtractor::ToJson(const ReadOnlySceneDescriptor& d) {
 
         Json sensors_json = Json::array();
         for (const SensorDescriptor& s : r.sensors) {
-            Json sj = IdentityToJson(s.identity);
-            sj["enabled"] = s.enabled;
-            sj["has_noise_model"] = s.has_noise_model;
-            sj["link_name"] = s.link_name;
-            sj["local_pose"] = PoseToJson(s.local_pose);
-            sj["noise_stddev"] = s.noise_stddev;
-            sj["sensor_period_s"] = s.sensor_period_s;
-            sj["type"] = s.type;
-            sj["world_pose"] = PoseToJson(s.world_pose);
-            sensors_json.push_back(std::move(sj));
+            sensors_json.push_back(SensorDescriptorToJson(s));
         }
         rj["sensors"] = std::move(sensors_json);
         rj["collision_exclusions"] = r.collision_exclusions;
@@ -3594,7 +4031,7 @@ Json ReadOnlySceneExtractor::ToJson(const ReadOnlySceneDescriptor& d) {
         };
     }
 
-    return Json{
+    Json root_doc = {
             {"cameras", std::move(cameras_json)},
             {"compiled_physics_artifact", std::move(artifact_json)},
             {"conventions", std::move(conventions)},
@@ -3607,6 +4044,14 @@ Json ReadOnlySceneExtractor::ToJson(const ReadOnlySceneDescriptor& d) {
             {"schema_version", d.schema_version},
             {"terrains", std::move(terrains_json)},
     };
+    if (!d.loose_sensors.empty()) {
+        Json loose_sensors_json = Json::array();
+        for (const SensorDescriptor& s : d.loose_sensors) {
+            loose_sensors_json.push_back(SensorDescriptorToJson(s));
+        }
+        root_doc["loose_sensors"] = std::move(loose_sensors_json);
+    }
+    return root_doc;
 }
 
 namespace {
@@ -4055,6 +4500,12 @@ bool ValidateDescriptorSemanticConsistency(const ReadOnlySceneDescriptor& d, std
             !std::isfinite(ps.impedance_ratio) || ps.impedance_ratio < 0.0) {
             return fail("physics_settings.mujoco_solver contains negative or non-finite solver parameters.");
         }
+        for (const std::string& feat : d.provenance.required_features) {
+            if (!IsSupportedBundleV1FeatureImpl(feat)) {
+                return fail("provenance.required_features declares unsupported v1 feature '" + feat +
+                            "'; upgrade Gobot SceneBundleReader to consume this bundle safely.");
+            }
+        }
     }
 
     // 1. Validate per-robot names, link/joint references, parent-child topology, drive modes, and joint axes.
@@ -4084,6 +4535,21 @@ bool ValidateDescriptorSemanticConsistency(const ReadOnlySceneDescriptor& d, std
             if (!link_map.emplace(l.identity.name, &l).second) {
                 return fail("Robot '" + r.identity.name + "' contains duplicate link name '" +
                             l.identity.name + "'.");
+            }
+        }
+        for (std::size_t si = 0; si < r.sensors.size(); ++si) {
+            const SensorDescriptor& s = r.sensors[si];
+            const std::string sctx = "Robot '" + r.identity.name + "' sensors[" + std::to_string(si) + "]";
+            if (s.identity.name.empty()) {
+                return fail(sctx + ": sensor name must not be empty.");
+            }
+            if (s.link_name.empty() || link_map.find(s.link_name) == link_map.end()) {
+                return fail(sctx + " ('" + s.identity.name + "') references unknown link_name '" +
+                            s.link_name + "'.");
+            }
+            std::string sensor_err;
+            if (!ValidateSensorDescriptorFields(s, sctx + " ('" + s.identity.name + "')", &sensor_err)) {
+                return fail(std::move(sensor_err));
             }
         }
         if (r.standalone_rigid_body) {
@@ -4657,6 +5123,51 @@ bool ValidateDescriptorSemanticConsistency(const ReadOnlySceneDescriptor& d, std
         }
     }
 
+    for (std::size_t si = 0; si < d.loose_sensors.size(); ++si) {
+        const SensorDescriptor& s = d.loose_sensors[si];
+        const std::string sctx = "loose_sensors[" + std::to_string(si) + "]";
+        if (s.identity.name.empty()) {
+            return fail(sctx + ": sensor name must not be empty.");
+        }
+        if (!s.link_name.empty()) {
+            return fail(sctx + " ('" + s.identity.name + "') must have empty link_name.");
+        }
+        std::string sensor_err;
+        if (!ValidateSensorDescriptorFields(s, sctx + " ('" + s.identity.name + "')", &sensor_err)) {
+            return fail(std::move(sensor_err));
+        }
+    }
+
+    // Ensure provenance.required_features explicitly declares every v1 sensor extension used.
+    {
+        std::set<std::string> used_features;
+        auto inspect_sensor_features = [&](const SensorDescriptor& s) {
+            if (s.noise_model.has_value()) used_features.insert("sensor_noise_model_v1");
+            if (s.contact.has_value()) used_features.insert("sensor_contact_v1");
+            if (s.raycast.has_value()) used_features.insert("sensor_raycast_v1");
+        };
+        for (const RobotDescriptor& r : d.robots) {
+            for (const SensorDescriptor& s : r.sensors) {
+                inspect_sensor_features(s);
+            }
+        }
+        if (!d.loose_sensors.empty()) {
+            used_features.insert("loose_sensors_v1");
+            for (const SensorDescriptor& s : d.loose_sensors) {
+                inspect_sensor_features(s);
+            }
+        }
+        std::set<std::string> declared_features(
+                d.provenance.required_features.begin(),
+                d.provenance.required_features.end());
+        for (const std::string& needed : used_features) {
+            if (declared_features.find(needed) == declared_features.end()) {
+                return fail("provenance.required_features must declare '" + needed +
+                            "' when the descriptor carries the corresponding v1 sensor extension.");
+            }
+        }
+    }
+
     return true;
 }
 
@@ -4800,6 +5311,27 @@ bool ReadOnlySceneExtractor::FromJson(const Json& json,
             }
             d.provenance.staged_assets.push_back(std::move(entry));
         }
+        if (prov->contains("required_features") && !(*prov)["required_features"].is_null()) {
+            if (!ParseStringVector((*prov)["required_features"],
+                                   &d.provenance.required_features,
+                                   "provenance.required_features",
+                                   out_error)) {
+                return false;
+            }
+            for (const std::string& feat : d.provenance.required_features) {
+                if (feat.empty() || !IsSupportedBundleV1FeatureImpl(feat)) {
+                    if (out_error) {
+                        *out_error = "provenance.required_features contains unsupported v1 feature '" + feat +
+                                     "'; upgrade Gobot Reader to consume this bundle safely.";
+                    }
+                    return false;
+                }
+            }
+            std::sort(d.provenance.required_features.begin(), d.provenance.required_features.end());
+            d.provenance.required_features.erase(
+                    std::unique(d.provenance.required_features.begin(), d.provenance.required_features.end()),
+                    d.provenance.required_features.end());
+        }
     }
 
     // 2. Conventions
@@ -4882,6 +5414,113 @@ bool ReadOnlySceneExtractor::FromJson(const Json& json,
 
     std::unordered_set<std::uint64_t> seen_ids;
     std::unordered_set<std::string> seen_keys;
+
+    auto parse_sensor_from_json = [&](const Json& sj,
+                                      SensorDescriptor* out_sensor,
+                                      const std::string& sctx) -> bool {
+        SensorDescriptor s;
+        const Json* s_local = nullptr;
+        const Json* s_world = nullptr;
+        if (!ParseIdentityFromJson(sj, &s.identity, sctx, &seen_ids, &seen_keys, true, out_error) ||
+            !RequireString(sj, "type", &s.type, sctx, out_error) ||
+            !RequireString(sj, "link_name", &s.link_name, sctx, out_error) ||
+            !RequireObject(sj, "local_pose", &s_local, sctx, out_error) ||
+            !ParsePoseFromJson(*s_local, &s.local_pose, sctx + ".local_pose", out_error) ||
+            !RequireObject(sj, "world_pose", &s_world, sctx, out_error) ||
+            !ParsePoseFromJson(*s_world, &s.world_pose, sctx + ".world_pose", out_error) ||
+            !RequireBool(sj, "enabled", &s.enabled, sctx, out_error) ||
+            !RequireFiniteDouble(sj, "sensor_period_s", &s.sensor_period_s, sctx, out_error) ||
+            !RequireFiniteDouble(sj, "noise_stddev", &s.noise_stddev, sctx, out_error) ||
+            !RequireBool(sj, "has_noise_model", &s.has_noise_model, sctx, out_error)) {
+            return false;
+        }
+        if (sj.contains("channel_names") && !sj["channel_names"].is_null()) {
+            if (!ParseStringVector(sj["channel_names"], &s.channel_names, sctx + ".channel_names", out_error)) {
+                return false;
+            }
+        }
+        if (sj.contains("noise_model") && !sj["noise_model"].is_null()) {
+            const Json* nm_obj = nullptr;
+            if (!RequireObject(sj, "noise_model", &nm_obj, sctx, out_error)) {
+                return false;
+            }
+            SensorNoiseModelDescriptor nm;
+            const std::string nmctx = sctx + ".noise_model";
+            if (!RequireFiniteDouble(*nm_obj, "white_noise_stddev", &nm.white_noise_stddev, nmctx, out_error) ||
+                !RequireFiniteDouble(*nm_obj, "bias_mean", &nm.bias_mean, nmctx, out_error) ||
+                !RequireFiniteDouble(*nm_obj, "bias_stddev", &nm.bias_stddev, nmctx, out_error) ||
+                !RequireFiniteDouble(*nm_obj, "random_walk_stddev", &nm.random_walk_stddev, nmctx, out_error) ||
+                !RequireFiniteDouble(*nm_obj, "quantization_step", &nm.quantization_step, nmctx, out_error) ||
+                !RequireUint32(*nm_obj, "seed_offset", &nm.seed_offset, nmctx, out_error)) {
+                return false;
+            }
+            if (nm_obj->contains("clip_min") && !(*nm_obj)["clip_min"].is_null()) {
+                double v = 0.0;
+                if (!RequireFiniteDouble(*nm_obj, "clip_min", &v, nmctx, out_error)) {
+                    return false;
+                }
+                nm.clip_min = v;
+            }
+            if (nm_obj->contains("clip_max") && !(*nm_obj)["clip_max"].is_null()) {
+                double v = 0.0;
+                if (!RequireFiniteDouble(*nm_obj, "clip_max", &v, nmctx, out_error)) {
+                    return false;
+                }
+                nm.clip_max = v;
+            }
+            s.noise_model = nm;
+        }
+        if (sj.contains("contact") && !sj["contact"].is_null()) {
+            const Json* c_obj = nullptr;
+            if (!RequireObject(sj, "contact", &c_obj, sctx, out_error)) {
+                return false;
+            }
+            ContactSensorDescriptor c;
+            const std::string cctx = sctx + ".contact";
+            if (!RequireFiniteDouble(*c_obj, "radius_m", &c.radius_m, cctx, out_error) ||
+                !RequireFiniteDouble(*c_obj, "min_threshold_n", &c.min_threshold_n, cctx, out_error) ||
+                !RequireFiniteDouble(*c_obj, "max_threshold_n", &c.max_threshold_n, cctx, out_error)) {
+                return false;
+            }
+            s.contact = c;
+        }
+        if (sj.contains("raycast") && !sj["raycast"].is_null()) {
+            const Json* rc_obj = nullptr;
+            if (!RequireObject(sj, "raycast", &rc_obj, sctx, out_error)) {
+                return false;
+            }
+            RaycastSensorDescriptor rc;
+            const std::string rcctx = sctx + ".raycast";
+            const Json* offsets_arr = nullptr;
+            if (!RequireArray(*rc_obj, "sample_offsets_m", &offsets_arr, rcctx, out_error) ||
+                !RequireFixedDoubleArray(*rc_obj, "ray_direction", &rc.ray_direction, rcctx, out_error) ||
+                !RequireBool(*rc_obj, "ray_direction_world_space", &rc.ray_direction_world_space, rcctx, out_error) ||
+                !RequireFiniteDouble(*rc_obj, "max_distance_m", &rc.max_distance_m, rcctx, out_error) ||
+                !RequireString(*rc_obj, "reduction_mode", &rc.reduction_mode, rcctx, out_error) ||
+                !RequireString(*rc_obj, "pattern_mode", &rc.pattern_mode, rcctx, out_error) ||
+                !RequireFixedDoubleArray(*rc_obj, "grid_size_m", &rc.grid_size_m, rcctx, out_error) ||
+                !RequireFiniteDouble(*rc_obj, "grid_resolution_m", &rc.grid_resolution_m, rcctx, out_error) ||
+                !RequireString(*rc_obj, "ray_alignment", &rc.ray_alignment, rcctx, out_error)) {
+                return false;
+            }
+            rc.sample_offsets_m.reserve(offsets_arr->size());
+            for (std::size_t oi = 0; oi < offsets_arr->size(); ++oi) {
+                std::array<double, 3> pt{0.0, 0.0, 0.0};
+                if (!ParseFixedDoubleArrayValue((*offsets_arr)[oi], &pt,
+                                                rcctx + ".sample_offsets_m[" + std::to_string(oi) + "]",
+                                                out_error)) {
+                    return false;
+                }
+                rc.sample_offsets_m.push_back(pt);
+            }
+            s.raycast = std::move(rc);
+        }
+        if (!ValidateSensorDescriptorFields(s, sctx, out_error)) {
+            return false;
+        }
+        *out_sensor = std::move(s);
+        return true;
+    };
 
     // 4. Robots
     {
@@ -5149,22 +5788,8 @@ bool ReadOnlySceneExtractor::FromJson(const Json& json,
             }
             r.sensors.reserve(sensors_arr->size());
             for (std::size_t si = 0; si < sensors_arr->size(); ++si) {
-                const Json& sj = (*sensors_arr)[si];
-                const std::string sctx = rctx + ".sensors[" + std::to_string(si) + "]";
                 SensorDescriptor s;
-                const Json* s_local = nullptr;
-                const Json* s_world = nullptr;
-                if (!ParseIdentityFromJson(sj, &s.identity, sctx, &seen_ids, &seen_keys, true, out_error) ||
-                    !RequireString(sj, "type", &s.type, sctx, out_error) ||
-                    !RequireString(sj, "link_name", &s.link_name, sctx, out_error) ||
-                    !RequireObject(sj, "local_pose", &s_local, sctx, out_error) ||
-                    !ParsePoseFromJson(*s_local, &s.local_pose, sctx + ".local_pose", out_error) ||
-                    !RequireObject(sj, "world_pose", &s_world, sctx, out_error) ||
-                    !ParsePoseFromJson(*s_world, &s.world_pose, sctx + ".world_pose", out_error) ||
-                    !RequireBool(sj, "enabled", &s.enabled, sctx, out_error) ||
-                    !RequireFiniteDouble(sj, "sensor_period_s", &s.sensor_period_s, sctx, out_error) ||
-                    !RequireFiniteDouble(sj, "noise_stddev", &s.noise_stddev, sctx, out_error) ||
-                    !RequireBool(sj, "has_noise_model", &s.has_noise_model, sctx, out_error)) {
+                if (!parse_sensor_from_json((*sensors_arr)[si], &s, rctx + ".sensors[" + std::to_string(si) + "]")) {
                     return false;
                 }
                 r.sensors.push_back(std::move(s));
@@ -5312,6 +5937,23 @@ bool ReadOnlySceneExtractor::FromJson(const Json& json,
                 return false;
             }
             d.loose_collision_shapes.push_back(std::move(s));
+        }
+    }
+
+    // 7b. Optional loose (world-attached) sensors
+    if (json.contains("loose_sensors") && !json["loose_sensors"].is_null()) {
+        const Json* loose_sensors_arr = nullptr;
+        if (!RequireArray(json, "loose_sensors", &loose_sensors_arr, "descriptor", out_error)) {
+            return false;
+        }
+        d.loose_sensors.reserve(loose_sensors_arr->size());
+        for (std::size_t si = 0; si < loose_sensors_arr->size(); ++si) {
+            SensorDescriptor s;
+            if (!parse_sensor_from_json((*loose_sensors_arr)[si], &s,
+                                        "loose_sensors[" + std::to_string(si) + "]")) {
+                return false;
+            }
+            d.loose_sensors.push_back(std::move(s));
         }
     }
 
@@ -5955,6 +6597,12 @@ bool ReadOnlySceneExtractor::WriteBundle(const ReadOnlySceneExportResult& extrac
             {"schema_version", kReadOnlySceneDescriptorSchemaVersion},
             {"source_scene_path", extracted.descriptor.provenance.source_scene_path},
     };
+    if (!extracted.descriptor.provenance.required_features.empty()) {
+        std::vector<std::string> sorted_features = extracted.descriptor.provenance.required_features;
+        std::sort(sorted_features.begin(), sorted_features.end());
+        sorted_features.erase(std::unique(sorted_features.begin(), sorted_features.end()), sorted_features.end());
+        manifest_doc["required_features"] = std::move(sorted_features);
+    }
     const std::string manifest_text = manifest_doc.dump(2) + "\n";
     sha256_inventory["manifest.json"] = Sha256Hex(manifest_text);
 

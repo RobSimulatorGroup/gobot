@@ -351,7 +351,9 @@ bool ValidateModelNumericFiniteness(const mjModel* model, std::string* out_error
         !check_arr("actuator_forcerange", model->actuator_forcerange, 2 * model->nu) ||
         !check_arr("actuator_actrange", model->actuator_actrange, 2 * model->nu) ||
         !check_arr("sensor_cutoff", model->sensor_cutoff, model->nsensor) ||
-        !check_arr("sensor_noise", model->sensor_noise, model->nsensor)) {
+        !check_arr("sensor_noise", model->sensor_noise, model->nsensor) ||
+        !check_arr("sensor_delay", model->sensor_delay, model->nsensor) ||
+        !check_arr("sensor_interval", model->sensor_interval, 2 * model->nsensor)) {
         return false;
     }
     return true;
@@ -1177,6 +1179,215 @@ bool LoadAndVerifyBundleModel(const PhysicsBundleContract& contract,
         if (!std::isfinite(act.initial_ctrl)) {
             return fail("initial_state_mismatch",
                         fmt::format("Actuator '{}' has non-finite initial_ctrl.", act.actuator_name));
+        }
+    }
+
+    // 2e. Verify exact 1:1 MJCF sensor coverage, types, dims, intervals, noise==0, cutoff,
+    //     delay/history==0, and bound host body / site identity and relative pose.
+    {
+        if (contract.sensors.size() != static_cast<std::size_t>(model->nsensor)) {
+            return fail("model_descriptor_mismatch",
+                        fmt::format("Compiled MuJoCo model sensor count ({}) disagrees with descriptor sensor "
+                                    "component contract count ({}).",
+                                    model->nsensor, contract.sensors.size()));
+        }
+        std::vector<std::uint8_t> covered_sensor(
+                static_cast<std::size_t>(std::max<mjtSize>(0, model->nsensor)), 0);
+        auto map_sensor_kind = [](PhysicsBundleSensorKind kind) -> int {
+            switch (kind) {
+                case PhysicsBundleSensorKind::ImuOrientation: return mjSENS_FRAMEQUAT;
+                case PhysicsBundleSensorKind::ImuAngularVelocity: return mjSENS_GYRO;
+                case PhysicsBundleSensorKind::ImuLinearVelocity: return mjSENS_VELOCIMETER;
+                case PhysicsBundleSensorKind::ImuLinearAcceleration: return mjSENS_ACCELEROMETER;
+                case PhysicsBundleSensorKind::AngularMomentum: return mjSENS_SUBTREEANGMOM;
+                case PhysicsBundleSensorKind::ContactTouch: return mjSENS_TOUCH;
+            }
+            return -1;
+        };
+
+        for (const PhysicsBundleSensorContract& sc : contract.sensors) {
+            const int sid = mj_name2id(model.get(), mjOBJ_SENSOR, sc.runtime_sensor_name.c_str());
+            if (sid < 0 || sid >= model->nsensor) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("Compiled MuJoCo model is missing sensor '{}' for '{}::{}::{}'.",
+                                        sc.runtime_sensor_name, sc.robot_name, sc.link_name, sc.sensor_name));
+            }
+            if (covered_sensor[static_cast<std::size_t>(sid)] != 0) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("Duplicate MJCF sensor mapping '{}'.", sc.runtime_sensor_name));
+            }
+            covered_sensor[static_cast<std::size_t>(sid)] = 1;
+
+            const int expected_mj_type = map_sensor_kind(sc.kind);
+            if (expected_mj_type < 0 || model->sensor_type[sid] != expected_mj_type) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("Sensor '{}' type mismatch: model={}, expected={}.",
+                                        sc.runtime_sensor_name, model->sensor_type[sid], expected_mj_type));
+            }
+            if (model->sensor_dim[sid] != static_cast<int>(sc.expected_dim) ||
+                model->sensor_adr[sid] < 0 ||
+                model->sensor_adr[sid] + model->sensor_dim[sid] > model->nsensordata) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("Sensor '{}' dim/adr mismatch: model dim={} adr={}, expected dim={}.",
+                                        sc.runtime_sensor_name, model->sensor_dim[sid], model->sensor_adr[sid],
+                                        sc.expected_dim));
+            }
+            if (model->sensor_reftype[sid] != mjOBJ_UNKNOWN || model->sensor_refid[sid] != -1) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("Sensor '{}' unexpectedly specifies a non-global reference frame "
+                                        "(reftype={}, refid={}).",
+                                        sc.runtime_sensor_name, model->sensor_reftype[sid],
+                                        model->sensor_refid[sid]));
+            }
+            if (!FiniteNear(model->sensor_noise[sid], 0.0, num_tol)) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("Sensor '{}' must have MJCF sensor_noise == 0 (found {:.17g}); "
+                                        "deterministic noise is applied by Gobot.",
+                                        sc.runtime_sensor_name, model->sensor_noise[sid]));
+            }
+            if (!FiniteNear(model->sensor_delay[sid], 0.0, num_tol) ||
+                model->sensor_history[2 * sid + 0] != 0) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("Sensor '{}' unexpectedly specifies non-zero MJCF delay ({:.17g}) "
+                                        "or history nsample ({}).",
+                                        sc.runtime_sensor_name, model->sensor_delay[sid],
+                                        model->sensor_history[2 * sid + 0]));
+            }
+            const double expected_period = std::max(0.0, sc.expected_interval_period_s);
+            if (!FiniteNear(model->sensor_interval[2 * sid + 0], expected_period,
+                            ScaledTolerance(num_tol, expected_period)) ||
+                !FiniteNear(model->sensor_interval[2 * sid + 1], 0.0, num_tol)) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("Sensor '{}' interval ({:.17g}, {:.17g}) disagrees with descriptor "
+                                        "sensor_period_s ({:.17g}).",
+                                        sc.runtime_sensor_name,
+                                        model->sensor_interval[2 * sid + 0],
+                                        model->sensor_interval[2 * sid + 1],
+                                        expected_period));
+            }
+            if (sc.has_expected_cutoff) {
+                if (!FiniteNear(model->sensor_cutoff[sid], sc.expected_cutoff,
+                                ScaledTolerance(num_tol, sc.expected_cutoff))) {
+                    return fail("model_descriptor_mismatch",
+                                fmt::format("Sensor '{}' cutoff ({:.17g}) disagrees with descriptor ({:.17g}).",
+                                            sc.runtime_sensor_name, model->sensor_cutoff[sid],
+                                            sc.expected_cutoff));
+                }
+            }
+
+            const auto host_bit = body_id_by_runtime_name.find(sc.expected_host_body_name);
+            if (host_bit == body_id_by_runtime_name.end() || host_bit->second <= 0) {
+                return fail("model_descriptor_mismatch",
+                            fmt::format("Sensor '{}' expects unknown host body '{}'.",
+                                        sc.runtime_sensor_name, sc.expected_host_body_name));
+            }
+            const int expected_host_body_id = host_bit->second;
+
+            if (sc.binding_target == PhysicsBundleSensorBindingTarget::Body) {
+                if (model->sensor_objtype[sid] != mjOBJ_BODY ||
+                    model->sensor_objid[sid] != expected_host_body_id) {
+                    const char* actual_obj_name =
+                            (model->sensor_objtype[sid] == mjOBJ_BODY)
+                                    ? MuJoCoBodyNameOrFallback(model.get(), model->sensor_objid[sid])
+                                    : "<non-body>";
+                    return fail("model_descriptor_mismatch",
+                                fmt::format("Body sensor '{}' binds objtype={} objid={} ('{}'), "
+                                            "descriptor expects host body '{}' (id={}).",
+                                            sc.runtime_sensor_name, model->sensor_objtype[sid],
+                                            model->sensor_objid[sid], actual_obj_name,
+                                            sc.expected_host_body_name, expected_host_body_id));
+                }
+            } else {
+                const int expected_site_id =
+                        mj_name2id(model.get(), mjOBJ_SITE, sc.expected_site_name.c_str());
+                if (expected_site_id < 0 || expected_site_id >= model->nsite) {
+                    return fail("model_descriptor_mismatch",
+                                fmt::format("Site sensor '{}' is missing expected MJCF site '{}'.",
+                                            sc.runtime_sensor_name, sc.expected_site_name));
+                }
+                if (model->sensor_objtype[sid] != mjOBJ_SITE ||
+                    model->sensor_objid[sid] != expected_site_id) {
+                    const char* actual_site_name =
+                            (model->sensor_objtype[sid] == mjOBJ_SITE &&
+                             model->sensor_objid[sid] >= 0 && model->sensor_objid[sid] < model->nsite)
+                                    ? mj_id2name(model.get(), mjOBJ_SITE, model->sensor_objid[sid])
+                                    : nullptr;
+                    return fail("model_descriptor_mismatch",
+                                fmt::format("Site sensor '{}' binds objtype={} objid={} ('{}'), "
+                                            "descriptor expects site '{}' (id={}).",
+                                            sc.runtime_sensor_name, model->sensor_objtype[sid],
+                                            model->sensor_objid[sid],
+                                            actual_site_name != nullptr ? actual_site_name : "<unnamed>",
+                                            sc.expected_site_name, expected_site_id));
+                }
+                const int actual_site_body_id = model->site_bodyid[expected_site_id];
+                if (actual_site_body_id != expected_host_body_id) {
+                    return fail("model_descriptor_mismatch",
+                                fmt::format("Sensor site '{}' belongs to body '{}' (id={}), "
+                                            "descriptor expects host body '{}' (id={}).",
+                                            sc.expected_site_name,
+                                            MuJoCoBodyNameOrFallback(model.get(), actual_site_body_id),
+                                            actual_site_body_id,
+                                            sc.expected_host_body_name, expected_host_body_id));
+                }
+                for (int k = 0; k < 3; ++k) {
+                    const double expected_p = sc.expected_site_pos_m[static_cast<std::size_t>(k)];
+                    if (!FiniteNear(model->site_pos[3 * expected_site_id + k], expected_p,
+                                    ScaledTolerance(num_tol, expected_p))) {
+                        return fail("model_descriptor_mismatch",
+                                    fmt::format("Sensor site '{}' pos[{}] ({:.17g}) disagrees with "
+                                                "descriptor relative pose ({:.17g}).",
+                                                sc.expected_site_name, k,
+                                                model->site_pos[3 * expected_site_id + k], expected_p));
+                    }
+                }
+                const double* actual_q = model->site_quat + 4 * expected_site_id;
+                bool pos_sign_match = true;
+                bool neg_sign_match = true;
+                for (int k = 0; k < 4; ++k) {
+                    const double eq = sc.expected_site_quat_wxyz[static_cast<std::size_t>(k)];
+                    if (!FiniteNear(actual_q[k], eq, num_tol)) {
+                        pos_sign_match = false;
+                    }
+                    if (!FiniteNear(actual_q[k], -eq, num_tol)) {
+                        neg_sign_match = false;
+                    }
+                }
+                if (!pos_sign_match && !neg_sign_match) {
+                    return fail("model_descriptor_mismatch",
+                                fmt::format("Sensor site '{}' quat ({:.17g}, {:.17g}, {:.17g}, {:.17g}) "
+                                            "disagrees with descriptor relative pose ({:.17g}, {:.17g}, {:.17g}, {:.17g}).",
+                                            sc.expected_site_name,
+                                            actual_q[0], actual_q[1], actual_q[2], actual_q[3],
+                                            sc.expected_site_quat_wxyz[0], sc.expected_site_quat_wxyz[1],
+                                            sc.expected_site_quat_wxyz[2], sc.expected_site_quat_wxyz[3]));
+                }
+                if (model->site_type[expected_site_id] != mjGEOM_SPHERE) {
+                    return fail("model_descriptor_mismatch",
+                                fmt::format("Sensor site '{}' has type {}, expected mjGEOM_SPHERE.",
+                                            sc.expected_site_name, model->site_type[expected_site_id]));
+                }
+                if (sc.has_expected_site_radius) {
+                    if (!FiniteNear(model->site_size[3 * expected_site_id + 0],
+                                    sc.expected_site_radius_m,
+                                    ScaledTolerance(num_tol, sc.expected_site_radius_m))) {
+                        return fail("model_descriptor_mismatch",
+                                    fmt::format("Sensor site '{}' radius ({:.17g}) disagrees with descriptor ({:.17g}).",
+                                                sc.expected_site_name,
+                                                model->site_size[3 * expected_site_id + 0],
+                                                sc.expected_site_radius_m));
+                    }
+                }
+            }
+        }
+
+        for (int sid = 0; sid < model->nsensor; ++sid) {
+            if (covered_sensor[static_cast<std::size_t>(sid)] == 0) {
+                const char* extra_name = mj_id2name(model.get(), mjOBJ_SENSOR, sid);
+                return fail("model_descriptor_mismatch",
+                            fmt::format("Compiled MuJoCo model contains extra sensor '{}' (id={}) absent from descriptor.",
+                                        extra_name != nullptr ? extra_name : "<unnamed>", sid));
+            }
         }
     }
 

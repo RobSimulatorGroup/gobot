@@ -1690,18 +1690,41 @@ PhysicsRaycastHit MuJoCoPhysicsWorld::RaycastTerrain(const PhysicsRaycastQuery& 
 
 PhysicsRaycastHit MuJoCoPhysicsWorld::RaycastTerrainForSensor(const PhysicsRaycastQuery& query,
                                                               std::size_t environment_index) const {
+#ifdef GOBOT_HAS_MUJOCO
+    if (batch_runtime_) {
+        if (!IsEnvironmentIndexValid(environment_index)) {
+            PhysicsRaycastHit miss;
+            miss.origin = query.origin;
+            if (query.origin.allFinite() && query.direction.allFinite() &&
+                std::isfinite(query.max_distance) &&
+                query.direction.squaredNorm() > CMP_EPSILON2 && query.max_distance > 0.0) {
+                const Vector3 direction = query.direction.normalized();
+                miss.point = query.origin + direction * query.max_distance;
+                miss.distance = query.max_distance;
+            } else {
+                miss.point = query.origin;
+                miss.distance = 0.0;
+            }
+            return miss;
+        }
+        return RaycastTerrainWithMuJoCo(query, environment_index, /*use_authored_terrain_name=*/true);
+    }
+#else
     GOB_UNUSED(environment_index);
-    return RaycastTerrainFallback(query, false);
+#endif
+    return RaycastTerrainFallback(query, true);
 }
 
 #ifdef GOBOT_HAS_MUJOCO
 PhysicsRaycastHit MuJoCoPhysicsWorld::RaycastTerrainWithMuJoCo(const PhysicsRaycastQuery& query,
-                                                               std::size_t environment_index) const {
+                                                               std::size_t environment_index,
+                                                               bool use_authored_terrain_name) const {
     PhysicsRaycastHit result;
     result.origin = query.origin;
 
     Vector3 direction = query.direction;
-    if (direction.squaredNorm() <= CMP_EPSILON2 || query.max_distance <= 0.0) {
+    if (!query.origin.allFinite() || !direction.allFinite() || !std::isfinite(query.max_distance) ||
+        direction.squaredNorm() <= CMP_EPSILON2 || query.max_distance <= 0.0) {
         result.point = query.origin;
         result.distance = 0.0;
         return result;
@@ -1709,6 +1732,10 @@ PhysicsRaycastHit MuJoCoPhysicsWorld::RaycastTerrainWithMuJoCo(const PhysicsRayc
     direction.normalize();
     result.point = query.origin + direction * query.max_distance;
     result.distance = query.max_distance;
+
+    if (!batch_runtime_ || !IsEnvironmentIndexValid(environment_index)) {
+        return result;
+    }
 
     mujoco_detail::MuJoCoBatch::Lease runtime_access(batch_runtime_.get(), static_cast<int>(environment_index));
     auto* model = static_cast<mjModel*>(ModelForEnvironment(environment_index));
@@ -1732,7 +1759,9 @@ PhysicsRaycastHit MuJoCoPhysicsWorld::RaycastTerrainWithMuJoCo(const PhysicsRayc
                                    -1,
                                    &geom_id,
                                    normal);
-    if (distance < 0.0 || distance > query.max_distance || geom_id < 0) {
+    if (!std::isfinite(static_cast<double>(distance)) ||
+        distance < 0.0 || distance > query.max_distance ||
+        geom_id < 0 || geom_id >= model->ngeom) {
         return result;
     }
 
@@ -1740,10 +1769,16 @@ PhysicsRaycastHit MuJoCoPhysicsWorld::RaycastTerrainWithMuJoCo(const PhysicsRayc
     result.distance = static_cast<RealType>(distance);
     result.point = query.origin + direction * result.distance;
     const Vector3 hit_normal(normal[0], normal[1], normal[2]);
-    if (hit_normal.squaredNorm() > CMP_EPSILON2) {
+    if (hit_normal.allFinite() && hit_normal.squaredNorm() > CMP_EPSILON2) {
         result.normal = hit_normal.normalized();
     }
-    result.terrain_name = GetMuJoCoName(model, mjOBJ_GEOM, geom_id);
+    if (use_authored_terrain_name &&
+        static_cast<std::size_t>(geom_id) < terrain_geom_id_to_name_.size() &&
+        !terrain_geom_id_to_name_[static_cast<std::size_t>(geom_id)].empty()) {
+        result.terrain_name = terrain_geom_id_to_name_[static_cast<std::size_t>(geom_id)];
+    } else {
+        result.terrain_name = GetMuJoCoName(model, mjOBJ_GEOM, geom_id);
+    }
     return result;
 }
 
@@ -1813,15 +1848,17 @@ void MuJoCoPhysicsWorld::BuildLinkBindings() {
 void MuJoCoPhysicsWorld::BuildShapeBindings() {
     shape_bindings_.clear();
     geom_id_to_shape_binding_.clear();
+    terrain_geom_id_to_name_.clear();
     auto* model = static_cast<mjModel*>(model_);
     if (model == nullptr) {
         return;
     }
     geom_id_to_shape_binding_.assign(static_cast<std::size_t>(std::max<mjtSize>(0, model->ngeom)), -1);
+    terrain_geom_id_to_name_.assign(static_cast<std::size_t>(std::max<mjtSize>(0, model->ngeom)), {});
     const auto add_binding = [this, model](const std::string& runtime_name,
                                            const std::string& authored_name,
                                            const std::string& scene_path,
-                                           std::uint64_t stable_id) {
+                                           std::uint64_t stable_id) -> int {
         const int geom_id = mj_name2id(model, mjOBJ_GEOM, runtime_name.c_str());
         if (geom_id >= 0) {
             const int binding_index = static_cast<int>(shape_bindings_.size());
@@ -1834,6 +1871,7 @@ void MuJoCoPhysicsWorld::BuildShapeBindings() {
                 geom_id_to_shape_binding_[static_cast<std::size_t>(geom_id)] = binding_index;
             }
         }
+        return geom_id;
     };
 
     for (std::size_t robot_index = 0; robot_index < scene_snapshot_.robots.size(); ++robot_index) {
@@ -1870,27 +1908,27 @@ void MuJoCoPhysicsWorld::BuildShapeBindings() {
          terrain_index < scene_snapshot_.terrains.size();
          ++terrain_index) {
         const PhysicsTerrainSnapshot& terrain = scene_snapshot_.terrains[terrain_index];
-        const std::string terrain_name = SanitizeMuJoCoName(
-                terrain.name.empty() ? fmt::format("terrain_{}", terrain_index)
-                                     : terrain.name);
+        const std::string authored_terrain_name =
+                terrain.name.empty() ? fmt::format("terrain_{}", terrain_index) : terrain.name;
+        const std::string terrain_name = SanitizeMuJoCoName(authored_terrain_name);
+        const auto register_terrain_geom = [&](const std::string& runtime_name) {
+            const int geom_id = add_binding(runtime_name, runtime_name, terrain.scene_path, terrain.stable_id);
+            if (geom_id >= 0 && static_cast<std::size_t>(geom_id) < terrain_geom_id_to_name_.size()) {
+                terrain_geom_id_to_name_[static_cast<std::size_t>(geom_id)] = authored_terrain_name;
+            }
+        };
         for (std::size_t box_index = 0; box_index < terrain.boxes.size(); ++box_index) {
-            const std::string runtime_name =
-                    fmt::format("gobot_{}_box_{}", terrain_name, box_index);
-            add_binding(runtime_name, runtime_name, terrain.scene_path, terrain.stable_id);
+            register_terrain_geom(fmt::format("gobot_{}_box_{}", terrain_name, box_index));
         }
         for (std::size_t hfield_index = 0;
              hfield_index < terrain.heightfields.size();
              ++hfield_index) {
-            const std::string runtime_name =
-                    fmt::format("gobot_{}_hfield_{}_geom", terrain_name, hfield_index);
-            add_binding(runtime_name, runtime_name, terrain.scene_path, terrain.stable_id);
+            register_terrain_geom(fmt::format("gobot_{}_hfield_{}_geom", terrain_name, hfield_index));
         }
         for (std::size_t mesh_index = 0;
              mesh_index < terrain.mesh_patches.size();
              ++mesh_index) {
-            const std::string runtime_name =
-                    fmt::format("gobot_{}_mesh_{}_geom", terrain_name, mesh_index);
-            add_binding(runtime_name, runtime_name, terrain.scene_path, terrain.stable_id);
+            register_terrain_geom(fmt::format("gobot_{}_mesh_{}_geom", terrain_name, mesh_index));
         }
     }
 }
@@ -2473,6 +2511,7 @@ void MuJoCoPhysicsWorld::FreeModel() {
     link_body_id_lookup_.clear();
     shape_bindings_.clear();
     geom_id_to_shape_binding_.clear();
+    terrain_geom_id_to_name_.clear();
     attachment_pad_bindings_.clear();
     env_attachment_pads_.clear();
     joint_bindings_.clear();

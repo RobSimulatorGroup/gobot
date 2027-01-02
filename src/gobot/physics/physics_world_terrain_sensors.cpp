@@ -774,7 +774,7 @@ PhysicsRaycastHit PhysicsWorld::RaycastEnvironmentTerrain(const PhysicsRaycastQu
 PhysicsRaycastHit PhysicsWorld::RaycastTerrainForSensor(const PhysicsRaycastQuery& query,
                                                         std::size_t environment_index) const {
     GOB_UNUSED(environment_index);
-    return RaycastTerrainFallback(query, false);
+    return RaycastTerrainFallback(query, true);
 }
 
 void PhysicsWorld::UpdateRaycastSensorState(PhysicsSensorState& sensor_state,

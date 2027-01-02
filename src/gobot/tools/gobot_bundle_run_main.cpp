@@ -830,6 +830,8 @@ int RunRunCommand(int argc, char** argv) {
              cxxopts::value<std::string>()->default_value(""))
             ("allow-f32", "Allow running non-production f32 preview bundles",
              cxxopts::value<bool>()->default_value("false"))
+            ("strict-sensors", "Reject bundles containing incomplete legacy v1 sensor descriptors",
+             cxxopts::value<bool>()->default_value("false"))
             ("keyframe-tol", "Override model/keyframe cross-check tolerance (<= 0 selects contract default)",
              cxxopts::value<double>()->default_value("0.0"))
             ("json", "Emit machine-readable JSON output (default)",
@@ -921,6 +923,7 @@ int RunRunCommand(int argc, char** argv) {
 
     gobot::SceneBundleRuntimeLoadOptions load_opts;
     load_opts.allow_f32_preview = args["allow-f32"].as<bool>();
+    load_opts.require_complete_sensor_descriptors = args["strict-sensors"].as<bool>();
     load_opts.keyframe_tolerance = keyframe_tol;
     load_opts.start_paused = true;
 

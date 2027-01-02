@@ -83,6 +83,9 @@ struct VerifiedSceneBundle {
     // Populated when verify_physics_model_and_initial_state == true.
     std::optional<PhysicsBundleVerificationReport> physics_verification;
 
+    // Optional v1 forward-compatibility required feature tokens from manifest/descriptor.
+    std::vector<std::string> required_features;
+
     [[nodiscard]] bool HasCompiledPhysicsArtifact() const noexcept {
         return descriptor.compiled_physics_artifact.has_value() && !compiled_mujoco_xml_bytes.empty();
     }

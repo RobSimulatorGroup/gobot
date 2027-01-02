@@ -2231,4 +2231,319 @@ TEST(TestSensorTimingAndResetIsolation, rebuild_world_control_mode_parity_and_st
         Object::Delete(root_fresh);
     }
 }
+
+TEST(TestSensorTimingAndResetIsolation, unified_mj_ray_terrain_filtering_normals_and_multienv_parity) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend not compiled in.";
+    }
+    SceneInitGuard init_guard;
+
+    auto build_raycast_scene = []() -> Node3D* {
+        auto* root = Object::New<Node3D>();
+        root->SetName("MjRayMultiTerrainScene");
+        root->SetStableId("mj_ray_scene");
+
+        auto* ps = Object::New<PhysicsSettings>();
+        ps->SetName("PhysicsSettings");
+        ps->SetFixedTimeStep(0.01);
+        ps->SetGravity(Vector3(0.0, 0.0, 0.0)); // Zero gravity so floating envs stay at authored XY/Z
+        root->AddChild(ps);
+
+        // Terrain 0: flat box at x=0, top z=0.0
+        auto* t_flat = Object::New<Terrain3D>();
+        t_flat->SetName("terrain_flat");
+        t_flat->SetStableId("terrain_flat");
+        TerrainBox b0;
+        b0.center = Vector3(0.0, 0.0, -0.5);
+        b0.size = Vector3(3.0, 3.0, 1.0);
+        t_flat->SetBoxes({b0});
+        root->AddChild(t_flat);
+
+        // Terrain 1: elevated box at x=5, top z=0.75
+        auto* t_high = Object::New<Terrain3D>();
+        t_high->SetName("terrain_high");
+        t_high->SetStableId("terrain_high");
+        TerrainBox b1;
+        b1.center = Vector3(5.0, 0.0, 0.25);
+        b1.size = Vector3(3.0, 3.0, 1.0);
+        t_high->SetBoxes({b1});
+        root->AddChild(t_high);
+
+        // Terrain 2: sloped 3x3 heightfield at x=10, dz/dx = 0.2 (z goes 0.0..0.4 across x=9..11)
+        auto* t_hf = Object::New<Terrain3D>();
+        t_hf->SetName("terrain_slope_hf");
+        t_hf->SetStableId("terrain_slope_hf");
+        TerrainHeightField hf;
+        hf.center = Vector3(10.0, 0.0, 0.0);
+        hf.size = Vector2(2.0, 2.0);
+        hf.rows = 3;
+        hf.cols = 3;
+        hf.heights = {
+                0.0, 0.2, 0.4,
+                0.0, 0.2, 0.4,
+                0.0, 0.2, 0.4,
+        };
+        hf.base_thickness = 0.2;
+        t_hf->SetHeightFields({hf});
+        root->AddChild(t_hf);
+
+        // Terrain 3: sloped mesh patch at x=15, dz/dx = 0.25 (z goes 0.0..0.4 across x=14.2..15.8)
+        auto* t_mesh = Object::New<Terrain3D>();
+        t_mesh->SetName("terrain_ramp_mesh");
+        t_mesh->SetStableId("terrain_ramp_mesh");
+        TerrainMeshPatch mp;
+        mp.center = Vector3(15.0, 0.0, 0.0);
+        mp.vertices = {
+                Vector3(-0.8, -0.8, 0.0),
+                Vector3(0.8, -0.8, 0.4),
+                Vector3(0.8, 0.8, 0.4),
+                Vector3(-0.8, 0.8, 0.0),
+                Vector3(-0.8, -0.8, -0.2),
+                Vector3(0.8, -0.8, -0.2),
+                Vector3(0.8, 0.8, -0.2),
+                Vector3(-0.8, 0.8, -0.2),
+        };
+        mp.indices = {
+                0, 1, 2, 0, 2, 3,
+                4, 6, 5, 4, 7, 6,
+                0, 4, 5, 0, 5, 1,
+                1, 5, 6, 1, 6, 2,
+                2, 6, 7, 2, 7, 3,
+                3, 7, 4, 3, 4, 0,
+        };
+        t_mesh->SetMeshPatches({mp});
+        root->AddChild(t_mesh);
+
+        // Non-terrain obstacles placed directly between rays and terrains (and over open sky at x=25)
+        auto make_box_shape = [](double sx, double sy, double sz) {
+            auto b = MakeRef<BoxShape3D>();
+            b->SetSize(Vector3(sx, sy, sz));
+            return b;
+        };
+
+        auto* roof_blocker = Object::New<CollisionShape3D>();
+        roof_blocker->SetName("non_terrain_roof");
+        roof_blocker->SetStableId("non_terrain_roof");
+        roof_blocker->SetPosition(Vector3(0.0, 0.0, 0.6));
+        roof_blocker->SetShape(make_box_shape(2.0, 2.0, 0.1));
+        root->AddChild(roof_blocker);
+
+        auto* sky_obstacle = Object::New<CollisionShape3D>();
+        sky_obstacle->SetName("sky_obstacle");
+        sky_obstacle->SetStableId("sky_obstacle");
+        sky_obstacle->SetPosition(Vector3(25.0, 0.0, 0.5));
+        sky_obstacle->SetShape(make_box_shape(2.0, 2.0, 0.2));
+        root->AddChild(sky_obstacle);
+
+        // Intervening non-terrain robot link hovering at (5, 0, 1.3) between scout_bot and terrain_high
+        auto* blocker_bot = Object::New<Robot3D>();
+        blocker_bot->SetName("blocker_bot");
+        blocker_bot->SetStableId("blocker_bot");
+        auto* blocker_link = Object::New<Link3D>();
+        blocker_link->SetName("blocker_plate");
+        blocker_link->SetStableId("blocker_plate");
+        blocker_link->SetPosition(Vector3(5.0, 0.0, 1.3));
+        blocker_link->SetHasInertial(true);
+        blocker_link->SetMass(1.0);
+        blocker_link->SetInertiaDiagonal(Vector3(0.01, 0.01, 0.01));
+        auto* blocker_col = Object::New<CollisionShape3D>();
+        blocker_col->SetName("blocker_col");
+        blocker_col->SetStableId("blocker_col");
+        blocker_col->SetShape(make_box_shape(2.0, 2.0, 0.1));
+        blocker_link->AddChild(blocker_col);
+        blocker_bot->AddChild(blocker_link);
+        root->AddChild(blocker_bot);
+
+        // Floating scout robot with downward RayCastSensor3D
+        auto* scout = Object::New<Robot3D>();
+        scout->SetName("scout_bot");
+        scout->SetStableId("scout_bot");
+        auto* chassis = Object::New<Link3D>();
+        chassis->SetName("chassis");
+        chassis->SetStableId("scout_chassis");
+        chassis->SetPosition(Vector3(0.0, 0.0, 2.0));
+        chassis->SetHasInertial(true);
+        chassis->SetMass(1.0);
+        chassis->SetInertiaDiagonal(Vector3(0.01, 0.01, 0.01));
+        auto* chassis_col = Object::New<CollisionShape3D>();
+        chassis_col->SetName("chassis_col");
+        chassis_col->SetStableId("scout_chassis_col");
+        chassis_col->SetShape(make_box_shape(0.15, 0.15, 0.15));
+        chassis->AddChild(chassis_col);
+        auto* free_joint = Object::New<Joint3D>();
+        free_joint->SetName("root_free");
+        free_joint->SetStableId("scout_root_free");
+        free_joint->SetChildLink("chassis");
+        free_joint->SetJointType(JointType::Floating);
+        chassis->AddChild(free_joint);
+
+        auto* down_ray = Object::New<RayCastSensor3D>();
+        down_ray->SetName("down_ray");
+        down_ray->SetStableId("scout_down_ray");
+        down_ray->SetSampleOffsets({Vector3(0.0, 0.0, 0.0)});
+        down_ray->SetRayDirection(Vector3(0.0, 0.0, -1.0));
+        down_ray->SetRayDirectionWorldSpace(true);
+        down_ray->SetRayAlignment(RayAlignmentMode::World);
+        down_ray->SetMaxDistance(4.0);
+        chassis->AddChild(down_ray);
+
+        scout->AddChild(chassis);
+        root->AddChild(scout);
+        return root;
+    };
+
+    Node3D* root = build_raycast_scene();
+
+    // 1. Multi-env batch world (4 envs placed over distinct terrains / open sky obstacle)
+    Ref<PhysicsWorld> batch_world = PhysicsServer::CreateWorld(PhysicsBackendType::MuJoCoCpu);
+    ASSERT_TRUE(BuildWorldFromScene(batch_world, root));
+    ASSERT_TRUE(batch_world->ConfigureEnvironmentBatch(4));
+
+    // Place Env 0=(0,0,2) [terrain_flat + roof_blocker], Env 1=(5,0,2) [terrain_high + blocker_bot],
+    // Env 2=(10,0,2) [terrain_slope_hf], Env 3=(25,0,2) [sky_obstacle only -> miss].
+    const std::array<Vector3, 4> env_positions = {
+            Vector3(0.0, 0.0, 2.0),
+            Vector3(5.0, 0.0, 2.0),
+            Vector3(10.0, 0.0, 2.0),
+            Vector3(25.0, 0.0, 2.0),
+    };
+    auto make_reset_state = [&](std::size_t env_idx, const Vector3& pos) {
+        PhysicsEnvironmentRobotResetState rs;
+        rs.environment_index = env_idx;
+        rs.robot_name = "scout_bot";
+        rs.base_link_name = "chassis";
+        rs.base_position = pos;
+        rs.base_orientation = Quaternion::Identity();
+        rs.base_linear_velocity = Vector3::Zero();
+        rs.base_angular_velocity = Vector3::Zero();
+        return rs;
+    };
+    std::vector<PhysicsEnvironmentRobotResetState> reset_states;
+    for (std::size_t env = 0; env < 4; ++env) {
+        reset_states.push_back(make_reset_state(env, env_positions[env]));
+    }
+    ASSERT_TRUE(batch_world->ResetEnvironmentRobotStates(reset_states)) << batch_world->GetLastError();
+    ASSERT_TRUE(batch_world->StepEnvironmentBatch(0.01, 5, /*worker_threads=*/4));
+
+    // Verify Env 0: ignores roof_blocker at z=0.6, hits terrain_flat at z=0.0
+    {
+        const auto* st = batch_world->GetEnvironmentState(0);
+        ASSERT_NE(st, nullptr);
+        const auto& s = st->robots[1].sensors[0];
+        ASSERT_TRUE(s.valid);
+        ASSERT_EQ(s.hits.size(), 1u);
+        EXPECT_TRUE(s.hits[0].hit);
+        EXPECT_EQ(s.hits[0].terrain_name, "terrain_flat");
+        EXPECT_NEAR(s.hits[0].distance, 2.0, 1.0e-9);
+        EXPECT_NEAR(s.hits[0].point.z(), 0.0, 1.0e-9);
+        EXPECT_NEAR(s.hits[0].normal.x(), 0.0, 1.0e-9);
+        EXPECT_NEAR(s.hits[0].normal.y(), 0.0, 1.0e-9);
+        EXPECT_NEAR(s.hits[0].normal.z(), 1.0, 1.0e-9);
+    }
+
+    // Verify Env 1: ignores blocker_bot link at z=1.3, hits terrain_high at z=0.75
+    {
+        const auto* st = batch_world->GetEnvironmentState(1);
+        ASSERT_NE(st, nullptr);
+        const auto& s = st->robots[1].sensors[0];
+        ASSERT_TRUE(s.valid);
+        ASSERT_EQ(s.hits.size(), 1u);
+        EXPECT_TRUE(s.hits[0].hit);
+        EXPECT_EQ(s.hits[0].terrain_name, "terrain_high");
+        EXPECT_NEAR(s.hits[0].distance, 1.25, 1.0e-9);
+        EXPECT_NEAR(s.hits[0].point.z(), 0.75, 1.0e-9);
+        EXPECT_NEAR(s.hits[0].normal.z(), 1.0, 1.0e-9);
+    }
+
+    // Verify Env 2: hits sloped heightfield terrain_slope_hf at z=0.2 with sloped normal (-0.2, 0, 1).normalized()
+    {
+        const auto* st = batch_world->GetEnvironmentState(2);
+        ASSERT_NE(st, nullptr);
+        const auto& s = st->robots[1].sensors[0];
+        ASSERT_TRUE(s.valid);
+        ASSERT_EQ(s.hits.size(), 1u);
+        EXPECT_TRUE(s.hits[0].hit);
+        EXPECT_EQ(s.hits[0].terrain_name, "terrain_slope_hf");
+        EXPECT_NEAR(s.hits[0].distance, 1.8, 1.0e-5);
+        EXPECT_NEAR(s.hits[0].point.z(), 0.2, 1.0e-5);
+        const Vector3 expected_n = Vector3(-0.2, 0.0, 1.0).normalized();
+        EXPECT_NEAR(s.hits[0].normal.x(), expected_n.x(), 1.0e-4);
+        EXPECT_NEAR(s.hits[0].normal.y(), expected_n.y(), 1.0e-4);
+        EXPECT_NEAR(s.hits[0].normal.z(), expected_n.z(), 1.0e-4);
+    }
+
+    // Verify Env 3: ignores sky_obstacle at (25, 0, 0.5) and returns clean miss
+    {
+        const auto* st = batch_world->GetEnvironmentState(3);
+        ASSERT_NE(st, nullptr);
+        const auto& s = st->robots[1].sensors[0];
+        ASSERT_TRUE(s.valid);
+        ASSERT_EQ(s.hits.size(), 1u);
+        EXPECT_FALSE(s.hits[0].hit);
+        EXPECT_TRUE(s.hits[0].terrain_name.empty());
+        EXPECT_NEAR(s.hits[0].distance, 4.0, 1.0e-12);
+    }
+
+    // Direct RaycastEnvironmentTerrain over mesh patch terrain_ramp_mesh (dz/dx = 0.25) and out-of-range env miss
+    {
+        const PhysicsRaycastHit mesh_hit = batch_world->RaycastEnvironmentTerrain(
+                {Vector3(15.0, 0.0, 2.0), Vector3(0.0, 0.0, -1.0), 4.0}, 0);
+        EXPECT_TRUE(mesh_hit.hit);
+        EXPECT_EQ(mesh_hit.terrain_name, "terrain_ramp_mesh");
+        EXPECT_NEAR(mesh_hit.distance, 1.8, 1.0e-6);
+        EXPECT_NEAR(mesh_hit.point.z(), 0.2, 1.0e-6);
+        const Vector3 expected_n = Vector3(-0.25, 0.0, 1.0).normalized();
+        EXPECT_NEAR(mesh_hit.normal.x(), expected_n.x(), 1.0e-5);
+        EXPECT_NEAR(mesh_hit.normal.y(), expected_n.y(), 1.0e-5);
+        EXPECT_NEAR(mesh_hit.normal.z(), expected_n.z(), 1.0e-5);
+
+        const PhysicsRaycastHit oob_env = batch_world->RaycastEnvironmentTerrain(
+                {Vector3(0.0, 0.0, 2.0), Vector3(0.0, 0.0, -1.0), 4.0}, 999);
+        EXPECT_FALSE(oob_env.hit);
+        EXPECT_TRUE(oob_env.terrain_name.empty());
+        EXPECT_NEAR(oob_env.distance, 4.0, 1.0e-12);
+    }
+
+    // 2. Parity across Step(), StepEnvironmentBatch(), and StepRobotBatch() at Env 2 pose (heightfield)
+    Ref<PhysicsWorld> single_world = PhysicsServer::CreateWorld(PhysicsBackendType::MuJoCoCpu);
+    ASSERT_TRUE(BuildWorldFromScene(single_world, root));
+    ASSERT_TRUE(single_world->ResetEnvironmentRobotStates({make_reset_state(0, env_positions[2])}))
+            << single_world->GetLastError();
+    for (int i = 0; i < 5; ++i) {
+        single_world->Step(0.01);
+    }
+
+    Ref<PhysicsWorld> robot_batch_world = PhysicsServer::CreateWorld(PhysicsBackendType::MuJoCoCpu);
+    ASSERT_TRUE(BuildWorldFromScene(robot_batch_world, root));
+    ASSERT_TRUE(robot_batch_world->ConfigureEnvironmentBatch(2));
+    ASSERT_TRUE(robot_batch_world->ResetEnvironmentRobotStates({
+            make_reset_state(0, env_positions[2]),
+            make_reset_state(1, env_positions[1]),
+    })) << robot_batch_world->GetLastError();
+    PhysicsRobotBatchStepRequest req;
+    req.robot_name = "scout_bot";
+    req.base_link = "chassis";
+    req.sensor_names = {"down_ray"};
+    req.ticks = 5;
+    req.worker_count = 2;
+    req.kinematic_readback = true;
+    PhysicsRobotBatchStepResult res;
+    ASSERT_TRUE(robot_batch_world->StepRobotBatch(req, res)) << robot_batch_world->GetLastError();
+
+    const auto& s_single = single_world->GetSceneState().robots[1].sensors[0];
+    const auto& s_env_batch = batch_world->GetEnvironmentState(2)->robots[1].sensors[0];
+    const auto& s_robot_batch = robot_batch_world->GetEnvironmentState(0)->robots[1].sensors[0];
+    EXPECT_DOUBLE_EQ(s_single.values[0], s_env_batch.values[0]);
+    EXPECT_DOUBLE_EQ(s_single.values[0], s_robot_batch.values[0]);
+    EXPECT_EQ(s_single.hits[0].terrain_name, s_env_batch.hits[0].terrain_name);
+    EXPECT_EQ(s_single.hits[0].terrain_name, s_robot_batch.hits[0].terrain_name);
+    ASSERT_EQ(res.sensor_values.size(), 2u);
+    EXPECT_DOUBLE_EQ(res.sensor_values[0], s_single.values[0]);
+    EXPECT_DOUBLE_EQ(res.sensor_values[1], batch_world->GetEnvironmentState(1)->robots[1].sensors[0].values[0]);
+    ASSERT_EQ(res.sensor_hit.size(), 2u);
+    EXPECT_EQ(res.sensor_hit[0], 1);
+    EXPECT_EQ(res.sensor_hit[1], 1);
+
+    Object::Delete(root);
+}
 #endif

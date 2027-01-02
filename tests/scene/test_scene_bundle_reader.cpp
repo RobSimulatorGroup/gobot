@@ -40,6 +40,7 @@
 #include "gobot/scene/resources/cylinder_shape_3d.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
 #include "gobot/scene/resources/physics_material_3d.hpp"
+#include "gobot/scene/resources/sensor_noise_model.hpp"
 #include "gobot/scene/rigid_body_3d.hpp"
 #include "gobot/scene/robot_3d.hpp"
 #include "gobot/scene/scene_bundle_reader.hpp"
@@ -2684,6 +2685,559 @@ TEST(TestSceneBundleReader, rigid_pose_canonicalization_handles_f32_scale_noise_
                 << bad_res.error;
         Object::Delete(bad_root);
     }
+}
+
+Node3D* CreateAllSensorsBundleScene() {
+    auto* root = Object::New<Node3D>();
+    root->SetName("AllSensorsRoot");
+    root->SetStableId("all_sensors_root");
+
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetFixedTimeStep(static_cast<RealType>(0.005));
+    ps->SetGravity(Vector3(0.0, 0.0, static_cast<RealType>(-9.81)));
+    root->AddChild(ps);
+
+    auto* terrain = Object::New<Terrain3D>();
+    terrain->SetName("floor_terrain");
+    terrain->SetStableId("floor_terrain");
+    TerrainBox tb;
+    tb.center = Vector3(0.0, 0.0, -0.5);
+    tb.size = Vector3(6.0, 6.0, 1.0);
+    terrain->SetBoxes({tb});
+    root->AddChild(terrain);
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("sensor_bot");
+    robot->SetStableId("sensor_bot");
+    root->AddChild(robot);
+
+    auto* base = Object::New<Link3D>();
+    base->SetName("base_link");
+    base->SetStableId("base_link");
+    base->SetPosition(Vector3(0.1, -0.05, 0.25));
+    base->SetQuaternion(Quaternion(AngleAxis(static_cast<RealType>(0.35), Vector3(0.0, 0.0, 1.0))));
+    base->SetHasInertial(true);
+    base->SetMass(static_cast<RealType>(4.0));
+    base->SetInertiaDiagonal(Vector3(0.04, 0.04, 0.04));
+    auto* base_col = Object::New<CollisionShape3D>();
+    base_col->SetName("base_col");
+    base_col->SetStableId("base_col");
+    base_col->SetShape(MakeBox(0.2, 0.2, 0.2));
+    base->AddChild(base_col);
+    robot->AddChild(base);
+
+    auto* arm = Object::New<Link3D>();
+    arm->SetName("arm_link");
+    arm->SetStableId("arm_link");
+    arm->SetPosition(Vector3(0.0, 0.0, 0.30));
+    arm->SetQuaternion(Quaternion(AngleAxis(static_cast<RealType>(0.25), Vector3(0.0, 1.0, 0.0))));
+    arm->SetHasInertial(true);
+    arm->SetMass(static_cast<RealType>(1.5));
+    arm->SetInertiaDiagonal(Vector3(0.015, 0.015, 0.01));
+    auto* arm_col = Object::New<CollisionShape3D>();
+    arm_col->SetName("arm_col");
+    arm_col->SetStableId("arm_col");
+    arm_col->SetShape(MakeBox(0.12, 0.12, 0.22));
+    arm->AddChild(arm_col);
+    base->AddChild(arm);
+
+    auto* shoulder = Object::New<Joint3D>();
+    shoulder->SetName("shoulder");
+    shoulder->SetStableId("shoulder");
+    shoulder->SetParentLink("base_link");
+    shoulder->SetChildLink("arm_link");
+    shoulder->SetJointType(JointType::Revolute);
+    shoulder->SetAxis(Vector3(0.0, 1.0, 0.0));
+    shoulder->SetLowerLimit(static_cast<RealType>(-1.4));
+    shoulder->SetUpperLimit(static_cast<RealType>(1.4));
+    shoulder->SetDriveMode(JointDriveMode::Position);
+    shoulder->SetDriveStiffness(static_cast<RealType>(40.0));
+    shoulder->SetDriveDamping(static_cast<RealType>(4.0));
+    shoulder->SetInitialPosition(static_cast<RealType>(0.2));
+    shoulder->SetInitialVelocity(static_cast<RealType>(-0.1));
+    arm->AddChild(shoulder);
+
+    auto* foot = Object::New<Link3D>();
+    foot->SetName("foot_link");
+    foot->SetStableId("foot_link");
+    foot->SetPosition(Vector3(0.12, 0.0, -0.10));
+    foot->SetHasInertial(true);
+    foot->SetMass(static_cast<RealType>(0.5));
+    foot->SetInertiaDiagonal(Vector3(0.005, 0.005, 0.005));
+    auto* foot_col = Object::New<CollisionShape3D>();
+    foot_col->SetName("foot_col");
+    foot_col->SetStableId("foot_col");
+    foot_col->SetShape(MakeBox(0.08, 0.08, 0.08));
+    foot->AddChild(foot_col);
+    base->AddChild(foot);
+
+    auto* foot_joint = Object::New<Joint3D>();
+    foot_joint->SetName("foot_joint");
+    foot_joint->SetStableId("foot_joint");
+    foot_joint->SetParentLink("base_link");
+    foot_joint->SetChildLink("foot_link");
+    foot_joint->SetJointType(JointType::Revolute);
+    foot_joint->SetAxis(Vector3(1.0, 0.0, 0.0));
+    foot_joint->SetLowerLimit(static_cast<RealType>(-0.5));
+    foot_joint->SetUpperLimit(static_cast<RealType>(0.5));
+    foot_joint->SetDriveMode(JointDriveMode::Passive);
+    foot->AddChild(foot_joint);
+
+    // 1. IMUSensor3D with rotated offset pose + half-unbounded SensorNoiseModel
+    auto* imu = Object::New<IMUSensor3D>();
+    imu->SetName("imu_noisy");
+    imu->SetStableId("imu_noisy");
+    imu->SetPosition(Vector3(0.03, -0.02, 0.05));
+    imu->SetQuaternion(Quaternion(
+            AngleAxis(static_cast<RealType>(0.4), Vector3(0.0, 0.0, 1.0)) *
+            AngleAxis(static_cast<RealType>(-0.15), Vector3(0.0, 1.0, 0.0)) *
+            AngleAxis(static_cast<RealType>(0.2), Vector3(1.0, 0.0, 0.0))));
+    imu->SetSensorPeriod(static_cast<RealType>(0.01));
+    auto imu_noise = MakeRef<SensorNoiseModel>();
+    imu_noise->SetWhiteNoiseStddev(static_cast<RealType>(0.002));
+    imu_noise->SetBiasMean(static_cast<RealType>(0.01));
+    imu_noise->SetBiasStddev(static_cast<RealType>(0.005));
+    imu_noise->SetRandomWalkStddev(static_cast<RealType>(0.001));
+    imu_noise->SetQuantizationStep(static_cast<RealType>(0.0005));
+    imu_noise->SetClipMin(static_cast<RealType>(-25.0));
+    imu_noise->SetClipMax(std::numeric_limits<RealType>::infinity());
+    imu_noise->SetSeedOffset(11u);
+    imu->SetNoiseModel(imu_noise);
+    arm->AddChild(imu);
+
+    // 2. AngularMomentumSensor3D with bounded SensorNoiseModel
+    auto* angmom = Object::New<AngularMomentumSensor3D>();
+    angmom->SetName("angmom");
+    angmom->SetStableId("angmom");
+    angmom->SetSensorPeriod(static_cast<RealType>(0.02));
+    auto ang_noise = MakeRef<SensorNoiseModel>();
+    ang_noise->SetWhiteNoiseStddev(static_cast<RealType>(0.003));
+    ang_noise->SetClipMin(static_cast<RealType>(-10.0));
+    ang_noise->SetClipMax(static_cast<RealType>(10.0));
+    ang_noise->SetSeedOffset(22u);
+    angmom->SetNoiseModel(ang_noise);
+    arm->AddChild(angmom);
+
+    // 3. ContactSensor3D with rotated offset pose + custom radius / thresholds
+    auto* contact = Object::New<ContactSensor3D>();
+    contact->SetName("foot_touch");
+    contact->SetStableId("foot_touch");
+    contact->SetPosition(Vector3(0.01, 0.02, -0.04));
+    contact->SetQuaternion(Quaternion(AngleAxis(static_cast<RealType>(0.3), Vector3(1.0, 0.0, 0.0))));
+    contact->SetSensorPeriod(static_cast<RealType>(0.005));
+    contact->SetRadius(static_cast<RealType>(0.035));
+    contact->SetMinThreshold(static_cast<RealType>(0.5));
+    contact->SetMaxThreshold(static_cast<RealType>(45.0));
+    foot->AddChild(contact);
+
+    // 4. RayCastSensor3D
+    auto* ray = Object::New<RayCastSensor3D>();
+    ray->SetName("lidar_ray");
+    ray->SetStableId("lidar_ray");
+    ray->SetSampleOffsets({Vector3(0.0, 0.0, 0.0), Vector3(0.05, -0.03, 0.0)});
+    ray->SetRayDirection(Vector3(0.1, 0.0, -1.0));
+    ray->SetRayDirectionWorldSpace(false);
+    ray->SetMaxDistance(static_cast<RealType>(4.5));
+    ray->SetRayAlignment(RayAlignmentMode::Base);
+    arm->AddChild(ray);
+
+    // 5. TerrainHeightSensor3D
+    auto* th = Object::New<TerrainHeightSensor3D>();
+    th->SetName("height_probe");
+    th->SetStableId("height_probe");
+    th->SetSampleOffsets({Vector3(-0.04, 0.0, 0.0), Vector3(0.04, 0.0, 0.0)});
+    th->SetReductionMode(RayReductionMode::Min);
+    th->SetRayAlignment(RayAlignmentMode::Yaw);
+    th->SetMaxDistance(static_cast<RealType>(3.2));
+    arm->AddChild(th);
+
+    // 6. HeightScanner3D (grid mode)
+    auto* hs = Object::New<HeightScanner3D>();
+    hs->SetName("grid_scan");
+    hs->SetStableId("grid_scan");
+    hs->SetPatternMode(RayPatternMode::Grid);
+    hs->SetGridSize(Vector2(static_cast<RealType>(0.4), static_cast<RealType>(0.2)));
+    hs->SetGridResolution(static_cast<RealType>(0.2));
+    hs->SetReductionMode(RayReductionMode::None);
+    hs->SetRayAlignment(RayAlignmentMode::Yaw);
+    hs->SetMaxDistance(static_cast<RealType>(5.0));
+    arm->AddChild(hs);
+
+    // 7. Loose world-attached RayCastSensor3D with SensorNoiseModel
+    auto* loose_ray = Object::New<RayCastSensor3D>();
+    loose_ray->SetName("world_lidar");
+    loose_ray->SetStableId("world_lidar");
+    loose_ray->SetPosition(Vector3(0.5, 0.5, 1.5));
+    loose_ray->SetSampleOffsets({Vector3(0.0, 0.0, 0.0), Vector3(0.1, 0.0, 0.0)});
+    loose_ray->SetRayDirection(Vector3(0.0, 0.0, -1.0));
+    loose_ray->SetRayDirectionWorldSpace(true);
+    loose_ray->SetMaxDistance(static_cast<RealType>(6.0));
+    auto loose_noise = MakeRef<SensorNoiseModel>();
+    loose_noise->SetWhiteNoiseStddev(static_cast<RealType>(0.001));
+    loose_noise->SetSeedOffset(77u);
+    loose_ray->SetNoiseModel(loose_noise);
+    root->AddChild(loose_ray);
+
+    return root;
+}
+
+TEST(TestSceneBundleReader, sensor_v1_extensions_round_trip_and_required_features_gate) {
+    TempProject project("sensor_v1_ext");
+    ProjectSettings::Scope scope(&project.settings);
+
+    Node3D* root = CreateAllSensorsBundleScene();
+    ReadOnlySceneExportOptions exp_opts;
+    exp_opts.require_double_precision = true;
+    exp_opts.include_compiled_mujoco_artifact = ReadOnlySceneExtractor::IsMuJoCoArtifactSupported();
+    exp_opts.check_initial_self_contacts = false;
+    const ReadOnlySceneExportResult extracted =
+            ReadOnlySceneExtractor::Extract(root, "res://all_sensors.jscn", exp_opts);
+    Object::Delete(root);
+    ASSERT_TRUE(extracted.ok) << extracted.error;
+
+    const std::vector<std::string> expected_features = {
+            "loose_sensors_v1",
+            "sensor_contact_v1",
+            "sensor_noise_model_v1",
+            "sensor_raycast_v1",
+    };
+    EXPECT_EQ(extracted.descriptor.provenance.required_features, expected_features);
+    ASSERT_EQ(extracted.descriptor.robots.size(), 1u);
+    ASSERT_EQ(extracted.descriptor.robots[0].sensors.size(), 6u);
+    ASSERT_EQ(extracted.descriptor.loose_sensors.size(), 1u);
+
+    // Lossless JSON round-trip: ToJson -> FromJson -> ToJson
+    const Json orig_json = ReadOnlySceneExtractor::ToJson(extracted.descriptor);
+    ReadOnlySceneDescriptor parsed;
+    std::string parse_err;
+    ASSERT_TRUE(ReadOnlySceneExtractor::FromJson(orig_json, &parsed, &parse_err)) << parse_err;
+    EXPECT_EQ(ReadOnlySceneExtractor::ToJson(parsed), orig_json);
+    EXPECT_EQ(parsed.provenance.required_features, expected_features);
+
+    // Verify typed fields survived round-trip faithfully (lookup by name, independent of DFS order).
+    auto find_sensor = [&](const std::string& name) -> const SensorDescriptor& {
+        for (const auto& s : parsed.robots[0].sensors) {
+            if (s.identity.name == name) {
+                return s;
+            }
+        }
+        ADD_FAILURE() << "Missing sensor: " << name;
+        return parsed.robots[0].sensors[0];
+    };
+    auto find_sensor_json_index = [&](const Json& j, const std::string& name) -> std::size_t {
+        const auto& arr = j["robots"][0]["sensors"];
+        for (std::size_t idx = 0; idx < arr.size(); ++idx) {
+            if (arr[idx]["name"] == name) {
+                return idx;
+            }
+        }
+        ADD_FAILURE() << "Missing JSON sensor: " << name;
+        return 0;
+    };
+
+    const SensorDescriptor& imu_d = find_sensor("imu_noisy");
+    EXPECT_EQ(imu_d.type, "imu");
+    EXPECT_EQ(imu_d.channel_names.size(), 13u);
+    ASSERT_TRUE(imu_d.noise_model.has_value());
+    EXPECT_DOUBLE_EQ(imu_d.noise_model->white_noise_stddev, 0.002);
+    EXPECT_DOUBLE_EQ(imu_d.noise_model->bias_mean, 0.01);
+    EXPECT_DOUBLE_EQ(imu_d.noise_model->bias_stddev, 0.005);
+    EXPECT_DOUBLE_EQ(imu_d.noise_model->random_walk_stddev, 0.001);
+    EXPECT_DOUBLE_EQ(imu_d.noise_model->quantization_step, 0.0005);
+    ASSERT_TRUE(imu_d.noise_model->clip_min.has_value());
+    EXPECT_DOUBLE_EQ(*imu_d.noise_model->clip_min, -25.0);
+    EXPECT_FALSE(imu_d.noise_model->clip_max.has_value());
+    EXPECT_EQ(imu_d.noise_model->seed_offset, 11u);
+
+    const SensorDescriptor& ang_d = find_sensor("angmom");
+    ASSERT_TRUE(ang_d.noise_model.has_value());
+    ASSERT_TRUE(ang_d.noise_model->clip_min.has_value());
+    ASSERT_TRUE(ang_d.noise_model->clip_max.has_value());
+    EXPECT_DOUBLE_EQ(*ang_d.noise_model->clip_min, -10.0);
+    EXPECT_DOUBLE_EQ(*ang_d.noise_model->clip_max, 10.0);
+
+    const SensorDescriptor& contact_d = find_sensor("foot_touch");
+    ASSERT_TRUE(contact_d.contact.has_value());
+    EXPECT_DOUBLE_EQ(contact_d.contact->radius_m, 0.035);
+    EXPECT_DOUBLE_EQ(contact_d.contact->min_threshold_n, 0.5);
+    EXPECT_DOUBLE_EQ(contact_d.contact->max_threshold_n, 45.0);
+    EXPECT_EQ(contact_d.channel_names, std::vector<std::string>({"contact_strength"}));
+
+    const SensorDescriptor& hs_d = find_sensor("grid_scan");
+    ASSERT_TRUE(hs_d.raycast.has_value());
+    EXPECT_EQ(hs_d.raycast->pattern_mode, "grid");
+    EXPECT_EQ(hs_d.raycast->ray_alignment, "yaw");
+    EXPECT_EQ(hs_d.raycast->sample_offsets_m.size(), hs_d.channel_names.size());
+
+    const SensorDescriptor& loose_d = parsed.loose_sensors[0];
+    EXPECT_EQ(loose_d.identity.name, "world_lidar");
+    EXPECT_TRUE(loose_d.link_name.empty());
+    ASSERT_TRUE(loose_d.raycast.has_value());
+    ASSERT_TRUE(loose_d.noise_model.has_value());
+    EXPECT_EQ(loose_d.noise_model->seed_offset, 77u);
+
+    const std::size_t imu_idx = find_sensor_json_index(orig_json, "imu_noisy");
+    const std::size_t ang_idx = find_sensor_json_index(orig_json, "angmom");
+    const std::size_t contact_idx = find_sensor_json_index(orig_json, "foot_touch");
+    const std::size_t ray_idx = find_sensor_json_index(orig_json, "lidar_ray");
+
+    auto expect_from_json_rejected = [&](const std::string& label, const std::function<void(Json&)>& mutate) {
+        SCOPED_TRACE(label);
+        Json bad = orig_json;
+        mutate(bad);
+        ReadOnlySceneDescriptor out;
+        std::string err;
+        EXPECT_FALSE(ReadOnlySceneExtractor::FromJson(bad, &out, &err))
+                << "Expected FromJson rejection for: " << label;
+    };
+
+    expect_from_json_rejected("unknown_required_feature", [](Json& j) {
+        j["provenance"]["required_features"].push_back("sensor_camera_stream_v2");
+    });
+    expect_from_json_rejected("missing_required_feature_for_contact", [](Json& j) {
+        j["provenance"]["required_features"] = Json::array(
+                {"loose_sensors_v1", "sensor_noise_model_v1", "sensor_raycast_v1"});
+    });
+    expect_from_json_rejected("missing_required_feature_for_loose", [](Json& j) {
+        j["provenance"]["required_features"] = Json::array(
+                {"sensor_contact_v1", "sensor_noise_model_v1", "sensor_raycast_v1"});
+    });
+    expect_from_json_rejected("bad_channel_names_on_imu", [&](Json& j) {
+        j["robots"][0]["sensors"][imu_idx]["channel_names"][0] = "wrong_channel";
+    });
+    expect_from_json_rejected("noise_model_with_has_noise_model_false", [&](Json& j) {
+        j["robots"][0]["sensors"][imu_idx]["has_noise_model"] = false;
+    });
+    expect_from_json_rejected("noise_model_white_stddev_mismatch", [&](Json& j) {
+        j["robots"][0]["sensors"][imu_idx]["noise_model"]["white_noise_stddev"] = 0.99;
+    });
+    expect_from_json_rejected("noise_model_clip_min_gt_max", [&](Json& j) {
+        j["robots"][0]["sensors"][ang_idx]["noise_model"]["clip_min"] = 20.0;
+        j["robots"][0]["sensors"][ang_idx]["noise_model"]["clip_max"] = 10.0;
+    });
+    expect_from_json_rejected("contact_block_on_imu", [&](Json& j) {
+        j["robots"][0]["sensors"][imu_idx]["contact"] = Json{
+                {"radius_m", 0.02}, {"min_threshold_n", 0.0}, {"max_threshold_n", 0.0}};
+    });
+    expect_from_json_rejected("raycast_block_on_contact", [&](Json& j) {
+        j["robots"][0]["sensors"][contact_idx]["raycast"] = j["robots"][0]["sensors"][ray_idx]["raycast"];
+    });
+    expect_from_json_rejected("loose_sensor_non_empty_link_name", [](Json& j) {
+        j["loose_sensors"][0]["link_name"] = "base_link";
+    });
+    expect_from_json_rejected("robot_sensor_unknown_link_name", [&](Json& j) {
+        j["robots"][0]["sensors"][imu_idx]["link_name"] = "nonexistent_link";
+    });
+
+    // Write bundle & verify manifest required_features cross-checks via SceneBundleReader::LoadVerified.
+    const std::filesystem::path base_bundle = project.dir / "all_sensors_bundle";
+    std::string write_err;
+    ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(extracted, base_bundle.string(), &write_err)) << write_err;
+
+    SceneBundleLoadOptions load_opts;
+    load_opts.allow_f32_preview = false;
+    load_opts.require_compiled_physics_artifact = ReadOnlySceneExtractor::IsMuJoCoArtifactSupported();
+    load_opts.verify_physics_model_and_initial_state = ReadOnlySceneExtractor::IsMuJoCoArtifactSupported();
+
+    const SceneBundleLoadResult ok_res = SceneBundleReader::LoadVerified(base_bundle.string(), load_opts);
+    ASSERT_TRUE(ok_res.ok) << ok_res.error;
+    EXPECT_EQ(ok_res.bundle.required_features, expected_features);
+
+    // Unknown feature in manifest.json fails closed.
+    {
+        const std::filesystem::path d = project.dir / "unknown_manifest_feature";
+        std::filesystem::copy(base_bundle, d, std::filesystem::copy_options::recursive);
+        Json manifest = Json::parse(ReadWholeFile(d / "manifest.json"));
+        manifest["required_features"].push_back("future_sensor_v9");
+        WriteWholeFile(d / "manifest.json", manifest.dump(2) + "\n");
+        ReSignBundleDirectory(d, false);
+        const auto res = SceneBundleReader::LoadVerified(d.string(), load_opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ValidationError) << res.error;
+    }
+
+    // Mismatch between manifest.json and descriptor provenance.required_features fails closed.
+    {
+        const std::filesystem::path d = project.dir / "mismatch_manifest_feature";
+        std::filesystem::copy(base_bundle, d, std::filesystem::copy_options::recursive);
+        Json manifest = Json::parse(ReadWholeFile(d / "manifest.json"));
+        manifest["required_features"] = Json::array({"loose_sensors_v1"});
+        WriteWholeFile(d / "manifest.json", manifest.dump(2) + "\n");
+        ReSignBundleDirectory(d, false);
+        const auto res = SceneBundleReader::LoadVerified(d.string(), load_opts);
+        EXPECT_FALSE(res.ok);
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ValidationError) << res.error;
+    }
+}
+
+TEST(TestSceneBundleReader, mjcf_sensor_site_body_and_parameter_tampering_fails_closed) {
+    if (!ReadOnlySceneExtractor::IsMuJoCoArtifactSupported()) {
+        GTEST_SKIP() << "MuJoCo backend disabled in this build.";
+    }
+    TempProject project("mjcf_sensor_tamper");
+    ProjectSettings::Scope scope(&project.settings);
+
+    Node3D* root = CreateAllSensorsBundleScene();
+    ReadOnlySceneExportOptions exp_opts;
+    exp_opts.require_double_precision = true;
+    exp_opts.include_compiled_mujoco_artifact = true;
+    exp_opts.check_initial_self_contacts = false;
+    const ReadOnlySceneExportResult extracted =
+            ReadOnlySceneExtractor::Extract(root, "res://mjcf_sensor_tamper.jscn", exp_opts);
+    Object::Delete(root);
+    ASSERT_TRUE(extracted.ok) << extracted.error;
+
+    const std::filesystem::path base_bundle = project.dir / "base_bundle";
+    std::string write_err;
+    ASSERT_TRUE(ReadOnlySceneExtractor::WriteBundle(extracted, base_bundle.string(), &write_err)) << write_err;
+
+    SceneBundleLoadOptions load_opts;
+    load_opts.allow_f32_preview = false;
+    ASSERT_TRUE(SceneBundleReader::LoadVerified(base_bundle.string(), load_opts).ok);
+
+    auto expect_xml_tamper_rejected = [&](const std::string& tag, const std::function<void(std::string&)>& mutate) {
+        SCOPED_TRACE(tag);
+        const std::filesystem::path dst = project.dir / ("tamper_" + tag);
+        std::filesystem::copy(base_bundle, dst, std::filesystem::copy_options::recursive);
+        std::string xml = ReadWholeFile(dst / "compiled_model.xml");
+        const std::string before = xml;
+        mutate(xml);
+        ASSERT_NE(xml, before) << "Mutation did not alter XML for: " << tag;
+        WriteWholeFile(dst / "compiled_model.xml", xml);
+        ReSignBundleDirectory(dst);
+        const auto res = SceneBundleReader::LoadVerified(dst.string(), load_opts);
+        EXPECT_FALSE(res.ok) << "Expected rejection for MJCF sensor tamper: " << tag;
+        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::ModelDescriptorMismatch) << tag << ": " << res.error;
+    };
+
+    auto replace_first = [](std::string& s, const std::string& from, const std::string& to) {
+        const std::size_t pos = s.find(from);
+        ASSERT_NE(pos, std::string::npos) << "Missing token: " << from;
+        s.replace(pos, from.size(), to);
+    };
+
+    auto replace_attr_on_element = [](std::string& xml,
+                                      const std::string& element_needle,
+                                      const std::string& attr_name,
+                                      const std::string& new_val) {
+        const std::size_t elem_pos = xml.find(element_needle);
+        ASSERT_NE(elem_pos, std::string::npos) << "Missing element: " << element_needle;
+        const std::size_t tag_start = xml.rfind('<', elem_pos);
+        const std::size_t tag_end = xml.find('>', elem_pos);
+        ASSERT_NE(tag_start, std::string::npos);
+        ASSERT_NE(tag_end, std::string::npos);
+        const std::string needle = attr_name + "=\"";
+        const std::size_t attr_pos = xml.find(needle, tag_start);
+        if (attr_pos != std::string::npos && attr_pos < tag_end) {
+            const std::size_t val_start = attr_pos + needle.size();
+            const std::size_t val_end = xml.find('"', val_start);
+            ASSERT_NE(val_end, std::string::npos);
+            xml.replace(val_start, val_end - val_start, new_val);
+        } else {
+            const std::size_t insert_pos = (xml[tag_end - 1] == '/') ? (tag_end - 1) : tag_end;
+            xml.insert(insert_pos, " " + attr_name + "=\"" + new_val + "\"");
+        }
+    };
+
+    // 1. Missing sensor (delete accelerometer line)
+    expect_xml_tamper_rejected("missing_accelerometer", [&](std::string& xml) {
+        const std::size_t p = xml.find("name=\"sensor_bot_arm_link_imu_noisy_linear_acceleration\"");
+        ASSERT_NE(p, std::string::npos);
+        const std::size_t s = xml.rfind('<', p);
+        const std::size_t e = xml.find('>', p);
+        xml.erase(s, e - s + 1);
+    });
+
+    // 2. Extra sensor injected
+    expect_xml_tamper_rejected("extra_sensor", [&](std::string& xml) {
+        replace_first(xml, "</sensor>",
+                      "<gyro name=\"extra_injected_gyro\" site=\"sensor_bot_arm_link_imu_noisy_site\"/>\n  </sensor>");
+    });
+
+    // 3. Swapped sensor type (<accelerometer> -> <gyro>)
+    expect_xml_tamper_rejected("swapped_sensor_type", [&](std::string& xml) {
+        const std::size_t p = xml.find("name=\"sensor_bot_arm_link_imu_noisy_linear_acceleration\"");
+        ASSERT_NE(p, std::string::npos);
+        const std::size_t s = xml.rfind("<accelerometer", p);
+        ASSERT_NE(s, std::string::npos);
+        xml.replace(s, std::string("<accelerometer").size(), "<gyro");
+    });
+
+    // 4. Non-zero MJCF noise
+    expect_xml_tamper_rejected("nonzero_mjcf_noise", [&](std::string& xml) {
+        replace_attr_on_element(xml, "name=\"sensor_bot_arm_link_imu_noisy_angular_velocity\"", "noise", "0.01");
+    });
+
+    // 5. Wrong interval period
+    expect_xml_tamper_rejected("wrong_interval_period", [&](std::string& xml) {
+        replace_attr_on_element(xml, "name=\"sensor_bot_arm_link_imu_noisy_orientation\"", "interval", "0.05 0");
+    });
+
+    // 6. Non-zero interval phase (MuJoCo requires phase <= 0; negative phase loads into model and must be rejected!)
+    expect_xml_tamper_rejected("nonzero_interval_phase", [&](std::string& xml) {
+        replace_attr_on_element(xml, "name=\"sensor_bot_arm_link_imu_noisy_orientation\"", "interval", "0.01 -0.002");
+    });
+
+    // 7. Non-zero MJCF delay / history nsample
+    expect_xml_tamper_rejected("nonzero_delay_history", [&](std::string& xml) {
+        replace_attr_on_element(xml, "name=\"sensor_bot_arm_link_imu_noisy_linear_velocity\"", "delay", "0.01");
+        replace_attr_on_element(xml, "name=\"sensor_bot_arm_link_imu_noisy_linear_velocity\"", "nsample", "4");
+    });
+
+    // 8. Wrong Contact <touch> cutoff
+    expect_xml_tamper_rejected("wrong_contact_cutoff", [&](std::string& xml) {
+        replace_attr_on_element(xml, "name=\"sensor_bot_foot_link_foot_touch_contact\"", "cutoff", "99.0");
+    });
+
+    // 9. Wrong Contact site sphere radius
+    expect_xml_tamper_rejected("wrong_contact_site_radius", [&](std::string& xml) {
+        replace_attr_on_element(xml, "name=\"sensor_bot_foot_link_foot_touch_site\"", "size", "0.09");
+    });
+
+    // 10. Shifted IMU site position
+    expect_xml_tamper_rejected("shifted_imu_site_pos", [&](std::string& xml) {
+        replace_attr_on_element(xml, "name=\"sensor_bot_arm_link_imu_noisy_site\"", "pos", "0.030001 -0.02 0.05");
+    });
+
+    // 11. Rotated IMU site quaternion
+    expect_xml_tamper_rejected("rotated_imu_site_quat", [&](std::string& xml) {
+        replace_attr_on_element(xml, "name=\"sensor_bot_arm_link_imu_noisy_site\"", "quat", "1 0 0 0");
+    });
+
+    // 12. Reparented IMU site to wrong host body (base_link instead of arm_link)
+    expect_xml_tamper_rejected("reparented_imu_site_wrong_body", [&](std::string& xml) {
+        const std::size_t p = xml.find("name=\"sensor_bot_arm_link_imu_noisy_site\"");
+        ASSERT_NE(p, std::string::npos);
+        const std::size_t s = xml.rfind('<', p);
+        const std::size_t e = xml.find('>', p);
+        const std::string site_tag = xml.substr(s, e - s + 1);
+        xml.erase(s, e - s + 1);
+        const std::size_t base_pos = xml.find("name=\"sensor_bot_base_link\"");
+        ASSERT_NE(base_pos, std::string::npos);
+        const std::size_t base_end = xml.find('>', base_pos);
+        ASSERT_NE(base_end, std::string::npos);
+        xml.insert(base_end + 1, "\n        " + site_tag);
+    });
+
+    // 13. Site sensor rebound to wrong site (foot_touch_site instead of imu_noisy_site)
+    expect_xml_tamper_rejected("rebound_gyro_wrong_site", [&](std::string& xml) {
+        replace_attr_on_element(xml, "name=\"sensor_bot_arm_link_imu_noisy_angular_velocity\"",
+                                "site", "sensor_bot_foot_link_foot_touch_site");
+    });
+
+    // 14. Body sensor <subtreeangmom> rebound to wrong body (base_link instead of arm_link)
+    expect_xml_tamper_rejected("rebound_angmom_wrong_body", [&](std::string& xml) {
+        replace_attr_on_element(xml, "name=\"sensor_bot_arm_link_angmom_angular_momentum\"",
+                                "body", "sensor_bot_base_link");
+    });
+
+    // 15. Non-global reference frame injected on <framequat>
+    expect_xml_tamper_rejected("nonglobal_framequat_ref", [&](std::string& xml) {
+        replace_attr_on_element(xml, "name=\"sensor_bot_arm_link_imu_noisy_orientation\"", "reftype", "body");
+        replace_attr_on_element(xml, "name=\"sensor_bot_arm_link_imu_noisy_orientation\"",
+                                "refname", "sensor_bot_base_link");
+    });
 }
 
 } // namespace

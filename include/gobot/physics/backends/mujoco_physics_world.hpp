@@ -442,7 +442,8 @@ private:
     };
 
     PhysicsRaycastHit RaycastTerrainWithMuJoCo(const PhysicsRaycastQuery& query,
-                                               std::size_t environment_index) const;
+                                               std::size_t environment_index,
+                                               bool use_authored_terrain_name = false) const;
 
     struct MuJoCoJointBinding {
         std::size_t robot_index{0};
@@ -589,6 +590,7 @@ private:
     std::vector<int> body_id_to_link_binding_;
     std::vector<MuJoCoShapeBinding> shape_bindings_;
     std::vector<int> geom_id_to_shape_binding_;
+    std::vector<std::string> terrain_geom_id_to_name_;
     std::vector<MuJoCoSensorBinding> sensor_bindings_;
     std::vector<MuJoCoRaycastSensorBinding> raycast_sensor_bindings_;
     std::unordered_map<std::string, int> link_body_id_lookup_;

@@ -830,6 +830,139 @@ bool SceneBundleReader::BuildPhysicsBundleContract(
         c.actuators.push_back(std::move(ac));
     }
 
+    // Build expected MJCF sensor & host body/site binding contracts for all enabled MuJoCo-backed robot sensors.
+    for (const RobotDescriptor& r : d.robots) {
+        const auto pit = robot_prefix_by_name.find(r.identity.name);
+        if (pit == robot_prefix_by_name.end()) {
+            continue;
+        }
+        const std::string& prefix = pit->second;
+        for (const SensorDescriptor& s : r.sensors) {
+            if (!s.enabled) {
+                continue;
+            }
+            const bool is_imu = (s.type == "imu");
+            const bool is_angmom = (s.type == "angular_momentum");
+            const bool is_contact = (s.type == "contact");
+            if (!is_imu && !is_angmom && !is_contact) {
+                continue;
+            }
+            const auto link_it = link_by_scoped_name.find(r.identity.name + "::" + s.link_name);
+            if (link_it == link_by_scoped_name.end() || link_it->second == nullptr) {
+                if (out_error) {
+                    *out_error = "Sensor '" + r.identity.name + "::" + s.identity.name +
+                                 "' references unknown link '" + s.link_name + "'.";
+                }
+                return false;
+            }
+            if (link_it->second->role != "physical") {
+                continue;
+            }
+            const LinkDescriptor& host_link = *link_it->second;
+            const std::string host_body_name = prefix + s.link_name;
+            const std::string site_name = prefix + s.link_name + "_" + s.identity.name + "_site";
+
+            std::array<double, 3> rel_pos_m{0.0, 0.0, 0.0};
+            std::array<double, 4> rel_quat_wxyz{1.0, 0.0, 0.0, 0.0};
+            if (is_imu || is_contact) {
+                const Eigen::Quaterniond q_link(
+                        host_link.world_pose.quaternion_wxyz[0], host_link.world_pose.quaternion_wxyz[1],
+                        host_link.world_pose.quaternion_wxyz[2], host_link.world_pose.quaternion_wxyz[3]);
+                const Eigen::Vector3d p_link(
+                        host_link.world_pose.position_m[0], host_link.world_pose.position_m[1],
+                        host_link.world_pose.position_m[2]);
+                const Eigen::Quaterniond q_sensor(
+                        s.world_pose.quaternion_wxyz[0], s.world_pose.quaternion_wxyz[1],
+                        s.world_pose.quaternion_wxyz[2], s.world_pose.quaternion_wxyz[3]);
+                const Eigen::Vector3d p_sensor(
+                        s.world_pose.position_m[0], s.world_pose.position_m[1],
+                        s.world_pose.position_m[2]);
+                if (!q_link.coeffs().allFinite() || q_link.norm() <= 1.0e-8 || !p_link.allFinite() ||
+                    !q_sensor.coeffs().allFinite() || q_sensor.norm() <= 1.0e-8 || !p_sensor.allFinite()) {
+                    if (out_error) {
+                        *out_error = "Sensor '" + r.identity.name + "::" + s.identity.name +
+                                     "' or host link has invalid world_pose.";
+                    }
+                    return false;
+                }
+                const Eigen::Quaterniond q_link_unit = q_link.normalized();
+                const Eigen::Vector3d p_rel = q_link_unit.conjugate() * (p_sensor - p_link);
+                Eigen::Quaterniond q_rel = (q_link_unit.conjugate() * q_sensor.normalized()).normalized();
+                if (q_rel.w() < 0.0 ||
+                    (q_rel.w() == 0.0 && (q_rel.x() < 0.0 ||
+                        (q_rel.x() == 0.0 && (q_rel.y() < 0.0 || (q_rel.y() == 0.0 && q_rel.z() < 0.0)))))) {
+                    q_rel.coeffs() = -q_rel.coeffs();
+                }
+                rel_pos_m = {p_rel.x(), p_rel.y(), p_rel.z()};
+                rel_quat_wxyz = {q_rel.w(), q_rel.x(), q_rel.y(), q_rel.z()};
+            }
+
+            const double expected_period = std::max(0.0, s.sensor_period_s);
+            auto add_component = [&](const char* suffix,
+                                     PhysicsBundleSensorKind kind,
+                                     PhysicsBundleSensorBindingTarget target,
+                                     std::size_t dim,
+                                     bool has_radius,
+                                     double radius_m,
+                                     bool has_cutoff,
+                                     double cutoff) {
+                PhysicsBundleSensorContract sc;
+                sc.robot_name = r.identity.name;
+                sc.link_name = s.link_name;
+                sc.sensor_name = s.identity.name;
+                sc.runtime_sensor_name = prefix + s.link_name + "_" + s.identity.name + "_" + suffix;
+                sc.kind = kind;
+                sc.binding_target = target;
+                sc.expected_dim = dim;
+                sc.expected_host_body_name = host_body_name;
+                if (target == PhysicsBundleSensorBindingTarget::Site) {
+                    sc.expected_site_name = site_name;
+                    sc.expected_site_pos_m = rel_pos_m;
+                    sc.expected_site_quat_wxyz = rel_quat_wxyz;
+                    sc.has_expected_site_radius = has_radius;
+                    sc.expected_site_radius_m = radius_m;
+                }
+                sc.expected_interval_period_s = expected_period;
+                sc.has_expected_cutoff = has_cutoff;
+                sc.expected_cutoff = cutoff;
+                c.sensors.push_back(std::move(sc));
+            };
+
+            if (is_imu) {
+                add_component("orientation", PhysicsBundleSensorKind::ImuOrientation,
+                              PhysicsBundleSensorBindingTarget::Site, 4, true, 0.01, true, 0.0);
+                add_component("angular_velocity", PhysicsBundleSensorKind::ImuAngularVelocity,
+                              PhysicsBundleSensorBindingTarget::Site, 3, true, 0.01, true, 0.0);
+                add_component("linear_velocity", PhysicsBundleSensorKind::ImuLinearVelocity,
+                              PhysicsBundleSensorBindingTarget::Site, 3, true, 0.01, true, 0.0);
+                add_component("linear_acceleration", PhysicsBundleSensorKind::ImuLinearAcceleration,
+                              PhysicsBundleSensorBindingTarget::Site, 3, true, 0.01, true, 0.0);
+            } else if (is_angmom) {
+                add_component("angular_momentum", PhysicsBundleSensorKind::AngularMomentum,
+                              PhysicsBundleSensorBindingTarget::Body, 3, false, 0.0, true, 0.0);
+            } else if (is_contact) {
+                const bool has_contact_desc = s.contact.has_value();
+                const double expected_radius =
+                        (has_contact_desc && s.contact->radius_m > 0.0) ? s.contact->radius_m : 0.01;
+                const double expected_cutoff =
+                        (has_contact_desc && s.contact->max_threshold_n > 0.0) ? s.contact->max_threshold_n : 0.0;
+                add_component("contact", PhysicsBundleSensorKind::ContactTouch,
+                              PhysicsBundleSensorBindingTarget::Site, 1,
+                              has_contact_desc, expected_radius,
+                              has_contact_desc, expected_cutoff);
+            }
+        }
+    }
+
+    if (c.sensors.size() != c.nsensor) {
+        if (out_error) {
+            *out_error = "Expected MJCF sensor component count (" + std::to_string(c.sensors.size()) +
+                         ") disagrees with compiled_physics_artifact.dimensions.nsensor (" +
+                         std::to_string(c.nsensor) + ").";
+        }
+        return false;
+    }
+
     *out_contract = std::move(c);
     return true;
 }
@@ -911,6 +1044,31 @@ SceneBundleLoadResult SceneBundleReader::LoadVerified(
         return fail(SceneBundleLoadErrorCode::UnsupportedSchemaVersion,
                     "Unsupported bundle schema_version " + std::to_string(schema_version) +
                     " (expected " + std::to_string(kReadOnlySceneDescriptorSchemaVersion) + ").");
+    }
+
+    std::vector<std::string> manifest_required_features;
+    if (manifest_doc.contains("required_features") && !manifest_doc["required_features"].is_null()) {
+        if (!manifest_doc["required_features"].is_array()) {
+            return fail(SceneBundleLoadErrorCode::ValidationError,
+                        "manifest.json field 'required_features' must be a string array.");
+        }
+        for (const Json& entry : manifest_doc["required_features"]) {
+            if (!entry.is_string()) {
+                return fail(SceneBundleLoadErrorCode::ValidationError,
+                            "manifest.json field 'required_features' must contain only strings.");
+            }
+            const std::string feat = entry.get<std::string>();
+            if (feat.empty() || !ReadOnlySceneExtractor::IsSupportedBundleV1Feature(feat)) {
+                return fail(SceneBundleLoadErrorCode::ValidationError,
+                            "Bundle manifest requires unsupported v1 feature '" + feat +
+                            "'; upgrade Gobot SceneBundleReader to consume this bundle safely.");
+            }
+            manifest_required_features.push_back(feat);
+        }
+        std::sort(manifest_required_features.begin(), manifest_required_features.end());
+        manifest_required_features.erase(
+                std::unique(manifest_required_features.begin(), manifest_required_features.end()),
+                manifest_required_features.end());
     }
 
     const std::string build_precision = manifest_doc["build_real_precision"].get<std::string>();
@@ -1141,6 +1299,7 @@ SceneBundleLoadResult SceneBundleReader::LoadVerified(
     bundle.manifest_json_bytes = std::move(manifest_bytes);
     bundle.descriptor_sha256 = descriptor_sha_manifest;
     bundle.descriptor_json_bytes = desc_payload_it->second;
+    bundle.required_features = manifest_required_features;
 
     std::string desc_err;
     if (!ReadOnlySceneExtractor::FromJson(desc_json, &bundle.descriptor, &desc_err)) {
@@ -1153,6 +1312,10 @@ SceneBundleLoadResult SceneBundleReader::LoadVerified(
         bundle.descriptor.provenance.allow_f32_preview != bundle.manifest_allow_f32_preview) {
         return fail(SceneBundleLoadErrorCode::ValidationError,
                     "manifest.json and scene_descriptor.v1.json disagree on precision metadata.");
+    }
+    if (manifest_required_features != bundle.descriptor.provenance.required_features) {
+        return fail(SceneBundleLoadErrorCode::ValidationError,
+                    "manifest.json and scene_descriptor.v1.json disagree on required_features.");
     }
     if (!bundle.source_scene_path.empty() &&
         bundle.descriptor.provenance.source_scene_path != bundle.source_scene_path) {

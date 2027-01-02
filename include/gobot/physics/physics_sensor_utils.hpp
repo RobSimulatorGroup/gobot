@@ -7,11 +7,77 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
+#include <string>
 #include <vector>
 
 #include "gobot/physics/physics_types.hpp"
 
 namespace gobot {
+
+inline bool IsRaycastPhysicsSensorType(PhysicsSensorType type) noexcept {
+    return type == PhysicsSensorType::RayCast ||
+           type == PhysicsSensorType::TerrainHeight ||
+           type == PhysicsSensorType::HeightScanner;
+}
+
+inline bool IsFixedDimensionPhysicsSensorType(PhysicsSensorType type) noexcept {
+    return type == PhysicsSensorType::IMU ||
+           type == PhysicsSensorType::AngularMomentum ||
+           type == PhysicsSensorType::Contact;
+}
+
+// Single authoritative fixed-dimension sensor channel-name contract shared by
+// PhysicsSceneCompiler, ReadOnlySceneDescriptor validation, and SceneBundleRuntime.
+inline std::vector<std::string> GetFixedSensorChannelNames(PhysicsSensorType type) {
+    switch (type) {
+        case PhysicsSensorType::IMU:
+            return {
+                    "orientation_w", "orientation_x", "orientation_y", "orientation_z",
+                    "angular_velocity_x", "angular_velocity_y", "angular_velocity_z",
+                    "linear_velocity_x", "linear_velocity_y", "linear_velocity_z",
+                    "linear_acceleration_x", "linear_acceleration_y", "linear_acceleration_z"};
+        case PhysicsSensorType::AngularMomentum:
+            return {"angular_momentum_x", "angular_momentum_y", "angular_momentum_z"};
+        case PhysicsSensorType::Contact:
+            return {"contact_strength"};
+        case PhysicsSensorType::RayCast:
+        case PhysicsSensorType::TerrainHeight:
+        case PhysicsSensorType::HeightScanner:
+        case PhysicsSensorType::Unknown:
+            return {};
+    }
+    return {};
+}
+
+inline std::vector<std::string> ResolvePhysicsSensorChannelNames(
+        PhysicsSensorType type,
+        std::size_t sample_offset_count,
+        RayReductionMode reduction_mode) {
+    std::vector<std::string> channels = GetFixedSensorChannelNames(type);
+    if (type == PhysicsSensorType::RayCast || type == PhysicsSensorType::HeightScanner) {
+        channels.reserve(sample_offset_count);
+        for (std::size_t index = 0; index < sample_offset_count; ++index) {
+            channels.push_back("distance_" + std::to_string(index));
+        }
+    } else if (type == PhysicsSensorType::TerrainHeight) {
+        if (reduction_mode == RayReductionMode::None) {
+            channels.reserve(sample_offset_count);
+            for (std::size_t index = 0; index < sample_offset_count; ++index) {
+                channels.push_back("height_" + std::to_string(index));
+            }
+        } else {
+            channels.push_back("height");
+        }
+    }
+    return channels;
+}
+
+inline std::vector<std::string> ResolvePhysicsSensorChannelNames(
+        const PhysicsSensorSnapshot& snapshot) {
+    return ResolvePhysicsSensorChannelNames(
+            snapshot.type, snapshot.sample_offsets.size(), snapshot.reduction_mode);
+}
 
 inline Matrix3 GetPhysicsRayAlignmentMatrix(const Affine3& transform, RayAlignmentMode alignment) {
     switch (alignment) {

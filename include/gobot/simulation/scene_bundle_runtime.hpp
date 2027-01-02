@@ -37,6 +37,9 @@ struct SceneBundleRuntimeLoadOptions {
     // Optional progress & cancellation hooks.
     SceneBundleProgressCallback progress_callback;
     SceneBundleCancelCheck is_cancelled;
+    // Strict closed-loop sensor gate: when true, Load() fails closed if any enabled sensor
+    // in a legacy v1 bundle lacks unrecoverable noise_model, contact, or raycast parameters.
+    bool require_complete_sensor_descriptors{false};
 };
 
 struct SceneBundleRuntimeLoadResult {
@@ -91,6 +94,15 @@ struct BundleRuntimeJointObservation {
     bool effort_saturated{false};
 };
 
+struct BundleRuntimeRaycastHitObservation {
+    bool hit{false};
+    std::array<double, 3> origin_m{0.0, 0.0, 0.0};
+    std::array<double, 3> point_m{0.0, 0.0, 0.0};
+    std::array<double, 3> normal{0.0, 0.0, 1.0};
+    double distance_m{0.0};
+    std::string terrain_name;
+};
+
 struct BundleRuntimeSensorObservation {
     std::string name;
     std::string link_name;
@@ -102,6 +114,18 @@ struct BundleRuntimeSensorObservation {
     double timestamp_s{0.0};
     std::uint64_t sample_count{0};
     std::vector<double> values;
+
+    // Extended sensor fidelity & timing metadata (appended at tail).
+    bool valid{false};
+    bool descriptor_incomplete{false};
+    std::string diagnostic;
+    std::vector<std::string> channel_names;
+    std::uint64_t sample_tick{0};
+    PhysicsSensorTimingDomain timing_domain{PhysicsSensorTimingDomain::CurrentState};
+    double state_time_s{0.0};
+    double dynamics_interval_start_time_s{0.0};
+    double dynamics_interval_end_time_s{0.0};
+    std::vector<BundleRuntimeRaycastHitObservation> hits;
 };
 
 struct BundleRuntimeRobotObservation {
@@ -172,6 +196,8 @@ struct BundleRuntimeObservation {
     std::vector<BundleRuntimeContactObservation> contacts;
     std::vector<DynamicAttachmentState> dynamic_attachments;
     std::vector<BundleRuntimeAttachmentPadObservation> attachment_pads;
+    std::vector<BundleRuntimeSensorObservation> loose_sensors;
+    std::vector<std::string> sensor_diagnostics;
 };
 
 struct BundleRuntimeCheckpoint {
@@ -309,6 +335,13 @@ public:
     [[nodiscard]] BundleRuntimeObservation GetObservation() const;
     bool QueryGeneralizedState(PhysicsGeneralizedState* out_state) const;
 
+    // Legacy v1 sensor completeness queries & strict closed-loop controller dependency gate.
+    [[nodiscard]] bool HasIncompleteSensors() const noexcept;
+    [[nodiscard]] const std::vector<std::string>& GetSensorDiagnostics() const noexcept;
+    bool ValidateRequiredSensorsForClosedLoop(
+            const std::vector<std::string>& sensor_refs,
+            std::string* out_error = nullptr) const;
+
     // Checkpointing (capturing and restoring full physics + clock + pause/accumulator state).
     bool CaptureCheckpoint(BundleRuntimeCheckpoint* out_checkpoint) const;
     bool RestoreCheckpoint(const BundleRuntimeCheckpoint& checkpoint);
@@ -328,6 +361,17 @@ private:
         std::string scene_path;
     };
 
+    struct SensorCompletenessMeta {
+        bool is_loose{false};
+        std::size_t robot_index{0};
+        std::size_t sensor_index{0};
+        bool incomplete{false};
+        std::string diagnostic;
+    };
+
+    const SensorCompletenessMeta* FindSensorCompleteness(
+            bool is_loose, std::size_t robot_index, std::size_t sensor_index) const noexcept;
+
     bool EnsureReadyForMutation(const char* operation_name);
     SimulationEnvironmentClock CurrentClock() const noexcept;
 
@@ -336,6 +380,8 @@ private:
     std::shared_ptr<PhysicsWorldExecutor> executor_;
     std::unique_ptr<SimulationSession> session_;
     std::vector<PadIdentityMeta> pad_identities_;
+    std::vector<SensorCompletenessMeta> sensor_completeness_;
+    std::vector<std::string> sensor_diagnostics_;
 
     double fixed_time_step_s_{0.0};
     double accumulator_s_{0.0};

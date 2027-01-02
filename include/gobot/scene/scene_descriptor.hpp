@@ -243,6 +243,35 @@ struct AttachmentPadDescriptor {
     AttachmentPadComplianceDescriptor compliance;
 };
 
+struct SensorNoiseModelDescriptor {
+    double white_noise_stddev{0.0};
+    double bias_mean{0.0};
+    double bias_stddev{0.0};
+    double random_walk_stddev{0.0};
+    double quantization_step{0.0};
+    std::optional<double> clip_min;
+    std::optional<double> clip_max;
+    std::uint32_t seed_offset{0};
+};
+
+struct ContactSensorDescriptor {
+    double radius_m{0.02};
+    double min_threshold_n{0.0};
+    double max_threshold_n{0.0};
+};
+
+struct RaycastSensorDescriptor {
+    std::vector<std::array<double, 3>> sample_offsets_m;
+    std::array<double, 3> ray_direction{0.0, 0.0, -1.0};
+    bool ray_direction_world_space{true};
+    double max_distance_m{3.0};
+    std::string reduction_mode{"none"}; // "none" | "min" | "max" | "mean"
+    std::string pattern_mode{"custom"}; // "custom" | "grid"
+    std::array<double, 2> grid_size_m{1.0, 1.0};
+    double grid_resolution_m{0.1};
+    std::string ray_alignment{"world"}; // "world" | "base" | "yaw"
+};
+
 struct SensorDescriptor {
     EntityIdentityDescriptor identity;
     std::string type;
@@ -253,6 +282,12 @@ struct SensorDescriptor {
     double sensor_period_s{0.0};
     double noise_stddev{0.0};
     bool has_noise_model{false};
+
+    // Optional SceneBundle v1 sensor fidelity extensions (appended at tail for compatibility).
+    std::vector<std::string> channel_names;
+    std::optional<SensorNoiseModelDescriptor> noise_model;
+    std::optional<ContactSensorDescriptor> contact;
+    std::optional<RaycastSensorDescriptor> raycast;
 };
 
 struct RobotDescriptor {
@@ -466,6 +501,8 @@ struct SceneProvenanceDescriptor {
     std::vector<ReferencedResourceProvenance> referenced_resources;
     std::vector<SceneInstanceProvenance> scene_instances;
     std::vector<StagedAssetProvenance> staged_assets;
+    // Optional SceneBundle v1 forward-compatibility feature gate (sorted unique tokens).
+    std::vector<std::string> required_features;
 };
 
 struct SceneConventionsDescriptor {
@@ -487,6 +524,8 @@ struct ReadOnlySceneDescriptor {
     SceneInitialStateDescriptor initial_state;
     std::vector<PhysicsSceneCompileDiagnostic> diagnostics;
     std::optional<CompiledPhysicsArtifactDescriptor> compiled_physics_artifact;
+    // Optional SceneBundle v1 loose (world-attached) sensors (appended at tail).
+    std::vector<SensorDescriptor> loose_sensors;
 };
 
 struct ReadOnlySceneExportOptions {
@@ -630,6 +669,7 @@ public:
     [[nodiscard]] static bool IsDoublePrecisionBuild() noexcept;
     [[nodiscard]] static const char* GetBuildRealPrecision() noexcept;
     [[nodiscard]] static bool IsMuJoCoArtifactSupported() noexcept;
+    [[nodiscard]] static bool IsSupportedBundleV1Feature(std::string_view feature) noexcept;
     [[nodiscard]] static std::string ComputeSha256Hex(std::string_view data);
 
     // Extracts an immutable strict-f64 descriptor from a loaded scene tree without stepping physics.
