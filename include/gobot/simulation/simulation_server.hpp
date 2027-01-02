@@ -221,6 +221,7 @@ public:
     void ClearFixedStepCompletedCallback();
     [[nodiscard]] std::uint64_t GetSessionClockEpoch() const { return session_clock_epoch_; }
     [[nodiscard]] std::uint64_t GetEnvironmentEpoch(std::size_t environment_index = 0) const;
+    [[nodiscard]] std::uint64_t GetEpisodeId(std::size_t environment_index = 0) const;
 
     // Editor scheduling. All calls and callbacks stay on the owner thread.
     bool SetAsyncSteppingEnabled(bool enabled);
@@ -312,7 +313,7 @@ private:
 
     void RecomputeEffectivePhysicsWorldSettings();
 
-    void ResetClock();
+    void ResetClock(bool preserve_episodes = false);
 
     std::uint64_t AllocateNextEnvironmentEpoch(std::size_t environment_index);
     void EnsureEnvironmentClocks(std::size_t environment_count);
@@ -362,11 +363,13 @@ private:
     RealType accumulator_{0.0};
     RealType simulation_time_{0.0};
     std::uint64_t frame_count_{0};
+    std::uint64_t episode_id_{0};
     std::uint64_t session_clock_epoch_{1};
     struct EnvironmentClock {
         double simulation_time{0.0};
         std::uint64_t tick{0};
         std::uint64_t epoch{1};
+        std::uint64_t episode{0};
     };
     std::vector<EnvironmentClock> environment_clocks_;
     std::vector<std::uint64_t> environment_epoch_watermarks_;

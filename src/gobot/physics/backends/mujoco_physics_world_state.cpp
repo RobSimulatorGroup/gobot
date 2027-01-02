@@ -96,7 +96,7 @@ bool MuJoCoPhysicsWorld::ResetJointState(const std::string& robot_name,
             environment_states_[0] = scene_state_;
         }
         SyncStateToMuJoCo(0);
-        SyncStateFromMuJoCo(0);
+        SyncStateFromMuJoCo(0, true);
     }
 #endif
 
@@ -123,7 +123,7 @@ bool MuJoCoPhysicsWorld::ResetEnvironmentJointState(std::size_t environment_inde
             batch_runtime_.get(), static_cast<int>(environment_index));
     ResetJointControllerState(environment_index, robot_name, joint_name);
     SyncStateToMuJoCo(environment_index);
-    SyncStateFromMuJoCo(environment_index);
+    SyncStateFromMuJoCo(environment_index, true);
     last_error_.clear();
     return true;
 #else
@@ -142,12 +142,13 @@ bool MuJoCoPhysicsWorld::ResetLinkState(const std::string& robot_name,
                                         const Quaternion& orientation,
                                         const Vector3& linear_velocity,
                                         const Vector3& angular_velocity) {
-    if (!PhysicsWorld::ResetLinkState(robot_name,
-                                      link_name,
-                                      position,
-                                      orientation,
-                                      linear_velocity,
-                                      angular_velocity)) {
+    if (!ResetLinkStateIn(scene_state_,
+                          robot_name,
+                          link_name,
+                          position,
+                          orientation,
+                          linear_velocity,
+                          angular_velocity)) {
         return false;
     }
 
@@ -158,10 +159,16 @@ bool MuJoCoPhysicsWorld::ResetLinkState(const std::string& robot_name,
             environment_states_[0] = scene_state_;
         }
         SyncStateToMuJoCo(0);
-        SyncStateFromMuJoCo(0);
+        SyncStateFromMuJoCo(0, true);
+        return true;
     }
 #endif
 
+    scene_state_.has_step_interval = false;
+    scene_state_.dynamics_interval_start_time_s = scene_state_.simulation_time_s;
+    scene_state_.dynamics_interval_end_time_s = scene_state_.simulation_time_s;
+    UpdateSensorGlobalTransformsAndRaycastSensors(
+            scene_state_, scene_state_.simulation_time_s, 0, true);
     return true;
 }
 
@@ -189,10 +196,10 @@ bool MuJoCoPhysicsWorld::ResetEnvironmentLinkState(std::size_t environment_index
         return false;
     }
 
-#ifdef GOBOT_HAS_MUJOCO
+    mujoco_detail::MuJoCoBatch::Lease runtime_access(
+            batch_runtime_.get(), static_cast<int>(environment_index));
     SyncStateToMuJoCo(environment_index);
-    SyncStateFromMuJoCo(environment_index);
-#endif
+    SyncStateFromMuJoCo(environment_index, true);
     last_error_.clear();
     return true;
 #else
@@ -343,6 +350,12 @@ bool MuJoCoPhysicsWorld::ResetEnvironmentRobotStates(const std::vector<PhysicsEn
             SetLastError("MuJoCo environment data is unavailable.");
             return false;
         }
+        if (environment_index < env_external_forces_.size()) {
+            env_external_forces_[environment_index].clear();
+            if (GetEnvironmentCount() == 1 && environment_index == 0) {
+                external_forces_.clear();
+            }
+        }
         RestoreBaselineActuatorGains(static_cast<const mjModel*>(model_), model);
         RestoreBaselineDynamicEqualities(environment_index);
         EnvironmentState(environment_index) = MakeSceneStateFromSnapshot();
@@ -355,6 +368,10 @@ bool MuJoCoPhysicsWorld::ResetEnvironmentRobotStates(const std::vector<PhysicsEn
             }
         }
         mujoco_detail::MuJoCoBatch::Reset(model, data);
+        if (model->nu > 0 && data->ctrl != nullptr &&
+            authoritative_initial_ctrl_.size() == static_cast<std::size_t>(model->nu)) {
+            std::copy_n(authoritative_initial_ctrl_.data(), model->nu, data->ctrl);
+        }
         if (!ResetLinkStateIn(state,
                               reset_state.robot_name,
                               reset_state.base_link_name,
@@ -381,6 +398,19 @@ bool MuJoCoPhysicsWorld::ResetEnvironmentRobotStates(const std::vector<PhysicsEn
                                    PhysicsJointControlMode::Position,
                                    target)) {
                 return false;
+            }
+            if (const MuJoCoJointBinding* binding =
+                        FindJointBinding(reset_state.robot_name, reset_state.joint_names[joint_index]);
+                binding != nullptr && data->ctrl != nullptr) {
+                for (int actuator_id : binding->all_actuator_ids) {
+                    if (actuator_id >= 0 && actuator_id < model->nu) {
+                        data->ctrl[actuator_id] = 0.0;
+                    }
+                }
+                if (binding->position_actuator_id >= 0 &&
+                    binding->position_actuator_id < model->nu) {
+                    data->ctrl[binding->position_actuator_id] = static_cast<mjtNum>(target);
+                }
             }
         }
         SyncStateToMuJoCo(environment_index);
@@ -925,7 +955,8 @@ void MuJoCoPhysicsWorld::ApplyExternalForcesToMuJoCo(std::size_t environment_ind
 
     const PhysicsSceneState& state = EnvironmentState(environment_index);
     mju_zero(data->xfrc_applied, 6 * model->nbody);
-    if (external_forces_.empty()) {
+    if (environment_index >= env_external_forces_.size() ||
+        env_external_forces_[environment_index].empty()) {
         return;
     }
 
@@ -935,7 +966,7 @@ void MuJoCoPhysicsWorld::ApplyExternalForcesToMuJoCo(std::size_t environment_ind
     mj_comPos(model, data);
     mj_comVel(model, data);
 
-    for (const PhysicsExternalForce& external_force : external_forces_) {
+    for (const PhysicsExternalForce& external_force : env_external_forces_[environment_index]) {
         auto binding_iter = std::find_if(link_bindings_.begin(),
                                          link_bindings_.end(),
                                          [&](const MuJoCoLinkBinding& binding) {
@@ -1003,7 +1034,7 @@ void MuJoCoPhysicsWorld::ApplyExternalForcesToMuJoCo(std::size_t environment_ind
     }
 }
 
-void MuJoCoPhysicsWorld::SyncStateFromMuJoCo(std::size_t environment_index) {
+void MuJoCoPhysicsWorld::SyncStateFromMuJoCo(std::size_t environment_index, bool force_sensor_resample) {
     GOBOT_PROFILE_ZONE("MuJoCoPhysicsWorld::SyncStateFromMuJoCo");
     mujoco_detail::MuJoCoBatch::Lease runtime_access(batch_runtime_.get(), static_cast<int>(environment_index));
     auto* model = static_cast<mjModel*>(ModelForEnvironment(environment_index));
@@ -1013,6 +1044,12 @@ void MuJoCoPhysicsWorld::SyncStateFromMuJoCo(std::size_t environment_index) {
     }
 
     PhysicsSceneState& state = EnvironmentState(environment_index);
+    const auto& timing = batch_runtime_->GetDynamicsTiming(static_cast<int>(environment_index));
+    state.physics_tick = timing.physics_tick;
+    state.simulation_time_s = static_cast<RealType>(data->time);
+    state.has_step_interval = timing.from_step;
+    state.dynamics_interval_start_time_s = static_cast<RealType>(timing.interval_start_time_s);
+    state.dynamics_interval_end_time_s = static_cast<RealType>(timing.interval_end_time_s);
     for (const MuJoCoLinkBinding& binding : link_bindings_) {
         if (binding.robot_index >= state.robots.size()) {
             continue;
@@ -1125,11 +1162,12 @@ void MuJoCoPhysicsWorld::SyncStateFromMuJoCo(std::size_t environment_index) {
     }
     {
         GOBOT_PROFILE_ZONE("MuJoCoPhysicsWorld::SyncSensorsFromMuJoCo");
-        SyncSensorsFromMuJoCo(environment_index);
+        SyncSensorsFromMuJoCo(environment_index, force_sensor_resample);
     }
     {
         GOBOT_PROFILE_ZONE("MuJoCoPhysicsWorld::UpdateSensorGlobalTransformsAndRaycasts");
-        UpdateSensorGlobalTransformsAndRaycastSensors(state, static_cast<RealType>(data->time), environment_index);
+        UpdateSensorGlobalTransformsAndRaycastSensors(
+                state, static_cast<RealType>(data->time), environment_index, force_sensor_resample);
     }
 }
 
@@ -1257,9 +1295,6 @@ void MuJoCoPhysicsWorld::SyncStateToMuJoCo(std::size_t environment_index) {
     }
 
     mujoco_detail::MuJoCoBatch::Forward(model, data);
-    UpdateSensorGlobalTransformsAndRaycastSensors(EnvironmentState(environment_index),
-                                                  static_cast<RealType>(data->time),
-                                                  environment_index);
 }
 
 void MuJoCoPhysicsWorld::RestoreAuthoritativeInitialStateToMuJoCo(std::size_t environment_index) {
@@ -1294,6 +1329,11 @@ void MuJoCoPhysicsWorld::RestoreAuthoritativeInitialStateToMuJoCo(std::size_t en
     }
     std::memset(data->warning, 0, sizeof(data->warning));
 
+    if (model->nu > 0 && data->ctrl != nullptr &&
+        authoritative_initial_ctrl_.size() == static_cast<std::size_t>(model->nu)) {
+        std::copy_n(authoritative_initial_ctrl_.data(), model->nu, data->ctrl);
+    }
+
     if (!has_bundle_initial_state_) {
         SyncStateToMuJoCo(environment_index);
         return;
@@ -1307,16 +1347,8 @@ void MuJoCoPhysicsWorld::RestoreAuthoritativeInitialStateToMuJoCo(std::size_t en
         bundle_initial_qvel_.size() == static_cast<std::size_t>(model->nv)) {
         std::copy_n(bundle_initial_qvel_.data(), model->nv, data->qvel);
     }
-    if (model->nu > 0 && data->ctrl != nullptr &&
-        bundle_initial_ctrl_.size() == static_cast<std::size_t>(model->nu)) {
-        std::copy_n(bundle_initial_ctrl_.data(), model->nu, data->ctrl);
-    }
 
     mujoco_detail::MuJoCoBatch::Forward(model, data);
-    UpdateSensorGlobalTransformsAndRaycastSensors(
-            EnvironmentState(environment_index),
-            static_cast<RealType>(data->time),
-            environment_index);
 }
 
 void MuJoCoPhysicsWorld::SyncContactsFromMuJoCo(std::size_t environment_index) {
@@ -1470,7 +1502,7 @@ void MuJoCoPhysicsWorld::SyncContactsFromMuJoCo(std::size_t environment_index) {
     trim_contacts_to(write_index);
 }
 
-void MuJoCoPhysicsWorld::SyncSensorsFromMuJoCo(std::size_t environment_index) {
+void MuJoCoPhysicsWorld::SyncSensorsFromMuJoCo(std::size_t environment_index, bool force_sensor_resample) {
     GOBOT_PROFILE_ZONE("MuJoCoPhysicsWorld::SyncSensorsFromMuJoCo");
     mujoco_detail::MuJoCoBatch::Lease runtime_access(batch_runtime_.get(), static_cast<int>(environment_index));
     auto* model = static_cast<mjModel*>(ModelForEnvironment(environment_index));
@@ -1501,7 +1533,7 @@ void MuJoCoPhysicsWorld::SyncSensorsFromMuJoCo(std::size_t environment_index) {
         }
         const PhysicsSensorSnapshot& sensor_snapshot =
                 scene_snapshot_.robots[binding.robot_index].sensors[binding.sensor_index];
-        if (!ShouldSampleSensor(sensor_state, sensor_snapshot, timestamp)) {
+        if (!ShouldSampleSensor(sensor_state, sensor_snapshot, timestamp, force_sensor_resample)) {
             continue;
         }
 
@@ -1528,8 +1560,32 @@ void MuJoCoPhysicsWorld::SyncSensorsFromMuJoCo(std::size_t environment_index) {
             }
         }
 
+        if (sensor_snapshot.type == PhysicsSensorType::Contact &&
+            sensor_snapshot.min_threshold > 0.0 &&
+            !sensor_state.values.empty() &&
+            sensor_state.values[0] < sensor_snapshot.min_threshold) {
+            sensor_state.values[0] = 0.0;
+        }
+
         ApplySensorNoise(sensor_state, sensor_snapshot, timestamp, environment_index);
         sensor_state.timestamp = timestamp;
+        sensor_state.sample_time_s = timestamp;
+        sensor_state.sample_tick = state.physics_tick;
+        sensor_state.valid = true;
+        sensor_state.state_time_s = timestamp;
+        if (sensor_snapshot.type == PhysicsSensorType::IMU) {
+            sensor_state.timing_domain = PhysicsSensorTimingDomain::MixedStateAndStepDynamics;
+            sensor_state.dynamics_interval_start_time_s = state.dynamics_interval_start_time_s;
+            sensor_state.dynamics_interval_end_time_s = state.dynamics_interval_end_time_s;
+        } else if (sensor_snapshot.type == PhysicsSensorType::Contact) {
+            sensor_state.timing_domain = PhysicsSensorTimingDomain::CompletedStepInterval;
+            sensor_state.dynamics_interval_start_time_s = state.dynamics_interval_start_time_s;
+            sensor_state.dynamics_interval_end_time_s = state.dynamics_interval_end_time_s;
+        } else {
+            sensor_state.timing_domain = PhysicsSensorTimingDomain::CurrentState;
+            sensor_state.dynamics_interval_start_time_s = timestamp;
+            sensor_state.dynamics_interval_end_time_s = timestamp;
+        }
     }
 }
 

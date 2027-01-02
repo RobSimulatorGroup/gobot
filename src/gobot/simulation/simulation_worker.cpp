@@ -59,9 +59,16 @@ struct NativeSimulationRuntime {
                 return result;
             }
             world->SetSettings(request.settings);
-            if (!session || session->GetFixedTimeStep() != request.settings.fixed_time_step) {
+            if (request.operation == Operation::Install || !session ||
+                session->GetFixedTimeStep() != request.settings.fixed_time_step) {
+                const std::uint64_t preserved_episode =
+                        (request.operation != Operation::Install && session)
+                                ? session->GetClocks().front().episode
+                                : 0;
                 const std::vector<SimulationEnvironmentClock> clocks{{
-                        .tick = request.tick, .microstep = request.tick,
+                        .episode = preserved_episode,
+                        .tick = request.tick,
+                        .microstep = request.tick,
                         .time = request.simulation_time}};
                 session.reset();
                 executor = std::make_shared<PhysicsWorldExecutor>(world);
@@ -77,13 +84,21 @@ struct NativeSimulationRuntime {
             if (request.operation == Operation::Step) {
                 const auto result = session->Step();
                 frame->step = executor->Resolve(result);
-                frame->simulation_time = session->GetClocks().front().time;
-                frame->tick = session->GetClocks().front().tick;
+                const auto& clock = session->GetClocks().front();
+                frame->simulation_time = clock.time;
+                frame->tick = clock.tick;
+                frame->episode_id = clock.episode;
+                frame->physics_tick = clock.microstep;
+                frame->control_tick = clock.tick;
             } else if (request.operation == Operation::Reset) {
                 session->Reset();
+                const auto& clock = session->GetClocks().front();
                 frame->step.completed = true;
                 frame->simulation_time = 0;
                 frame->tick = 0;
+                frame->episode_id = clock.episode;
+                frame->physics_tick = clock.microstep;
+                frame->control_tick = clock.tick;
             } else if (request.operation == Operation::RestoreCheckpoint) {
                 frame->step.completed = world->RestoreCheckpoint(request.checkpoint.physics);
                 frame->step.state_valid = frame->step.completed;
@@ -91,15 +106,30 @@ struct NativeSimulationRuntime {
                 if (frame->step.completed) {
                     frame->tick = request.checkpoint.tick;
                     frame->simulation_time = request.checkpoint.simulation_time;
-                    session->SetRestoredClocks({{.tick = frame->tick, .microstep = frame->tick,
+                    session->SetRestoredClocks({{.episode = request.checkpoint.episode_id,
+                                                .tick = frame->tick,
+                                                .microstep = frame->tick,
                                                 .time = frame->simulation_time}});
+                    const auto& clock = session->GetClocks().front();
+                    frame->episode_id = clock.episode;
+                    frame->physics_tick = clock.microstep;
+                    frame->control_tick = clock.tick;
                 }
             } else if (request.operation == Operation::CaptureCheckpoint) {
-                result.checkpoint = {world->CaptureCheckpoint(), request.tick, request.simulation_time};
+                const auto& clock = session->GetClocks().front();
+                result.checkpoint = {world->CaptureCheckpoint(), request.tick, request.simulation_time,
+                                     {}, {}, clock.episode, {}};
                 frame->step.completed = result.checkpoint.physics.IsValid();
+                frame->episode_id = clock.episode;
+                frame->physics_tick = clock.microstep;
+                frame->control_tick = clock.tick;
                 if (!frame->step.completed) frame->step.error = "Physics backend could not capture a runtime checkpoint.";
             } else {
+                const auto& clock = session->GetClocks().front();
                 frame->step.completed = true;
+                frame->episode_id = clock.episode;
+                frame->physics_tick = clock.microstep;
+                frame->control_tick = clock.tick;
             }
             if (frame->step.completed && (request.operation == Operation::Install ||
                 request.operation == Operation::Reset || request.operation == Operation::RestoreCheckpoint)) {

@@ -497,6 +497,11 @@ add_dependencies(test_python_script_runner gobot_python)
 package_add_test(test_physics_server physics/test_physics_server.cpp)
 target_compile_definitions(test_physics_server PRIVATE
         GOBOT_ROOT_DIR="${PROJECT_SOURCE_DIR}")
+package_add_test(test_sensor_timing_and_reset_isolation
+        physics/test_sensor_timing_and_reset_isolation.cpp)
+if(GOB_BUILD_MUJOCO AND GOBOT_MUJOCO_TARGET)
+    target_link_libraries(test_sensor_timing_and_reset_isolation ${GOBOT_MUJOCO_TARGET})
+endif()
 add_executable(test_modular_robot_assembly
         physics/test_modular_robot_assembly.cpp)
 target_compile_options(test_modular_robot_assembly PUBLIC "${GOBOT_COMPILE_OPTIONS}")

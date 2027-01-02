@@ -795,6 +795,9 @@ std::shared_ptr<const SimulationStateFrame> SimulationServer::CaptureCompletedEx
         frame->step = step_result;
         frame->has_full_physics_state = false;
         frame->has_contact_state = false;
+        frame->episode_id = episode_id_;
+        frame->physics_tick = expected_tick;
+        frame->control_tick = expected_tick;
         return std::shared_ptr<const SimulationStateFrame>(std::move(frame));
     };
 
@@ -828,6 +831,11 @@ std::shared_ptr<const SimulationStateFrame> SimulationServer::CaptureCompletedEx
     normalized->state = driver_frame->state;
     normalized->has_full_physics_state = driver_frame->has_full_physics_state;
     normalized->has_contact_state = driver_frame->has_contact_state;
+    normalized->episode_id = episode_id_;
+    normalized->physics_tick = driver_frame->state.physics_tick > 0
+                                       ? driver_frame->state.physics_tick
+                                       : expected_tick;
+    normalized->control_tick = expected_tick;
     return normalized;
 }
 
@@ -1314,8 +1322,17 @@ std::shared_ptr<const SimulationStateFrame> SimulationServer::CaptureStateFrame(
         return {};
     }
     if (auto queued = dynamic_pointer_cast<QueuedPhysicsWorld>(world_)) return queued->GetFrame();
-    return std::make_shared<const SimulationStateFrame>(SimulationStateFrame{
-            session_clock_epoch_, frame_count_, simulation_time_, last_physics_step_result_, world_->GetSceneState()});
+    const PhysicsSceneState& scene_state = world_->GetSceneState();
+    auto frame = std::make_shared<SimulationStateFrame>();
+    frame->epoch = session_clock_epoch_;
+    frame->tick = frame_count_;
+    frame->simulation_time = simulation_time_;
+    frame->step = last_physics_step_result_;
+    frame->state = scene_state;
+    frame->episode_id = episode_id_;
+    frame->physics_tick = scene_state.physics_tick;
+    frame->control_tick = frame_count_;
+    return frame;
 }
 
 bool SimulationServer::CaptureSimulationPoseSnapshot(
@@ -1500,6 +1517,13 @@ std::uint64_t SimulationServer::GetEnvironmentEpoch(std::size_t environment_inde
     return 1;
 }
 
+std::uint64_t SimulationServer::GetEpisodeId(std::size_t environment_index) const {
+    if (environment_index < environment_clocks_.size()) {
+        return environment_clocks_[environment_index].episode;
+    }
+    return environment_index == 0 ? episode_id_ : 0;
+}
+
 SimulationScene* SimulationServer::GetRuntimeScene() {
     return runtime_scene_.IsValid() ? &runtime_scene_ : nullptr;
 }
@@ -1532,7 +1556,11 @@ bool SimulationServer::Reset() {
             SetLastError("A simulation reset or restore is already pending.");
             return false;
         }
-        ResetClock();
+        ResetClock(/*preserve_episodes=*/true);
+        ++episode_id_;
+        if (!environment_clocks_.empty()) {
+            environment_clocks_[0].episode = episode_id_;
+        }
         queued->DiscardCommands();
         completed_checkpoint_ = {};
         last_error_.clear();
@@ -1545,7 +1573,11 @@ bool SimulationServer::Reset() {
         LatchFailure("reset");
         return false;
     }
-    ResetClock();
+    ResetClock(/*preserve_episodes=*/true);
+    ++episode_id_;
+    if (!environment_clocks_.empty()) {
+        environment_clocks_[0].episode = episode_id_;
+    }
     if (!ApplyWorldStateToScene()) {
         LatchFailure("reset synchronization");
         return false;
@@ -1720,10 +1752,11 @@ bool SimulationServer::ConfigureEnvironmentBatch(std::size_t environment_count) 
     const std::size_t actual_count = std::max<std::size_t>(world_->GetEnvironmentCount(), 1u);
     environment_clocks_.resize(actual_count);
     for (std::size_t i = 0; i < actual_count; ++i) {
-        environment_clocks_[i] = EnvironmentClock{0.0, 0, AllocateNextEnvironmentEpoch(i)};
+        environment_clocks_[i] = EnvironmentClock{0.0, 0, AllocateNextEnvironmentEpoch(i), 0};
     }
     simulation_time_ = 0.0;
     frame_count_ = 0;
+    episode_id_ = 0;
 
     last_error_.clear();
     return true;
@@ -1758,8 +1791,15 @@ bool SimulationServer::AttachWorker() {
         SetLastError("The previous physics world is still retiring.");
         return false;
     }
-    auto frame = std::make_shared<const SimulationStateFrame>(SimulationStateFrame{
-            session_clock_epoch_, frame_count_, simulation_time_, {}, world_->GetSceneState()});
+    auto initial_frame = std::make_shared<SimulationStateFrame>();
+    initial_frame->epoch = session_clock_epoch_;
+    initial_frame->tick = frame_count_;
+    initial_frame->simulation_time = simulation_time_;
+    initial_frame->state = world_->GetSceneState();
+    initial_frame->episode_id = episode_id_;
+    initial_frame->physics_tick = initial_frame->state.physics_tick;
+    initial_frame->control_tick = frame_count_;
+    std::shared_ptr<const SimulationStateFrame> frame = std::move(initial_frame);
     auto queued = MakeRef<QueuedPhysicsWorld>(backend_type_, *world_.Get(), frame);
     SimulationWorker::Request request;
     request.operation = SimulationWorker::Operation::Install;
@@ -1802,9 +1842,11 @@ int SimulationServer::PollWorker() {
     last_physics_step_result_ = frame->step;
     simulation_time_ = frame->simulation_time;
     frame_count_ = frame->tick;
+    episode_id_ = frame->episode_id;
     if (!environment_clocks_.empty()) {
         environment_clocks_[0].simulation_time = static_cast<double>(simulation_time_);
         environment_clocks_[0].tick = frame_count_;
+        environment_clocks_[0].episode = episode_id_;
     }
     const int advanced = completion->operation == SimulationWorker::Operation::Step &&
             frame->step.completed && frame->step.state_valid ? 1 : 0;
@@ -2061,13 +2103,15 @@ bool SimulationServer::RequestCheckpoint() {
     if (faulted_ || !EnsureWorldReady()) return false;
     auto queued = dynamic_pointer_cast<QueuedPhysicsWorld>(world_);
     if (!queued) {
-        completed_checkpoint_ = {world_->CaptureCheckpoint(), frame_count_, simulation_time_, {}, {}};
+        completed_checkpoint_ = {world_->CaptureCheckpoint(), frame_count_, simulation_time_, {}, {}, episode_id_, {}};
         if (!environment_clocks_.empty()) {
             completed_checkpoint_.environment_ticks.reserve(environment_clocks_.size());
             completed_checkpoint_.environment_times.reserve(environment_clocks_.size());
+            completed_checkpoint_.environment_episodes.reserve(environment_clocks_.size());
             for (const EnvironmentClock& clock : environment_clocks_) {
                 completed_checkpoint_.environment_ticks.push_back(clock.tick);
                 completed_checkpoint_.environment_times.push_back(clock.simulation_time);
+                completed_checkpoint_.environment_episodes.push_back(clock.episode);
             }
         }
         return completed_checkpoint_.physics.IsValid();
@@ -2098,9 +2142,10 @@ bool SimulationServer::RequestRestoreCheckpoint(const SimulationCheckpoint& chec
             SetLastError(world_->GetLastError());
             return false;
         }
-        ResetClock();
+        ResetClock(/*preserve_episodes=*/true);
         frame_count_ = checkpoint.tick;
         simulation_time_ = checkpoint.simulation_time;
+        episode_id_ = checkpoint.episode_id;
         const std::size_t env_count = std::max<std::size_t>(world_->GetEnvironmentCount(), 1u);
         EnsureEnvironmentClocks(env_count);
         if (!checkpoint.environment_ticks.empty() &&
@@ -2109,10 +2154,14 @@ bool SimulationServer::RequestRestoreCheckpoint(const SimulationCheckpoint& chec
             for (std::size_t i = 0; i < count; ++i) {
                 environment_clocks_[i].tick = checkpoint.environment_ticks[i];
                 environment_clocks_[i].simulation_time = checkpoint.environment_times[i];
+                if (i < checkpoint.environment_episodes.size()) {
+                    environment_clocks_[i].episode = checkpoint.environment_episodes[i];
+                }
             }
         } else if (!environment_clocks_.empty()) {
             environment_clocks_[0].tick = checkpoint.tick;
             environment_clocks_[0].simulation_time = static_cast<double>(checkpoint.simulation_time);
+            environment_clocks_[0].episode = checkpoint.episode_id;
         }
         return ApplyWorldStateToScene();
     }
@@ -2159,9 +2208,11 @@ bool SimulationServer::ResetEnvironment(std::size_t environment_index) {
     environment_clocks_[environment_index].simulation_time = 0.0;
     environment_clocks_[environment_index].tick = 0;
     environment_clocks_[environment_index].epoch = AllocateNextEnvironmentEpoch(environment_index);
+    ++environment_clocks_[environment_index].episode;
     if (environment_index == 0) {
         simulation_time_ = 0.0;
         frame_count_ = 0;
+        episode_id_ = environment_clocks_[0].episode;
     }
 
     last_error_.clear();
@@ -2636,7 +2687,7 @@ bool SimulationServer::ApplyWorldStateToScene() {
     return true;
 }
 
-void SimulationServer::ResetClock() {
+void SimulationServer::ResetClock(bool preserve_episodes) {
     native_session_.reset();
     native_executor_.reset();
     ++session_clock_epoch_;
@@ -2650,6 +2701,9 @@ void SimulationServer::ResetClock() {
     accumulator_ = 0.0;
     simulation_time_ = 0.0;
     frame_count_ = 0;
+    if (!preserve_episodes) {
+        episode_id_ = 0;
+    }
     last_step_count_ = 0;
     faulted_ = false;
     deferred_scene_sync_pending_ = false;
@@ -2657,9 +2711,17 @@ void SimulationServer::ResetClock() {
     const std::size_t env_count = world_.IsValid()
                                           ? std::max<std::size_t>(world_->GetEnvironmentCount(), 1u)
                                           : std::max<std::size_t>(environment_clocks_.size(), 1u);
+    std::vector<std::uint64_t> prev_episodes;
+    if (preserve_episodes) {
+        prev_episodes.reserve(environment_clocks_.size());
+        for (const EnvironmentClock& clock : environment_clocks_) {
+            prev_episodes.push_back(clock.episode);
+        }
+    }
     environment_clocks_.resize(env_count);
     for (std::size_t i = 0; i < env_count; ++i) {
-        environment_clocks_[i] = EnvironmentClock{0.0, 0, AllocateNextEnvironmentEpoch(i)};
+        const std::uint64_t ep = (preserve_episodes && i < prev_episodes.size()) ? prev_episodes[i] : 0;
+        environment_clocks_[i] = EnvironmentClock{0.0, 0, AllocateNextEnvironmentEpoch(i), ep};
     }
 }
 

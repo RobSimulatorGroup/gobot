@@ -17,6 +17,13 @@ struct SimulationStateFrame {
     bool has_full_physics_state = true;
     // True when `state.contacts` was authoritatively captured for this step.
     bool has_contact_state = true;
+    // Canonical separated clock counters (appended at tail to preserve aggregate init order):
+    // - `episode_id`: monotonically increments on Reset().
+    // - `physics_tick`: completed physics microstep count.
+    // - `control_tick`: completed control period count (`tick` alias when decimation == 1).
+    std::uint64_t episode_id = 0;
+    std::uint64_t physics_tick = 0;
+    std::uint64_t control_tick = 0;
 };
 
 } // namespace gobot

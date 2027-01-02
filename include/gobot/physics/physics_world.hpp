@@ -163,11 +163,24 @@ public:
                                       const Vector3& point,
                                       const Vector3& force);
 
+    virtual bool SetEnvironmentLinkExternalForce(std::size_t environment_index,
+                                                 const std::string& robot_name,
+                                                 const std::string& link_name,
+                                                 const Vector3& point,
+                                                 const Vector3& force);
+
     virtual bool SetLinkSpringForce(const std::string& robot_name,
                                     const std::string& link_name,
                                     const Vector3& local_point,
                                     const Vector3& target_point,
                                     const Vector3& force_hint);
+
+    virtual bool SetEnvironmentLinkSpringForce(std::size_t environment_index,
+                                               const std::string& robot_name,
+                                               const std::string& link_name,
+                                               const Vector3& local_point,
+                                               const Vector3& target_point,
+                                               const Vector3& force_hint);
 
     virtual bool SetDeformableExternalForces(std::uint64_t stable_id,
                                              const std::vector<Vector3>& forces);
@@ -175,6 +188,8 @@ public:
     virtual void ClearDeformableExternalForces();
 
     virtual void ClearExternalForces();
+
+    virtual bool ClearEnvironmentExternalForces(std::size_t environment_index);
 
     virtual DynamicAttachmentPoolCapacity GetDynamicAttachmentPoolCapacity() const;
 
@@ -288,11 +303,14 @@ protected:
                                   const PhysicsSensorSnapshot& sensor_snapshot,
                                   const Affine3& parent_transform,
                                   RealType timestamp,
-                                  std::size_t environment_index = 0);
+                                  std::size_t environment_index = 0,
+                                  std::uint64_t sample_tick = 0,
+                                  bool force_resample = false);
 
     bool ShouldSampleSensor(const PhysicsSensorState& sensor_state,
                             const PhysicsSensorSnapshot& sensor_snapshot,
-                            RealType timestamp) const;
+                            RealType timestamp,
+                            bool force_resample = false) const;
 
     void ApplySensorNoise(PhysicsSensorState& sensor_state,
                           const PhysicsSensorSnapshot& sensor_snapshot,
@@ -301,7 +319,23 @@ protected:
 
     void UpdateSensorGlobalTransformsAndRaycastSensors(PhysicsSceneState& scene_state,
                                                        RealType timestamp,
-                                                       std::size_t environment_index = 0);
+                                                       std::size_t environment_index = 0,
+                                                       bool force_resample = false);
+
+    bool SetLinkExternalForceIn(std::vector<PhysicsExternalForce>& target_forces,
+                                const PhysicsSceneState& scene_state,
+                                const std::string& robot_name,
+                                const std::string& link_name,
+                                const Vector3& point,
+                                const Vector3& force);
+
+    bool SetLinkSpringForceIn(std::vector<PhysicsExternalForce>& target_forces,
+                              const PhysicsSceneState& scene_state,
+                              const std::string& robot_name,
+                              const std::string& link_name,
+                              const Vector3& local_point,
+                              const Vector3& target_point,
+                              const Vector3& force_hint);
 
     PhysicsJointState* FindJointState(const std::string& robot_name,
                                       const std::string& joint_name);

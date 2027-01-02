@@ -1,0 +1,1052 @@
+/*
+ * The gobot is a robot simulation platform.
+ * Copyright(c) 2021-2026, RobSimulatorGroup, Qiqi Wu<1258552199@qq.com>.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
+#ifdef GOBOT_HAS_MUJOCO
+#include <mujoco/mujoco.h>
+#endif
+
+#include "gobot/core/object.hpp"
+#include "gobot/physics/physics_scene_compiler.hpp"
+#include "gobot/physics/physics_server.hpp"
+#include "gobot/scene/collision_shape_3d.hpp"
+#include "gobot/scene/joint_3d.hpp"
+#include "gobot/scene/link_3d.hpp"
+#include "gobot/scene/node_3d.hpp"
+#include "gobot/scene/physics_settings.hpp"
+#include "gobot/scene/resources/box_shape_3d.hpp"
+#include "gobot/scene/resources/sensor_noise_model.hpp"
+#include "gobot/scene/rigid_body_3d.hpp"
+#include "gobot/scene/robot_3d.hpp"
+#include "gobot/scene/scene_descriptor.hpp"
+#include "gobot/scene/scene_initializer.hpp"
+#include "gobot/scene/sensor_3d.hpp"
+#include "gobot/scene/terrain_3d.hpp"
+#include "gobot/simulation/scene_bundle_runtime.hpp"
+#include "gobot/simulation/simulation_server.hpp"
+
+namespace {
+
+using namespace gobot;
+
+struct SceneInitGuard {
+    SceneInitGuard() { SceneInitializer::Init(); }
+    ~SceneInitGuard() { SceneInitializer::Destroy(); }
+};
+
+struct TempDirGuard {
+    std::filesystem::path dir;
+    explicit TempDirGuard(const std::string& tag) {
+        std::string suffix = tag;
+#ifndef _WIN32
+        suffix += "_" + std::to_string(static_cast<long>(::getpid()));
+#endif
+        dir = std::filesystem::temp_directory_path() / ("gobot_s47c1a_" + suffix);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir);
+    }
+    ~TempDirGuard() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+bool BuildWorldFromScene(const Ref<PhysicsWorld>& world,
+                         const Node* root,
+                         bool zero_default_gains = false) {
+    CompiledPhysicsScene compiled;
+    std::string error;
+    if (!PhysicsSceneCompiler::Compile(root, &compiled, &error)) {
+        ADD_FAILURE() << "PhysicsSceneCompiler::Compile failed: " << error;
+        return false;
+    }
+    if (compiled.snapshot.authored_world_settings.has_value()) {
+        PhysicsWorldSettings settings = *compiled.snapshot.authored_world_settings;
+        if (zero_default_gains) {
+            settings.default_joint_gains = {0.0, 0.0, 0.0, 0.0};
+        }
+        world->SetSettings(settings);
+    }
+    return world->Build(std::move(compiled.snapshot));
+}
+
+bool ExportSceneBundle(Node3D* root, const std::filesystem::path& bundle_dir, std::string* out_error = nullptr) {
+    ReadOnlySceneExportOptions opts;
+    opts.require_double_precision = true;
+    opts.include_compiled_mujoco_artifact = true;
+    opts.require_authored_stable_ids = true;
+    opts.check_initial_self_contacts = false;
+    ReadOnlySceneExportResult exported =
+            ReadOnlySceneExtractor::Extract(root, "res://s47c1a_fixture.jscn", opts);
+    if (!exported.ok) {
+        if (out_error) *out_error = exported.error;
+        return false;
+    }
+    ReadOnlySceneBundleWriteOptions wopts;
+    wopts.overwrite_existing = true;
+    return ReadOnlySceneExtractor::WriteBundle(exported, bundle_dir.string(), out_error, wopts);
+}
+
+Node3D* CreateTwoJointCtrlFixture() {
+    auto* root = Object::New<Node3D>();
+    root->SetName("CtrlFixture");
+    root->SetStableId("ctrl_fixture");
+
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetFixedTimeStep(0.002);
+    ps->SetGravity(Vector3::Zero());
+    root->AddChild(ps);
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("ctrl_bot");
+    robot->SetStableId("ctrl_bot");
+    root->AddChild(robot);
+
+    auto* base = Object::New<Link3D>();
+    base->SetName("base");
+    base->SetStableId("base");
+    base->SetHasInertial(true);
+    base->SetMass(5.0);
+    base->SetInertiaDiagonal({0.1, 0.1, 0.1});
+    robot->AddChild(base);
+
+    // Joint A: Position drive at q0=0.6, v0=0.0 => equilibrium effort == 0.0 N*m
+    auto* arm_a = Object::New<Link3D>();
+    arm_a->SetName("arm_a");
+    arm_a->SetStableId("arm_a");
+    arm_a->SetPosition({0.4, 0.0, 0.0});
+    arm_a->SetHasInertial(true);
+    arm_a->SetMass(1.5);
+    arm_a->SetInertiaDiagonal({0.05, 0.05, 0.05});
+    base->AddChild(arm_a);
+
+    auto* joint_a = Object::New<Joint3D>();
+    joint_a->SetName("joint_a");
+    joint_a->SetStableId("joint_a");
+    joint_a->SetJointType(JointType::Revolute);
+    joint_a->SetParentLink("base");
+    joint_a->SetChildLink("arm_a");
+    joint_a->SetAxis({0.0, 1.0, 0.0});
+    joint_a->SetLowerLimit(-3.14);
+    joint_a->SetUpperLimit(3.14);
+    joint_a->SetDriveMode(JointDriveMode::Position);
+    joint_a->SetDriveStiffness(200.0);
+    joint_a->SetDriveDamping(15.0);
+    joint_a->SetEffortLimit(50.0);
+    joint_a->SetJointReferencePosition(0.0);
+    joint_a->SetInitialPosition(0.6);
+    joint_a->SetInitialVelocity(0.0);
+    arm_a->AddChild(joint_a);
+
+    // Joint B: Position drive at q0=0.4, v0=2.0, kv=15 => legitimate non-zero damping effort == -30.0 N*m
+    auto* arm_b = Object::New<Link3D>();
+    arm_b->SetName("arm_b");
+    arm_b->SetStableId("arm_b");
+    arm_b->SetPosition({-0.4, 0.0, 0.0});
+    arm_b->SetHasInertial(true);
+    arm_b->SetMass(1.5);
+    arm_b->SetInertiaDiagonal({0.05, 0.05, 0.05});
+    base->AddChild(arm_b);
+
+    auto* joint_b = Object::New<Joint3D>();
+    joint_b->SetName("joint_b");
+    joint_b->SetStableId("joint_b");
+    joint_b->SetJointType(JointType::Revolute);
+    joint_b->SetParentLink("base");
+    joint_b->SetChildLink("arm_b");
+    joint_b->SetAxis({0.0, 1.0, 0.0});
+    joint_b->SetLowerLimit(-3.14);
+    joint_b->SetUpperLimit(3.14);
+    joint_b->SetDriveMode(JointDriveMode::Position);
+    joint_b->SetDriveStiffness(200.0);
+    joint_b->SetDriveDamping(15.0);
+    joint_b->SetEffortLimit(50.0);
+    joint_b->SetJointReferencePosition(0.0);
+    joint_b->SetInitialPosition(0.4);
+    joint_b->SetInitialVelocity(2.0);
+    arm_b->AddChild(joint_b);
+
+    auto* imu_a = Object::New<IMUSensor3D>();
+    imu_a->SetName("imu_a");
+    imu_a->SetStableId("imu_a");
+    arm_a->AddChild(imu_a);
+
+    return root;
+}
+
+Node3D* CreateMultiSensorNoisyFixture() {
+    auto* root = Object::New<Node3D>();
+    root->SetName("NoisySensorFixture");
+    root->SetStableId("noisy_sensor_fixture");
+
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetFixedTimeStep(0.01);
+    ps->SetGravity({0.0, 0.0, -9.81});
+    root->AddChild(ps);
+
+    auto* terrain = Object::New<Terrain3D>();
+    terrain->SetName("ground");
+    terrain->SetStableId("ground");
+    terrain->AddBox({0.0, 0.0, -0.1}, {4.0, 4.0, 0.2});
+    root->AddChild(terrain);
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("sensor_bot");
+    robot->SetStableId("sensor_bot");
+    root->AddChild(robot);
+
+    auto* base = Object::New<Link3D>();
+    base->SetName("base");
+    base->SetStableId("base");
+    base->SetPosition({0.0, 0.0, 1.0});
+    base->SetHasInertial(true);
+    base->SetMass(2.0);
+    base->SetInertiaDiagonal({0.05, 0.05, 0.05});
+    robot->AddChild(base);
+
+    auto* free_joint = Object::New<Joint3D>();
+    free_joint->SetName("root_free");
+    free_joint->SetStableId("root_free");
+    free_joint->SetJointType(JointType::Floating);
+    free_joint->SetChildLink("base");
+    base->AddChild(free_joint);
+
+    auto make_noise = [](int seed) {
+        auto noise = MakeRef<SensorNoiseModel>();
+        noise->SetWhiteNoiseStddev(0.01);
+        noise->SetBiasMean(0.02);
+        noise->SetBiasStddev(0.005);
+        noise->SetRandomWalkStddev(0.08);
+        noise->SetSeedOffset(seed);
+        return noise;
+    };
+
+    auto* imu = Object::New<IMUSensor3D>();
+    imu->SetName("imu");
+    imu->SetStableId("imu");
+    imu->SetNoiseModel(make_noise(11));
+    base->AddChild(imu);
+
+    auto* angmom = Object::New<AngularMomentumSensor3D>();
+    angmom->SetName("angmom");
+    angmom->SetStableId("angmom");
+    angmom->SetNoiseModel(make_noise(13));
+    base->AddChild(angmom);
+
+    auto* contact = Object::New<ContactSensor3D>();
+    contact->SetName("contact");
+    contact->SetStableId("contact");
+    contact->SetRadius(0.05);
+    contact->SetMinThreshold(0.5);
+    contact->SetMaxThreshold(100.0);
+    base->AddChild(contact);
+
+    auto* height = Object::New<TerrainHeightSensor3D>();
+    height->SetName("height");
+    height->SetStableId("height");
+    height->SetSampleOffsets({{0.0, 0.0, 0.0}});
+    height->SetMaxDistance(3.0);
+    height->SetNoiseModel(make_noise(17));
+    base->AddChild(height);
+
+    auto* loose_ray = Object::New<RayCastSensor3D>();
+    loose_ray->SetName("loose_ray");
+    loose_ray->SetStableId("loose_ray");
+    loose_ray->SetPosition({0.5, 0.0, 1.0});
+    loose_ray->SetSampleOffsets({{0.0, 0.0, 0.0}});
+    loose_ray->SetRayDirection({0.0, 0.0, -1.0});
+    loose_ray->SetMaxDistance(3.0);
+    loose_ray->SetNoiseModel(make_noise(23));
+    root->AddChild(loose_ray);
+
+    return root;
+}
+
+Node3D* CreateSpringAccelerometerFixture(double dt = 0.01, double decimated_period = 0.02) {
+    auto* root = Object::New<Node3D>();
+    root->SetName("SpringAccelFixture");
+    root->SetStableId("spring_accel_fixture");
+
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetFixedTimeStep(dt);
+    ps->SetGravity(Vector3::Zero());
+    ps->SetIntegrator(PhysicsIntegratorType::Euler);
+    root->AddChild(ps);
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("spring_bot");
+    robot->SetStableId("spring_bot");
+    root->AddChild(robot);
+
+    auto* base = Object::New<Link3D>();
+    base->SetName("base");
+    base->SetStableId("base");
+    base->SetHasInertial(true);
+    base->SetMass(10.0);
+    base->SetInertiaDiagonal({1.0, 1.0, 1.0});
+    robot->AddChild(base);
+
+    auto* mass_link = Object::New<Link3D>();
+    mass_link->SetName("mass");
+    mass_link->SetStableId("mass");
+    mass_link->SetHasInertial(true);
+    mass_link->SetMass(1.0);
+    mass_link->SetInertiaDiagonal({1.0, 1.0, 1.0});
+    base->AddChild(mass_link);
+
+    auto* slide = Object::New<Joint3D>();
+    slide->SetName("slide_x");
+    slide->SetStableId("slide_x");
+    slide->SetJointType(JointType::Prismatic);
+    slide->SetParentLink("base");
+    slide->SetChildLink("mass");
+    slide->SetAxis({1.0, 0.0, 0.0});
+    slide->SetLowerLimit(-5.0);
+    slide->SetUpperLimit(5.0);
+    slide->SetDriveMode(JointDriveMode::Position);
+    slide->SetDriveStiffness(100.0);
+    slide->SetDriveDamping(0.0);
+    slide->SetEffortLimit(1000.0);
+    slide->SetJointReferencePosition(0.0);
+    slide->SetInitialPosition(1.0);
+    slide->SetInitialVelocity(0.0);
+    mass_link->AddChild(slide);
+
+    auto* imu = Object::New<IMUSensor3D>();
+    imu->SetName("mass_imu");
+    imu->SetStableId("mass_imu");
+    mass_link->AddChild(imu);
+
+    auto* imu_decimated = Object::New<IMUSensor3D>();
+    imu_decimated->SetName("mass_imu_decimated");
+    imu_decimated->SetStableId("mass_imu_decimated");
+    imu_decimated->SetSensorPeriod(decimated_period);
+    mass_link->AddChild(imu_decimated);
+
+    return root;
+}
+
+Node3D* CreateFloatingBoxFixture() {
+    auto* root = Object::New<Node3D>();
+    root->SetName("FloatingBoxFixture");
+    root->SetStableId("floating_box_fixture");
+
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetFixedTimeStep(0.01);
+    ps->SetGravity(Vector3::Zero());
+    ps->SetIntegrator(PhysicsIntegratorType::Euler);
+    root->AddChild(ps);
+
+    auto* box = Object::New<RigidBody3D>();
+    box->SetName("box");
+    box->SetStableId("box");
+    box->SetPosition({0.0, 0.0, 1.0});
+    box->SetMass(1.0);
+    box->SetInertiaDiagonal({0.1, 0.1, 0.1});
+    auto* col = Object::New<CollisionShape3D>();
+    col->SetName("col");
+    col->SetStableId("col");
+    auto shape = MakeRef<BoxShape3D>();
+    shape->SetSize({0.2, 0.2, 0.2});
+    col->SetShape(shape);
+    box->AddChild(col);
+    root->AddChild(box);
+
+    return root;
+}
+
+Node3D* CreateContactThresholdFixture() {
+    auto* root = Object::New<Node3D>();
+    root->SetName("ContactThresholdFixture");
+    root->SetStableId("contact_threshold_fixture");
+
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetFixedTimeStep(0.002);
+    ps->SetGravity({0.0, 0.0, -9.81});
+    root->AddChild(ps);
+
+    auto* floor = Object::New<CollisionShape3D>();
+    floor->SetName("floor");
+    floor->SetStableId("floor");
+    floor->SetPosition({0.0, 0.0, -0.05});
+    auto floor_box = MakeRef<BoxShape3D>();
+    floor_box->SetSize({4.0, 4.0, 0.1});
+    floor->SetShape(floor_box);
+    root->AddChild(floor);
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("block_bot");
+    robot->SetStableId("block_bot");
+    root->AddChild(robot);
+
+    auto* block = Object::New<Link3D>();
+    block->SetName("block");
+    block->SetStableId("block");
+    block->SetPosition({0.0, 0.0, 0.10});
+    block->SetHasInertial(true);
+    block->SetMass(1.0);
+    block->SetInertiaDiagonal({0.02, 0.02, 0.02});
+    auto* block_col = Object::New<CollisionShape3D>();
+    block_col->SetName("block_col");
+    block_col->SetStableId("block_col");
+    auto block_box = MakeRef<BoxShape3D>();
+    block_box->SetSize({0.2, 0.2, 0.2});
+    block_col->SetShape(block_box);
+    block->AddChild(block_col);
+
+    auto* free_joint = Object::New<Joint3D>();
+    free_joint->SetName("block_free");
+    free_joint->SetStableId("block_free");
+    free_joint->SetJointType(JointType::Floating);
+    free_joint->SetChildLink("block");
+    block->AddChild(free_joint);
+
+    // Weight is ~9.81 N: low_thresh (2 N) passes, high_thresh (20 N) must clamp to 0.0 N.
+    auto* low_thresh = Object::New<ContactSensor3D>();
+    low_thresh->SetName("contact_low_thresh");
+    low_thresh->SetStableId("contact_low_thresh");
+    low_thresh->SetPosition({0.0, 0.0, -0.10});
+    low_thresh->SetRadius(0.15);
+    low_thresh->SetMinThreshold(2.0);
+    low_thresh->SetMaxThreshold(100.0);
+    block->AddChild(low_thresh);
+
+    auto* high_thresh = Object::New<ContactSensor3D>();
+    high_thresh->SetName("contact_high_thresh");
+    high_thresh->SetStableId("contact_high_thresh");
+    high_thresh->SetPosition({0.0, 0.0, -0.10});
+    high_thresh->SetRadius(0.15);
+    high_thresh->SetMinThreshold(20.0);
+    high_thresh->SetMaxThreshold(100.0);
+    block->AddChild(high_thresh);
+
+    robot->AddChild(block);
+    return root;
+}
+
+} // namespace
+
+TEST(TestSensorTimingAndResetIsolation, live_vs_bundle_initial_ctrl_and_dynamics_reference_parity) {
+#ifdef GOBOT_HAS_MUJOCO
+    SceneInitGuard init_guard;
+    TempDirGuard tmp("ctrl_parity");
+    Node3D* root = CreateTwoJointCtrlFixture();
+
+    std::string export_error;
+    ASSERT_TRUE(ExportSceneBundle(root, tmp.dir, &export_error)) << export_error;
+
+    PhysicsServer physics_server;
+    Ref<PhysicsWorld> live_world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu);
+    ASSERT_TRUE(BuildWorldFromScene(live_world, root)) << live_world->GetLastError();
+    ASSERT_TRUE(live_world->ConfigureEnvironmentBatch(2)) << live_world->GetLastError();
+
+    SceneBundleRuntime bundle_rt;
+    SceneBundleRuntimeLoadOptions opts;
+    opts.allow_f32_preview = false;
+    const auto load_res = bundle_rt.Load(tmp.dir.string(), opts);
+    ASSERT_TRUE(load_res.ok) << load_res.error;
+
+    auto verify_t0 = [&](const PhysicsSceneState& st,
+                         const PhysicsGeneralizedState& gen,
+                         const PhysicsGeneralizedState& ref_bundle_gen,
+                         const BundleRuntimeObservation& ref_bundle_obs,
+                         const std::string& label) {
+        SCOPED_TRACE(label);
+        EXPECT_EQ(st.physics_tick, 0u);
+        EXPECT_DOUBLE_EQ(st.simulation_time_s, 0.0);
+        EXPECT_FALSE(st.has_step_interval);
+        EXPECT_DOUBLE_EQ(st.dynamics_interval_start_time_s, 0.0);
+        EXPECT_DOUBLE_EQ(st.dynamics_interval_end_time_s, 0.0);
+
+        ASSERT_EQ(gen.ctrl.size(), ref_bundle_gen.ctrl.size());
+        for (std::size_t i = 0; i < gen.ctrl.size(); ++i) {
+            EXPECT_DOUBLE_EQ(gen.ctrl[i], ref_bundle_gen.ctrl[i]) << "ctrl[" << i << "]";
+        }
+        ASSERT_EQ(st.robots[0].joints.size(), 2u);
+        ASSERT_EQ(ref_bundle_obs.robots[0].joints.size(), 2u);
+
+        // Joint A: q0=0.6, v0=0.0, ctrl=0.6 -> exact analytical effort = 0.0 N*m
+        EXPECT_NEAR(st.robots[0].joints[0].effort, 0.0, 1e-12);
+        EXPECT_NEAR(ref_bundle_obs.robots[0].joints[0].effort, 0.0, 1e-12);
+
+        // Joint B: q0=0.4, v0=2.0, ctrl=0.4, kv=15 -> legitimate non-zero damping effort = -30.0 N*m
+        EXPECT_NEAR(st.robots[0].joints[1].effort, -30.0, 1e-9);
+        EXPECT_NEAR(ref_bundle_obs.robots[0].joints[1].effort, -30.0, 1e-9);
+        EXPECT_NEAR(st.robots[0].joints[1].effort, ref_bundle_obs.robots[0].joints[1].effort, 1e-12);
+
+        ASSERT_EQ(gen.qacc.size(), ref_bundle_gen.qacc.size());
+        for (std::size_t i = 0; i < gen.qacc.size(); ++i) {
+            EXPECT_NEAR(gen.qacc[i], ref_bundle_gen.qacc[i], 1e-12) << "qacc[" << i << "]";
+        }
+    };
+
+    PhysicsGeneralizedState live_gen0;
+    PhysicsGeneralizedState bundle_gen;
+    ASSERT_TRUE(live_world->QueryGeneralizedState(&live_gen0, 0));
+    ASSERT_TRUE(bundle_rt.QueryGeneralizedState(&bundle_gen));
+    const BundleRuntimeObservation bundle_obs = bundle_rt.GetObservation();
+
+    verify_t0(live_world->GetSceneState(), live_gen0, bundle_gen, bundle_obs, "Build env 0");
+
+    // Step and then verify Reset() and ResetEnvironment(1) restore identical t=0 ctrl/effort/qacc.
+    ASSERT_TRUE(live_world->SetEnvironmentJointControl(0, "ctrl_bot", "joint_a", PhysicsJointControlMode::Position, -0.5));
+    ASSERT_TRUE(live_world->SetEnvironmentJointControl(1, "ctrl_bot", "joint_a", PhysicsJointControlMode::Position, 1.1));
+    ASSERT_TRUE(live_world->StepEnvironmentBatch(0.002, 5, 2));
+
+    live_world->Reset();
+    ASSERT_TRUE(live_world->ResetEnvironment(1));
+    PhysicsGeneralizedState reset_gen0;
+    PhysicsGeneralizedState reset_gen1;
+    ASSERT_TRUE(live_world->QueryGeneralizedState(&reset_gen0, 0));
+    ASSERT_TRUE(live_world->QueryGeneralizedState(&reset_gen1, 1));
+    verify_t0(live_world->GetSceneState(), reset_gen0, bundle_gen, bundle_obs, "Reset env 0");
+    verify_t0(*live_world->GetEnvironmentState(1), reset_gen1, bundle_gen, bundle_obs, "ResetEnvironment(1)");
+
+    Object::Delete(root);
+#else
+    GTEST_SKIP() << "MuJoCo backend unavailable";
+#endif
+}
+
+TEST(TestSensorTimingAndResetIsolation, initial_single_sample_zero_elapsed_random_walk_and_reset_determinism) {
+#ifdef GOBOT_HAS_MUJOCO
+    SceneInitGuard init_guard;
+    Node3D* root = CreateMultiSensorNoisyFixture();
+
+    PhysicsServer physics_server;
+    Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu);
+    ASSERT_TRUE(BuildWorldFromScene(world, root, /*zero_default_gains=*/true)) << world->GetLastError();
+
+    auto check_initial_t0 = [](const PhysicsSceneState& st, const std::string& label) {
+        SCOPED_TRACE(label);
+        EXPECT_EQ(st.physics_tick, 0u);
+        EXPECT_DOUBLE_EQ(st.simulation_time_s, 0.0);
+        EXPECT_FALSE(st.has_step_interval);
+        ASSERT_EQ(st.robots.size(), 1u);
+        ASSERT_EQ(st.robots[0].sensors.size(), 4u);
+        for (const PhysicsSensorState& s : st.robots[0].sensors) {
+            EXPECT_EQ(s.sample_count, 1u) << "sensor=" << s.sensor_name;
+            EXPECT_EQ(s.sample_tick, 0u) << "sensor=" << s.sensor_name;
+            EXPECT_DOUBLE_EQ(s.timestamp, 0.0) << "sensor=" << s.sensor_name;
+            EXPECT_DOUBLE_EQ(s.sample_time_s, 0.0) << "sensor=" << s.sensor_name;
+            EXPECT_TRUE(s.valid) << "sensor=" << s.sensor_name;
+            EXPECT_DOUBLE_EQ(s.state_time_s, 0.0) << "sensor=" << s.sensor_name;
+            EXPECT_DOUBLE_EQ(s.dynamics_interval_start_time_s, 0.0) << "sensor=" << s.sensor_name;
+            EXPECT_DOUBLE_EQ(s.dynamics_interval_end_time_s, 0.0) << "sensor=" << s.sensor_name;
+            for (std::size_t c = 0; c < s.noise_random_walk.size(); ++c) {
+                EXPECT_DOUBLE_EQ(s.noise_random_walk[c], 0.0)
+                        << "sensor=" << s.sensor_name << " ch=" << c;
+            }
+        }
+        ASSERT_EQ(st.loose_sensors.size(), 1u);
+        const PhysicsSensorState& loose = st.loose_sensors[0];
+        EXPECT_EQ(loose.sample_count, 1u);
+        EXPECT_EQ(loose.sample_tick, 0u);
+        EXPECT_DOUBLE_EQ(loose.timestamp, 0.0);
+        EXPECT_DOUBLE_EQ(loose.sample_time_s, 0.0);
+        EXPECT_TRUE(loose.valid);
+        for (double w : loose.noise_random_walk) {
+            EXPECT_DOUBLE_EQ(w, 0.0);
+        }
+    };
+
+    const PhysicsSceneState build_t0 = world->GetSceneState();
+    check_initial_t0(build_t0, "after Build()");
+
+    // Verify explicit ResetLinkState teleport resamples (1 -> 2) with zero random-walk drift at dt=0.
+    const Ref<PhysicsRuntimeCheckpoint> t0_ckpt = world->CaptureCheckpoint();
+    ASSERT_TRUE(t0_ckpt.IsValid());
+    ASSERT_TRUE(world->ResetLinkState("sensor_bot", "base", {0.0, 0.0, 1.4}));
+    {
+        const PhysicsSceneState& teleported = world->GetSceneState();
+        EXPECT_EQ(teleported.robots[0].sensors[0].sample_count, 2u);
+        EXPECT_EQ(teleported.robots[0].sensors[3].sample_count, 2u);
+        EXPECT_NE(teleported.robots[0].sensors[3].values[0], build_t0.robots[0].sensors[3].values[0]);
+        for (double w : teleported.robots[0].sensors[0].noise_random_walk) {
+            EXPECT_DOUBLE_EQ(w, 0.0);
+        }
+        for (double w : teleported.robots[0].sensors[3].noise_random_walk) {
+            EXPECT_DOUBLE_EQ(w, 0.0);
+        }
+    }
+    ASSERT_TRUE(world->RestoreCheckpoint(t0_ckpt));
+    check_initial_t0(world->GetSceneState(), "after RestoreCheckpoint(t0)");
+
+    // Run 3 consecutive episodes across Reset() and verify bit-exact sensor trajectories.
+    std::vector<std::vector<double>> ep0_imu;
+    std::vector<std::vector<double>> ep0_angmom;
+    std::vector<std::vector<double>> ep0_height;
+    std::vector<std::vector<double>> ep0_loose;
+    for (int step = 0; step < 5; ++step) {
+        ASSERT_TRUE(world->Step(0.01).completed);
+        const PhysicsSceneState& st = world->GetSceneState();
+        EXPECT_EQ(st.physics_tick, static_cast<std::uint64_t>(step + 1));
+        EXPECT_EQ(st.robots[0].sensors[0].sample_count, static_cast<std::uint64_t>(step + 2));
+        EXPECT_EQ(st.robots[0].sensors[0].sample_tick, static_cast<std::uint64_t>(step + 1));
+        ep0_imu.push_back(st.robots[0].sensors[0].values);
+        ep0_angmom.push_back(st.robots[0].sensors[1].values);
+        ep0_height.push_back(st.robots[0].sensors[3].values);
+        ep0_loose.push_back(st.loose_sensors[0].values);
+    }
+
+    for (int episode = 1; episode <= 2; ++episode) {
+        world->Reset();
+        const PhysicsSceneState reset_t0 = world->GetSceneState();
+        check_initial_t0(reset_t0, "after Reset() episode " + std::to_string(episode));
+        EXPECT_EQ(reset_t0.robots[0].sensors[0].values, build_t0.robots[0].sensors[0].values);
+        EXPECT_EQ(reset_t0.robots[0].sensors[1].values, build_t0.robots[0].sensors[1].values);
+        EXPECT_EQ(reset_t0.robots[0].sensors[3].values, build_t0.robots[0].sensors[3].values);
+        EXPECT_EQ(reset_t0.loose_sensors[0].values, build_t0.loose_sensors[0].values);
+
+        for (int step = 0; step < 5; ++step) {
+            ASSERT_TRUE(world->Step(0.01).completed);
+            const PhysicsSceneState& st = world->GetSceneState();
+            EXPECT_EQ(st.robots[0].sensors[0].values, ep0_imu[step]) << "ep=" << episode << " step=" << step;
+            EXPECT_EQ(st.robots[0].sensors[1].values, ep0_angmom[step]) << "ep=" << episode << " step=" << step;
+            EXPECT_EQ(st.robots[0].sensors[3].values, ep0_height[step]) << "ep=" << episode << " step=" << step;
+            EXPECT_EQ(st.loose_sensors[0].values, ep0_loose[step]) << "ep=" << episode << " step=" << step;
+        }
+    }
+
+    // Also verify ConfigureEnvironmentBatch(2) + ResetEnvironment(1) yields single initial sample.
+    ASSERT_TRUE(world->ConfigureEnvironmentBatch(2));
+    check_initial_t0(*world->GetEnvironmentState(0), "batch env 0");
+    check_initial_t0(*world->GetEnvironmentState(1), "batch env 1");
+    ASSERT_TRUE(world->StepEnvironmentBatch(0.01, 3, 2));
+    ASSERT_TRUE(world->ResetEnvironment(1));
+    check_initial_t0(*world->GetEnvironmentState(1), "after ResetEnvironment(1)");
+    EXPECT_EQ(world->GetEnvironmentState(0)->physics_tick, 3u);
+
+    Object::Delete(root);
+#else
+    GTEST_SKIP() << "MuJoCo backend unavailable";
+#endif
+}
+
+TEST(TestSensorTimingAndResetIsolation, spring_accelerometer_state_vs_interval_timing_contract) {
+#ifdef GOBOT_HAS_MUJOCO
+    SceneInitGuard init_guard;
+    Node3D* root = CreateSpringAccelerometerFixture(0.01, 0.02);
+
+    PhysicsServer physics_server;
+    Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu);
+    ASSERT_TRUE(BuildWorldFromScene(world, root, /*zero_default_gains=*/true)) << world->GetLastError();
+
+    // At t=0.00 (Build): authoritative ctrl == 1.0 -> equilibrium acceleration == 0.0, instantaneous forward [0, 0].
+    {
+        const PhysicsSceneState& s0 = world->GetSceneState();
+        EXPECT_EQ(s0.physics_tick, 0u);
+        EXPECT_DOUBLE_EQ(s0.simulation_time_s, 0.0);
+        EXPECT_FALSE(s0.has_step_interval);
+        const PhysicsSensorState& imu0 = s0.robots[0].sensors[0];
+        const PhysicsSensorState& dec0 = s0.robots[0].sensors[1];
+        EXPECT_EQ(imu0.timing_domain, PhysicsSensorTimingDomain::MixedStateAndStepDynamics);
+        EXPECT_EQ(imu0.sample_count, 1u);
+        EXPECT_EQ(imu0.sample_tick, 0u);
+        EXPECT_DOUBLE_EQ(imu0.sample_time_s, 0.0);
+        EXPECT_DOUBLE_EQ(imu0.state_time_s, 0.0);
+        EXPECT_DOUBLE_EQ(imu0.dynamics_interval_start_time_s, 0.0);
+        EXPECT_DOUBLE_EQ(imu0.dynamics_interval_end_time_s, 0.0);
+        EXPECT_NEAR(imu0.values[10], 0.0, 1e-12);
+        EXPECT_EQ(dec0.sample_count, 1u);
+        EXPECT_EQ(dec0.sample_tick, 0u);
+    }
+
+    // Command spring equilibrium target to 0.0 so F = -100 * x on m = 1 kg.
+    ASSERT_TRUE(world->SetJointControl("spring_bot", "slide_x", PhysicsJointControlMode::Position, 0.0));
+
+    // Step 1: [0.00, 0.01] under Euler integration.
+    ASSERT_TRUE(world->Step(0.01).completed);
+    const PhysicsSceneState& s1 = world->GetSceneState();
+    const double x1 = s1.robots[0].joints[0].position;
+    const double v1 = s1.robots[0].joints[0].velocity;
+    const PhysicsSensorState& imu1 = s1.robots[0].sensors[0];
+    const PhysicsSensorState& dec1 = s1.robots[0].sensors[1];
+
+    // Scene clock & dynamics interval contract:
+    EXPECT_EQ(s1.physics_tick, 1u);
+    EXPECT_NEAR(s1.simulation_time_s, 0.01, 1e-12);
+    EXPECT_TRUE(s1.has_step_interval);
+    EXPECT_NEAR(s1.dynamics_interval_start_time_s, 0.0, 1e-12);
+    EXPECT_NEAR(s1.dynamics_interval_end_time_s, 0.01, 1e-12);
+
+    // State at t=0.01: x1 = 0.99 m, v1 = -1.0 m/s, velocimeter = -1.0 m/s.
+    EXPECT_NEAR(x1, 0.99, 1e-12);
+    EXPECT_NEAR(v1, -1.0, 1e-12);
+    EXPECT_EQ(imu1.timing_domain, PhysicsSensorTimingDomain::MixedStateAndStepDynamics);
+    EXPECT_EQ(imu1.sample_count, 2u);
+    EXPECT_EQ(imu1.sample_tick, 1u);
+    EXPECT_NEAR(imu1.sample_time_s, 0.01, 1e-12);
+    EXPECT_NEAR(imu1.timestamp, 0.01, 1e-12);
+    EXPECT_NEAR(imu1.state_time_s, 0.01, 1e-12);
+    EXPECT_NEAR(imu1.dynamics_interval_start_time_s, 0.0, 1e-12);
+    EXPECT_NEAR(imu1.dynamics_interval_end_time_s, 0.01, 1e-12);
+    EXPECT_NEAR(imu1.values[7], -1.0, 1e-12);
+    // Completed-step interval [0.00, 0.01] acceleration = (v1 - v0)/dt = -100.0 m/s^2,
+    // NOT instantaneous mj_forward at x1=0.99 (-99.0 m/s^2).
+    EXPECT_NEAR(imu1.values[10], -100.0, 1e-12);
+
+    // Decimated IMU (period=0.02 s) MUST hold its t=0 sample completely unchanged on tick 1 (t=0.01)!
+    EXPECT_EQ(dec1.sample_count, 1u);
+    EXPECT_EQ(dec1.sample_tick, 0u);
+    EXPECT_DOUBLE_EQ(dec1.sample_time_s, 0.0);
+    EXPECT_DOUBLE_EQ(dec1.state_time_s, 0.0);
+    EXPECT_DOUBLE_EQ(dec1.dynamics_interval_start_time_s, 0.0);
+    EXPECT_DOUBLE_EQ(dec1.dynamics_interval_end_time_s, 0.0);
+    EXPECT_NEAR(dec1.values[7], 0.0, 1e-12);
+    EXPECT_NEAR(dec1.values[10], 0.0, 1e-12);
+
+    // Independent MuJoCo reference at (x1=0.99, v1=-1.0, ctrl=0.0) confirms instantaneous mj_forward = -99.0 m/s^2.
+    const char* ref_xml = R"(
+<mujoco>
+  <option timestep="0.01" gravity="0 0 0" integrator="Euler"/>
+  <worldbody>
+    <body name="mass">
+      <joint name="slide_x" type="slide" axis="1 0 0"/>
+      <inertial pos="0 0 0" mass="1" diaginertia="1 1 1"/>
+      <site name="imu_site" pos="0 0 0"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="slide_x_position" joint="slide_x" kp="100"/>
+  </actuator>
+  <sensor>
+    <accelerometer name="acc" site="imu_site"/>
+  </sensor>
+</mujoco>)";
+    char err[256] = {};
+    mjSpec* spec = mj_parseXMLString(ref_xml, nullptr, err, sizeof(err));
+    ASSERT_NE(spec, nullptr) << err;
+    mjModel* m = mj_compile(spec, nullptr);
+    ASSERT_NE(m, nullptr);
+    mjData* d = mj_makeData(m);
+    ASSERT_NE(d, nullptr);
+    d->qpos[0] = x1;
+    d->qvel[0] = v1;
+    d->ctrl[0] = 0.0;
+    mj_forward(m, d);
+    EXPECT_NEAR(d->sensordata[0], -99.0, 1e-12);
+    EXPECT_GT(std::abs(imu1.values[10] - d->sensordata[0]), 0.99);
+    mj_deleteData(d);
+    mj_deleteModel(m);
+    mj_deleteSpec(spec);
+
+    // Step 2: [0.01, 0.02] -> decimated IMU now fires at tick 2 (t=0.02), reading v2=-1.99 and a([0.01,0.02])=-99.0!
+    ASSERT_TRUE(world->Step(0.01).completed);
+    const PhysicsSceneState& s2 = world->GetSceneState();
+    const PhysicsSensorState& imu2 = s2.robots[0].sensors[0];
+    const PhysicsSensorState& dec2 = s2.robots[0].sensors[1];
+    EXPECT_EQ(s2.physics_tick, 2u);
+    EXPECT_NEAR(s2.robots[0].joints[0].position, 0.9701, 1e-12);
+    EXPECT_NEAR(s2.robots[0].joints[0].velocity, -1.99, 1e-12);
+    EXPECT_NEAR(imu2.values[7], -1.99, 1e-12);
+    EXPECT_NEAR(imu2.values[10], -99.0, 1e-12);
+    EXPECT_NEAR(imu2.dynamics_interval_start_time_s, 0.01, 1e-12);
+    EXPECT_NEAR(imu2.dynamics_interval_end_time_s, 0.02, 1e-12);
+
+    EXPECT_EQ(dec2.sample_count, 2u);
+    EXPECT_EQ(dec2.sample_tick, 2u);
+    EXPECT_NEAR(dec2.sample_time_s, 0.02, 1e-12);
+    EXPECT_NEAR(dec2.state_time_s, 0.02, 1e-12);
+    EXPECT_NEAR(dec2.dynamics_interval_start_time_s, 0.01, 1e-12);
+    EXPECT_NEAR(dec2.dynamics_interval_end_time_s, 0.02, 1e-12);
+    EXPECT_NEAR(dec2.values[7], -1.99, 1e-12);
+    EXPECT_NEAR(dec2.values[10], -99.0, 1e-12);
+
+    Object::Delete(root);
+
+    // High-frequency sensor_period tolerance check (old CMP_EPSILON=1e-5 triggered early at 0.000495 s!).
+    Node3D* hf_root = CreateSpringAccelerometerFixture(0.000495, 0.0005);
+    Ref<PhysicsWorld> hf_world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu);
+    ASSERT_TRUE(BuildWorldFromScene(hf_world, hf_root)) << hf_world->GetLastError();
+    ASSERT_TRUE(hf_world->Step(0.000495).completed);
+    // t = 0.000495 < 0.0005: decimated sensor MUST NOT fire prematurely!
+    EXPECT_EQ(hf_world->GetSceneState().robots[0].sensors[1].sample_count, 1u);
+    ASSERT_TRUE(hf_world->Step(0.000005).completed);
+    // t = 0.000500 == 0.0005: decimated sensor fires on exact boundary!
+    EXPECT_EQ(hf_world->GetSceneState().robots[0].sensors[1].sample_count, 2u);
+    Object::Delete(hf_root);
+#else
+    GTEST_SKIP() << "MuJoCo backend unavailable";
+#endif
+}
+
+TEST(TestSensorTimingAndResetIsolation, contact_sensor_min_threshold_and_interval_workspace_preserved) {
+#ifdef GOBOT_HAS_MUJOCO
+    SceneInitGuard init_guard;
+    Node3D* root = CreateContactThresholdFixture();
+
+    PhysicsServer physics_server;
+    Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu);
+    ASSERT_TRUE(BuildWorldFromScene(world, root, /*zero_default_gains=*/true)) << world->GetLastError();
+
+    for (int i = 0; i < 40; ++i) {
+        ASSERT_TRUE(world->Step(0.002).completed);
+    }
+
+    const PhysicsSceneState& st = world->GetSceneState();
+    EXPECT_EQ(st.physics_tick, 40u);
+    EXPECT_TRUE(st.has_step_interval);
+    EXPECT_NEAR(st.dynamics_interval_start_time_s, 39 * 0.002, 1e-12);
+    EXPECT_NEAR(st.dynamics_interval_end_time_s, 40 * 0.002, 1e-12);
+    ASSERT_FALSE(st.contacts.empty());
+
+    ASSERT_EQ(st.robots[0].sensors.size(), 2u);
+    const PhysicsSensorState& low_thresh = st.robots[0].sensors[0];
+    const PhysicsSensorState& high_thresh = st.robots[0].sensors[1];
+
+    EXPECT_EQ(low_thresh.timing_domain, PhysicsSensorTimingDomain::CompletedStepInterval);
+    EXPECT_NEAR(low_thresh.dynamics_interval_start_time_s, 39 * 0.002, 1e-12);
+    EXPECT_NEAR(low_thresh.dynamics_interval_end_time_s, 40 * 0.002, 1e-12);
+    EXPECT_NEAR(low_thresh.values[0], 9.81, 0.5);
+
+    // 9.81 N < min_threshold (20 N) => MUST be clamped to 0.0 N!
+    EXPECT_EQ(high_thresh.timing_domain, PhysicsSensorTimingDomain::CompletedStepInterval);
+    EXPECT_DOUBLE_EQ(high_thresh.values[0], 0.0);
+
+    Object::Delete(root);
+#else
+    GTEST_SKIP() << "MuJoCo backend unavailable";
+#endif
+}
+
+TEST(TestSensorTimingAndResetIsolation, multi_env_reset_environment_isolates_external_forces) {
+#ifdef GOBOT_HAS_MUJOCO
+    SceneInitGuard init_guard;
+    Node3D* root = CreateFloatingBoxFixture();
+
+    PhysicsServer physics_server;
+
+    // Part A: Broadcast SetLinkExternalForce followed by ResetEnvironment(3) must clear ONLY env 3,
+    // leaving envs 0, 1, 2 bit-exact with an untouched control world.
+    {
+        Ref<PhysicsWorld> test_world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu);
+        Ref<PhysicsWorld> ctrl_world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu);
+        ASSERT_TRUE(BuildWorldFromScene(test_world, root)) << test_world->GetLastError();
+        ASSERT_TRUE(BuildWorldFromScene(ctrl_world, root)) << ctrl_world->GetLastError();
+        ASSERT_TRUE(test_world->ConfigureEnvironmentBatch(4)) << test_world->GetLastError();
+        ASSERT_TRUE(ctrl_world->ConfigureEnvironmentBatch(4)) << ctrl_world->GetLastError();
+
+        ASSERT_TRUE(test_world->SetLinkExternalForce("box", "box", {0.0, 0.0, 1.0}, {10.0, 0.0, 0.0}));
+        ASSERT_TRUE(ctrl_world->SetLinkExternalForce("box", "box", {0.0, 0.0, 1.0}, {10.0, 0.0, 0.0}));
+
+        ASSERT_TRUE(test_world->StepEnvironmentBatch(0.01, 5, 2));
+        ASSERT_TRUE(ctrl_world->StepEnvironmentBatch(0.01, 5, 2));
+
+        // Reset ONLY environment 3 in test_world.
+        ASSERT_TRUE(test_world->ResetEnvironment(3));
+
+        // Step 5 more ticks on both worlds.
+        ASSERT_TRUE(test_world->StepEnvironmentBatch(0.01, 5, 2));
+        ASSERT_TRUE(ctrl_world->StepEnvironmentBatch(0.01, 5, 2));
+
+        // Env 3 must remain stationary (its pre-reset external force must NOT be re-applied).
+        const PhysicsSceneState* env3 = test_world->GetEnvironmentState(3);
+        ASSERT_NE(env3, nullptr);
+        EXPECT_NEAR(env3->robots[0].links[0].global_transform.translation().x(), 0.0, 1e-12);
+        EXPECT_NEAR(env3->robots[0].links[0].linear_velocity.x(), 0.0, 1e-12);
+        EXPECT_EQ(env3->physics_tick, 5u);
+
+        // Envs 0, 1, 2 must be completely untouched and match ctrl_world bit-for-bit!
+        for (std::size_t env = 0; env < 3; ++env) {
+            const PhysicsSceneState* test_st = test_world->GetEnvironmentState(env);
+            const PhysicsSceneState* ctrl_st = ctrl_world->GetEnvironmentState(env);
+            ASSERT_NE(test_st, nullptr);
+            ASSERT_NE(ctrl_st, nullptr);
+            EXPECT_EQ(test_st->physics_tick, 10u) << "env=" << env;
+            EXPECT_DOUBLE_EQ(test_st->robots[0].links[0].global_transform.translation().x(),
+                             ctrl_st->robots[0].links[0].global_transform.translation().x())
+                    << "env=" << env;
+            EXPECT_DOUBLE_EQ(test_st->robots[0].links[0].linear_velocity.x(),
+                             ctrl_st->robots[0].links[0].linear_velocity.x())
+                    << "env=" << env;
+            EXPECT_GT(test_st->robots[0].links[0].linear_velocity.x(), 0.5) << "env=" << env;
+        }
+    }
+
+    // Part B: Per-environment SetEnvironmentLinkExternalForce / ClearEnvironmentExternalForces /
+    // Reset() (env 0 only) / partial RestoreCheckpoint({2}) isolation!
+    {
+        Ref<PhysicsWorld> world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu);
+        ASSERT_TRUE(BuildWorldFromScene(world, root)) << world->GetLastError();
+        ASSERT_TRUE(world->ConfigureEnvironmentBatch(4)) << world->GetLastError();
+
+        const double forces_x[4] = {10.0, 20.0, -15.0, 30.0};
+        for (std::size_t env = 0; env < 4; ++env) {
+            ASSERT_TRUE(world->SetEnvironmentLinkExternalForce(
+                    env, "box", "box", {0.0, 0.0, 1.0}, {forces_x[env], 0.0, 0.0}));
+        }
+        // Out-of-range environment index must fail cleanly.
+        EXPECT_FALSE(world->SetEnvironmentLinkExternalForce(4, "box", "box", {0.0, 0.0, 1.0}, {1.0, 0.0, 0.0}));
+        EXPECT_FALSE(world->ClearEnvironmentExternalForces(4));
+
+        ASSERT_TRUE(world->StepEnvironmentBatch(0.01, 5, 2));
+        for (std::size_t env = 0; env < 4; ++env) {
+            EXPECT_NEAR(world->GetEnvironmentState(env)->robots[0].links[0].linear_velocity.x(),
+                        forces_x[env] * 0.05,
+                        1e-12)
+                    << "env=" << env;
+        }
+
+        const Ref<PhysicsRuntimeCheckpoint> ckpt = world->CaptureCheckpoint();
+        ASSERT_TRUE(ckpt.IsValid());
+
+        // Clear env 1's force only; Reset() env 0 only; step 5 more ticks.
+        ASSERT_TRUE(world->ClearEnvironmentExternalForces(1));
+        world->Reset(); // Resets env 0 only, must NOT touch env 1, 2, 3!
+        ASSERT_TRUE(world->StepEnvironmentBatch(0.01, 5, 2));
+
+        // Env 0: reset & zero force -> stays at vx == 0.0
+        EXPECT_NEAR(world->GetEnvironmentState(0)->robots[0].links[0].linear_velocity.x(), 0.0, 1e-12);
+        // Env 1: force cleared at tick 5 -> coasts at vx == 20 * 0.05 == 1.0
+        EXPECT_NEAR(world->GetEnvironmentState(1)->robots[0].links[0].linear_velocity.x(), 1.0, 1e-12);
+        // Env 2: untouched -> vx == -15 * 0.10 == -1.5
+        EXPECT_NEAR(world->GetEnvironmentState(2)->robots[0].links[0].linear_velocity.x(), -1.5, 1e-12);
+        // Env 3: untouched -> vx == 30 * 0.10 == 3.0
+        EXPECT_NEAR(world->GetEnvironmentState(3)->robots[0].links[0].linear_velocity.x(), 3.0, 1e-12);
+
+        // Now clear env 2's force, then partially restore ONLY env 2 from ckpt:
+        // env 2 must recover BOTH its tick-5 state AND its -15 N force, while envs 0, 1, 3 stay untouched!
+        ASSERT_TRUE(world->ClearEnvironmentExternalForces(2));
+        ASSERT_TRUE(world->RestoreCheckpoint(ckpt, {2}));
+        EXPECT_NEAR(world->GetEnvironmentState(0)->robots[0].links[0].linear_velocity.x(), 0.0, 1e-12);
+        EXPECT_NEAR(world->GetEnvironmentState(1)->robots[0].links[0].linear_velocity.x(), 1.0, 1e-12);
+        EXPECT_NEAR(world->GetEnvironmentState(2)->robots[0].links[0].linear_velocity.x(), -0.75, 1e-12);
+        EXPECT_NEAR(world->GetEnvironmentState(3)->robots[0].links[0].linear_velocity.x(), 3.0, 1e-12);
+
+        ASSERT_TRUE(world->StepEnvironment(2, 0.01));
+        EXPECT_NEAR(world->GetEnvironmentState(2)->robots[0].links[0].linear_velocity.x(), -0.90, 1e-12);
+        // Envs 0, 1, 3 unchanged by env 2 restore & step.
+        EXPECT_NEAR(world->GetEnvironmentState(3)->robots[0].links[0].linear_velocity.x(), 3.0, 1e-12);
+    }
+
+    Object::Delete(root);
+#else
+    GTEST_SKIP() << "MuJoCo backend unavailable";
+#endif
+}
+
+TEST(TestSensorTimingAndResetIsolation, null_backend_advances_timestamp_and_simulation_server_clocks) {
+    SceneInitGuard init_guard;
+    Node3D* root = CreateMultiSensorNoisyFixture();
+
+    // Part A: NullPhysicsWorld advances simulation_time_s, physics_tick, and sensor timestamps.
+    {
+        PhysicsServer physics_server;
+        Ref<PhysicsWorld> null_world = physics_server.CreateWorld(PhysicsBackendType::Null);
+        ASSERT_TRUE(BuildWorldFromScene(null_world, root)) << null_world->GetLastError();
+
+        const PhysicsSceneState& s0 = null_world->GetSceneState();
+        EXPECT_EQ(s0.physics_tick, 0u);
+        EXPECT_DOUBLE_EQ(s0.simulation_time_s, 0.0);
+        EXPECT_EQ(s0.robots[0].sensors[3].sample_count, 1u);
+        EXPECT_EQ(s0.robots[0].sensors[3].sample_tick, 0u);
+
+        // Zero-dt step must NOT advance tick or spuriously resample.
+        ASSERT_TRUE(null_world->Step(0.0).completed);
+        EXPECT_EQ(null_world->GetSceneState().physics_tick, 0u);
+        EXPECT_EQ(null_world->GetSceneState().robots[0].sensors[3].sample_count, 1u);
+
+        // Positive-dt step advances tick, timestamp, and resamples with real elapsed dt.
+        ASSERT_TRUE(null_world->Step(0.01).completed);
+        const PhysicsSceneState& s1 = null_world->GetSceneState();
+        EXPECT_EQ(s1.physics_tick, 1u);
+        EXPECT_NEAR(s1.simulation_time_s, 0.01, 1e-12);
+        EXPECT_EQ(s1.robots[0].sensors[3].sample_count, 2u);
+        EXPECT_EQ(s1.robots[0].sensors[3].sample_tick, 1u);
+        EXPECT_NEAR(s1.robots[0].sensors[3].sample_time_s, 0.01, 1e-12);
+        EXPECT_NEAR(s1.robots[0].sensors[3].timestamp, 0.01, 1e-12);
+    }
+
+    // Part B: SimulationServer sync + async episode_id, physics_tick, control_tick tracking.
+    {
+        SimulationServer sim(PhysicsBackendType::Null, false);
+        sim.SetPaused(false);
+        ASSERT_TRUE(sim.BuildWorldFromScene(root)) << sim.GetLastError();
+        auto f0 = sim.CaptureStateFrame();
+        ASSERT_NE(f0, nullptr);
+        EXPECT_EQ(f0->episode_id, 0u);
+        EXPECT_EQ(f0->physics_tick, 0u);
+        EXPECT_EQ(f0->control_tick, 0u);
+        EXPECT_EQ(sim.GetEpisodeId(0), 0u);
+
+        ASSERT_TRUE(sim.StepOnce());
+        ASSERT_TRUE(sim.StepOnce());
+        auto f2 = sim.CaptureStateFrame();
+        ASSERT_NE(f2, nullptr);
+        EXPECT_EQ(f2->episode_id, 0u);
+        EXPECT_EQ(f2->physics_tick, 2u);
+        EXPECT_EQ(f2->control_tick, 2u);
+        EXPECT_EQ(f2->tick, 2u);
+
+        ASSERT_TRUE(sim.Reset());
+        auto f_reset = sim.CaptureStateFrame();
+        ASSERT_NE(f_reset, nullptr);
+        EXPECT_EQ(f_reset->episode_id, 1u);
+        EXPECT_EQ(f_reset->physics_tick, 0u);
+        EXPECT_EQ(f_reset->control_tick, 0u);
+        EXPECT_EQ(sim.GetEpisodeId(0), 1u);
+    }
+
+#ifdef GOBOT_HAS_MUJOCO
+    {
+        SimulationServer async_sim(PhysicsBackendType::MuJoCoCpu, false);
+        ASSERT_TRUE(async_sim.SetAsyncSteppingEnabled(true));
+        async_sim.SetPaused(false);
+        ASSERT_TRUE(async_sim.BuildWorldFromScene(root)) << async_sim.GetLastError();
+        const auto wait_idle = [&](int max_iters = 400) {
+            for (int i = 0; i < max_iters && async_sim.IsAsyncOperationPending(); ++i) {
+                async_sim.AdvanceRealtime(0.0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            async_sim.AdvanceRealtime(0.0);
+        };
+        wait_idle();
+        ASSERT_TRUE(async_sim.IsWorldReady());
+        auto af0 = async_sim.CaptureStateFrame();
+        ASSERT_NE(af0, nullptr);
+        EXPECT_EQ(af0->episode_id, 0u);
+        EXPECT_EQ(af0->physics_tick, 0u);
+        EXPECT_EQ(af0->control_tick, 0u);
+
+        ASSERT_TRUE(async_sim.RequestStep());
+        wait_idle();
+        auto af1 = async_sim.CaptureStateFrame();
+        ASSERT_NE(af1, nullptr);
+        EXPECT_EQ(af1->episode_id, 0u);
+        EXPECT_EQ(af1->physics_tick, 1u);
+        EXPECT_EQ(af1->control_tick, 1u);
+
+        ASSERT_TRUE(async_sim.Reset());
+        wait_idle();
+        auto af_reset = async_sim.CaptureStateFrame();
+        ASSERT_NE(af_reset, nullptr);
+        EXPECT_EQ(af_reset->episode_id, 1u);
+        EXPECT_EQ(af_reset->physics_tick, 0u);
+        EXPECT_EQ(af_reset->control_tick, 0u);
+    }
+#endif
+
+    Object::Delete(root);
+}

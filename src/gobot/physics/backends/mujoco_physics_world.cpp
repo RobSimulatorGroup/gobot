@@ -418,6 +418,7 @@ bool MuJoCoPhysicsWorld::Build(PhysicsSceneSnapshot scene_snapshot) {
         return false;
     }
     model_ = compiled.model.release();
+    authoritative_initial_ctrl_ = compiled.initial_state_keyframe.ctrl;
     {
         std::scoped_lock lock(artifact_mutex_);
         scene_artifact_ = std::move(compiled.artifact);
@@ -455,8 +456,6 @@ bool MuJoCoPhysicsWorld::Build(PhysicsSceneSnapshot scene_snapshot) {
     if (!ConfigureEnvironmentBatch(1)) {
         return false;
     }
-    SyncStateToMuJoCo(0);
-    SyncStateFromMuJoCo(0);
     last_error_.clear();
     return true;
 #else
@@ -567,7 +566,7 @@ bool MuJoCoPhysicsWorld::BuildFromCompiledBundle(
     has_bundle_initial_state_ = true;
     bundle_initial_qpos_ = report.initial_qpos;
     bundle_initial_qvel_ = report.initial_qvel;
-    bundle_initial_ctrl_ = report.initial_ctrl;
+    authoritative_initial_ctrl_ = report.initial_ctrl;
 
     BuildLinkBindings();
     BuildShapeBindings();
@@ -686,12 +685,18 @@ bool MuJoCoPhysicsWorld::QueryGeneralizedState(PhysicsGeneralizedState* out_stat
 }
 
 void MuJoCoPhysicsWorld::Reset() {
-    PhysicsWorld::Reset();
     if (!available_) {
+        PhysicsWorld::Reset();
         return;
     }
 
 #ifdef GOBOT_HAS_MUJOCO
+    if (!batch_runtime_ || GetEnvironmentCount() == 0) {
+        PhysicsWorld::Reset();
+        return;
+    }
+    ClearDeformableExternalForces();
+    ClearEnvironmentExternalForces(0);
     mujoco_detail::MuJoCoBatch::Lease runtime_access(batch_runtime_.get(), 0);
     auto* model = static_cast<mjModel*>(ModelForEnvironment(0));
     auto* data = static_cast<mjData*>(DataForEnvironment(0));
@@ -703,6 +708,7 @@ void MuJoCoPhysicsWorld::Reset() {
         }
         RestoreBaselineActuatorGains(static_cast<const mjModel*>(model_), model);
         RestoreBaselineDynamicEqualities(0);
+        EnvironmentState(0) = MakeSceneStateFromSnapshot();
         for (MuJoCoJointBinding& binding : joint_bindings_) {
             if (!binding.controllers.empty()) {
                 binding.controllers[0].Reset();
@@ -716,6 +722,8 @@ void MuJoCoPhysicsWorld::Reset() {
         SyncStateFromMuJoCo(0);
         last_error_.clear();
     }
+#else
+    PhysicsWorld::Reset();
 #endif
 }
 
@@ -726,7 +734,45 @@ bool MuJoCoPhysicsWorld::SetLinkExternalForce(const std::string& robot_name,
     if (!PhysicsWorld::SetLinkExternalForce(robot_name, link_name, point, force)) {
         return false;
     }
+#ifdef GOBOT_HAS_MUJOCO
+    for (std::size_t env = 0; env < env_external_forces_.size(); ++env) {
+        if (!SetLinkExternalForceIn(
+                    env_external_forces_[env], EnvironmentState(env), robot_name, link_name, point, force)) {
+            return false;
+        }
+    }
+#endif
     return true;
+}
+
+bool MuJoCoPhysicsWorld::SetEnvironmentLinkExternalForce(std::size_t environment_index,
+                                                         const std::string& robot_name,
+                                                         const std::string& link_name,
+                                                         const Vector3& point,
+                                                         const Vector3& force) {
+#ifdef GOBOT_HAS_MUJOCO
+    if (!IsEnvironmentIndexValid(environment_index) ||
+        environment_index >= env_external_forces_.size()) {
+        SetLastError(fmt::format("Environment index {} is out of range.", environment_index));
+        return false;
+    }
+    if (!SetLinkExternalForceIn(env_external_forces_[environment_index],
+                                EnvironmentState(environment_index),
+                                robot_name,
+                                link_name,
+                                point,
+                                force)) {
+        return false;
+    }
+    if (GetEnvironmentCount() == 1 && environment_index == 0) {
+        external_forces_ = env_external_forces_[0];
+    }
+    last_error_.clear();
+    return true;
+#else
+    return PhysicsWorld::SetEnvironmentLinkExternalForce(
+            environment_index, robot_name, link_name, point, force);
+#endif
 }
 
 bool MuJoCoPhysicsWorld::SetLinkSpringForce(const std::string& robot_name,
@@ -737,12 +783,60 @@ bool MuJoCoPhysicsWorld::SetLinkSpringForce(const std::string& robot_name,
     if (!PhysicsWorld::SetLinkSpringForce(robot_name, link_name, local_point, target_point, force_hint)) {
         return false;
     }
+#ifdef GOBOT_HAS_MUJOCO
+    for (std::size_t env = 0; env < env_external_forces_.size(); ++env) {
+        if (!SetLinkSpringForceIn(env_external_forces_[env],
+                                  EnvironmentState(env),
+                                  robot_name,
+                                  link_name,
+                                  local_point,
+                                  target_point,
+                                  force_hint)) {
+            return false;
+        }
+    }
+#endif
     return true;
+}
+
+bool MuJoCoPhysicsWorld::SetEnvironmentLinkSpringForce(std::size_t environment_index,
+                                                       const std::string& robot_name,
+                                                       const std::string& link_name,
+                                                       const Vector3& local_point,
+                                                       const Vector3& target_point,
+                                                       const Vector3& force_hint) {
+#ifdef GOBOT_HAS_MUJOCO
+    if (!IsEnvironmentIndexValid(environment_index) ||
+        environment_index >= env_external_forces_.size()) {
+        SetLastError(fmt::format("Environment index {} is out of range.", environment_index));
+        return false;
+    }
+    if (!SetLinkSpringForceIn(env_external_forces_[environment_index],
+                              EnvironmentState(environment_index),
+                              robot_name,
+                              link_name,
+                              local_point,
+                              target_point,
+                              force_hint)) {
+        return false;
+    }
+    if (GetEnvironmentCount() == 1 && environment_index == 0) {
+        external_forces_ = env_external_forces_[0];
+    }
+    last_error_.clear();
+    return true;
+#else
+    return PhysicsWorld::SetEnvironmentLinkSpringForce(
+            environment_index, robot_name, link_name, local_point, target_point, force_hint);
+#endif
 }
 
 void MuJoCoPhysicsWorld::ClearExternalForces() {
     PhysicsWorld::ClearExternalForces();
 #ifdef GOBOT_HAS_MUJOCO
+    for (auto& forces : env_external_forces_) {
+        forces.clear();
+    }
     for (std::size_t environment_index = 0; environment_index < GetEnvironmentCount(); ++environment_index) {
         mujoco_detail::MuJoCoBatch::Lease runtime_access(batch_runtime_.get(), static_cast<int>(environment_index));
         auto* model = static_cast<mjModel*>(ModelForEnvironment(environment_index));
@@ -753,6 +847,32 @@ void MuJoCoPhysicsWorld::ClearExternalForces() {
             }
         }
     }
+#endif
+}
+
+bool MuJoCoPhysicsWorld::ClearEnvironmentExternalForces(std::size_t environment_index) {
+#ifdef GOBOT_HAS_MUJOCO
+    if (!IsEnvironmentIndexValid(environment_index) ||
+        environment_index >= env_external_forces_.size()) {
+        SetLastError(fmt::format("Environment index {} is out of range.", environment_index));
+        return false;
+    }
+    env_external_forces_[environment_index].clear();
+    if (GetEnvironmentCount() == 1 && environment_index == 0) {
+        external_forces_.clear();
+    }
+    mujoco_detail::MuJoCoBatch::Lease runtime_access(batch_runtime_.get(), static_cast<int>(environment_index));
+    auto* model = static_cast<mjModel*>(ModelForEnvironment(environment_index));
+    if (model != nullptr && model->nbody > 0) {
+        auto* data = static_cast<mjData*>(DataForEnvironment(environment_index));
+        if (data != nullptr) {
+            mju_zero(data->xfrc_applied, 6 * model->nbody);
+        }
+    }
+    last_error_.clear();
+    return true;
+#else
+    return PhysicsWorld::ClearEnvironmentExternalForces(environment_index);
 #endif
 }
 
@@ -975,7 +1095,10 @@ bool MuJoCoPhysicsWorld::ConfigureEnvironmentBatch(std::size_t environment_count
         return false;
     }
 
+    scene_state_ = MakeSceneStateFromSnapshot();
     environment_states_.assign(environment_count, scene_state_);
+    external_forces_.clear();
+    env_external_forces_.assign(environment_count, {});
     env_contact_recycle_pools_.assign(environment_count, {});
     env_dynamic_attachments_.assign(
             environment_count,
@@ -1035,6 +1158,10 @@ Ref<PhysicsRuntimeCheckpoint> MuJoCoPhysicsWorld::CaptureCheckpoint() const {
         return {};
     }
     const std::size_t environment_count = GetEnvironmentCount();
+    checkpoint->env_external_forces_ = env_external_forces_;
+    if (!env_external_forces_.empty()) {
+        checkpoint->external_forces_ = env_external_forces_[0];
+    }
     checkpoint->backend_state_blobs_.resize(environment_count);
     checkpoint->dynamic_attachment_slots_.resize(environment_count);
     checkpoint->attachment_pad_states_.resize(environment_count);
@@ -1269,8 +1396,17 @@ bool MuJoCoPhysicsWorld::RestoreCheckpoint(
             restored_state.robots[ri].sensors = saved_scene_state.robots[ri].sensors;
         }
         restored_state.loose_sensors = saved_scene_state.loose_sensors;
+        if (environment_index < env_external_forces_.size()) {
+            if (environment_index < checkpoint->env_external_forces_.size()) {
+                env_external_forces_[environment_index] = checkpoint->env_external_forces_[environment_index];
+            } else {
+                env_external_forces_[environment_index] = checkpoint->external_forces_;
+            }
+        }
     }
-    if (resolved_indices.size() == environment_count) {
+    if (environment_count == 1 && !env_external_forces_.empty()) {
+        external_forces_ = env_external_forces_[0];
+    } else if (resolved_indices.size() == environment_count) {
         external_forces_ = checkpoint->external_forces_;
     }
     last_error_.clear();
@@ -1318,6 +1454,12 @@ bool MuJoCoPhysicsWorld::ResetEnvironment(std::size_t environment_index) {
         return false;
     }
 
+    if (environment_index < env_external_forces_.size()) {
+        env_external_forces_[environment_index].clear();
+        if (GetEnvironmentCount() == 1 && environment_index == 0) {
+            external_forces_.clear();
+        }
+    }
     if (has_bundle_initial_state_ && model_ != nullptr) {
         model->opt = static_cast<const mjModel*>(model_)->opt;
     } else {
@@ -2251,11 +2393,12 @@ void MuJoCoPhysicsWorld::FreeModel() {
 
     batch_runtime_.reset();
     environment_states_.clear();
+    env_external_forces_.clear();
     env_contact_recycle_pools_.clear();
     has_bundle_initial_state_ = false;
     bundle_initial_qpos_.clear();
     bundle_initial_qvel_.clear();
-    bundle_initial_ctrl_.clear();
+    authoritative_initial_ctrl_.clear();
 
     if (model_) {
         mj_deleteModel(static_cast<mjModel*>(model_));

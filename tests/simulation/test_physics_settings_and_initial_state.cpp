@@ -950,12 +950,12 @@ TEST(TestPhysicsSettingsAndInitialState, pre_step1_ctrl_semantics_and_reset_comm
     ASSERT_TRUE(sim.BuildWorldFromScene(world)) << sim.GetLastError();
     ASSERT_TRUE(sim.ConfigureEnvironmentBatch(2)) << sim.GetLastError();
 
-    // (a) Initial state & pre-step-1 effort observation contract (d->ctrl syncs on step 1, matching test_physics_server).
+    // (a) Authoritative initial state & t=0 ctrl parity (d->ctrl initialized to initial_position=0.6 before t=0 forward).
     const PhysicsJointState& pre_step_env0 = sim.GetWorld()->GetEnvironmentState(0)->robots[0].joints[0];
     EXPECT_NEAR(pre_step_env0.position, 0.6, 1e-6);
     EXPECT_NEAR(pre_step_env0.velocity, 0.0, 1e-6);
     EXPECT_NEAR(pre_step_env0.target_position, 0.6, 1e-6);
-    EXPECT_NEAR(pre_step_env0.effort, -50.0, 1e-3);
+    EXPECT_NEAR(pre_step_env0.effort, 0.0, 1e-6);
 
     // (b) Step 1 syncs d->ctrl to target_position=0.6 -> zero springback!
     ASSERT_TRUE(sim.StepEnvironmentBatch(1)) << sim.GetLastError();

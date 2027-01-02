@@ -87,6 +87,14 @@ PhysicsSensorState MakeSensorStateFromSnapshot(const PhysicsSensorSnapshot& sens
     sensor_state.global_transform = sensor_snapshot.global_transform;
     sensor_state.channel_names = sensor_snapshot.channel_names;
     sensor_state.values.assign(sensor_state.channel_names.size(), 0.0);
+    sensor_state.valid = true;
+    if (sensor_snapshot.type == PhysicsSensorType::IMU) {
+        sensor_state.timing_domain = PhysicsSensorTimingDomain::MixedStateAndStepDynamics;
+    } else if (sensor_snapshot.type == PhysicsSensorType::Contact) {
+        sensor_state.timing_domain = PhysicsSensorTimingDomain::CompletedStepInterval;
+    } else {
+        sensor_state.timing_domain = PhysicsSensorTimingDomain::CurrentState;
+    }
     if (sensor_snapshot.type == PhysicsSensorType::IMU && sensor_state.values.size() >= 4) {
         const Quaternion orientation(sensor_snapshot.global_transform.linear());
         sensor_state.values[0] = orientation.w();
@@ -192,6 +200,13 @@ bool PhysicsWorld::RestoreCompatibleState(const PhysicsSceneState& previous_stat
             sensor_state.noise_random_walk = previous_sensor_state->noise_random_walk;
             sensor_state.timestamp = previous_sensor_state->timestamp;
             sensor_state.sample_count = previous_sensor_state->sample_count;
+            sensor_state.sample_tick = previous_sensor_state->sample_tick;
+            sensor_state.sample_time_s = previous_sensor_state->sample_time_s;
+            sensor_state.valid = previous_sensor_state->valid;
+            sensor_state.timing_domain = previous_sensor_state->timing_domain;
+            sensor_state.state_time_s = previous_sensor_state->state_time_s;
+            sensor_state.dynamics_interval_start_time_s = previous_sensor_state->dynamics_interval_start_time_s;
+            sensor_state.dynamics_interval_end_time_s = previous_sensor_state->dynamics_interval_end_time_s;
         }
     }
 
@@ -209,7 +224,13 @@ bool PhysicsWorld::RestoreCompatibleState(const PhysicsSceneState& previous_stat
         deformable_state = *previous;
     }
 
-    UpdateSensorGlobalTransformsAndRaycastSensors(scene_state_, 0.0);
+    scene_state_.physics_tick = previous_state.physics_tick;
+    scene_state_.simulation_time_s = previous_state.simulation_time_s;
+    scene_state_.has_step_interval = previous_state.has_step_interval;
+    scene_state_.dynamics_interval_start_time_s = previous_state.dynamics_interval_start_time_s;
+    scene_state_.dynamics_interval_end_time_s = previous_state.dynamics_interval_end_time_s;
+
+    UpdateSensorGlobalTransformsAndRaycastSensors(scene_state_, scene_state_.simulation_time_s, 0, false);
     last_error_.clear();
     return true;
 }
@@ -224,7 +245,16 @@ PhysicsStepResult PhysicsWorld::Step(RealType delta_time) {
         SetLastError("Physics step duration must be finite and nonnegative.");
         return {.error = last_error_};
     }
-    UpdateSensorGlobalTransformsAndRaycastSensors(scene_state_, 0.0);
+    const RealType prev_time = scene_state_.simulation_time_s;
+    const RealType next_time = prev_time + delta_time;
+    if (delta_time > 0.0) {
+        ++scene_state_.physics_tick;
+        scene_state_.simulation_time_s = next_time;
+        scene_state_.has_step_interval = true;
+        scene_state_.dynamics_interval_start_time_s = prev_time;
+        scene_state_.dynamics_interval_end_time_s = next_time;
+    }
+    UpdateSensorGlobalTransformsAndRaycastSensors(scene_state_, scene_state_.simulation_time_s, 0, false);
     last_error_.clear();
     return {.completed = true, .advanced_time = delta_time};
 }
@@ -594,7 +624,11 @@ bool PhysicsWorld::ResetLinkState(const std::string& robot_name,
                                         linear_velocity,
                                         angular_velocity);
     if (reset) {
-        UpdateSensorGlobalTransformsAndRaycastSensors(scene_state_, 0.0);
+        scene_state_.has_step_interval = false;
+        scene_state_.dynamics_interval_start_time_s = scene_state_.simulation_time_s;
+        scene_state_.dynamics_interval_end_time_s = scene_state_.simulation_time_s;
+        UpdateSensorGlobalTransformsAndRaycastSensors(
+                scene_state_, scene_state_.simulation_time_s, 0, true);
     }
     return reset;
 }
@@ -813,21 +847,24 @@ bool PhysicsWorld::SetEnvironmentJointControls(const std::string& robot_name,
     return true;
 }
 
-bool PhysicsWorld::SetLinkExternalForce(const std::string& robot_name,
-                                        const std::string& link_name,
-                                        const Vector3& point,
-                                        const Vector3& force) {
+bool PhysicsWorld::SetLinkExternalForceIn(std::vector<PhysicsExternalForce>& target_forces,
+                                          const PhysicsSceneState& scene_state,
+                                          const std::string& robot_name,
+                                          const std::string& link_name,
+                                          const Vector3& point,
+                                          const Vector3& force) {
     if (!ValidatePhysicsLinkForceTarget(scene_snapshot_, robot_name, link_name, &last_error_)) {
         return false;
     }
-    if (FindMutableLinkState(robot_name, link_name) == nullptr) {
+    const PhysicsRobotState* robot_state = FindRobotState(scene_state, robot_name);
+    if (robot_state == nullptr || FindLinkState(*robot_state, link_name) == nullptr) {
         SetLastError(fmt::format("Cannot apply external force to missing link '{}::{}'.",
                                  robot_name,
                                  link_name));
         return false;
     }
 
-    for (PhysicsExternalForce& external_force : external_forces_) {
+    for (PhysicsExternalForce& external_force : target_forces) {
         if (external_force.robot_name == robot_name && external_force.link_name == link_name) {
             external_force.point = point;
             external_force.local_point = Vector3::Zero();
@@ -847,20 +884,24 @@ bool PhysicsWorld::SetLinkExternalForce(const std::string& robot_name,
     external_force.target_point = point;
     external_force.force = force;
     external_force.use_spring = false;
-    external_forces_.push_back(external_force);
+    target_forces.push_back(external_force);
     last_error_.clear();
     return true;
 }
 
-bool PhysicsWorld::SetLinkSpringForce(const std::string& robot_name,
-                                      const std::string& link_name,
-                                      const Vector3& local_point,
-                                      const Vector3& target_point,
-                                      const Vector3& force_hint) {
+bool PhysicsWorld::SetLinkSpringForceIn(std::vector<PhysicsExternalForce>& target_forces,
+                                        const PhysicsSceneState& scene_state,
+                                        const std::string& robot_name,
+                                        const std::string& link_name,
+                                        const Vector3& local_point,
+                                        const Vector3& target_point,
+                                        const Vector3& force_hint) {
     if (!ValidatePhysicsLinkForceTarget(scene_snapshot_, robot_name, link_name, &last_error_)) {
         return false;
     }
-    PhysicsLinkState* link_state = FindMutableLinkState(robot_name, link_name);
+    const PhysicsRobotState* robot_state = FindRobotState(scene_state, robot_name);
+    const PhysicsLinkState* link_state =
+            robot_state != nullptr ? FindLinkState(*robot_state, link_name) : nullptr;
     if (link_state == nullptr) {
         SetLastError(fmt::format("Cannot apply external force to missing link '{}::{}'.",
                                  robot_name,
@@ -869,7 +910,7 @@ bool PhysicsWorld::SetLinkSpringForce(const std::string& robot_name,
     }
 
     const Vector3 point = link_state->global_transform * local_point;
-    for (PhysicsExternalForce& external_force : external_forces_) {
+    for (PhysicsExternalForce& external_force : target_forces) {
         if (external_force.robot_name == robot_name && external_force.link_name == link_name) {
             external_force.point = point;
             external_force.local_point = local_point;
@@ -889,9 +930,50 @@ bool PhysicsWorld::SetLinkSpringForce(const std::string& robot_name,
     external_force.target_point = target_point;
     external_force.force = force_hint;
     external_force.use_spring = true;
-    external_forces_.push_back(external_force);
+    target_forces.push_back(external_force);
     last_error_.clear();
     return true;
+}
+
+bool PhysicsWorld::SetLinkExternalForce(const std::string& robot_name,
+                                        const std::string& link_name,
+                                        const Vector3& point,
+                                        const Vector3& force) {
+    return SetLinkExternalForceIn(external_forces_, scene_state_, robot_name, link_name, point, force);
+}
+
+bool PhysicsWorld::SetEnvironmentLinkExternalForce(std::size_t environment_index,
+                                                   const std::string& robot_name,
+                                                   const std::string& link_name,
+                                                   const Vector3& point,
+                                                   const Vector3& force) {
+    if (environment_index != 0) {
+        SetLastError(fmt::format("Environment index {} is out of range.", environment_index));
+        return false;
+    }
+    return SetLinkExternalForce(robot_name, link_name, point, force);
+}
+
+bool PhysicsWorld::SetLinkSpringForce(const std::string& robot_name,
+                                      const std::string& link_name,
+                                      const Vector3& local_point,
+                                      const Vector3& target_point,
+                                      const Vector3& force_hint) {
+    return SetLinkSpringForceIn(
+            external_forces_, scene_state_, robot_name, link_name, local_point, target_point, force_hint);
+}
+
+bool PhysicsWorld::SetEnvironmentLinkSpringForce(std::size_t environment_index,
+                                                 const std::string& robot_name,
+                                                 const std::string& link_name,
+                                                 const Vector3& local_point,
+                                                 const Vector3& target_point,
+                                                 const Vector3& force_hint) {
+    if (environment_index != 0) {
+        SetLastError(fmt::format("Environment index {} is out of range.", environment_index));
+        return false;
+    }
+    return SetLinkSpringForce(robot_name, link_name, local_point, target_point, force_hint);
 }
 
 bool PhysicsWorld::SetDeformableExternalForces(
@@ -944,6 +1026,16 @@ void PhysicsWorld::ClearDeformableExternalForces() {
 void PhysicsWorld::ClearExternalForces() {
     external_forces_.clear();
     ClearDeformableExternalForces();
+}
+
+bool PhysicsWorld::ClearEnvironmentExternalForces(std::size_t environment_index) {
+    if (environment_index != 0) {
+        SetLastError(fmt::format("Environment index {} is out of range.", environment_index));
+        return false;
+    }
+    ClearExternalForces();
+    last_error_.clear();
+    return true;
 }
 
 DynamicAttachmentPoolCapacity PhysicsWorld::GetDynamicAttachmentPoolCapacity() const {
@@ -1606,6 +1698,7 @@ GOBOT_REGISTRATION {
     QuickEnumeration_<PhysicsBackendType>("PhysicsBackendType");
     QuickEnumeration_<PhysicsShapeType>("PhysicsShapeType");
     QuickEnumeration_<PhysicsSensorType>("PhysicsSensorType");
+    QuickEnumeration_<PhysicsSensorTimingDomain>("PhysicsSensorTimingDomain");
     QuickEnumeration_<PhysicsJointControlMode>("PhysicsJointControlMode");
     QuickEnumeration_<PhysicsSolverType>("PhysicsSolverType");
     QuickEnumeration_<PhysicsIntegratorType>("PhysicsIntegratorType");

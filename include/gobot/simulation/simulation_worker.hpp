@@ -14,6 +14,8 @@ struct SimulationCheckpoint {
     RealType simulation_time = 0;
     std::vector<std::uint64_t> environment_ticks;
     std::vector<double> environment_times;
+    std::uint64_t episode_id = 0;
+    std::vector<std::uint64_t> environment_episodes;
 };
 
 // One worker, one request and one completed frame. Only shutdown joins the thread.

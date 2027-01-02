@@ -41,6 +41,12 @@ public:
         std::array<double, 3> force_world{0.0, 0.0, 0.0};
         std::array<double, 3> torque_world{0.0, 0.0, 0.0};
     };
+    struct DynamicsTiming {
+        std::uint64_t physics_tick{0};
+        double interval_start_time_s{0.0};
+        double interval_end_time_s{0.0};
+        bool from_step{false};
+    };
     using Task = std::function<void(int)>;
 
 private:
@@ -137,6 +143,7 @@ public:
                                   std::vector<DynamicEqualityWrench>(dynamic_equality_ids_.size()));
         raw_eq_forces_.assign(static_cast<std::size_t>(count),
                               std::vector<std::array<double, 6>>(dynamic_equality_ids_.size()));
+        dynamics_timing_.assign(static_cast<std::size_t>(count), DynamicsTiming{});
         errors_.resize(count);
         BindFields();
     }
@@ -151,6 +158,9 @@ public:
     const std::vector<Contact>& Contacts(int sim) const { return contacts_.at(sim); }
     const std::vector<DynamicEqualityWrench>& DynamicEqualityWrenches(int sim) const {
         return equality_wrenches_.at(static_cast<std::size_t>(sim));
+    }
+    const DynamicsTiming& GetDynamicsTiming(int sim) const {
+        return dynamics_timing_.at(static_cast<std::size_t>(sim));
     }
     void ClearDynamicEqualityWrench(int sim, std::size_t slot) {
         CheckIndex(sim);
@@ -228,7 +238,7 @@ public:
             if (size) bytes.insert(bytes.end(), begin, begin + size);
         };
         const std::uint32_t header[] = {
-            3, mjVERSION_HEADER, static_cast<std::uint32_t>(mjb_nstate(batch_.get())),
+            4, mjVERSION_HEADER, static_cast<std::uint32_t>(mjb_nstate(batch_.get())),
             static_cast<std::uint32_t>(dynamic_equality_ids_.size())
         };
         put(header, sizeof(header));
@@ -240,6 +250,8 @@ public:
         for (const auto& o : outputs_) put(o.rows + sim * o.size, o.size * sizeof(mjtNum));
         const auto& wrenches = equality_wrenches_[static_cast<std::size_t>(sim)];
         put(wrenches.data(), wrenches.size() * sizeof(DynamicEqualityWrench));
+        const auto& timing = dynamics_timing_[static_cast<std::size_t>(sim)];
+        put(&timing, sizeof(DynamicsTiming));
         const std::uint64_t count = contacts_[sim].size();
         put(&count, sizeof(count));
         put(contacts_[sim].data(), count * sizeof(Contact));
@@ -628,9 +640,18 @@ private:
             double measured_time = data->time;
             if (call->operation == Operation::Step) {
                 mj_step(&model, data);
+                auto& timing = self->dynamics_timing_[static_cast<std::size_t>(sim)];
+                ++timing.physics_tick;
+                timing.interval_start_time_s = measured_time;
+                timing.interval_end_time_s = static_cast<double>(data->time);
+                timing.from_step = true;
             } else {
                 mj_forward(&model, data);
                 measured_time = data->time;
+                auto& timing = self->dynamics_timing_[static_cast<std::size_t>(sim)];
+                timing.interval_start_time_s = static_cast<double>(data->time);
+                timing.interval_end_time_s = static_cast<double>(data->time);
+                timing.from_step = false;
             }
             self->Cache(&model, data, sim, measured_time);
             return;
@@ -653,6 +674,11 @@ private:
                     self->errors_[sim] = "MuJoCo step reset or produced invalid state; reset is required.";
                     break;
                 }
+                auto& timing = self->dynamics_timing_[static_cast<std::size_t>(sim)];
+                ++timing.physics_tick;
+                timing.interval_start_time_s = time;
+                timing.interval_end_time_s = static_cast<double>(data->time);
+                timing.from_step = true;
                 if (!self->Cache(&model, data, sim, time)) break;
             }
             if (!self->Invoke(call->after, &context)) break;
@@ -682,6 +708,7 @@ private:
             failed = mjb_reset(self->batch_.get(), &sim, 1, nullptr, mjSTAGE_NONE);
             self->contacts_[sim].clear();
             self->ClearAllDynamicEqualityWrenches(sim);
+            self->dynamics_timing_[static_cast<std::size_t>(sim)] = DynamicsTiming{};
         } else {
             Call call{self, 0, nullptr, nullptr, nullptr, operation, true};
             failed = mjb_apply(self->batch_.get(), &sim, 1, Apply, &call, 1);
@@ -719,7 +746,7 @@ private:
             if (bytes.size() < size) throw std::invalid_argument("truncated MuJoCo checkpoint");
         };
         const std::uint32_t header[] = {
-            3, mjVERSION_HEADER, static_cast<std::uint32_t>(mjb_nstate(batch_.get())),
+            4, mjVERSION_HEADER, static_cast<std::uint32_t>(mjb_nstate(batch_.get())),
             static_cast<std::uint32_t>(dynamic_equality_ids_.size())
         };
         require(sizeof(header));
@@ -730,7 +757,7 @@ private:
         for (const auto& o : options_) fixed += o.bytes;
         for (const auto& o : outputs_) fixed += o.size * sizeof(mjtNum);
         const std::size_t wrench_bytes = dynamic_equality_ids_.size() * sizeof(DynamicEqualityWrench);
-        fixed += wrench_bytes;
+        fixed += wrench_bytes + sizeof(DynamicsTiming);
         require(fixed + sizeof(std::uint64_t));
         std::uint64_t count;
         std::memcpy(&count, bytes.data() + fixed, sizeof(count));
@@ -769,6 +796,7 @@ private:
         }
         for (const auto& o : outputs_) get(o.rows + sim * o.size, o.size * sizeof(mjtNum));
         get(equality_wrenches_[static_cast<std::size_t>(sim)].data(), wrench_bytes);
+        get(&dynamics_timing_[static_cast<std::size_t>(sim)], sizeof(DynamicsTiming));
         offset += sizeof(count);
         get(contacts.data(), count * sizeof(Contact));
         contacts_[sim] = std::move(contacts);
@@ -791,6 +819,7 @@ private:
     std::vector<std::vector<Contact>> contacts_;
     std::vector<std::vector<DynamicEqualityWrench>> equality_wrenches_;
     std::vector<std::vector<std::array<double, 6>>> raw_eq_forces_;
+    std::vector<DynamicsTiming> dynamics_timing_;
     std::vector<std::string> errors_;
     std::mutex mutex_;
 };

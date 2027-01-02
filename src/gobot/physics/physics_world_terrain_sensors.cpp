@@ -781,13 +781,15 @@ void PhysicsWorld::UpdateRaycastSensorState(PhysicsSensorState& sensor_state,
                                             const PhysicsSensorSnapshot& sensor_snapshot,
                                             const Affine3& parent_transform,
                                             RealType timestamp,
-                                            std::size_t environment_index) {
+                                            std::size_t environment_index,
+                                            std::uint64_t sample_tick,
+                                            bool force_resample) {
     sensor_state.global_transform = parent_transform * sensor_snapshot.local_transform;
 
     if (!IsRaycastSensorType(sensor_state.type) || !sensor_state.enabled) {
         return;
     }
-    if (!ShouldSampleSensor(sensor_state, sensor_snapshot, timestamp)) {
+    if (!ShouldSampleSensor(sensor_state, sensor_snapshot, timestamp, force_resample)) {
         return;
     }
 
@@ -857,18 +859,41 @@ void PhysicsWorld::UpdateRaycastSensorState(PhysicsSensorState& sensor_state,
     }
     ApplySensorNoise(sensor_state, sensor_snapshot, timestamp, environment_index);
     sensor_state.timestamp = timestamp;
+    sensor_state.sample_time_s = timestamp;
+    sensor_state.sample_tick = sample_tick;
+    sensor_state.valid = true;
+    sensor_state.timing_domain = PhysicsSensorTimingDomain::CurrentState;
+    sensor_state.state_time_s = timestamp;
+    sensor_state.dynamics_interval_start_time_s = timestamp;
+    sensor_state.dynamics_interval_end_time_s = timestamp;
 }
 
 bool PhysicsWorld::ShouldSampleSensor(const PhysicsSensorState& sensor_state,
                                       const PhysicsSensorSnapshot& sensor_snapshot,
-                                      RealType timestamp) const {
-    if (sensor_snapshot.sensor_period <= 0.0 || sensor_state.sample_count == 0) {
+                                      RealType timestamp,
+                                      bool force_resample) const {
+    if (!std::isfinite(timestamp)) {
+        return false;
+    }
+    if (sensor_state.sample_count == 0 || force_resample) {
         return true;
     }
-    const auto current_bucket = static_cast<std::int64_t>(
-            std::floor((timestamp + CMP_EPSILON) / sensor_snapshot.sensor_period));
-    const auto previous_bucket = static_cast<std::int64_t>(
-            std::floor((sensor_state.timestamp + CMP_EPSILON) / sensor_snapshot.sensor_period));
+    if (timestamp <= sensor_state.timestamp) {
+        return false;
+    }
+    if (sensor_snapshot.sensor_period <= 0.0) {
+        return true;
+    }
+    const RealType period = sensor_snapshot.sensor_period;
+    const RealType scale = std::max<RealType>(
+            period,
+            std::max(std::abs(timestamp), std::abs(sensor_state.timestamp)));
+    const RealType eps = std::min<RealType>(
+            period * static_cast<RealType>(1.0e-6),
+            std::max<RealType>(static_cast<RealType>(1.0e-12),
+                               scale * static_cast<RealType>(1.0e-9)));
+    const RealType current_bucket = std::floor((timestamp + eps) / period);
+    const RealType previous_bucket = std::floor((sensor_state.timestamp + eps) / period);
     return current_bucket > previous_bucket;
 }
 
@@ -903,15 +928,13 @@ void PhysicsWorld::ApplySensorNoise(PhysicsSensorState& sensor_state,
     const RealType clip_max = sensor_snapshot.has_noise_model
                                       ? sensor_snapshot.noise_clip_max
                                       : std::numeric_limits<RealType>::infinity();
-    RealType elapsed = timestamp - sensor_state.timestamp;
-    if (sensor_state.sample_count == 0) {
-        elapsed = 0.0;
-    } else if (!std::isfinite(elapsed) || elapsed <= 0.0) {
-        elapsed = sensor_snapshot.sensor_period > 0.0
-                          ? sensor_snapshot.sensor_period
-                          : settings_.fixed_time_step;
+    RealType elapsed = 0.0;
+    if (sensor_state.sample_count > 0 &&
+        std::isfinite(timestamp) &&
+        std::isfinite(sensor_state.timestamp)) {
+        elapsed = std::max<RealType>(0.0, timestamp - sensor_state.timestamp);
     }
-    const RealType walk_scale = walk_stddev * std::sqrt(std::max<RealType>(0.0, elapsed));
+    const RealType walk_scale = walk_stddev * std::sqrt(elapsed);
 
     for (std::size_t channel_index = 0; channel_index < value_count; ++channel_index) {
         if (sensor_state.sample_count == 0) {
@@ -954,7 +977,8 @@ void PhysicsWorld::ApplySensorNoise(PhysicsSensorState& sensor_state,
 
 void PhysicsWorld::UpdateSensorGlobalTransformsAndRaycastSensors(PhysicsSceneState& scene_state,
                                                                  RealType timestamp,
-                                                                 std::size_t environment_index) {
+                                                                 std::size_t environment_index,
+                                                                 bool force_resample) {
     for (std::size_t robot_index = 0; robot_index < scene_state.robots.size(); ++robot_index) {
         if (robot_index >= scene_snapshot_.robots.size()) {
             continue;
@@ -973,7 +997,13 @@ void PhysicsWorld::UpdateSensorGlobalTransformsAndRaycastSensors(PhysicsSceneSta
             const Affine3 link_transform = link_state != nullptr
                                                    ? link_state->global_transform
                                                    : Affine3::Identity();
-            UpdateRaycastSensorState(sensor_state, sensor_snapshot, link_transform, timestamp, environment_index);
+            UpdateRaycastSensorState(sensor_state,
+                                     sensor_snapshot,
+                                     link_transform,
+                                     timestamp,
+                                     environment_index,
+                                     scene_state.physics_tick,
+                                     force_resample);
         }
     }
     for (std::size_t sensor_index = 0; sensor_index < scene_state.loose_sensors.size(); ++sensor_index) {
@@ -984,7 +1014,9 @@ void PhysicsWorld::UpdateSensorGlobalTransformsAndRaycastSensors(PhysicsSceneSta
                                  scene_snapshot_.loose_sensors[sensor_index],
                                  Affine3::Identity(),
                                  timestamp,
-                                 environment_index);
+                                 environment_index,
+                                 scene_state.physics_tick,
+                                 force_resample);
     }
 }
 
