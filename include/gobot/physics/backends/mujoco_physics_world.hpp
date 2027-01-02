@@ -349,11 +349,17 @@ private:
 
     void ApplyControlsToMuJoCo(std::size_t environment_index, RealType delta_time);
 
+    void ApplyControlsToMuJoCoInternal(std::size_t environment_index,
+                                       RealType delta_time,
+                                       bool advance_controller_state);
+
     void ApplyExternalForcesToMuJoCo(std::size_t environment_index);
 
     void FreeModel();
 
     void SyncStateFromMuJoCo(std::size_t environment_index, bool force_sensor_resample = false);
+
+    void WriteStateToMuJoCoBuffers(std::size_t environment_index);
 
     void SyncStateToMuJoCo(std::size_t environment_index);
 

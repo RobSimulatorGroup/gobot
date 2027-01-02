@@ -1008,44 +1008,17 @@ bool MuJoCoPhysicsWorld::RestoreCompatibleState(const PhysicsSceneState& previou
             }
         }
         mujoco_detail::MuJoCoBatch::Reset(model, data);
-        if (model->nu > 0 && data->ctrl != nullptr) {
-            if (authoritative_initial_ctrl_.size() == static_cast<std::size_t>(model->nu)) {
-                std::copy_n(authoritative_initial_ctrl_.data(), model->nu, data->ctrl);
-            }
-            for (const MuJoCoJointBinding& binding : joint_bindings_) {
-                if (binding.robot_index >= scene_state_.robots.size()) {
-                    continue;
-                }
-                const PhysicsRobotState& robot_state = scene_state_.robots[binding.robot_index];
-                if (binding.joint_index >= robot_state.joints.size()) {
-                    continue;
-                }
-                const PhysicsJointState& joint_state = robot_state.joints[binding.joint_index];
-                const auto set_ctrl = [&](int actuator_id, RealType value) {
-                    if (actuator_id >= 0 && actuator_id < model->nu) {
-                        data->ctrl[actuator_id] = static_cast<mjtNum>(value);
-                    }
-                };
-                set_ctrl(binding.motor_actuator_id, 0.0);
-                set_ctrl(binding.position_actuator_id, 0.0);
-                set_ctrl(binding.velocity_actuator_id, 0.0);
-                switch (joint_state.control_mode) {
-                    case PhysicsJointControlMode::Position:
-                        set_ctrl(binding.position_actuator_id, joint_state.target_position);
-                        set_ctrl(binding.velocity_actuator_id, joint_state.target_velocity);
-                        break;
-                    case PhysicsJointControlMode::Velocity:
-                        set_ctrl(binding.velocity_actuator_id, joint_state.target_velocity);
-                        break;
-                    case PhysicsJointControlMode::Effort:
-                        set_ctrl(binding.motor_actuator_id, joint_state.target_effort);
-                        break;
-                    case PhysicsJointControlMode::Passive:
-                        break;
-                }
-            }
+        if (model->nu > 0 && data->ctrl != nullptr &&
+            authoritative_initial_ctrl_.size() == static_cast<std::size_t>(model->nu)) {
+            std::copy_n(authoritative_initial_ctrl_.data(), model->nu, data->ctrl);
         }
-        SyncStateToMuJoCo(0);
+        // Write restored mechanical state into MuJoCo buffers before evaluating controls
+        // so unified torque control, bias compensation, and velocity-dependent envelopes
+        // observe the restored (qpos, qvel), then apply the shared control configuration
+        // without advancing stateful controller internals (delay/filter/integrator).
+        WriteStateToMuJoCoBuffers(0);
+        ApplyControlsToMuJoCoInternal(0, RealType{0.0}, /*advance_controller_state=*/false);
+        mujoco_detail::MuJoCoBatch::Forward(model, data);
         SyncStateFromMuJoCo(0, /*force_sensor_resample=*/false);
     }
 #else

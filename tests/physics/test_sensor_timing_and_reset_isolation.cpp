@@ -6,9 +6,11 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -30,6 +32,7 @@
 #include "gobot/scene/node_3d.hpp"
 #include "gobot/scene/physics_settings.hpp"
 #include "gobot/scene/resources/box_shape_3d.hpp"
+#include "gobot/scene/resources/joint_actuator_config.hpp"
 #include "gobot/scene/resources/sensor_noise_model.hpp"
 #include "gobot/scene/rigid_body_3d.hpp"
 #include "gobot/scene/robot_3d.hpp"
@@ -1908,3 +1911,324 @@ TEST(TestSensorTimingAndResetIsolation,
     }
 #endif
 }
+
+#ifdef GOBOT_HAS_MUJOCO
+TEST(TestSensorTimingAndResetIsolation, rebuild_world_control_mode_parity_and_stateless_init) {
+    SceneInitGuard guard;
+
+    auto find_spring_joint = [](Node3D* root) -> Joint3D* {
+        auto* robot = Object::PointerCastTo<Robot3D>(root->GetChild(1));
+        if (!robot) return nullptr;
+        auto* base = Object::PointerCastTo<Link3D>(robot->GetChild(0));
+        if (!base) return nullptr;
+        auto* mass = Object::PointerCastTo<Link3D>(base->GetChild(0));
+        if (!mass) return nullptr;
+        return Object::PointerCastTo<Joint3D>(mass->GetChild(0));
+    };
+
+    // Part A: Analytic delay-free, filter-free, integral-free fixtures — t=0 IMU acceleration
+    // after RebuildWorldFromScene(..., true) must match the first integration interval [0, dt]
+    // across default Position, Effort, Position with gain override, Velocity (fallback & gain
+    // override & native velocity drive), Passive, and bias compensation.
+    {
+        struct ModeCase {
+            const char* name;
+            JointControllerGains default_gains;
+            PhysicsJointControlMode mode;
+            RealType target;
+            std::optional<JointControllerGains> gains_override;
+            RealType expected_accel;
+        };
+        const std::vector<ModeCase> cases = {
+                {"default_position", {0.0, 0.0, 0.0, 0.0}, PhysicsJointControlMode::Position, 0.0, std::nullopt, -100.0},
+                {"effort_mutes_position", {0.0, 0.0, 0.0, 0.0}, PhysicsJointControlMode::Effort, 7.0, std::nullopt, 7.0},
+                {"position_gain_override", {0.0, 0.0, 0.0, 0.0}, PhysicsJointControlMode::Position, 0.0,
+                 JointControllerGains{20.0, 0.0, 0.0, 0.0}, -20.0},
+                {"velocity_fallback_default_gains", {0.0, 5.0, 0.0, 0.0}, PhysicsJointControlMode::Velocity, 2.0,
+                 std::nullopt, 10.0},
+                {"velocity_gain_override", {0.0, 0.0, 0.0, 0.0}, PhysicsJointControlMode::Velocity, 2.0,
+                 JointControllerGains{0.0, 8.0, 0.0, 0.0}, 16.0},
+                {"passive_restores_native_position", {0.0, 0.0, 0.0, 0.0}, PhysicsJointControlMode::Passive, 0.0,
+                 std::nullopt, -100.0},
+        };
+
+        for (const ModeCase& tc : cases) {
+            SCOPED_TRACE(tc.name);
+            Node3D* root = CreateSpringAccelerometerFixture();
+            SimulationServer sim(PhysicsBackendType::MuJoCoCpu, /*enable_async_stepping=*/false);
+            PhysicsWorldSettings ws = sim.GetPhysicsWorldSettings();
+            ws.default_joint_gains = tc.default_gains;
+            sim.SetPhysicsWorldSettings(ws);
+            ASSERT_TRUE(sim.BuildWorldFromScene(root)) << sim.GetLastError();
+
+            // Exercise transition from Effort -> Passive in the passive case to confirm
+            // previously muted native actuators are restored cleanly across rebuild.
+            if (tc.mode == PhysicsJointControlMode::Passive) {
+                ASSERT_TRUE(sim.GetWorld()->SetJointControl("spring_bot", "slide_x", PhysicsJointControlMode::Effort, 5.0));
+                ASSERT_TRUE(sim.StepEnvironmentBatch(1, 1)) << sim.GetLastError();
+                ASSERT_TRUE(sim.GetWorld()->ResetJointState("spring_bot", "slide_x", 1.0, 0.0));
+            }
+            ASSERT_TRUE(sim.GetWorld()->SetJointControl("spring_bot", "slide_x", tc.mode, tc.target));
+            if (tc.gains_override.has_value()) {
+                ASSERT_TRUE(sim.GetWorld()->SetJointGains("spring_bot", "slide_x", *tc.gains_override));
+            }
+
+            ASSERT_TRUE(sim.RebuildWorldFromScene(root, /*preserve_state=*/true)) << sim.GetLastError();
+            const PhysicsSceneState s0 = *sim.GetEnvironmentState(0);
+            EXPECT_EQ(s0.physics_tick, 0u);
+            EXPECT_DOUBLE_EQ(s0.simulation_time_s, 0.0);
+            EXPECT_FALSE(s0.has_step_interval);
+            EXPECT_TRUE(s0.robots[0].sensors[0].valid);
+            EXPECT_EQ(s0.robots[0].sensors[0].sample_count, 1u);
+            EXPECT_EQ(s0.robots[0].sensors[0].sample_tick, 0u);
+            const RealType a0 = s0.robots[0].sensors[0].values[10];
+            EXPECT_NEAR(a0, tc.expected_accel, 1.0e-8);
+
+            ASSERT_TRUE(sim.StepEnvironmentBatch(1, 1)) << sim.GetLastError();
+            const PhysicsSceneState s1 = *sim.GetEnvironmentState(0);
+            EXPECT_EQ(s1.physics_tick, 1u);
+            EXPECT_EQ(s1.robots[0].sensors[0].sample_count, 2u);
+            const RealType a1 = s1.robots[0].sensors[0].values[10];
+            EXPECT_NEAR(a1, tc.expected_accel, 1.0e-8);
+            EXPECT_NEAR(a0, a1, 1.0e-8);
+
+            sim.ClearWorld();
+            Object::Delete(root);
+        }
+    }
+
+    // Part B: Native Velocity actuator with non-zero restored velocity (v = 0.5, target = 2.0, kv = 12)
+    // and bias compensation under gravity along slide axis (g_x = -9.81 -> proper accel = +9.81).
+    {
+        Node3D* root = CreateSpringAccelerometerFixture();
+        Joint3D* slide = find_spring_joint(root);
+        ASSERT_NE(slide, nullptr);
+        slide->SetDriveMode(JointDriveMode::Velocity);
+        slide->SetDriveStiffness(0.0);
+        slide->SetDriveDamping(12.0);
+        slide->SetInitialPosition(1.0);
+        slide->SetInitialVelocity(0.5);
+
+        SimulationServer sim(PhysicsBackendType::MuJoCoCpu, /*enable_async_stepping=*/false);
+        PhysicsWorldSettings ws = sim.GetPhysicsWorldSettings();
+        ws.default_joint_gains = {0.0, 0.0, 0.0, 0.0};
+        sim.SetPhysicsWorldSettings(ws);
+        ASSERT_TRUE(sim.BuildWorldFromScene(root)) << sim.GetLastError();
+        ASSERT_TRUE(sim.GetWorld()->SetJointControl("spring_bot", "slide_x", PhysicsJointControlMode::Velocity, 2.0));
+        ASSERT_TRUE(sim.RebuildWorldFromScene(root, /*preserve_state=*/true)) << sim.GetLastError();
+
+        const RealType a0 = sim.GetEnvironmentState(0)->robots[0].sensors[0].values[10];
+        EXPECT_NEAR(a0, 18.0, 1.0e-8);
+        ASSERT_TRUE(sim.StepEnvironmentBatch(1, 1)) << sim.GetLastError();
+        const RealType a1 = sim.GetEnvironmentState(0)->robots[0].sensors[0].values[10];
+        EXPECT_NEAR(a1, 18.0, 1.0e-8);
+        EXPECT_NEAR(a0, a1, 1.0e-8);
+
+        sim.ClearWorld();
+        Object::Delete(root);
+    }
+    {
+        Node3D* root = CreateSpringAccelerometerFixture();
+        auto* ps = Object::PointerCastTo<PhysicsSettings>(root->GetChild(0));
+        ASSERT_NE(ps, nullptr);
+        ps->SetGravity({-9.81, 0.0, 0.0});
+
+        SimulationServer sim(PhysicsBackendType::MuJoCoCpu, /*enable_async_stepping=*/false);
+        PhysicsWorldSettings ws = sim.GetPhysicsWorldSettings();
+        ws.default_joint_gains = {0.0, 0.0, 0.0, 0.0};
+        sim.SetPhysicsWorldSettings(ws);
+        ASSERT_TRUE(sim.BuildWorldFromScene(root)) << sim.GetLastError();
+
+        JointControllerCommand cmd;
+        cmd.mode = PhysicsJointControlMode::Position;
+        cmd.target_position = 1.0;
+        cmd.compensate_bias = true;
+        ASSERT_TRUE(sim.GetWorld()->SetJointGains("spring_bot", "slide_x", {0.0, 0.0, 0.0, 0.0}));
+        ASSERT_TRUE(sim.GetWorld()->SetJointCommand("spring_bot", "slide_x", cmd));
+        ASSERT_TRUE(sim.RebuildWorldFromScene(root, /*preserve_state=*/true)) << sim.GetLastError();
+
+        const PhysicsSceneState s0 = *sim.GetEnvironmentState(0);
+        EXPECT_NEAR(s0.robots[0].joints[0].effort, 9.81, 1.0e-8);
+        // Proper acceleration along x = qacc_x (0) - g_x (-9.81) = +9.81.
+        const RealType a0 = s0.robots[0].sensors[0].values[10];
+        EXPECT_NEAR(a0, 9.81, 1.0e-8);
+
+        ASSERT_TRUE(sim.StepEnvironmentBatch(1, 1)) << sim.GetLastError();
+        const PhysicsSceneState s1 = *sim.GetEnvironmentState(0);
+        const RealType a1 = s1.robots[0].sensors[0].values[10];
+        EXPECT_NEAR(s1.robots[0].joints[0].position, 1.0, 1.0e-12);
+        EXPECT_NEAR(s1.robots[0].joints[0].velocity, 0.0, 1.0e-12);
+        EXPECT_NEAR(a1, 9.81, 1.0e-8);
+        EXPECT_NEAR(a0, a1, 1.0e-8);
+
+        sim.ClearWorld();
+        Object::Delete(root);
+    }
+
+    // Part C: Stateful controller invariance across RebuildWorldFromScene(..., true).
+    // C1: Command delay queue (command_delay_steps = 2) must NOT be pre-consumed at t=0.
+    {
+        auto make_delayed_scene = [&]() -> Node3D* {
+            Node3D* root = CreateSpringAccelerometerFixture();
+            Joint3D* slide = find_spring_joint(root);
+            auto cfg = MakeRef<JointActuatorConfig>();
+            cfg->SetCommandDelaySteps(2);
+            slide->SetActuatorConfig(cfg);
+            return root;
+        };
+
+        Node3D* root_rebuilt = make_delayed_scene();
+        Node3D* root_fresh = make_delayed_scene();
+        SimulationServer sim_rebuilt(PhysicsBackendType::MuJoCoCpu, /*enable_async_stepping=*/false);
+        SimulationServer sim_fresh(PhysicsBackendType::MuJoCoCpu, /*enable_async_stepping=*/false);
+        PhysicsWorldSettings ws = sim_rebuilt.GetPhysicsWorldSettings();
+        ws.default_joint_gains = {0.0, 0.0, 0.0, 0.0};
+        sim_rebuilt.SetPhysicsWorldSettings(ws);
+        sim_fresh.SetPhysicsWorldSettings(ws);
+        ASSERT_TRUE(sim_rebuilt.BuildWorldFromScene(root_rebuilt)) << sim_rebuilt.GetLastError();
+        ASSERT_TRUE(sim_fresh.BuildWorldFromScene(root_fresh)) << sim_fresh.GetLastError();
+
+        ASSERT_TRUE(sim_rebuilt.GetWorld()->SetJointControl("spring_bot", "slide_x", PhysicsJointControlMode::Effort, 7.0));
+        ASSERT_TRUE(sim_fresh.GetWorld()->SetJointControl("spring_bot", "slide_x", PhysicsJointControlMode::Effort, 7.0));
+        ASSERT_TRUE(sim_rebuilt.RebuildWorldFromScene(root_rebuilt, /*preserve_state=*/true)) << sim_rebuilt.GetLastError();
+
+        {
+            const PhysicsSceneState& s0 = *sim_rebuilt.GetEnvironmentState(0);
+            EXPECT_EQ(s0.physics_tick, 0u);
+            EXPECT_DOUBLE_EQ(s0.simulation_time_s, 0.0);
+            EXPECT_EQ(s0.robots[0].sensors[0].sample_count, 1u);
+            EXPECT_FALSE(s0.robots[0].joints[0].command_delayed);
+            EXPECT_NEAR(s0.robots[0].sensors[0].values[10], 0.0, 1.0e-8);
+        }
+
+        // Steps 1 and 2 must remain in delay warm-up (a == 0); step 3 must release Effort(7.0).
+        const std::array<RealType, 3> expected_accels = {0.0, 0.0, 7.0};
+        for (std::size_t step = 0; step < expected_accels.size(); ++step) {
+            ASSERT_TRUE(sim_rebuilt.StepEnvironmentBatch(1, 1)) << sim_rebuilt.GetLastError();
+            ASSERT_TRUE(sim_fresh.StepEnvironmentBatch(1, 1)) << sim_fresh.GetLastError();
+            const PhysicsSceneState& sr = *sim_rebuilt.GetEnvironmentState(0);
+            const PhysicsSceneState& sf = *sim_fresh.GetEnvironmentState(0);
+            EXPECT_EQ(sr.physics_tick, step + 1);
+            EXPECT_EQ(sr.robots[0].sensors[0].sample_count, step + 2);
+            EXPECT_TRUE(sr.robots[0].joints[0].command_delayed);
+            EXPECT_NEAR(sr.robots[0].sensors[0].values[10], expected_accels[step], 1.0e-8);
+            EXPECT_DOUBLE_EQ(sr.robots[0].joints[0].position, sf.robots[0].joints[0].position);
+            EXPECT_DOUBLE_EQ(sr.robots[0].joints[0].velocity, sf.robots[0].joints[0].velocity);
+            EXPECT_DOUBLE_EQ(sr.robots[0].sensors[0].values[10], sf.robots[0].sensors[0].values[10]);
+        }
+
+        sim_rebuilt.ClearWorld();
+        sim_fresh.ClearWorld();
+        Object::Delete(root_rebuilt);
+        Object::Delete(root_fresh);
+    }
+
+    // C2: Slew-rate filter (command_slew_rate = 10.0) must NOT advance previous_target_ at t=0.
+    {
+        auto make_slewed_scene = [&]() -> Node3D* {
+            Node3D* root = CreateSpringAccelerometerFixture();
+            Joint3D* slide = find_spring_joint(root);
+            auto cfg = MakeRef<JointActuatorConfig>();
+            cfg->SetCommandSlewRate(10.0);
+            slide->SetActuatorConfig(cfg);
+            return root;
+        };
+
+        Node3D* root_rebuilt = make_slewed_scene();
+        Node3D* root_fresh = make_slewed_scene();
+        SimulationServer sim_rebuilt(PhysicsBackendType::MuJoCoCpu, /*enable_async_stepping=*/false);
+        SimulationServer sim_fresh(PhysicsBackendType::MuJoCoCpu, /*enable_async_stepping=*/false);
+        PhysicsWorldSettings ws = sim_rebuilt.GetPhysicsWorldSettings();
+        ws.default_joint_gains = {0.0, 0.0, 0.0, 0.0};
+        sim_rebuilt.SetPhysicsWorldSettings(ws);
+        sim_fresh.SetPhysicsWorldSettings(ws);
+        ASSERT_TRUE(sim_rebuilt.BuildWorldFromScene(root_rebuilt)) << sim_rebuilt.GetLastError();
+        ASSERT_TRUE(sim_fresh.BuildWorldFromScene(root_fresh)) << sim_fresh.GetLastError();
+
+        ASSERT_TRUE(sim_rebuilt.GetWorld()->SetJointControl("spring_bot", "slide_x", PhysicsJointControlMode::Position, 0.0));
+        ASSERT_TRUE(sim_fresh.GetWorld()->SetJointControl("spring_bot", "slide_x", PhysicsJointControlMode::Position, 0.0));
+        ASSERT_TRUE(sim_rebuilt.RebuildWorldFromScene(root_rebuilt, /*preserve_state=*/true)) << sim_rebuilt.GetLastError();
+
+        {
+            const PhysicsSceneState& s0 = *sim_rebuilt.GetEnvironmentState(0);
+            EXPECT_EQ(s0.physics_tick, 0u);
+            EXPECT_EQ(s0.robots[0].sensors[0].sample_count, 1u);
+            EXPECT_FALSE(s0.robots[0].joints[0].command_rate_limited);
+            // At dt=0, slew-rate limiter holds baseline target q=1.0 -> zero un-slewed jump.
+            EXPECT_NEAR(s0.robots[0].sensors[0].values[10], 0.0, 1.0e-8);
+        }
+
+        // Step 1 must slew from q=1.0 to 0.9 (a=-10.0), matching fresh world bit-for-bit across 3 steps.
+        for (int step = 0; step < 3; ++step) {
+            ASSERT_TRUE(sim_rebuilt.StepEnvironmentBatch(1, 1)) << sim_rebuilt.GetLastError();
+            ASSERT_TRUE(sim_fresh.StepEnvironmentBatch(1, 1)) << sim_fresh.GetLastError();
+            const PhysicsSceneState& sr = *sim_rebuilt.GetEnvironmentState(0);
+            const PhysicsSceneState& sf = *sim_fresh.GetEnvironmentState(0);
+            EXPECT_TRUE(sr.robots[0].joints[0].command_rate_limited);
+            if (step == 0) {
+                EXPECT_NEAR(sr.robots[0].joints[0].applied_target, 0.9, 1.0e-12);
+                EXPECT_NEAR(sr.robots[0].sensors[0].values[10], -10.0, 1.0e-8);
+            }
+            EXPECT_DOUBLE_EQ(sr.robots[0].joints[0].applied_target, sf.robots[0].joints[0].applied_target);
+            EXPECT_DOUBLE_EQ(sr.robots[0].joints[0].position, sf.robots[0].joints[0].position);
+            EXPECT_DOUBLE_EQ(sr.robots[0].joints[0].velocity, sf.robots[0].joints[0].velocity);
+            EXPECT_DOUBLE_EQ(sr.robots[0].sensors[0].values[10], sf.robots[0].sensors[0].values[10]);
+        }
+
+        sim_rebuilt.ClearWorld();
+        sim_fresh.ClearWorld();
+        Object::Delete(root_rebuilt);
+        Object::Delete(root_fresh);
+    }
+
+    // C3: Integral controller (integral_gain = 50.0) must NOT pre-accumulate integral_error_ at t=0.
+    {
+        Node3D* root_rebuilt = CreateSpringAccelerometerFixture();
+        Node3D* root_fresh = CreateSpringAccelerometerFixture();
+        SimulationServer sim_rebuilt(PhysicsBackendType::MuJoCoCpu, /*enable_async_stepping=*/false);
+        SimulationServer sim_fresh(PhysicsBackendType::MuJoCoCpu, /*enable_async_stepping=*/false);
+        PhysicsWorldSettings ws = sim_rebuilt.GetPhysicsWorldSettings();
+        ws.default_joint_gains = {0.0, 0.0, 0.0, 0.0};
+        sim_rebuilt.SetPhysicsWorldSettings(ws);
+        sim_fresh.SetPhysicsWorldSettings(ws);
+        ASSERT_TRUE(sim_rebuilt.BuildWorldFromScene(root_rebuilt)) << sim_rebuilt.GetLastError();
+        ASSERT_TRUE(sim_fresh.BuildWorldFromScene(root_fresh)) << sim_fresh.GetLastError();
+
+        const JointControllerGains pid_gains{20.0, 0.0, 50.0, 10.0};
+        ASSERT_TRUE(sim_rebuilt.GetWorld()->SetJointControl("spring_bot", "slide_x", PhysicsJointControlMode::Position, 0.0));
+        ASSERT_TRUE(sim_rebuilt.GetWorld()->SetJointGains("spring_bot", "slide_x", pid_gains));
+        ASSERT_TRUE(sim_fresh.GetWorld()->SetJointControl("spring_bot", "slide_x", PhysicsJointControlMode::Position, 0.0));
+        ASSERT_TRUE(sim_fresh.GetWorld()->SetJointGains("spring_bot", "slide_x", pid_gains));
+
+        ASSERT_TRUE(sim_rebuilt.RebuildWorldFromScene(root_rebuilt, /*preserve_state=*/true)) << sim_rebuilt.GetLastError();
+
+        {
+            const PhysicsSceneState& s0 = *sim_rebuilt.GetEnvironmentState(0);
+            EXPECT_EQ(s0.physics_tick, 0u);
+            EXPECT_EQ(s0.robots[0].sensors[0].sample_count, 1u);
+            // At t=0, integral_error_ == 0 -> pure P term: 20 * (0 - 1) = -20.0.
+            EXPECT_NEAR(s0.robots[0].sensors[0].values[10], -20.0, 1.0e-8);
+        }
+
+        // Step 1 (dt=0.01): integral_error_ accumulates ONCE (-0.01) -> -20.0 + 50*(-0.01) = -20.5.
+        for (int step = 0; step < 3; ++step) {
+            ASSERT_TRUE(sim_rebuilt.StepEnvironmentBatch(1, 1)) << sim_rebuilt.GetLastError();
+            ASSERT_TRUE(sim_fresh.StepEnvironmentBatch(1, 1)) << sim_fresh.GetLastError();
+            const PhysicsSceneState& sr = *sim_rebuilt.GetEnvironmentState(0);
+            const PhysicsSceneState& sf = *sim_fresh.GetEnvironmentState(0);
+            if (step == 0) {
+                EXPECT_NEAR(sr.robots[0].sensors[0].values[10], -20.5, 1.0e-8);
+            }
+            EXPECT_DOUBLE_EQ(sr.robots[0].joints[0].position, sf.robots[0].joints[0].position);
+            EXPECT_DOUBLE_EQ(sr.robots[0].joints[0].velocity, sf.robots[0].joints[0].velocity);
+            EXPECT_DOUBLE_EQ(sr.robots[0].joints[0].effort, sf.robots[0].joints[0].effort);
+            EXPECT_DOUBLE_EQ(sr.robots[0].sensors[0].values[10], sf.robots[0].sensors[0].values[10]);
+        }
+
+        sim_rebuilt.ClearWorld();
+        sim_fresh.ClearWorld();
+        Object::Delete(root_rebuilt);
+        Object::Delete(root_fresh);
+    }
+}
+#endif
