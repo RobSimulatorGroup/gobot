@@ -61,18 +61,6 @@ const PhysicsJointState* FindPreviousJointState(const PhysicsRobotState& robot_s
     return nullptr;
 }
 
-const PhysicsSensorState* FindPreviousSensorState(const PhysicsRobotState& robot_state,
-                                                  const std::string& sensor_name,
-                                                  const std::string& link_name) {
-    for (const PhysicsSensorState& sensor_state : robot_state.sensors) {
-        if (sensor_state.sensor_name == sensor_name && sensor_state.link_name == link_name) {
-            return &sensor_state;
-        }
-    }
-
-    return nullptr;
-}
-
 PhysicsSensorState MakeSensorStateFromSnapshot(const PhysicsSensorSnapshot& sensor_snapshot,
                                                const std::string& robot_name = {}) {
     PhysicsSensorState sensor_state;
@@ -150,8 +138,13 @@ bool PhysicsWorld::BuildFromCompiledBundle(
     return false;
 }
 
-bool PhysicsWorld::RestoreCompatibleState(const PhysicsSceneState& previous_state) {
-    for (PhysicsRobotState& robot_state : scene_state_.robots) {
+void PhysicsWorld::RestoreCompatibleMechanicalState(const PhysicsSceneState& previous_state) {
+    // Build into a fresh state first so clocks, contacts, attachment pads, and all
+    // robot/loose sensor sampling timelines, counts, validity, and noise state start
+    // strictly fresh at t = 0 (and remain aliasing-safe if previous_state is scene_state_).
+    PhysicsSceneState restored = MakeSceneStateFromSnapshot();
+
+    for (PhysicsRobotState& robot_state : restored.robots) {
         const PhysicsRobotState* previous_robot_state = FindRobotState(previous_state, robot_state.name);
         if (previous_robot_state == nullptr) {
             continue;
@@ -185,32 +178,9 @@ bool PhysicsWorld::RestoreCompatibleState(const PhysicsSceneState& previous_stat
             joint_state.compensate_bias = previous_joint_state->compensate_bias;
             joint_state.joint_gains_override = previous_joint_state->joint_gains_override;
         }
-
-        for (PhysicsSensorState& sensor_state : robot_state.sensors) {
-            const PhysicsSensorState* previous_sensor_state =
-                    FindPreviousSensorState(*previous_robot_state,
-                                            sensor_state.sensor_name,
-                                            sensor_state.link_name);
-            if (previous_sensor_state == nullptr || previous_sensor_state->type != sensor_state.type) {
-                continue;
-            }
-
-            sensor_state.values = previous_sensor_state->values;
-            sensor_state.noise_bias = previous_sensor_state->noise_bias;
-            sensor_state.noise_random_walk = previous_sensor_state->noise_random_walk;
-            sensor_state.timestamp = previous_sensor_state->timestamp;
-            sensor_state.sample_count = previous_sensor_state->sample_count;
-            sensor_state.sample_tick = previous_sensor_state->sample_tick;
-            sensor_state.sample_time_s = previous_sensor_state->sample_time_s;
-            sensor_state.valid = previous_sensor_state->valid;
-            sensor_state.timing_domain = previous_sensor_state->timing_domain;
-            sensor_state.state_time_s = previous_sensor_state->state_time_s;
-            sensor_state.dynamics_interval_start_time_s = previous_sensor_state->dynamics_interval_start_time_s;
-            sensor_state.dynamics_interval_end_time_s = previous_sensor_state->dynamics_interval_end_time_s;
-        }
     }
 
-    for (PhysicsDeformableState& deformable_state : scene_state_.deformables) {
+    for (PhysicsDeformableState& deformable_state : restored.deformables) {
         const auto previous = std::find_if(
                 previous_state.deformables.begin(),
                 previous_state.deformables.end(),
@@ -224,13 +194,12 @@ bool PhysicsWorld::RestoreCompatibleState(const PhysicsSceneState& previous_stat
         deformable_state = *previous;
     }
 
-    scene_state_.physics_tick = previous_state.physics_tick;
-    scene_state_.simulation_time_s = previous_state.simulation_time_s;
-    scene_state_.has_step_interval = previous_state.has_step_interval;
-    scene_state_.dynamics_interval_start_time_s = previous_state.dynamics_interval_start_time_s;
-    scene_state_.dynamics_interval_end_time_s = previous_state.dynamics_interval_end_time_s;
+    scene_state_ = std::move(restored);
+}
 
-    UpdateSensorGlobalTransformsAndRaycastSensors(scene_state_, scene_state_.simulation_time_s, 0, false);
+bool PhysicsWorld::RestoreCompatibleState(const PhysicsSceneState& previous_state) {
+    RestoreCompatibleMechanicalState(previous_state);
+    UpdateSensorGlobalTransformsAndRaycastSensors(scene_state_, 0.0, 0, true);
     last_error_.clear();
     return true;
 }

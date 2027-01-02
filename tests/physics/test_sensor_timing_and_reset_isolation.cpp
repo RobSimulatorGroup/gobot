@@ -1481,3 +1481,430 @@ TEST(TestSensorTimingAndResetIsolation, sensor_validity_contract_for_unsampled_d
 
     Object::Delete(root);
 }
+
+TEST(TestSensorTimingAndResetIsolation,
+     rebuild_world_restarts_sensor_timeline_and_preserves_mechanical_state_vs_checkpoint) {
+    SceneInitGuard init_guard;
+    constexpr RealType kEps = 1.0e-12;
+
+    auto assert_causal_invariants = [](const PhysicsSceneState& st, const char* stage) {
+        auto check_sensor = [&](const PhysicsSensorState& s) {
+            EXPECT_LE(s.sample_tick, st.physics_tick)
+                    << stage << " sensor=" << s.sensor_name;
+            EXPECT_LE(s.sample_time_s, st.simulation_time_s + kEps)
+                    << stage << " sensor=" << s.sensor_name;
+            EXPECT_LE(s.timestamp, st.simulation_time_s + kEps)
+                    << stage << " sensor=" << s.sensor_name;
+            if (!s.enabled) {
+                EXPECT_FALSE(s.valid) << stage << " disabled sensor=" << s.sensor_name;
+                EXPECT_EQ(s.sample_count, 0u) << stage << " disabled sensor=" << s.sensor_name;
+            }
+        };
+        for (const auto& robot : st.robots) {
+            for (const auto& s : robot.sensors) {
+                check_sensor(s);
+            }
+        }
+        for (const auto& s : st.loose_sensors) {
+            check_sensor(s);
+        }
+    };
+
+#ifdef GOBOT_HAS_MUJOCO
+    // Part A: MuJoCo RebuildWorldFromScene(..., true) preserves mechanical state & joint control
+    //         targets, restarts the sensor sampling timeline at t=0 (fresh t=0 sample from the
+    //         restored pose/velocity), and rejects stale future observations or disabled/unbound
+    //         validity inheritance.
+    {
+        Node3D* root = CreateSpringAccelerometerFixture(/*dt=*/0.01, /*decimated_period=*/0.02);
+        auto* terrain = Object::New<Terrain3D>();
+        terrain->SetName("floor");
+        terrain->SetStableId("floor");
+        terrain->AddBox({0.0, 0.0, -1.1}, {20.0, 20.0, 0.2});
+        root->AddChild(terrain);
+
+        auto* robot = Object::PointerCastTo<Robot3D>(root->GetChild(1));
+        ASSERT_NE(robot, nullptr);
+        auto* base = Object::PointerCastTo<Link3D>(robot->GetChild(0));
+        ASSERT_NE(base, nullptr);
+        auto* mass_link = Object::PointerCastTo<Link3D>(base->GetChild(0));
+        ASSERT_NE(mass_link, nullptr);
+
+        auto* height_100 = Object::New<TerrainHeightSensor3D>();
+        height_100->SetName("height_100hz");
+        height_100->SetStableId("height_100hz");
+        height_100->SetSampleOffsets({{0.0, 0.0, 0.0}});
+        height_100->SetMaxDistance(5.0);
+        mass_link->AddChild(height_100);
+
+        auto* height_50 = Object::New<TerrainHeightSensor3D>();
+        height_50->SetName("height_50hz");
+        height_50->SetStableId("height_50hz");
+        height_50->SetSensorPeriod(0.02);
+        height_50->SetSampleOffsets({{0.0, 0.0, 0.0}});
+        height_50->SetMaxDistance(5.0);
+        mass_link->AddChild(height_50);
+
+        auto* initially_disabled = Object::New<IMUSensor3D>();
+        initially_disabled->SetName("toggle_imu");
+        initially_disabled->SetStableId("toggle_imu");
+        initially_disabled->SetEnabled(false);
+        mass_link->AddChild(initially_disabled);
+
+        SimulationServer sim(PhysicsBackendType::MuJoCoCpu, /*enable_async_stepping=*/false);
+        PhysicsWorldSettings ws = sim.GetPhysicsWorldSettings();
+        ws.default_joint_gains = {0.0, 0.0, 0.0, 0.0};
+        sim.SetPhysicsWorldSettings(ws);
+        ASSERT_TRUE(sim.BuildWorldFromScene(root)) << sim.GetLastError();
+        ASSERT_TRUE(sim.GetWorld()->SetJointControl("spring_bot", "slide_x", PhysicsJointControlMode::Position, 0.0));
+        assert_causal_invariants(*sim.GetEnvironmentState(0), "mj_initial");
+
+        ASSERT_TRUE(sim.StepEnvironmentBatch(5, 1)) << sim.GetLastError();
+        const PhysicsSceneState pre_rebuild = *sim.GetEnvironmentState(0);
+        assert_causal_invariants(pre_rebuild, "mj_pre_rebuild");
+        ASSERT_EQ(pre_rebuild.physics_tick, 5u);
+        ASSERT_NEAR(pre_rebuild.simulation_time_s, 0.05, 1.0e-9);
+        const RealType q5 = pre_rebuild.robots[0].joints[0].position;
+        const RealType qd5 = pre_rebuild.robots[0].joints[0].velocity;
+        EXPECT_NE(q5, 1.0);
+        EXPECT_LT(qd5, -1.0);
+        EXPECT_EQ(pre_rebuild.robots[0].sensors[0].sample_tick, 5u);
+        EXPECT_EQ(pre_rebuild.robots[0].sensors[0].sample_count, 6u);
+        EXPECT_EQ(pre_rebuild.robots[0].sensors[1].sample_tick, 4u);
+        EXPECT_EQ(pre_rebuild.robots[0].sensors[1].sample_count, 3u);
+        EXPECT_FALSE(pre_rebuild.robots[0].sensors[4].valid);
+
+        // Rebuild preserving mechanical state: clock restarts to t=0, sensors sample fresh t=0.
+        ASSERT_TRUE(sim.RebuildWorldFromScene(root, /*preserve_state=*/true)) << sim.GetLastError();
+        {
+            const PhysicsSceneState& st = *sim.GetEnvironmentState(0);
+            assert_causal_invariants(st, "mj_post_rebuild");
+            EXPECT_EQ(sim.GetFrameCount(), 0u);
+            EXPECT_EQ(st.physics_tick, 0u);
+            EXPECT_DOUBLE_EQ(st.simulation_time_s, 0.0);
+            EXPECT_FALSE(st.has_step_interval);
+            // Mechanical state & control target preserved.
+            EXPECT_NEAR(st.robots[0].joints[0].position, q5, 1.0e-12);
+            EXPECT_NEAR(st.robots[0].joints[0].velocity, qd5, 1.0e-12);
+            EXPECT_EQ(st.robots[0].joints[0].control_mode, PhysicsJointControlMode::Position);
+            EXPECT_DOUBLE_EQ(st.robots[0].joints[0].target_position, 0.0);
+
+            // 100 Hz IMU, 50 Hz IMU, 100 Hz height, 50 Hz height all have fresh t=0 sample_count=1.
+            for (std::size_t idx : {0u, 1u, 2u, 3u}) {
+                const auto& s = st.robots[0].sensors[idx];
+                EXPECT_TRUE(s.valid) << "sensor idx=" << idx;
+                EXPECT_EQ(s.sample_count, 1u) << "sensor idx=" << idx;
+                EXPECT_EQ(s.sample_tick, 0u) << "sensor idx=" << idx;
+                EXPECT_DOUBLE_EQ(s.sample_time_s, 0.0) << "sensor idx=" << idx;
+                EXPECT_DOUBLE_EQ(s.timestamp, 0.0) << "sensor idx=" << idx;
+            }
+            // Fresh t=0 IMU reading matches restored mechanical state (velocity == qd5, accel == -100*q5).
+            EXPECT_NEAR(st.robots[0].sensors[0].values[7], qd5, 1.0e-9);
+            EXPECT_NEAR(st.robots[0].sensors[0].values[10], -100.0 * q5, 1.0e-6);
+            // Disabled IMU remains invalid.
+            EXPECT_FALSE(st.robots[0].sensors[4].valid);
+            EXPECT_EQ(st.robots[0].sensors[4].sample_count, 0u);
+        }
+
+        // Step 1 tick after rebuild: 100 Hz sensors advance immediately (NOT stuck on future t=0.05);
+        // 50 Hz sensors hold t=0 until tick 2.
+        ASSERT_TRUE(sim.StepEnvironmentBatch(1, 1)) << sim.GetLastError();
+        {
+            const PhysicsSceneState& st = *sim.GetEnvironmentState(0);
+            assert_causal_invariants(st, "mj_post_rebuild_step1");
+            EXPECT_EQ(st.physics_tick, 1u);
+            EXPECT_NEAR(st.simulation_time_s, 0.01, 1.0e-9);
+            // 100 Hz IMU & height sampled at tick 1.
+            EXPECT_EQ(st.robots[0].sensors[0].sample_tick, 1u);
+            EXPECT_NEAR(st.robots[0].sensors[0].sample_time_s, 0.01, 1.0e-9);
+            EXPECT_EQ(st.robots[0].sensors[0].sample_count, 2u);
+            EXPECT_TRUE(st.robots[0].sensors[0].valid);
+            EXPECT_EQ(st.robots[0].sensors[2].sample_tick, 1u);
+            EXPECT_EQ(st.robots[0].sensors[2].sample_count, 2u);
+            // 50 Hz IMU & height held t=0 sample.
+            EXPECT_EQ(st.robots[0].sensors[1].sample_tick, 0u);
+            EXPECT_DOUBLE_EQ(st.robots[0].sensors[1].sample_time_s, 0.0);
+            EXPECT_EQ(st.robots[0].sensors[1].sample_count, 1u);
+            EXPECT_EQ(st.robots[0].sensors[3].sample_tick, 0u);
+            EXPECT_EQ(st.robots[0].sensors[3].sample_count, 1u);
+        }
+
+        ASSERT_TRUE(sim.StepEnvironmentBatch(1, 1)) << sim.GetLastError();
+        {
+            const PhysicsSceneState& st = *sim.GetEnvironmentState(0);
+            assert_causal_invariants(st, "mj_post_rebuild_step2");
+            EXPECT_EQ(st.physics_tick, 2u);
+            EXPECT_EQ(st.robots[0].sensors[1].sample_tick, 2u);
+            EXPECT_NEAR(st.robots[0].sensors[1].sample_time_s, 0.02, 1.0e-9);
+            EXPECT_EQ(st.robots[0].sensors[1].sample_count, 2u);
+            EXPECT_EQ(st.robots[0].sensors[3].sample_tick, 2u);
+            EXPECT_EQ(st.robots[0].sensors[3].sample_count, 2u);
+        }
+
+        // Enabling a previously disabled sensor and disabling/corrupting previously valid ones
+        // across RestoreCompatibleState() must never inherit stale validity or counts.
+        {
+            const PhysicsSceneState prev = sim.GetWorld()->GetSceneState();
+            PhysicsSceneSnapshot snap = sim.GetWorld()->GetSceneSnapshot();
+            snap.robots[0].sensors[0].enabled = false;                // enabled -> disabled
+            snap.robots[0].sensors[1].channel_names.clear();          // incompatible empty channels
+            snap.robots[0].sensors[2].sample_offsets.clear();         // empty raycast offsets
+            snap.robots[0].sensors[3].type = PhysicsSensorType::Unknown; // missing binding
+            snap.robots[0].sensors[4].enabled = true;                 // disabled -> enabled
+
+            PhysicsServer ps;
+            Ref<PhysicsWorld> rebuilt = ps.CreateWorld(PhysicsBackendType::MuJoCoCpu);
+            rebuilt->SetSettings(ws);
+            ASSERT_TRUE(rebuilt->Build(std::move(snap))) << rebuilt->GetLastError();
+            ASSERT_TRUE(rebuilt->RestoreCompatibleState(prev)) << rebuilt->GetLastError();
+            const PhysicsSceneState& st = rebuilt->GetSceneState();
+            assert_causal_invariants(st, "mj_restore_toggled");
+            EXPECT_EQ(st.physics_tick, 0u);
+            EXPECT_DOUBLE_EQ(st.simulation_time_s, 0.0);
+            EXPECT_FALSE(st.robots[0].sensors[0].enabled);
+            EXPECT_FALSE(st.robots[0].sensors[0].valid);
+            EXPECT_EQ(st.robots[0].sensors[0].sample_count, 0u);
+            EXPECT_FALSE(st.robots[0].sensors[1].valid);
+            EXPECT_EQ(st.robots[0].sensors[1].sample_count, 0u);
+            EXPECT_FALSE(st.robots[0].sensors[2].valid);
+            EXPECT_EQ(st.robots[0].sensors[2].sample_count, 0u);
+            EXPECT_FALSE(st.robots[0].sensors[3].valid);
+            EXPECT_EQ(st.robots[0].sensors[3].sample_count, 0u);
+            EXPECT_TRUE(st.robots[0].sensors[4].enabled);
+            EXPECT_TRUE(st.robots[0].sensors[4].valid);
+            EXPECT_EQ(st.robots[0].sensors[4].sample_count, 1u);
+            EXPECT_EQ(st.robots[0].sensors[4].sample_tick, 0u);
+            EXPECT_DOUBLE_EQ(st.robots[0].sensors[4].sample_time_s, 0.0);
+        }
+
+        // Direct self-aliasing RestoreCompatibleState(world->GetSceneState()) on an already-stepped
+        // world must preserve mechanical state while restarting clocks and sensor timelines.
+        {
+            const RealType q_before = sim.GetWorld()->GetSceneState().robots[0].joints[0].position;
+            const RealType qd_before = sim.GetWorld()->GetSceneState().robots[0].joints[0].velocity;
+            ASSERT_TRUE(sim.GetWorld()->RestoreCompatibleState(sim.GetWorld()->GetSceneState()));
+            const PhysicsSceneState& st = sim.GetWorld()->GetSceneState();
+            assert_causal_invariants(st, "mj_self_alias_restore");
+            EXPECT_EQ(st.physics_tick, 0u);
+            EXPECT_DOUBLE_EQ(st.simulation_time_s, 0.0);
+            EXPECT_NEAR(st.robots[0].joints[0].position, q_before, 1.0e-12);
+            EXPECT_NEAR(st.robots[0].joints[0].velocity, qd_before, 1.0e-12);
+            EXPECT_EQ(st.robots[0].sensors[0].sample_count, 1u);
+            EXPECT_EQ(st.robots[0].sensors[0].sample_tick, 0u);
+            EXPECT_TRUE(st.robots[0].sensors[0].valid);
+        }
+
+        sim.ClearWorld();
+        Object::Delete(root);
+    }
+#endif
+
+    // Part B: Null backend RebuildWorldFromScene(..., true) + RestoreCompatibleState()
+    //         enforces identical causal invariants across robot/loose raycast sensors and
+    //         non-simulated MuJoCo sensors (IMU/AngMom/Contact remain valid==false).
+    {
+        Node3D* root = CreateMultiSensorNoisyFixture();
+        auto* robot = Object::PointerCastTo<Robot3D>(root->GetChild(2));
+        ASSERT_NE(robot, nullptr);
+        auto* base = Object::PointerCastTo<Link3D>(robot->GetChild(0));
+        ASSERT_NE(base, nullptr);
+
+        auto* height_50 = Object::New<TerrainHeightSensor3D>();
+        height_50->SetName("height_50hz");
+        height_50->SetStableId("height_50hz");
+        height_50->SetSensorPeriod(0.02);
+        height_50->SetSampleOffsets({{0.0, 0.0, 0.0}});
+        height_50->SetMaxDistance(5.0);
+        base->AddChild(height_50);
+
+        auto* height_disabled = Object::New<TerrainHeightSensor3D>();
+        height_disabled->SetName("height_disabled");
+        height_disabled->SetStableId("height_disabled");
+        height_disabled->SetEnabled(false);
+        height_disabled->SetSampleOffsets({{0.0, 0.0, 0.0}});
+        height_disabled->SetMaxDistance(5.0);
+        base->AddChild(height_disabled);
+
+        SimulationServer sim(PhysicsBackendType::Null, /*enable_async_stepping=*/false);
+        ASSERT_TRUE(sim.BuildWorldFromScene(root)) << sim.GetLastError();
+
+        // Move base link height to z = 1.75 so we prove mechanical state survives rebuild and
+        // fresh t=0 raycast reflects restored height.
+        PhysicsSceneState moved = sim.GetWorld()->GetSceneState();
+        moved.robots[0].links[0].global_transform.translation() = Vector3(0.0, 0.0, 1.75);
+        ASSERT_TRUE(sim.GetWorld()->RestoreCompatibleState(moved));
+        assert_causal_invariants(sim.GetWorld()->GetSceneState(), "null_after_move");
+
+        for (int i = 0; i < 5; ++i) {
+            ASSERT_TRUE(sim.StepOnce()) << sim.GetLastError();
+        }
+        {
+            const PhysicsSceneState& st = sim.GetWorld()->GetSceneState();
+            assert_causal_invariants(st, "null_pre_rebuild");
+            EXPECT_EQ(st.physics_tick, 5u);
+            EXPECT_NEAR(st.simulation_time_s, 0.05, 1.0e-9);
+            // IMU(0), AngMom(1), Contact(2) remain invalid on Null.
+            for (std::size_t idx : {0u, 1u, 2u}) {
+                EXPECT_FALSE(st.robots[0].sensors[idx].valid);
+                EXPECT_EQ(st.robots[0].sensors[idx].sample_count, 0u);
+            }
+            // height(3) 100Hz & loose_ray(0) 100Hz sampled at tick 5; height_50hz(4) at tick 4.
+            EXPECT_EQ(st.robots[0].sensors[3].sample_tick, 5u);
+            EXPECT_EQ(st.robots[0].sensors[3].sample_count, 6u);
+            EXPECT_EQ(st.robots[0].sensors[4].sample_tick, 4u);
+            EXPECT_EQ(st.robots[0].sensors[4].sample_count, 3u);
+            EXPECT_EQ(st.loose_sensors[0].sample_tick, 5u);
+            EXPECT_EQ(st.loose_sensors[0].sample_count, 6u);
+        }
+
+        ASSERT_TRUE(sim.RebuildWorldFromScene(root, /*preserve_state=*/true)) << sim.GetLastError();
+        {
+            const PhysicsSceneState& st = sim.GetWorld()->GetSceneState();
+            assert_causal_invariants(st, "null_post_rebuild");
+            EXPECT_EQ(sim.GetFrameCount(), 0u);
+            EXPECT_EQ(st.physics_tick, 0u);
+            EXPECT_DOUBLE_EQ(st.simulation_time_s, 0.0);
+            EXPECT_NEAR(st.robots[0].links[0].global_transform.translation().z(), 1.75, 1.0e-12);
+            for (std::size_t idx : {0u, 1u, 2u}) {
+                EXPECT_FALSE(st.robots[0].sensors[idx].valid);
+                EXPECT_EQ(st.robots[0].sensors[idx].sample_count, 0u);
+            }
+            for (std::size_t idx : {3u, 4u}) {
+                const auto& s = st.robots[0].sensors[idx];
+                EXPECT_TRUE(s.valid);
+                EXPECT_EQ(s.sample_count, 1u);
+                EXPECT_EQ(s.sample_tick, 0u);
+                EXPECT_DOUBLE_EQ(s.sample_time_s, 0.0);
+            }
+            // Un-noised height_50hz reflects restored link z=1.75 above terrain top z=0.0.
+            EXPECT_NEAR(st.robots[0].sensors[4].values[0], 1.75, 1.0e-9);
+            EXPECT_FALSE(st.robots[0].sensors[5].valid);
+            EXPECT_EQ(st.robots[0].sensors[5].sample_count, 0u);
+            EXPECT_TRUE(st.loose_sensors[0].valid);
+            EXPECT_EQ(st.loose_sensors[0].sample_count, 1u);
+            EXPECT_EQ(st.loose_sensors[0].sample_tick, 0u);
+        }
+
+        // Step 1 & 2 ticks on Null after rebuild: 100Hz advances at tick 1, 50Hz advances at tick 2.
+        ASSERT_TRUE(sim.StepOnce()) << sim.GetLastError();
+        {
+            const PhysicsSceneState& st = sim.GetWorld()->GetSceneState();
+            assert_causal_invariants(st, "null_post_rebuild_step1");
+            EXPECT_EQ(st.physics_tick, 1u);
+            EXPECT_EQ(st.robots[0].sensors[3].sample_tick, 1u);
+            EXPECT_EQ(st.robots[0].sensors[3].sample_count, 2u);
+            EXPECT_EQ(st.robots[0].sensors[4].sample_tick, 0u);
+            EXPECT_EQ(st.robots[0].sensors[4].sample_count, 1u);
+            EXPECT_EQ(st.loose_sensors[0].sample_tick, 1u);
+            EXPECT_EQ(st.loose_sensors[0].sample_count, 2u);
+        }
+        ASSERT_TRUE(sim.StepOnce()) << sim.GetLastError();
+        {
+            const PhysicsSceneState& st = sim.GetWorld()->GetSceneState();
+            assert_causal_invariants(st, "null_post_rebuild_step2");
+            EXPECT_EQ(st.physics_tick, 2u);
+            EXPECT_EQ(st.robots[0].sensors[4].sample_tick, 2u);
+            EXPECT_EQ(st.robots[0].sensors[4].sample_count, 2u);
+        }
+
+        // Disabling previously valid raycast sensors across RestoreCompatibleState() on Null
+        // must never inherit valid==true or non-zero sample_count.
+        {
+            const PhysicsSceneState prev = sim.GetWorld()->GetSceneState();
+            PhysicsSceneSnapshot snap = sim.GetWorld()->GetSceneSnapshot();
+            snap.robots[0].sensors[3].enabled = false;
+            snap.loose_sensors[0].enabled = false;
+            PhysicsServer ps;
+            Ref<PhysicsWorld> rebuilt = ps.CreateWorld(PhysicsBackendType::Null);
+            ASSERT_TRUE(rebuilt->Build(std::move(snap))) << rebuilt->GetLastError();
+            ASSERT_TRUE(rebuilt->RestoreCompatibleState(prev)) << rebuilt->GetLastError();
+            const PhysicsSceneState& st = rebuilt->GetSceneState();
+            assert_causal_invariants(st, "null_restore_disabled");
+            EXPECT_FALSE(st.robots[0].sensors[3].valid);
+            EXPECT_EQ(st.robots[0].sensors[3].sample_count, 0u);
+            EXPECT_FALSE(st.loose_sensors[0].valid);
+            EXPECT_EQ(st.loose_sensors[0].sample_count, 0u);
+        }
+
+        sim.ClearWorld();
+        Object::Delete(root);
+    }
+
+#ifdef GOBOT_HAS_MUJOCO
+    // Part C: Contrast with RestoreCheckpoint() — checkpoint MUST preserve exact physics time,
+    //         sensor observations, noise state, sample counts, sample ticks, and episode_id.
+    {
+        Node3D* root = CreateMultiSensorNoisyFixture();
+        auto* robot = Object::PointerCastTo<Robot3D>(root->GetChild(2));
+        ASSERT_NE(robot, nullptr);
+        auto* base = Object::PointerCastTo<Link3D>(robot->GetChild(0));
+        ASSERT_NE(base, nullptr);
+
+        auto* decimated_imu = Object::New<IMUSensor3D>();
+        decimated_imu->SetName("imu_50hz");
+        decimated_imu->SetStableId("imu_50hz");
+        decimated_imu->SetSensorPeriod(0.02);
+        auto noise = MakeRef<SensorNoiseModel>();
+        noise->SetWhiteNoiseStddev(0.02);
+        noise->SetBiasMean(0.01);
+        noise->SetBiasStddev(0.005);
+        noise->SetRandomWalkStddev(0.05);
+        noise->SetSeedOffset(41);
+        decimated_imu->SetNoiseModel(noise);
+        base->AddChild(decimated_imu);
+
+        SimulationServer sim(PhysicsBackendType::MuJoCoCpu, /*enable_async_stepping=*/false);
+        ASSERT_TRUE(sim.BuildWorldFromScene(root)) << sim.GetLastError();
+        ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+        ASSERT_EQ(sim.GetEpisodeId(0), 1u);
+
+        ASSERT_TRUE(sim.StepEnvironmentBatch(5, 1)) << sim.GetLastError();
+        const PhysicsSceneState tick5_ref = *sim.GetEnvironmentState(0);
+        ASSERT_EQ(tick5_ref.physics_tick, 5u);
+        ASSERT_NEAR(tick5_ref.simulation_time_s, 0.05, 1.0e-9);
+
+        ASSERT_TRUE(sim.RequestCheckpoint()) << sim.GetLastError();
+        const SimulationCheckpoint cp = sim.GetCompletedCheckpoint();
+        ASSERT_TRUE(cp.physics.IsValid());
+        EXPECT_EQ(cp.episode_id, 1u);
+
+        ASSERT_TRUE(sim.StepEnvironmentBatch(4, 1)) << sim.GetLastError();
+        const PhysicsSceneState tick9_ref = *sim.GetEnvironmentState(0);
+        ASSERT_EQ(tick9_ref.physics_tick, 9u);
+
+        ASSERT_TRUE(sim.RequestRestoreCheckpoint(cp)) << sim.GetLastError();
+        EXPECT_EQ(sim.GetEpisodeId(0), 1u);
+        const PhysicsSceneState& restored_tick5 = *sim.GetEnvironmentState(0);
+        EXPECT_EQ(restored_tick5.physics_tick, 5u);
+        EXPECT_DOUBLE_EQ(restored_tick5.simulation_time_s, tick5_ref.simulation_time_s);
+        ASSERT_EQ(restored_tick5.robots[0].sensors.size(), tick5_ref.robots[0].sensors.size());
+        for (std::size_t i = 0; i < tick5_ref.robots[0].sensors.size(); ++i) {
+            const auto& got = restored_tick5.robots[0].sensors[i];
+            const auto& exp = tick5_ref.robots[0].sensors[i];
+            EXPECT_EQ(got.valid, exp.valid) << "sensor " << exp.sensor_name;
+            EXPECT_EQ(got.sample_count, exp.sample_count) << "sensor " << exp.sensor_name;
+            EXPECT_EQ(got.sample_tick, exp.sample_tick) << "sensor " << exp.sensor_name;
+            EXPECT_DOUBLE_EQ(got.sample_time_s, exp.sample_time_s) << "sensor " << exp.sensor_name;
+            EXPECT_EQ(got.values, exp.values) << "sensor " << exp.sensor_name;
+            EXPECT_EQ(got.noise_bias, exp.noise_bias) << "sensor " << exp.sensor_name;
+            EXPECT_EQ(got.noise_random_walk, exp.noise_random_walk) << "sensor " << exp.sensor_name;
+        }
+
+        // Stepping 4 more ticks from restored checkpoint reproduces tick 9 bit-exact.
+        ASSERT_TRUE(sim.StepEnvironmentBatch(4, 1)) << sim.GetLastError();
+        const PhysicsSceneState& replayed_tick9 = *sim.GetEnvironmentState(0);
+        EXPECT_EQ(replayed_tick9.physics_tick, 9u);
+        for (std::size_t i = 0; i < tick9_ref.robots[0].sensors.size(); ++i) {
+            const auto& got = replayed_tick9.robots[0].sensors[i];
+            const auto& exp = tick9_ref.robots[0].sensors[i];
+            EXPECT_EQ(got.sample_count, exp.sample_count) << "sensor " << exp.sensor_name;
+            EXPECT_EQ(got.sample_tick, exp.sample_tick) << "sensor " << exp.sensor_name;
+            EXPECT_EQ(got.values, exp.values) << "sensor " << exp.sensor_name;
+            EXPECT_EQ(got.noise_random_walk, exp.noise_random_walk) << "sensor " << exp.sensor_name;
+        }
+
+        sim.ClearWorld();
+        Object::Delete(root);
+    }
+#endif
+}

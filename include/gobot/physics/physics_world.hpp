@@ -42,6 +42,11 @@ public:
             const PhysicsBundleContract& contract,
             PhysicsBundleVerificationReport* out_report = nullptr);
 
+    // Preserves compatible mechanical state and joint control targets while resetting
+    // the simulation and sensor sampling timeline to t = 0 and performing a fresh
+    // initial sensor sample. Disabled, unbound, or channel-incompatible sensors remain
+    // invalid. Unlike RestoreCheckpoint(), prior timestamps, sample counts, and noise
+    // state are intentionally discarded.
     virtual bool RestoreCompatibleState(const PhysicsSceneState& previous_state);
 
     // Resets all configured environments in this world back to their authoritative
@@ -387,6 +392,8 @@ protected:
     bool ClearJointGainsIn(PhysicsSceneState& scene_state,
                            const std::string& robot_name,
                            const std::string& joint_name);
+
+    void RestoreCompatibleMechanicalState(const PhysicsSceneState& previous_state);
 
     PhysicsSceneState MakeSceneStateFromSnapshot() const;
 

@@ -962,9 +962,7 @@ std::uint64_t MuJoCoPhysicsWorld::GetArenaMemoryBytes() const {
 }
 
 bool MuJoCoPhysicsWorld::RestoreCompatibleState(const PhysicsSceneState& previous_state) {
-    if (!PhysicsWorld::RestoreCompatibleState(previous_state)) {
-        return false;
-    }
+    RestoreCompatibleMechanicalState(previous_state);
 
 #ifdef GOBOT_HAS_MUJOCO
     for (const MuJoCoJointBinding& binding : joint_bindings_) {
@@ -990,15 +988,71 @@ bool MuJoCoPhysicsWorld::RestoreCompatibleState(const PhysicsSceneState& previou
     }
 
     mujoco_detail::MuJoCoBatch::Lease runtime_access(batch_runtime_.get(), 0);
-    if (ModelForEnvironment(0) && DataForEnvironment(0)) {
+    auto* model = static_cast<mjModel*>(ModelForEnvironment(0));
+    auto* data = static_cast<mjData*>(DataForEnvironment(0));
+    if (model && data) {
+        if (!env_external_forces_.empty()) {
+            env_external_forces_[0].clear();
+            if (GetEnvironmentCount() == 1) {
+                external_forces_.clear();
+            }
+        }
+        RestoreBaselineActuatorGains(static_cast<const mjModel*>(model_), model);
         RestoreBaselineDynamicEqualities(0);
         InitializeDynamicAttachmentStatesForEnvironment(0);
         AdvanceDynamicAttachmentGenerationBarrier(0);
+        for (MuJoCoJointBinding& binding : joint_bindings_) {
+            if (!binding.controllers.empty()) {
+                binding.controllers[0].Reset();
+                binding.controllers[0].SetGains(settings_.default_joint_gains);
+            }
+        }
+        mujoco_detail::MuJoCoBatch::Reset(model, data);
+        if (model->nu > 0 && data->ctrl != nullptr) {
+            if (authoritative_initial_ctrl_.size() == static_cast<std::size_t>(model->nu)) {
+                std::copy_n(authoritative_initial_ctrl_.data(), model->nu, data->ctrl);
+            }
+            for (const MuJoCoJointBinding& binding : joint_bindings_) {
+                if (binding.robot_index >= scene_state_.robots.size()) {
+                    continue;
+                }
+                const PhysicsRobotState& robot_state = scene_state_.robots[binding.robot_index];
+                if (binding.joint_index >= robot_state.joints.size()) {
+                    continue;
+                }
+                const PhysicsJointState& joint_state = robot_state.joints[binding.joint_index];
+                const auto set_ctrl = [&](int actuator_id, RealType value) {
+                    if (actuator_id >= 0 && actuator_id < model->nu) {
+                        data->ctrl[actuator_id] = static_cast<mjtNum>(value);
+                    }
+                };
+                set_ctrl(binding.motor_actuator_id, 0.0);
+                set_ctrl(binding.position_actuator_id, 0.0);
+                set_ctrl(binding.velocity_actuator_id, 0.0);
+                switch (joint_state.control_mode) {
+                    case PhysicsJointControlMode::Position:
+                        set_ctrl(binding.position_actuator_id, joint_state.target_position);
+                        set_ctrl(binding.velocity_actuator_id, joint_state.target_velocity);
+                        break;
+                    case PhysicsJointControlMode::Velocity:
+                        set_ctrl(binding.velocity_actuator_id, joint_state.target_velocity);
+                        break;
+                    case PhysicsJointControlMode::Effort:
+                        set_ctrl(binding.motor_actuator_id, joint_state.target_effort);
+                        break;
+                    case PhysicsJointControlMode::Passive:
+                        break;
+                }
+            }
+        }
         SyncStateToMuJoCo(0);
-        SyncStateFromMuJoCo(0);
+        SyncStateFromMuJoCo(0, /*force_sensor_resample=*/false);
     }
+#else
+    UpdateSensorGlobalTransformsAndRaycastSensors(scene_state_, 0.0, 0, true);
 #endif
 
+    last_error_.clear();
     return true;
 }
 

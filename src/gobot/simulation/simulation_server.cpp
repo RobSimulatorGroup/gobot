@@ -815,10 +815,20 @@ std::shared_ptr<const SimulationStateFrame> SimulationServer::CaptureCompletedEx
         return make_clock_only_frame();
     }
 
+    const std::uint64_t resolved_physics_tick =
+            driver_frame->physics_tick > 0
+                    ? driver_frame->physics_tick
+                    : (driver_frame->state.physics_tick > 0
+                               ? driver_frame->state.physics_tick
+                               : expected_tick);
+
     if (driver_frame->epoch == expected_epoch &&
         driver_frame->tick == expected_tick &&
         driver_frame->simulation_time == expected_time &&
         driver_frame->episode_id == episode_id_ &&
+        driver_frame->physics_tick == resolved_physics_tick &&
+        driver_frame->control_tick == expected_tick &&
+        driver_frame->state.physics_tick == resolved_physics_tick &&
         driver_frame->step.completed == step_result.completed &&
         driver_frame->step.state_valid == step_result.state_valid) {
         return driver_frame;
@@ -830,12 +840,11 @@ std::shared_ptr<const SimulationStateFrame> SimulationServer::CaptureCompletedEx
     normalized->simulation_time = expected_time;
     normalized->step = step_result;
     normalized->state = driver_frame->state;
+    normalized->state.physics_tick = resolved_physics_tick;
     normalized->has_full_physics_state = driver_frame->has_full_physics_state;
     normalized->has_contact_state = driver_frame->has_contact_state;
     normalized->episode_id = episode_id_;
-    normalized->physics_tick = driver_frame->state.physics_tick > 0
-                                       ? driver_frame->state.physics_tick
-                                       : expected_tick;
+    normalized->physics_tick = resolved_physics_tick;
     normalized->control_tick = expected_tick;
     return normalized;
 }
@@ -1325,7 +1334,36 @@ Ref<PhysicsWorld> SimulationServer::GetWorld() const {
 }
 
 std::shared_ptr<const SimulationStateFrame> SimulationServer::CaptureStateFrame() const {
-    if (external_driver_.IsValid()) return external_driver_->CaptureStateFrame();
+    if (external_driver_.IsValid()) {
+        std::shared_ptr<const SimulationStateFrame> driver_frame =
+                external_driver_->CaptureStateFrame();
+        if (!driver_frame) {
+            return {};
+        }
+        const std::uint64_t resolved_physics_tick =
+                driver_frame->physics_tick > 0
+                        ? driver_frame->physics_tick
+                        : (driver_frame->state.physics_tick > 0
+                                   ? driver_frame->state.physics_tick
+                                   : driver_frame->tick);
+        const std::uint64_t resolved_control_tick = driver_frame->tick;
+        const std::uint64_t resolved_episode_id =
+                driver_frame->epoch == session_clock_epoch_
+                        ? episode_id_
+                        : driver_frame->episode_id;
+        if (driver_frame->episode_id == resolved_episode_id &&
+            driver_frame->physics_tick == resolved_physics_tick &&
+            driver_frame->control_tick == resolved_control_tick &&
+            driver_frame->state.physics_tick == resolved_physics_tick) {
+            return driver_frame;
+        }
+        auto normalized = std::make_shared<SimulationStateFrame>(*driver_frame);
+        normalized->episode_id = resolved_episode_id;
+        normalized->physics_tick = resolved_physics_tick;
+        normalized->control_tick = resolved_control_tick;
+        normalized->state.physics_tick = resolved_physics_tick;
+        return normalized;
+    }
     if (!world_.IsValid()) {
         return {};
     }

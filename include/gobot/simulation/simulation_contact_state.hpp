@@ -25,8 +25,16 @@ inline std::shared_ptr<const SimulationStateFrame> CaptureContactStateFrame(
     frame->has_full_physics_state = false;
     frame->has_contact_state = true;
     if (!snapshot.clocks.empty()) {
-        frame->tick = snapshot.clocks.front().tick;
-        frame->simulation_time = snapshot.clocks.front().time;
+        const SimulationEnvironmentClock& clock = snapshot.clocks.front();
+        const std::uint64_t resolved_physics_tick =
+                clock.microstep > 0 ? clock.microstep : clock.tick;
+        frame->tick = clock.tick;
+        frame->simulation_time = clock.time;
+        frame->episode_id = clock.episode;
+        frame->physics_tick = resolved_physics_tick;
+        frame->control_tick = clock.tick;
+        frame->state.physics_tick = resolved_physics_tick;
+        frame->state.simulation_time_s = clock.time;
     }
     const auto vector = [](const auto& value) { return Vector3(value[0], value[1], value[2]); };
     for (const auto& input : snapshot.contacts) {
