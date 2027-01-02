@@ -163,7 +163,7 @@ inline constexpr const char* AttachmentWrenchInvalidReasonToString(
 }
 
 struct DynamicAttachmentCompliance {
-    // Explicit f64 (double) precision regardless of GOB_REAL_T_IS_DOUBLE.
+    // Explicit f64 (double) precision.
     std::array<double, 2> solref{0.006, 1.0};
     std::array<double, 5> solimp{0.95, 0.99, 0.001, 0.5, 2.0};
     double torquescale{1.0};
@@ -216,7 +216,7 @@ struct DynamicAttachmentSpec {
     DynamicAttachmentBodyRef body_a;
     DynamicAttachmentBodyRef body_b;
 
-    // Explicit f64 (double) precision regardless of GOB_REAL_T_IS_DOUBLE.
+    // Explicit f64 (double) precision.
     // When capture_current_relative_pose is true:
     //   - anchor_a_local is respected (default zero = body_a origin);
     //   - anchor_b_local is solved so body_b's anchor coincides with body_a's world anchor;

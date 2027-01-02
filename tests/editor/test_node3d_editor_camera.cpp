@@ -330,11 +330,9 @@ TEST_F(TestNode3DEditorCamera, GizmoDeltaPreservesFullRealTypePrecisionOnIdleAnd
             gobot::Node3DEditor::ApplyGizmoDeltaToTransform(original, before_f32, after_f32, delta_f32);
     EXPECT_DOUBLE_EQ(static_cast<double>(translated(0, 3)),
                      static_cast<double>(px + static_cast<gobot::RealType>(0.25)));
-    if constexpr (sizeof(gobot::RealType) == sizeof(double)) {
-        // Confirm sub-float32 fractional digits survive the float32 gizmo boundary intact.
-        EXPECT_NE(static_cast<double>(translated(0, 3)),
-                  static_cast<double>(static_cast<float>(translated(0, 3))));
-    }
+    // Confirm sub-float32 fractional digits survive the float32 gizmo boundary intact.
+    EXPECT_NE(static_cast<double>(translated(0, 3)),
+              static_cast<double>(static_cast<float>(translated(0, 3))));
     EXPECT_EQ(translated(1, 3), py);
     EXPECT_EQ(translated(2, 3), pz);
     for (int r = 0; r < 3; ++r) {
@@ -356,9 +354,7 @@ TEST_F(TestNode3DEditorCamera, GizmoDeltaPreservesFullRealTypePrecisionOnIdleAnd
     EXPECT_EQ(scaled(2, 3), pz);
     const gobot::Matrix3 expected_scaled_linear =
             original.block<3, 3>(0, 0) * scale_delta.block<3, 3>(0, 0);
-    const gobot::RealType scale_tol = (sizeof(gobot::RealType) == sizeof(double))
-            ? static_cast<gobot::RealType>(1.0e-12)
-            : static_cast<gobot::RealType>(1.0e-6);
+    constexpr gobot::RealType scale_tol = 1.0e-12;
     const bool scale_ok = scaled.block<3, 3>(0, 0).isApprox(expected_scaled_linear, scale_tol);
     EXPECT_TRUE(scale_ok);
 
@@ -521,7 +517,7 @@ TEST_F(TestNode3DEditorCamera, GizmoDeltaPreservesTinyRotationTinyScaleAndNonUni
             const gobot::Vector3 c0 = res.block<3, 1>(0, 0);
             const gobot::Vector3 c1 = res.block<3, 1>(0, 1);
             const gobot::Vector3 c2 = res.block<3, 1>(0, 2);
-            const double scale_tol = (sizeof(gobot::RealType) == sizeof(double)) ? 1.0e-12 : 1.0e-5;
+            constexpr double scale_tol = 1.0e-12;
             EXPECT_NEAR(static_cast<double>(c0.norm()), 1.5, scale_tol);
             EXPECT_NEAR(static_cast<double>(c1.norm()), 3.0, scale_tol);
             EXPECT_NEAR(static_cast<double>(c2.norm()), 0.4, scale_tol);

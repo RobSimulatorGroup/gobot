@@ -1410,7 +1410,7 @@ def test_flip_push_schedule() -> None:
 
     import gobot
 
-    is_f64 = gobot.get_build_real_precision() == "f64"
+    assert gobot.get_build_real_precision() == "f64"
     for spec, expected_mass in zip(
         _builder().SOFT_PACKAGE_SPECS,
         profile.SOFT_PACKAGE_MASSES,
@@ -1421,10 +1421,8 @@ def test_flip_push_schedule() -> None:
                 spec["size"], spec["cells"], seam_thickness=spec.get("seam_thickness"), edge_refinement=spec.get("edge_refinement", 1.), underside_wrinkle=spec.get("underside_wrinkle", .018)
             )
             mass = _surface_mass(mesh, spec["thickness"], spec["density"])
-            quantized_mass = (
-                _surface_mass(mesh, spec["thickness"], spec["density"], quantize_f32=True)
-                if is_f64
-                else mass
+            quantized_mass = _surface_mass(
+                mesh, spec["thickness"], spec["density"], quantize_f32=True
             )
         else:
             mesh = _builder()._soft_package_mesh(
@@ -1433,19 +1431,14 @@ def test_flip_push_schedule() -> None:
                 side_rounding=float(spec.get("side_rounding", 0.0)),
             )
             mass = _tetrahedral_mass(mesh, spec["density"])
-            quantized_mass = (
-                _tetrahedral_mass(mesh, spec["density"], quantize_f32=True)
-                if is_f64
-                else mass
+            quantized_mass = _tetrahedral_mass(
+                mesh, spec["density"], quantize_f32=True
             )
-        if is_f64:
-            # Densities in conveyor_config.py were calibrated against float32-stored
-            # mesh vertices; verify both the f64 mass bound and exact 1e-12 calibration
-            # equivalence under float32 vertex quantization.
-            assert math.isclose(mass, expected_mass, rel_tol=1.0e-7)
-            assert math.isclose(quantized_mass, expected_mass, rel_tol=1.0e-12)
-        else:
-            assert math.isclose(mass, expected_mass, rel_tol=1.0e-12)
+        # Densities in conveyor_config.py were calibrated against float32-stored
+        # mesh vertices; verify both the f64 mass bound and exact 1e-12 calibration
+        # equivalence under float32 vertex quantization.
+        assert math.isclose(mass, expected_mass, rel_tol=1.0e-7)
+        assert math.isclose(quantized_mass, expected_mass, rel_tol=1.0e-12)
     assert math.isclose(
         sum(profile.SOFT_PACKAGE_MASSES[:2]),
         0.35,

@@ -38,7 +38,7 @@
 namespace gobot {
 namespace {
 
-constexpr double kPoseTol = sizeof(RealType) == sizeof(double) ? 1.0e-6 : 1.0e-3;
+constexpr double kPoseTol = 1.0e-6;
 
 Link3D* AddBoxLink(Node* parent,
                    const std::string& name,

@@ -1320,9 +1320,7 @@ TEST_F(TestNode3D, rotation_edit_mode_preserves_mirrored_and_scaled_transforms_a
             {{20.0f, 35.0f, 50.0f}, {1.0f, 0.0f, 0.0f}, 1}};
 
     auto count_nonzero_orthogonal_columns = [](const Matrix3& linear) -> int {
-        constexpr RealType kColEps = std::is_same_v<RealType, double>
-                ? static_cast<RealType>(1e-9)
-                : static_cast<RealType>(1e-4);
+        constexpr RealType kColEps = 1e-9;
         int rank = 0;
         for (int c = 0; c < 3; ++c) {
             if (linear.col(c).norm() > kColEps) {
@@ -1412,15 +1410,14 @@ TEST_F(TestNode3D, rotation_edit_mode_preserves_mirrored_and_scaled_transforms_a
     //    or flipping sign across f32/f64.
     struct CollinearCase {
         double eps;
-        bool expect_zeroed_in_active_precision;
+        bool expect_zeroed;
     };
-    const bool is_f64 = std::is_same_v<RealType, double>;
     const std::vector<CollinearCase> collinear_cases{
             {0.0, true},
             {1e-13, true},
             {-1e-13, true},
-            {1e-7, !is_f64},
-            {-1e-7, !is_f64},
+            {1e-7, false},
+            {-1e-7, false},
             {1e-4, false},
             {-1e-4, false}};
 
@@ -1450,15 +1447,15 @@ TEST_F(TestNode3D, rotation_edit_mode_preserves_mirrored_and_scaled_transforms_a
                 }
             }
             const RealType after_det = after.linear().determinant();
-            const RealType expected_det = cc.expect_zeroed_in_active_precision
+            const RealType expected_det = cc.expect_zeroed
                     ? static_cast<RealType>(0.0)
                     : static_cast<RealType>(cc.eps);
 
-            if (cc.expect_zeroed_in_active_precision) {
+            if (cc.expect_zeroed) {
                 EXPECT_EQ(after_det, static_cast<RealType>(0.0));
                 EXPECT_EQ(after.linear().col(1).norm(), static_cast<RealType>(0.0));
             } else {
-                const double tol = std::max(std::abs(cc.eps) * (is_f64 ? 1e-6 : 2e-2), is_f64 ? 1e-14 : 1e-6);
+                const double tol = std::max(std::abs(cc.eps) * 1e-6, 1e-14);
                 EXPECT_NEAR(static_cast<double>(after_det), static_cast<double>(expected_det), tol);
                 EXPECT_EQ(after_det > static_cast<RealType>(0.0), cc.eps > 0.0);
                 EXPECT_EQ(after_det < static_cast<RealType>(0.0), cc.eps < 0.0);
@@ -1472,7 +1469,7 @@ TEST_F(TestNode3D, rotation_edit_mode_preserves_mirrored_and_scaled_transforms_a
                     if (ni > static_cast<RealType>(0.0) && nj > static_cast<RealType>(0.0)) {
                         EXPECT_NEAR(after.linear().col(i).dot(after.linear().col(j)) / (ni * nj),
                                     0.0,
-                                    is_f64 ? 1e-12 : 1e-5);
+                                    1e-12);
                     }
                 }
             }
@@ -1482,10 +1479,10 @@ TEST_F(TestNode3D, rotation_edit_mode_preserves_mirrored_and_scaled_transforms_a
                 Node3D* reloaded = pack_and_reinstantiate(n, mode);
                 ASSERT_NE(reloaded, nullptr);
                 const RealType reloaded_det = reloaded->GetTransform().linear().determinant();
-                if (cc.expect_zeroed_in_active_precision) {
-                    EXPECT_NEAR(static_cast<double>(reloaded_det), 0.0, is_f64 ? 1e-12 : 1e-6);
+                if (cc.expect_zeroed) {
+                    EXPECT_NEAR(static_cast<double>(reloaded_det), 0.0, 1e-12);
                 } else {
-                    const double tol = std::max(std::abs(cc.eps) * (is_f64 ? 1e-5 : 5e-2), is_f64 ? 1e-14 : 1e-6);
+                    const double tol = std::max(std::abs(cc.eps) * 1e-5, 1e-14);
                     EXPECT_NEAR(static_cast<double>(reloaded_det), static_cast<double>(expected_det), tol);
                     EXPECT_EQ(reloaded_det > static_cast<RealType>(0.0), cc.eps > 0.0);
                     EXPECT_EQ(reloaded_det < static_cast<RealType>(0.0), cc.eps < 0.0);

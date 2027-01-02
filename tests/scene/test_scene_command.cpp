@@ -2976,10 +2976,6 @@ TEST_F(TestSceneCommand, p13d_rebind_property_override_command_scalar_resource_r
                 NodePath("Cam"), "image_width")));
         EXPECT_FALSE(overflow_stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
                 robot->GetInstanceId(), NodePath("TypedInfVec3Node"), "position", NodePath("MeshA"), "position")));
-        if constexpr (std::is_same_v<RealType, float>) {
-            EXPECT_FALSE(overflow_stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
-                    robot->GetInstanceId(), NodePath("OverflowVec3Node"), "position", NodePath("MeshA"), "position")));
-        }
         EXPECT_FALSE(overflow_stack.CanUndo());
         EXPECT_TRUE(std::isfinite(live_cam->GetFovy()));
         EXPECT_DOUBLE_EQ(static_cast<double>(live_cam->GetFovy()), static_cast<double>(initial_fovy));
@@ -3012,7 +3008,7 @@ TEST_F(TestSceneCommand, p13d_rebind_property_override_command_scalar_resource_r
         ASSERT_TRUE(robot->TryGetPropertyOverrideRecord(NodePath("TypedInfVec3Node"), "position", &check));
         EXPECT_EQ(check.status, PropertyOverrideStatus::Unresolved);
 
-        if constexpr (std::is_same_v<RealType, double>) {
+        {
             // In f64 builds, 1e60 is a valid finite double Vector3 component: rebind succeeds with exact
             // readback and clean Undo/Redo, while a subsequent non-finite rebind remains atomic.
             ASSERT_TRUE(overflow_stack.Execute(std::make_unique<RebindPropertyOverrideCommand>(
@@ -3104,52 +3100,41 @@ TEST_F(TestSceneCommand, p13d_rebind_property_override_command_scalar_resource_r
         EXPECT_FALSE(PackedScene::ResolvePropertyOverrideValueForTarget(
                 live_mesh_a, "surface_color", color_beyond_flt_max, &parsed));
 
-        // RealType z_far: legacy decimal FLT_MAX (3.4028235e38) narrows to finite FLT_MAX in f32
-        // and rejects beyond half-ULP; in f64 both resolve cleanly to finite double while non-finite rejects.
+        // RealType (double) z_far: legacy decimal FLT_MAX (3.4028235e38), values beyond FLT_MAX,
+        // and large finite doubles all resolve cleanly while non-finite values remain rejected.
         PropertyOverride legacy_flt_max;
         legacy_flt_max.property = "z_far";
         legacy_flt_max.raw_json = Json(3.4028235e38);
         ASSERT_TRUE(PackedScene::ResolvePropertyOverrideValueForTarget(
                 live_cam, "z_far", legacy_flt_max, &parsed));
-        if constexpr (std::is_same_v<RealType, float>) {
-            EXPECT_TRUE(std::isfinite(parsed.get_value<float>()));
-            EXPECT_FLOAT_EQ(parsed.get_value<float>(), std::numeric_limits<float>::max());
+        EXPECT_TRUE(std::isfinite(parsed.get_value<double>()));
+        EXPECT_DOUBLE_EQ(parsed.get_value<double>(), 3.4028235e38);
 
-            PropertyOverride beyond_flt_max;
-            beyond_flt_max.property = "z_far";
-            beyond_flt_max.raw_json = Json(3.4028236e38);
-            EXPECT_FALSE(PackedScene::ResolvePropertyOverrideValueForTarget(
-                    live_cam, "z_far", beyond_flt_max, &parsed));
-        } else {
-            EXPECT_TRUE(std::isfinite(parsed.get_value<double>()));
-            EXPECT_DOUBLE_EQ(parsed.get_value<double>(), 3.4028235e38);
+        PropertyOverride beyond_flt_max;
+        beyond_flt_max.property = "z_far";
+        beyond_flt_max.raw_json = Json(3.4028236e38);
+        ASSERT_TRUE(PackedScene::ResolvePropertyOverrideValueForTarget(
+                live_cam, "z_far", beyond_flt_max, &parsed));
+        EXPECT_DOUBLE_EQ(parsed.get_value<double>(), 3.4028236e38);
 
-            PropertyOverride beyond_flt_max;
-            beyond_flt_max.property = "z_far";
-            beyond_flt_max.raw_json = Json(3.4028236e38);
-            ASSERT_TRUE(PackedScene::ResolvePropertyOverrideValueForTarget(
-                    live_cam, "z_far", beyond_flt_max, &parsed));
-            EXPECT_DOUBLE_EQ(parsed.get_value<double>(), 3.4028236e38);
+        PropertyOverride large_double;
+        large_double.property = "z_far";
+        large_double.raw_json = Json(1e60);
+        ASSERT_TRUE(PackedScene::ResolvePropertyOverrideValueForTarget(
+                live_cam, "z_far", large_double, &parsed));
+        EXPECT_DOUBLE_EQ(parsed.get_value<double>(), 1e60);
 
-            PropertyOverride large_double;
-            large_double.property = "z_far";
-            large_double.raw_json = Json(1e60);
-            ASSERT_TRUE(PackedScene::ResolvePropertyOverrideValueForTarget(
-                    live_cam, "z_far", large_double, &parsed));
-            EXPECT_DOUBLE_EQ(parsed.get_value<double>(), 1e60);
+        PropertyOverride z_far_inf;
+        z_far_inf.property = "z_far";
+        z_far_inf.value = Variant(std::numeric_limits<double>::infinity());
+        EXPECT_FALSE(PackedScene::ResolvePropertyOverrideValueForTarget(
+                live_cam, "z_far", z_far_inf, &parsed));
 
-            PropertyOverride z_far_inf;
-            z_far_inf.property = "z_far";
-            z_far_inf.value = Variant(std::numeric_limits<double>::infinity());
-            EXPECT_FALSE(PackedScene::ResolvePropertyOverrideValueForTarget(
-                    live_cam, "z_far", z_far_inf, &parsed));
-
-            PropertyOverride z_far_nan;
-            z_far_nan.property = "z_far";
-            z_far_nan.value = Variant(std::numeric_limits<double>::quiet_NaN());
-            EXPECT_FALSE(PackedScene::ResolvePropertyOverrideValueForTarget(
-                    live_cam, "z_far", z_far_nan, &parsed));
-        }
+        PropertyOverride z_far_nan;
+        z_far_nan.property = "z_far";
+        z_far_nan.value = Variant(std::numeric_limits<double>::quiet_NaN());
+        EXPECT_FALSE(PackedScene::ResolvePropertyOverrideValueForTarget(
+                live_cam, "z_far", z_far_nan, &parsed));
     }
 
     Object::Delete(world);

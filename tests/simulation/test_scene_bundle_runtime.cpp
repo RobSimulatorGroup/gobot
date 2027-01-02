@@ -427,7 +427,7 @@ bool ExportWorkcellBundle(Node3D* root,
                           bool include_mujoco_artifact,
                           std::string* out_error = nullptr) {
     ReadOnlySceneExportOptions opts;
-    opts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    opts.require_double_precision = true;
     opts.include_compiled_mujoco_artifact = include_mujoco_artifact;
     opts.require_authored_stable_ids = true;
     opts.check_initial_self_contacts = false;
@@ -444,7 +444,7 @@ bool ExportWorkcellBundle(Node3D* root,
 
 SceneBundleRuntimeLoadOptions MakeRuntimeLoadOptions(bool start_paused = true) {
     SceneBundleRuntimeLoadOptions opts;
-    opts.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    opts.allow_f32_preview = false;
     opts.start_paused = start_paused;
     return opts;
 }
@@ -788,13 +788,33 @@ TEST(SceneBundleRuntimeTest, unloaded_and_fail_closed_gates) {
     ASSERT_TRUE(ExportWorkcellBundle(root, ok_dir, /*include_mujoco_artifact=*/true, &export_err)) << export_err;
     Object::Delete(root);
 
-    // On f32 builds, strict default allow_f32_preview=false must reject f32 preview bundle.
-    if (!ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
+    // Synthetic historical f32 preview bundle: strict default allow_f32_preview=false must reject
+    // with PrecisionMismatch, while explicit allow_f32_preview=true succeeds with preview_f32=true.
+    {
+        const auto f32_dir = tmp.dir / "bundle_f32_preview";
+        std::filesystem::copy(ok_dir, f32_dir, std::filesystem::copy_options::recursive);
+        Json desc = Json::parse(ReadWholeFile(f32_dir / "scene_descriptor.v1.json"));
+        desc["provenance"]["build_real_precision"] = "f32";
+        desc["provenance"]["allow_f32_preview"] = true;
+        WriteWholeFile(f32_dir / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+        Json manifest = Json::parse(ReadWholeFile(f32_dir / "manifest.json"));
+        manifest["build_real_precision"] = "f32";
+        manifest["allow_f32_preview"] = true;
+        WriteWholeFile(f32_dir / "manifest.json", manifest.dump(2) + "\n");
+        ReSignBundleDirectory(f32_dir);
+
         SceneBundleRuntimeLoadOptions strict_opts;
         strict_opts.allow_f32_preview = false;
-        const auto res = runtime.Load(ok_dir.string(), strict_opts);
-        EXPECT_FALSE(res.ok);
-        EXPECT_EQ(res.error_code, SceneBundleLoadErrorCode::PrecisionMismatch);
+        const auto rejected = runtime.Load(f32_dir.string(), strict_opts);
+        EXPECT_FALSE(rejected.ok);
+        EXPECT_EQ(rejected.error_code, SceneBundleLoadErrorCode::PrecisionMismatch);
+
+        SceneBundleRuntimeLoadOptions optin_opts;
+        optin_opts.allow_f32_preview = true;
+        const auto accepted = runtime.Load(f32_dir.string(), optin_opts);
+        ASSERT_TRUE(accepted.ok) << accepted.error;
+        EXPECT_TRUE(runtime.GetObservation().preview_f32);
+        runtime.Unload();
     }
 
     // Tampered XML byte -> IntegrityMismatch
@@ -889,7 +909,7 @@ TEST(SceneBundleRuntimeTest, t0_authoritative_initial_state_and_qpos0_invariance
     EXPECT_EQ(obs.tick, 0U);
     EXPECT_EQ(obs.sim_time_s, 0.0);
     EXPECT_DOUBLE_EQ(obs.fixed_time_step_s, static_cast<double>(static_cast<RealType>(0.004)));
-    EXPECT_EQ(obs.preview_f32, !ReadOnlySceneExtractor::IsDoublePrecisionBuild());
+    EXPECT_FALSE(obs.preview_f32);
     ASSERT_EQ(obs.attachment_pads.size(), 1U);
     EXPECT_EQ(obs.attachment_pads[0].robot_name, "gantry_bot");
     EXPECT_EQ(obs.attachment_pads[0].pad_name, "suction_pad");
@@ -1833,7 +1853,7 @@ TEST(SceneBundleRuntimeTest, live_simulation_server_trajectory_parity) {
     SceneBundleRuntime runtime;
     ASSERT_TRUE(runtime.Load(bundle_dir.string(), MakeRuntimeLoadOptions(/*start_paused=*/true)).ok);
 
-    const double tol = ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? 1.0e-12 : 1.0e-5;
+    constexpr double tol = 1.0e-12;
 
     auto compare_world_vs_runtime = [&](const std::string& stage) {
         SCOPED_TRACE(stage);
@@ -1911,8 +1931,6 @@ TEST(SceneBundleRuntimeTest, live_simulation_server_trajectory_parity) {
 TEST(SceneBundleRuntimeTest, DISABLED_HermeticChildEntry) {
     const char* bundle_dir_env = std::getenv("GOBOT_HERMETIC_BUNDLE_DIR");
     ASSERT_NE(bundle_dir_env, nullptr);
-    const char* allow_f32_env = std::getenv("GOBOT_HERMETIC_ALLOW_F32");
-    const bool allow_f32 = (allow_f32_env != nullptr && std::string(allow_f32_env) == "1");
 
     // Verify strictly display-free environment.
     EXPECT_EQ(std::getenv("DISPLAY"), nullptr);
@@ -1921,7 +1939,7 @@ TEST(SceneBundleRuntimeTest, DISABLED_HermeticChildEntry) {
 
     SceneBundleRuntime runtime;
     SceneBundleRuntimeLoadOptions opts;
-    opts.allow_f32_preview = allow_f32;
+    opts.allow_f32_preview = false;
     opts.start_paused = true;
     const auto load_res = runtime.Load(bundle_dir_env, opts);
 
@@ -1987,7 +2005,7 @@ TEST(SceneBundleRuntimeTest, hermetic_standalone_no_source_project_and_no_displa
         Object::Delete(root);
 
         ReadOnlySceneExportOptions eopts;
-        eopts.require_double_precision = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+        eopts.require_double_precision = true;
         eopts.include_compiled_mujoco_artifact = true;
         eopts.require_authored_stable_ids = true;
         eopts.check_initial_self_contacts = false;
@@ -2021,8 +2039,6 @@ TEST(SceneBundleRuntimeTest, hermetic_standalone_no_source_project_and_no_displa
         ::unsetenv("XDG_SESSION_TYPE");
         ::setenv("HOME", child_home.c_str(), 1);
         ::setenv("GOBOT_HERMETIC_BUNDLE_DIR", isolated_bundle_dir.c_str(), 1);
-        ::setenv("GOBOT_HERMETIC_ALLOW_F32",
-                 ReadOnlySceneExtractor::IsDoublePrecisionBuild() ? "0" : "1", 1);
         if (::chdir(child_cwd.c_str()) != 0) {
             ::_exit(97);
         }
@@ -2121,8 +2137,9 @@ TEST(SceneBundleRuntimeTest, cli_and_cpp_produce_bit_exact_tick_by_tick_parity_a
     EXPECT_EQ(info_doc["tool"].get<std::string>(), "gobot_bundle_run");
     EXPECT_EQ(info_doc["schema_version"].get<std::uint32_t>(), 1U);
     EXPECT_EQ(info_doc["bundle_format_version"].get<std::uint32_t>(), 1U);
-    EXPECT_EQ(info_doc["build_real_precision"].get<std::string>(),
-              std::string(ReadOnlySceneExtractor::GetBuildRealPrecision()));
+    EXPECT_EQ(info_doc["build_real_precision"].get<std::string>(), "f64");
+    EXPECT_TRUE(info_doc["is_double_precision_build"].get<bool>());
+    EXPECT_EQ(info_doc["real_t_bytes"].get<std::uint32_t>(), 8U);
     EXPECT_EQ(info_doc["mujoco_enabled"].get<bool>(),
               PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu));
 
@@ -2142,7 +2159,6 @@ TEST(SceneBundleRuntimeTest, cli_and_cpp_produce_bit_exact_tick_by_tick_parity_a
     const std::filesystem::path isolated_bundle_dir = root_guard.dir / "standalone_bundle";
     std::filesystem::create_directories(src_proj_dir);
 
-    const bool allow_f32 = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
     {
         ProjectSettings ps{false};
         ProjectSettings::Scope ps_scope(&ps);
@@ -2157,7 +2173,7 @@ TEST(SceneBundleRuntimeTest, cli_and_cpp_produce_bit_exact_tick_by_tick_parity_a
         delete workcell;
 
         ReadOnlySceneExportOptions exp_opts;
-        exp_opts.require_double_precision = !allow_f32;
+        exp_opts.require_double_precision = true;
         exp_opts.include_compiled_mujoco_artifact = true;
         exp_opts.check_initial_self_contacts = false;
         const ReadOnlySceneExportResult exported =
@@ -2213,8 +2229,7 @@ TEST(SceneBundleRuntimeTest, cli_and_cpp_produce_bit_exact_tick_by_tick_parity_a
     WriteWholeFile(controls_path, controls_doc.dump(2) + "\n");
 
     // 4. Execute CLI `verify` and `run` (--steps 20 --pause-at 8 --reset-check --record-trajectory --include-generalized-state).
-    std::vector<std::string> verify_args = {cli_bin, "verify", "--bundle", isolated_bundle_dir.string()};
-    if (allow_f32) verify_args.push_back("--allow-f32");
+    const std::vector<std::string> verify_args = {cli_bin, "verify", "--bundle", isolated_bundle_dir.string()};
     const CliSubprocessResult verify_res = RunCliDisplayFree(verify_args, home_dir, cwd_dir);
     ASSERT_EQ(verify_res.exit_code, 0) << verify_res.stderr_text;
     const Json verify_doc = Json::parse(verify_res.stdout_text);
@@ -2239,7 +2254,6 @@ TEST(SceneBundleRuntimeTest, cli_and_cpp_produce_bit_exact_tick_by_tick_parity_a
             "--json-out",
             cli_json_out.string(),
     };
-    if (allow_f32) run_args.push_back("--allow-f32");
     const CliSubprocessResult run_res = RunCliDisplayFree(run_args, home_dir, cwd_dir);
     ASSERT_EQ(run_res.exit_code, 0) << run_res.stderr_text;
     ASSERT_TRUE(std::filesystem::is_regular_file(cli_json_out));
@@ -2262,7 +2276,7 @@ TEST(SceneBundleRuntimeTest, cli_and_cpp_produce_bit_exact_tick_by_tick_parity_a
     // 5. Execute C++ SceneBundleRuntime with the exact same continuous schedule and compare every tick 0..20 bit-for-bit!
     SceneBundleRuntime cpp_rt;
     SceneBundleRuntimeLoadOptions opts;
-    opts.allow_f32_preview = allow_f32;
+    opts.allow_f32_preview = false;
     opts.start_paused = true;
     const SceneBundleRuntimeLoadResult load_res = cpp_rt.Load(isolated_bundle_dir.string(), opts);
     ASSERT_TRUE(load_res.ok) << load_res.error;
@@ -2326,7 +2340,6 @@ TEST(SceneBundleRuntimeTest, cli_rejects_out_of_range_controls_and_distinguishes
     std::filesystem::create_directories(home_dir);
     std::filesystem::create_directories(cwd_dir);
 
-    const bool allow_f32 = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
     {
         ProjectSettings ps{false};
         ProjectSettings::Scope ps_scope(&ps);
@@ -2341,7 +2354,7 @@ TEST(SceneBundleRuntimeTest, cli_rejects_out_of_range_controls_and_distinguishes
         delete workcell;
 
         ReadOnlySceneExportOptions exp_opts;
-        exp_opts.require_double_precision = !allow_f32;
+        exp_opts.require_double_precision = true;
         exp_opts.include_compiled_mujoco_artifact = true;
         exp_opts.check_initial_self_contacts = false;
         const ReadOnlySceneExportResult exported =
@@ -2356,7 +2369,6 @@ TEST(SceneBundleRuntimeTest, cli_rejects_out_of_range_controls_and_distinguishes
 
     auto make_run_args = [&](std::vector<std::string> extra) {
         std::vector<std::string> args = {cli_bin, "run", "--bundle", bundle_dir.string()};
-        if (allow_f32) args.push_back("--allow-f32");
         args.insert(args.end(), extra.begin(), extra.end());
         return args;
     };

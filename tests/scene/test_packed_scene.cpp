@@ -2661,16 +2661,9 @@ TEST(TestPackedScene, p13d_override_rejects_non_finite_and_overflow_numeric_valu
     EXPECT_DOUBLE_EQ(static_cast<double>(light->GetIntensity()), 2.0);
     EXPECT_FALSE(inst->HasPropertyOverride(NodePath("Sun"), "intensity"));
 
-    // DirectionalLight3D::intensity is RealType: 1e60 overflows float in f32 (rejected atomically)
-    // but is a valid finite double in f64 (accepted with exact readback, atomic failure isolation, and Undo/Redo).
-    if constexpr (std::is_same_v<RealType, float>) {
-        EXPECT_FALSE(inst->SetPropertyOverride(NodePath("Sun"), "intensity", Variant(1.0e60)));
-        EXPECT_FALSE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
-                light->GetInstanceId(), "intensity", Variant(1.0e60))));
-        EXPECT_FALSE(stack.CanUndo());
-        EXPECT_DOUBLE_EQ(static_cast<double>(light->GetIntensity()), 2.0);
-        EXPECT_FALSE(inst->HasPropertyOverride(NodePath("Sun"), "intensity"));
-    } else {
+    // DirectionalLight3D::intensity is RealType (double): 1e60 is a valid finite double
+    // (accepted with exact readback, atomic failure isolation, and Undo/Redo).
+    {
         ASSERT_TRUE(stack.Execute(std::make_unique<SetNodePropertyCommand>(
                 light->GetInstanceId(), "intensity", Variant(1.0e60))));
         EXPECT_TRUE(std::isfinite(light->GetIntensity()));

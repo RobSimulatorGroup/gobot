@@ -457,7 +457,7 @@ SceneValidationReport BuildValidationReportFromExtract(const ReadOnlySceneExport
     report.error_code = extracted.error_code;
     report.error = extracted.error;
     report.build_real_precision = ReadOnlySceneExtractor::GetBuildRealPrecision();
-    report.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    report.allow_f32_preview = false;
     report.diagnostics = extracted.diagnostics;
     report.initial_self_contact_check = extracted.initial_self_contact_check;
 
@@ -536,7 +536,7 @@ SceneBundleExportReport FinalizeExportReport(ReadOnlySceneExportResult extracted
                                              const ReadOnlySceneBundleWriteOptions& write_options) {
     SceneBundleExportReport report;
     report.build_real_precision = ReadOnlySceneExtractor::GetBuildRealPrecision();
-    report.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    report.allow_f32_preview = false;
     report.output_dir = output_dir;
     report.initial_self_contact_check = extracted.initial_self_contact_check;
 
@@ -1747,7 +1747,6 @@ const char* ToString(SceneCatalogBatchMode mode) noexcept {
 
 SceneWorkflowInfoReport SceneBundleWorkflow::GetWorkflowInfo() {
     SceneWorkflowInfoReport report;
-    const bool is_f64 = ReadOnlySceneExtractor::IsDoublePrecisionBuild();
     const bool mujoco_ok = ReadOnlySceneExtractor::IsMuJoCoArtifactSupported();
 
     report.schema_version = kSceneWorkflowToolSchemaVersion;
@@ -1758,24 +1757,24 @@ SceneWorkflowInfoReport SceneBundleWorkflow::GetWorkflowInfo() {
     report.descriptor_schema_version = kReadOnlySceneDescriptorSchemaVersion;
     report.workflow_schema_version = kSceneWorkflowToolSchemaVersion;
     report.build_real_precision = ReadOnlySceneExtractor::GetBuildRealPrecision();
-    report.is_double_precision_build = is_f64;
+    report.is_double_precision_build = true;
     report.real_t_bytes = static_cast<std::uint32_t>(sizeof(RealType));
     report.mujoco_enabled = mujoco_ok;
     report.strict_export_default_precision = "f64";
 
     report.capabilities.info = true;
-    report.capabilities.strict_f64_export = is_f64;
-    report.capabilities.strict_f64_validate = is_f64;
-    report.capabilities.f32_preview_export = true;
-    report.capabilities.f32_preview_validate = true;
+    report.capabilities.strict_f64_export = true;
+    report.capabilities.strict_f64_validate = true;
+    report.capabilities.f32_preview_export = false;
+    report.capabilities.f32_preview_validate = false;
     report.capabilities.verify_bundle = true;
     report.capabilities.verify_bundle_against_project = true;
     report.capabilities.verify_f64_bundle = true;
     report.capabilities.diff_bundles = true;
     report.capabilities.diff_f64_bundle = true;
     report.capabilities.batch_verify = true;
-    report.capabilities.batch_strict_f64_export = is_f64;
-    report.capabilities.batch_strict_f64_validate = is_f64;
+    report.capabilities.batch_strict_f64_export = true;
+    report.capabilities.batch_strict_f64_validate = true;
     report.capabilities.mujoco_artifact_export = mujoco_ok;
     return report;
 }

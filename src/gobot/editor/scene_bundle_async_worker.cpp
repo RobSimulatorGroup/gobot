@@ -66,7 +66,7 @@ EditorSceneBundleExportResult ExecuteSceneBundleDiskExportJob(
     result.dirty_state = std::move(job.dirty_state);
     result.export_report.output_dir = job.output_dir;
     result.export_report.build_real_precision = ReadOnlySceneExtractor::GetBuildRealPrecision();
-    result.export_report.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+    result.export_report.allow_f32_preview = false;
 
     auto fail = [&](std::string code, std::string msg) -> EditorSceneBundleExportResult {
         result.ok = false;

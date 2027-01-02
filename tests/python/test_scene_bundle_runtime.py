@@ -179,8 +179,8 @@ def _build_workcell_bundle(
     scene_path = project_dir / "workcell.jscn"
     gobot.save_scene(root, str(scene_path))
 
-    precision = gobot.get_build_real_precision()
-    require_f64 = (precision == "f64") if allow_f32_override is None else (not allow_f32_override)
+    assert gobot.get_build_real_precision() == "f64"
+    require_f64 = True if allow_f32_override is None else (not allow_f32_override)
     summary = gobot.export_readonly_scene_bundle(
         "res://workcell.jscn",
         str(src_bundle_dir),
@@ -378,9 +378,8 @@ class TestSceneBundleRuntimePythonAndCli(unittest.TestCase):
             manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
             _resign_bundle(bundle_dir)
 
-            allow_f32 = gobot.get_build_real_precision() != "f64"
             rt = gobot.SceneBundleRuntime()
-            load_res = rt.load(bundle_dir, allow_f32_preview=allow_f32)
+            load_res = rt.load(bundle_dir, allow_f32_preview=False)
             self.assertFalse(load_res.ok)
             self.assertEqual(load_res.error_code, gobot.SceneBundleLoadErrorCode.BackendUnavailable)
             self.assertEqual(load_res.error_code_name, "backend_unavailable")
@@ -406,8 +405,6 @@ class TestSceneBundleRuntimePythonAndCli(unittest.TestCase):
                 self.assertFalse(info_doc["capabilities"]["run_f64_bundle"])
 
                 verify_args = [cli_bin, "verify", "--bundle", str(bundle_dir)]
-                if allow_f32:
-                    verify_args.append("--allow-f32")
                 verify_proc = subprocess.run(
                     verify_args, capture_output=True, text=True, env=env, cwd=home_dir, check=False
                 )
@@ -428,8 +425,6 @@ class TestSceneBundleRuntimePythonAndCli(unittest.TestCase):
                 self.assertFalse(nophys_doc["physics_verified"])
 
                 run_args = [cli_bin, "run", "--bundle", str(bundle_dir), "--steps", "3"]
-                if allow_f32:
-                    run_args.append("--allow-f32")
                 run_proc = subprocess.run(
                     run_args, capture_output=True, text=True, env=env, cwd=home_dir, check=False
                 )
@@ -441,47 +436,38 @@ class TestSceneBundleRuntimePythonAndCli(unittest.TestCase):
         if not _has_mujoco_cpu():
             return
 
-        precision = gobot.get_build_real_precision()
-        allow_f32 = precision != "f64"
+        self.assertEqual(gobot.get_build_real_precision(), "f64")
 
         with tempfile.TemporaryDirectory(prefix="gobot_py_s47b3_api_") as tmp:
             root = Path(tmp)
             bundle_dir, deleted_project = _build_workcell_bundle(root, include_mujoco_artifact=True)
             self.assertFalse(deleted_project.exists())
 
-            # 1. Precision fail-closed check on f32 preview bundles (both f32 builds & synthetic f32 on f64 builds).
-            if allow_f32:
-                rt_strict = gobot.SceneBundleRuntime()
-                res_strict = rt_strict.load(bundle_dir, allow_f32_preview=False)
-                self.assertFalse(res_strict.ok)
-                self.assertEqual(
-                    res_strict.error_code, gobot.SceneBundleLoadErrorCode.PrecisionMismatch
-                )
-            else:
-                preview_copy = root / "synthetic_f32_preview"
-                shutil.copytree(bundle_dir, preview_copy)
-                desc_p = preview_copy / "scene_descriptor.v1.json"
-                desc_doc = json.loads(desc_p.read_text(encoding="utf-8"))
-                desc_doc["provenance"]["build_real_precision"] = "f32"
-                desc_doc["provenance"]["allow_f32_preview"] = True
-                desc_p.write_text(json.dumps(desc_doc, indent=2) + "\n", encoding="utf-8")
-                man_p = preview_copy / "manifest.json"
-                man_doc = json.loads(man_p.read_text(encoding="utf-8"))
-                man_doc["build_real_precision"] = "f32"
-                man_doc["allow_f32_preview"] = True
-                man_p.write_text(json.dumps(man_doc, indent=2) + "\n", encoding="utf-8")
-                _resign_bundle(preview_copy)
+            # 1. Precision fail-closed check on synthetic historical f32 preview bundles.
+            preview_copy = root / "synthetic_f32_preview"
+            shutil.copytree(bundle_dir, preview_copy)
+            desc_p = preview_copy / "scene_descriptor.v1.json"
+            desc_doc = json.loads(desc_p.read_text(encoding="utf-8"))
+            desc_doc["provenance"]["build_real_precision"] = "f32"
+            desc_doc["provenance"]["allow_f32_preview"] = True
+            desc_p.write_text(json.dumps(desc_doc, indent=2) + "\n", encoding="utf-8")
+            man_p = preview_copy / "manifest.json"
+            man_doc = json.loads(man_p.read_text(encoding="utf-8"))
+            man_doc["build_real_precision"] = "f32"
+            man_doc["allow_f32_preview"] = True
+            man_p.write_text(json.dumps(man_doc, indent=2) + "\n", encoding="utf-8")
+            _resign_bundle(preview_copy)
 
-                rt_strict = gobot.SceneBundleRuntime()
-                res_strict = rt_strict.load(preview_copy, allow_f32_preview=False)
-                self.assertFalse(res_strict.ok)
-                self.assertEqual(
-                    res_strict.error_code, gobot.SceneBundleLoadErrorCode.PrecisionMismatch
-                )
-                res_optin = rt_strict.load(preview_copy, allow_f32_preview=True)
-                self.assertTrue(res_optin.ok, res_optin.error)
-                self.assertTrue(rt_strict.get_observation()["preview_f32"])
-                rt_strict.unload()
+            rt_strict = gobot.SceneBundleRuntime()
+            res_strict = rt_strict.load(preview_copy, allow_f32_preview=False)
+            self.assertFalse(res_strict.ok)
+            self.assertEqual(
+                res_strict.error_code, gobot.SceneBundleLoadErrorCode.PrecisionMismatch
+            )
+            res_optin = rt_strict.load(preview_copy, allow_f32_preview=True)
+            self.assertTrue(res_optin.ok, res_optin.error)
+            self.assertTrue(rt_strict.get_observation()["preview_f32"])
+            rt_strict.unload()
 
             # 2. Tampered compiled_model.xml must fail closed with IntegrityMismatch.
             tampered_dir = root / "tampered_bundle"
@@ -489,7 +475,7 @@ class TestSceneBundleRuntimePythonAndCli(unittest.TestCase):
             xml_path = tampered_dir / "compiled_model.xml"
             xml_path.write_text(xml_path.read_text(encoding="utf-8") + "\n<!-- tamper -->\n", encoding="utf-8")
             rt_tamper = gobot.SceneBundleRuntime()
-            tamper_res = rt_tamper.load(tampered_dir, allow_f32_preview=allow_f32)
+            tamper_res = rt_tamper.load(tampered_dir, allow_f32_preview=False)
             self.assertFalse(tamper_res.ok)
             self.assertEqual(
                 tamper_res.error_code, gobot.SceneBundleLoadErrorCode.IntegrityMismatch
@@ -500,7 +486,7 @@ class TestSceneBundleRuntimePythonAndCli(unittest.TestCase):
             noxml_root.mkdir()
             noxml_bundle, _ = _build_workcell_bundle(noxml_root, include_mujoco_artifact=False)
             rt_noxml = gobot.SceneBundleRuntime()
-            noxml_res = rt_noxml.load(noxml_bundle, allow_f32_preview=allow_f32)
+            noxml_res = rt_noxml.load(noxml_bundle, allow_f32_preview=False)
             self.assertFalse(noxml_res.ok)
             self.assertEqual(
                 noxml_res.error_code, gobot.SceneBundleLoadErrorCode.MissingCompiledPhysicsArtifact
@@ -508,18 +494,17 @@ class TestSceneBundleRuntimePythonAndCli(unittest.TestCase):
 
             # 4. Full Python API exercise on the isolated bundle.
             rt = gobot.SceneBundleRuntime()
-            load_res = rt.load(bundle_dir, allow_f32_preview=allow_f32, start_paused=True)
+            load_res = rt.load(bundle_dir, allow_f32_preview=False, start_paused=True)
             self.assertTrue(load_res.ok, load_res.error)
             self.assertTrue(rt.is_loaded)
             self.assertTrue(rt.is_paused)
-            expected_dt = 0.004 if precision == "f64" else float(np.float32(0.004))
-            self.assertAlmostEqual(rt.fixed_time_step_s, expected_dt, places=12)
+            self.assertAlmostEqual(rt.fixed_time_step_s, 0.004, places=12)
 
             binfo = rt.get_bundle_info()
             self.assertIsNotNone(binfo)
             assert binfo is not None
             self.assertEqual(binfo["schema_version"], 1)
-            self.assertEqual(binfo["preview_f32"], allow_f32)
+            self.assertFalse(binfo["preview_f32"])
             self.assertTrue(binfo["has_compiled_physics_artifact"])
 
             desc = rt.get_descriptor()
@@ -532,7 +517,7 @@ class TestSceneBundleRuntimePythonAndCli(unittest.TestCase):
             obs_np = rt.get_observation(as_numpy=True)
             self.assertEqual(obs_list["tick"], 0)
             self.assertEqual(obs_list["episode"], 0)
-            self.assertEqual(obs_list["preview_f32"], allow_f32)
+            self.assertFalse(obs_list["preview_f32"])
             pos_np = obs_np["robots"][0]["links"][0]["position_m"]
             self.assertIsInstance(pos_np, np.ndarray)
             self.assertEqual(pos_np.dtype, np.float64)
@@ -660,8 +645,6 @@ class TestSceneBundleRuntimePythonAndCli(unittest.TestCase):
         if not cli_bin or not Path(cli_bin).is_file():
             self.skipTest("GOBOT_BUNDLE_RUN_BIN is not configured")
 
-        allow_f32 = gobot.get_build_real_precision() != "f64"
-
         with tempfile.TemporaryDirectory(prefix="gobot_py_s47b3_parity_") as tmp:
             root = Path(tmp)
             bundle_dir, deleted_project = _build_workcell_bundle(root, include_mujoco_artifact=True)
@@ -720,8 +703,6 @@ class TestSceneBundleRuntimePythonAndCli(unittest.TestCase):
             # 1. Verify via native CLI in display-free isolated env.
             cli_env = _display_free_env(iso_home)
             verify_cmd = [cli_bin, "verify", "--bundle", str(bundle_dir)]
-            if allow_f32:
-                verify_cmd.append("--allow-f32")
             verify_proc = subprocess.run(
                 verify_cmd, capture_output=True, text=True, env=cli_env, cwd=iso_cwd, check=False
             )
@@ -749,8 +730,6 @@ class TestSceneBundleRuntimePythonAndCli(unittest.TestCase):
                 "--json-out",
                 str(cli_cont_out),
             ]
-            if allow_f32:
-                run_cont_cmd.append("--allow-f32")
             cont_proc = subprocess.run(
                 run_cont_cmd, capture_output=True, text=True, env=cli_env, cwd=iso_cwd, check=False
             )
@@ -797,8 +776,6 @@ class TestSceneBundleRuntimePythonAndCli(unittest.TestCase):
                 "--json-out",
                 str(cli_pause_out),
             ]
-            if allow_f32:
-                pause_cmd.append("--allow-f32")
             pause_proc = subprocess.run(
                 pause_cmd, capture_output=True, text=True, env=launcher_env, cwd=iso_cwd, check=False
             )
@@ -896,7 +873,7 @@ out_path.write_text(json.dumps({"trajectory": traj, "trajectory_ep1": traj_ep1})
                     str(py_driver),
                     str(bundle_dir),
                     str(controls_path),
-                    "1" if allow_f32 else "0",
+                    "0",
                     str(py_out),
                 ],
                 capture_output=True,
@@ -982,8 +959,6 @@ out_path.write_text(json.dumps({"trajectory": traj, "trajectory_ep1": traj_ep1})
                 "--controls",
                 str(oob_controls_path),
             ]
-            if allow_f32:
-                oob_cmd.append("--allow-f32")
             oob_reject = subprocess.run(
                 oob_cmd, capture_output=True, text=True, env=cli_env, cwd=iso_cwd, check=False
             )
@@ -1015,8 +990,6 @@ out_path.write_text(json.dumps({"trajectory": traj, "trajectory_ep1": traj_ep1})
                 "8",
                 "--reset-check",
             ]
-            if allow_f32:
-                reset_no_traj_cmd.append("--allow-f32")
             reset_no_traj = subprocess.run(
                 reset_no_traj_cmd, capture_output=True, text=True, env=cli_env, cwd=iso_cwd, check=False
             )

@@ -44,28 +44,17 @@ class TestReadOnlySceneConsumption(unittest.TestCase):
             self.assertTrue((project_dir / "demo.jscn").is_file())
 
             precision = gobot.get_build_real_precision()
-            self.assertIn(precision, ("f32", "f64"))
+            self.assertEqual(precision, "f64")
 
-            if precision == "f32":
-                with self.assertRaises(RuntimeError) as exc_info:
-                    gobot.extract_scene_descriptor("res://demo.jscn")
-                self.assertIn("precision_mismatch", str(exc_info.exception))
-                desc = gobot.extract_scene_descriptor(
-                    "res://demo.jscn",
-                    require_double_precision=False,
-                    include_compiled_mujoco_artifact=True,
-                )
-                self.assertTrue(desc["provenance"]["allow_f32_preview"])
-            else:
-                desc = gobot.extract_scene_descriptor(
-                    "res://demo.jscn",
-                    require_double_precision=True,
-                    include_compiled_mujoco_artifact=True,
-                )
-                self.assertFalse(desc["provenance"]["allow_f32_preview"])
+            desc = gobot.extract_scene_descriptor(
+                "res://demo.jscn",
+                require_double_precision=True,
+                include_compiled_mujoco_artifact=True,
+            )
+            self.assertFalse(desc["provenance"]["allow_f32_preview"])
 
             self.assertEqual(desc["schema_version"], 1)
-            self.assertEqual(desc["provenance"]["build_real_precision"], precision)
+            self.assertEqual(desc["provenance"]["build_real_precision"], "f64")
             self.assertEqual(len(desc["robots"]), 1)
             self.assertEqual(desc["robots"][0]["stable_key"], "cargo_01")
             self.assertEqual(len(desc["cameras"]), 1)
@@ -77,7 +66,7 @@ class TestReadOnlySceneConsumption(unittest.TestCase):
             summary = gobot.export_readonly_scene_bundle(
                 "res://demo.jscn",
                 str(bundle_dir),
-                require_double_precision=(precision == "f64"),
+                require_double_precision=True,
                 include_compiled_mujoco_artifact=True,
             )
             self.assertTrue(summary["ok"])
@@ -100,7 +89,7 @@ class TestReadOnlySceneConsumption(unittest.TestCase):
                 gobot.export_readonly_scene_bundle(
                     "res://demo.jscn",
                     str(bundle_dir),
-                    require_double_precision=(precision == "f64"),
+                    require_double_precision=True,
                     include_compiled_mujoco_artifact=True,
                 )
             self.assertIn("io_error", str(exc_info.exception))
@@ -108,7 +97,7 @@ class TestReadOnlySceneConsumption(unittest.TestCase):
             summary_overwrite = gobot.export_readonly_scene_bundle(
                 "res://demo.jscn",
                 str(bundle_dir),
-                require_double_precision=(precision == "f64"),
+                require_double_precision=True,
                 include_compiled_mujoco_artifact=True,
                 overwrite=True,
             )
@@ -123,7 +112,7 @@ class TestReadOnlySceneConsumption(unittest.TestCase):
                 gobot.export_readonly_scene_bundle(
                     "res://demo.jscn",
                     str(user_dir),
-                    require_double_precision=(precision == "f64"),
+                    require_double_precision=True,
                     overwrite=True,
                 )
             self.assertEqual(keep_file.read_text(encoding="utf-8"), "user-owned")
@@ -136,8 +125,8 @@ class TestReadOnlySceneConsumption(unittest.TestCase):
             ctx = gobot.app.create_context()
             ctx.set_project_path(str(project_dir))
 
-            precision = gobot.get_build_real_precision()
-            req_f64 = precision == "f64"
+            self.assertEqual(gobot.get_build_real_precision(), "f64")
+            req_f64 = True
 
             def build_scene(filename: str, body_name: str, mass: float, pos_x: float, with_id: bool = True) -> str:
                 root = gobot.create_node("Node3D", "World")
@@ -283,7 +272,8 @@ class TestReadOnlySceneConsumption(unittest.TestCase):
             gobot.set_project_path(str(project_dir))
             ctx = gobot.app.create_context()
             ctx.set_project_path(str(project_dir))
-            req_f64 = gobot.get_build_real_precision() == "f64"
+            self.assertEqual(gobot.get_build_real_precision(), "f64")
+            req_f64 = True
 
             def save_dual_jaw(filename: str, init_q: float) -> str:
                 root = gobot.create_node("Node3D", "World")

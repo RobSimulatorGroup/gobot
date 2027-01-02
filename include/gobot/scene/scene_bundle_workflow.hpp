@@ -272,8 +272,8 @@ struct SceneWorkflowCapabilities {
     bool info{true};
     bool strict_f64_export{false};
     bool strict_f64_validate{false};
-    bool f32_preview_export{true};
-    bool f32_preview_validate{true};
+    bool f32_preview_export{false};
+    bool f32_preview_validate{false};
     bool verify_bundle{true};
     bool verify_bundle_against_project{true};
     bool verify_f64_bundle{true};

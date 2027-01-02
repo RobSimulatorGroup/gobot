@@ -5124,7 +5124,7 @@ EditorSceneValidationResult Editor::ValidateEditedScene(
             result.report.error_code = ReadOnlySceneExportErrorCode::InvalidArgument;
             result.report.error = "Cannot validate Saved Scene: current scene has not been saved to a .jscn file.";
             result.report.build_real_precision = ReadOnlySceneExtractor::GetBuildRealPrecision();
-            result.report.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+            result.report.allow_f32_preview = false;
             return result;
         }
         result.executed = true;
@@ -5140,7 +5140,7 @@ EditorSceneValidationResult Editor::ValidateEditedScene(
         result.report.error_code = ReadOnlySceneExportErrorCode::InvalidArgument;
         result.report.error = "Cannot validate Live Scene: edited scene root is null.";
         result.report.build_real_precision = ReadOnlySceneExtractor::GetBuildRealPrecision();
-        result.report.allow_f32_preview = !ReadOnlySceneExtractor::IsDoublePrecisionBuild();
+        result.report.allow_f32_preview = false;
         return result;
     }
     result.executed = true;
@@ -5310,13 +5310,6 @@ bool Editor::PrepareSceneBundleDiskExportJob(
         result.blocked_by_play_mode = true;
         return fail("play_mode_active",
                     "Cannot export Scene Bundle while Scene Play or trajectory execution is active. Stop simulation first.");
-    }
-
-    if (options.export_options.require_double_precision && !ReadOnlySceneExtractor::IsDoublePrecisionBuild()) {
-        result.blocked_by_precision = true;
-        return fail("precision_mismatch",
-                    "Production Scene Bundle export requires a double-precision (f64) Gobot build "
-                    "(GOB_REAL_T_IS_DOUBLE=ON). Explicitly opt in to f32 preview export or use the f64 CLI.");
     }
 
     if (options.output_dir.empty()) {
@@ -8255,7 +8248,7 @@ void Editor::DrawStatusBar() {
                                                : (std::string(ICON_MDI_CHEVRON_DOWN) + " Drawer");
         const float drawer_btn_w = ImGui::CalcTextSize(drawer_vis.c_str()).x + 12.0f * scale;
 
-        const char* precision_str = (sizeof(RealType) == 8) ? "f64" : "f32";
+        const char* precision_str = ReadOnlySceneExtractor::GetBuildRealPrecision();
         const float precision_w = ImGui::CalcTextSize(precision_str).x;
 
         const std::string ws_label = GetActiveWorkspaceDisplayName();

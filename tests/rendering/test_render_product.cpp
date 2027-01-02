@@ -385,9 +385,7 @@ TEST(RenderProduct, gpu_numeric_guard_categories_and_aces_overflow_safety) {
 
     const RealType nan_real = std::numeric_limits<RealType>::quiet_NaN();
     const RealType inf_real = std::numeric_limits<RealType>::infinity();
-    const RealType huge_real = sizeof(RealType) == 8
-                                       ? static_cast<RealType>(1.0e60)
-                                       : static_cast<RealType>(1.0e30);
+    constexpr RealType huge_real = 1.0e60;
 
     // 1. Photometric scalars: saturate positive overflow (never collapse to black),
     //    use explicit semantic fallbacks for NaN, preserve normal values.
@@ -522,7 +520,7 @@ TEST(RenderProduct, gpu_numeric_guard_categories_and_aces_overflow_safety) {
         EXPECT_TRUE(ComputeSafeNormalMatrix3(coplanar).isApprox(Eigen::Matrix3f::Identity()));
     }
 
-    if (sizeof(RealType) == 8) {
+    {
         // Both-sides rotated anisotropic scale (10000, 0.005, 0.005): even after
         // column equilibration |det| ~ 2.5e-13 <= 1e-12, yet FullPivLU stays accurate.
         const Matrix3 rot_left = AngleAxis(0.35, Vector3::UnitZ()).toRotationMatrix();
@@ -596,12 +594,7 @@ TEST(RenderProduct, gpu_numeric_guard_categories_and_aces_overflow_safety) {
             const Vector3d ref_offcenter =
                     (ref_far.head<3>() / ref_far.w() - ref_near.head<3>() / ref_near.w()).normalized();
 
-            std::vector<double> scale_factors = {1.0, 1.0e7, -1.0e7};
-            if (sizeof(RealType) == 8) {
-                scale_factors.push_back(1.0e100);
-                scale_factors.push_back(1.0e-100);
-                scale_factors.push_back(-1.0e100);
-            }
+            const std::vector<double> scale_factors = {1.0, 1.0e7, -1.0e7, 1.0e100, 1.0e-100, -1.0e100};
             for (const double factor : scale_factors) {
                 const Matrix4 scaled_vp =
                         cam_view.camera.view_projection * static_cast<RealType>(factor);
@@ -778,9 +771,7 @@ TEST(RenderProduct, opengl_extreme_photometric_and_exposure_saturate_without_nan
         *out_center_rgb = {rgb[center * 3u + 0u], rgb[center * 3u + 1u], rgb[center * 3u + 2u]};
     };
 
-    const RealType extreme = sizeof(RealType) == 8
-                                     ? static_cast<RealType>(1.0e60)
-                                     : static_cast<RealType>(1.0e20);
+    constexpr RealType extreme = 1.0e60;
 
     // 1. Normal baseline scene: mid-tone lit surface.
     std::array<std::uint8_t, 3> baseline_rgb{};

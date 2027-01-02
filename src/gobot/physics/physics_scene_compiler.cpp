@@ -16,11 +16,11 @@
 #include <unordered_set>
 #include <utility>
 
-#include <Eigen/SVD>
 #include <fmt/format.h>
 
 #include "gobot/core/registration.hpp"
 #include "gobot/core/math/mesh_validation.hpp"
+#include "gobot/core/math/rigid_transform.hpp"
 #include "gobot/scene/attachment_pad_3d.hpp"
 #include "gobot/scene/collision_shape_3d.hpp"
 #include "gobot/scene/deformable_body_3d.hpp"
@@ -121,61 +121,9 @@ Affine3 ResolveNodeGlobalTransform(const Node3D* node, const Affine3& parent_glo
     return node->IsInsideTree() ? node->GetGlobalTransform() : parent_global_transform * node->GetTransform();
 }
 
-// Absorb only float32 serialization / chaining rounding noise on rigid-body frames
-// (1 ULP of float32 scale = 1.192e-7 => |M^T M - I| ~ 2.38e-7, |det(M) - 1| ~ 3.58e-7)
-// via exact SO(3) polar projection (SVD). Already-exact double SO(3) matrices (<= 1e-14)
-// pass through unchanged; genuine non-unit scales (> 1e-5, e.g. Terrain3D, DeformableBody3D,
-// or user-authored scaling/mirroring) are left untouched so scalable nodes keep their scale
-// and rigid-body validators fail closed.
-constexpr double kExactRigidOrthoTolerance = 1.0e-14;
-constexpr double kNearUnitRigidOrthoTolerance = 1.0e-5;
-
 bool PreserveArbitraryScaleForCompile(const Node* node) {
     return Object::PointerCastTo<Terrain3D>(node) != nullptr ||
            Object::PointerCastTo<DeformableBody3D>(node) != nullptr;
-}
-
-Affine3 CanonicalizeNearUnitRigidTransform(const Affine3& transform) {
-    // Only canonicalize in double-precision builds: a float32 Matrix3f cannot represent SO(3)
-    // tighter than ~FLT_EPSILON (1.19e-7), so clean unit-scale rotated chains naturally have
-    // |M^T M - I| ~ 1e-7..1e-6 >> 1e-14, and casting a double polar projection back to float32
-    // cannot eliminate float32 quantization—it only perturbs clean f32 kinematic chains by 1-3 ULP.
-    if constexpr (sizeof(RealType) < sizeof(double)) {
-        return transform;
-    }
-    const Eigen::Matrix3d linear = transform.linear().cast<double>();
-    if (!linear.allFinite()) {
-        return transform;
-    }
-    const double det = linear.determinant();
-    if (!std::isfinite(det) || det <= 0.0) {
-        return transform;
-    }
-    const double ortho_err =
-            (linear.transpose() * linear - Eigen::Matrix3d::Identity()).cwiseAbs().maxCoeff();
-    const double det_err = std::abs(det - 1.0);
-    if (!std::isfinite(ortho_err) || !std::isfinite(det_err)) {
-        return transform;
-    }
-    if (ortho_err <= kExactRigidOrthoTolerance && det_err <= kExactRigidOrthoTolerance) {
-        return transform;
-    }
-    if (ortho_err > kNearUnitRigidOrthoTolerance || det_err > kNearUnitRigidOrthoTolerance) {
-        return transform;
-    }
-    Eigen::JacobiSVD<Eigen::Matrix3d> svd(linear, Eigen::ComputeFullU | Eigen::ComputeFullV);
-    Eigen::Matrix3d rotation = svd.matrixU() * svd.matrixV().transpose();
-    if (rotation.determinant() < 0.0) {
-        Eigen::Matrix3d u = svd.matrixU();
-        u.col(2) *= -1.0;
-        rotation = u * svd.matrixV().transpose();
-    }
-    if (!rotation.allFinite()) {
-        return transform;
-    }
-    Affine3 canonical = transform;
-    canonical.linear() = rotation.cast<RealType>();
-    return canonical;
 }
 
 // Physics compilation must always use authored assembly transforms, never
