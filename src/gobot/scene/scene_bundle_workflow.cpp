@@ -429,6 +429,13 @@ bool ValidateDescriptorJsonSemantics(const Json& desc,
             return false;
         }
     }
+    if (desc.contains("loose_sensors") && desc["loose_sensors"].is_array()) {
+        for (std::size_t si = 0; si < desc["loose_sensors"].size(); ++si) {
+            if (!check_identity(desc["loose_sensors"][si], "loose_sensors[" + std::to_string(si) + "]")) {
+                return false;
+            }
+        }
+    }
 
     for (std::size_t ci = 0; ci < desc["cameras"].size(); ++ci) {
         const Json& c = desc["cameras"][ci];
@@ -524,6 +531,9 @@ SceneValidationReport BuildValidationReportFromExtract(const ReadOnlySceneExport
         inspect_id(t.identity);
     }
     for (const auto& s : d.loose_collision_shapes) {
+        inspect_id(s.identity);
+    }
+    for (const auto& s : d.loose_sensors) {
         inspect_id(s.identity);
     }
 
@@ -880,6 +890,12 @@ std::map<EntityMapKey, FlattenedEntity> ExtractFlattenedEntities(const Json& des
         for (const auto& s : desc["loose_collision_shapes"]) {
             const std::string skey = s.value("stable_key", std::string{});
             out.emplace(EntityMapKey{"collision_shape", skey}, MakeFlatEntity("collision_shape", s));
+        }
+    }
+    if (desc.contains("loose_sensors") && desc["loose_sensors"].is_array()) {
+        for (const auto& s : desc["loose_sensors"]) {
+            const std::string skey = s.value("stable_key", std::string{});
+            out.emplace(EntityMapKey{"sensor", skey}, MakeFlatEntity("sensor", s));
         }
     }
     return out;
@@ -1603,7 +1619,7 @@ void CompareMatchedEntity(const FlattenedEntity& before,
         ComparePoseField("world_pose", a.value("world_pose", Json()), b.value("world_pose", Json()), opts, &moved, &deltas);
 
         std::vector<SceneBundleFieldDelta> phys_deltas;
-        for (const char* k : {"type", "enabled", "has_noise_model"}) {
+        for (const char* k : {"type", "enabled", "has_noise_model", "channel_names", "noise_model", "contact", "raycast"}) {
             if (a.value(k, Json()) != b.value(k, Json())) {
                 phys_deltas.push_back(SceneBundleFieldDelta{k, a.value(k, Json()), b.value(k, Json()), std::nullopt});
             }

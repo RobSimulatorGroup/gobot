@@ -14,6 +14,7 @@
 
 #include <Eigen/Geometry>
 
+#include "gobot/physics/physics_sensor_utils.hpp"
 #include "gobot/physics/physics_server.hpp"
 
 namespace gobot {
@@ -124,6 +125,41 @@ PhysicsSensorType ParseSensorType(const std::string& value) noexcept {
     if (value == "height_scanner") return PhysicsSensorType::HeightScanner;
     return PhysicsSensorType::Unknown;
 }
+
+RayReductionMode ParseRayReductionMode(const std::string& value) noexcept {
+    if (value == "min") return RayReductionMode::Min;
+    if (value == "max") return RayReductionMode::Max;
+    if (value == "mean") return RayReductionMode::Mean;
+    return RayReductionMode::None;
+}
+
+RayPatternMode ParseRayPatternMode(const std::string& value) noexcept {
+    if (value == "grid") return RayPatternMode::Grid;
+    return RayPatternMode::Custom;
+}
+
+RayAlignmentMode ParseRayAlignmentMode(const std::string& value) noexcept {
+    if (value == "base") return RayAlignmentMode::Base;
+    if (value == "yaw") return RayAlignmentMode::Yaw;
+    return RayAlignmentMode::World;
+}
+
+const char* SensorTimingDomainToString(PhysicsSensorTimingDomain domain) noexcept {
+    switch (domain) {
+        case PhysicsSensorTimingDomain::CurrentState: return "current_state";
+        case PhysicsSensorTimingDomain::CompletedStepInterval: return "completed_step_interval";
+        case PhysicsSensorTimingDomain::MixedStateAndStepDynamics: return "mixed_state_and_step_dynamics";
+    }
+    return "current_state";
+}
+
+struct BuiltSensorCompletenessRecord {
+    bool is_loose{false};
+    std::size_t robot_index{0};
+    std::size_t sensor_index{0};
+    bool incomplete{false};
+    std::string diagnostic;
+};
 
 PhysicsMaterialSnapshot BuildMaterialSnapshot(const PhysicsMaterialDescriptor& src) {
     PhysicsMaterialSnapshot dst;
@@ -273,10 +309,18 @@ bool BuildPhysicsSettingsFromDescriptor(const PhysicsSettingsDescriptor& ps,
 
 bool BuildPhysicsSnapshotFromDescriptor(const ReadOnlySceneDescriptor& desc,
                                         PhysicsSceneSnapshot* out,
+                                        std::vector<BuiltSensorCompletenessRecord>* out_sensor_completeness,
+                                        std::vector<std::string>* out_sensor_diagnostics,
                                         std::string* out_error) {
     if (out == nullptr) {
         if (out_error) *out_error = "Output PhysicsSceneSnapshot pointer must not be null.";
         return false;
+    }
+    if (out_sensor_completeness != nullptr) {
+        out_sensor_completeness->clear();
+    }
+    if (out_sensor_diagnostics != nullptr) {
+        out_sensor_diagnostics->clear();
     }
     PhysicsSceneSnapshot snap;
     snap.scene_name = "verified_scene_bundle";
@@ -535,15 +579,17 @@ bool BuildPhysicsSnapshotFromDescriptor(const ReadOnlySceneDescriptor& desc,
             ++snap.total_attachment_pad_count;
         }
 
-        r.sensors.reserve(src_r.sensors.size());
-        for (const SensorDescriptor& src_s : src_r.sensors) {
+        auto build_sensor_snapshot = [&](const SensorDescriptor& src_s,
+                                         bool is_loose,
+                                         std::size_t robot_idx,
+                                         std::size_t sensor_idx) -> PhysicsSensorSnapshot {
             PhysicsSensorSnapshot s;
             s.scene_order = sensor_scene_order++;
             s.type = ParseSensorType(src_s.type);
             s.name = src_s.identity.name;
             s.scene_path = src_s.identity.scene_path;
             s.stable_id = src_s.identity.stable_id;
-            s.link_name = src_s.link_name;
+            s.link_name = is_loose ? std::string{} : src_s.link_name;
             s.local_transform = PoseDescriptorToAffine3(src_s.local_pose);
             s.global_transform = PoseDescriptorToAffine3(src_s.world_pose);
             s.enabled = src_s.enabled;
@@ -551,11 +597,193 @@ bool BuildPhysicsSnapshotFromDescriptor(const ReadOnlySceneDescriptor& desc,
             s.noise_stddev = static_cast<RealType>(src_s.noise_stddev);
             s.has_noise_model = src_s.has_noise_model;
             s.visualize_debug = false;
-            r.sensors.push_back(std::move(s));
+
+            const std::string sensor_label =
+                    !src_s.identity.scene_path.empty() ? src_s.identity.scene_path : src_s.identity.name;
+            std::string incomplete_diag;
+            if (src_s.enabled) {
+                if (src_s.has_noise_model && !src_s.noise_model.has_value()) {
+                    incomplete_diag = "Legacy v1 bundle sensor '" + sensor_label +
+                                      "' declares has_noise_model=true but omits noise_model parameters.";
+                } else if (IsRaycastPhysicsSensorType(s.type) && !src_s.raycast.has_value()) {
+                    incomplete_diag = "Legacy v1 bundle raycast sensor '" + sensor_label + "' (type='" +
+                                      src_s.type + "') omits raycast parameters (sample_offsets/direction/max_distance).";
+                } else if (s.type == PhysicsSensorType::Contact && !src_s.contact.has_value()) {
+                    incomplete_diag = "Legacy v1 bundle contact sensor '" + sensor_label +
+                                      "' omits contact parameters (radius_m/min_threshold_n/max_threshold_n).";
+                } else if (s.type == PhysicsSensorType::Unknown) {
+                    incomplete_diag = "Bundle sensor '" + sensor_label +
+                                      "' has unsupported headless sensor type '" + src_s.type + "'.";
+                }
+            }
+
+            if (src_s.noise_model.has_value()) {
+                const SensorNoiseModelDescriptor& nm = *src_s.noise_model;
+                s.noise_stddev = static_cast<RealType>(nm.white_noise_stddev);
+                s.noise_bias_mean = static_cast<RealType>(nm.bias_mean);
+                s.noise_bias_stddev = static_cast<RealType>(nm.bias_stddev);
+                s.noise_random_walk_stddev = static_cast<RealType>(nm.random_walk_stddev);
+                s.noise_quantization_step = static_cast<RealType>(nm.quantization_step);
+                s.noise_clip_min = nm.clip_min.has_value()
+                                           ? static_cast<RealType>(*nm.clip_min)
+                                           : -std::numeric_limits<RealType>::infinity();
+                s.noise_clip_max = nm.clip_max.has_value()
+                                           ? static_cast<RealType>(*nm.clip_max)
+                                           : std::numeric_limits<RealType>::infinity();
+                s.noise_seed_offset = nm.seed_offset;
+            }
+            if (src_s.contact.has_value()) {
+                s.radius = static_cast<RealType>(src_s.contact->radius_m);
+                s.min_threshold = static_cast<RealType>(src_s.contact->min_threshold_n);
+                s.max_threshold = static_cast<RealType>(src_s.contact->max_threshold_n);
+            }
+            if (src_s.raycast.has_value()) {
+                const RaycastSensorDescriptor& rc = *src_s.raycast;
+                s.sample_offsets.reserve(rc.sample_offsets_m.size());
+                for (const auto& pt : rc.sample_offsets_m) {
+                    s.sample_offsets.emplace_back(
+                            static_cast<RealType>(pt[0]),
+                            static_cast<RealType>(pt[1]),
+                            static_cast<RealType>(pt[2]));
+                }
+                s.ray_direction = Vector3(
+                        static_cast<RealType>(rc.ray_direction[0]),
+                        static_cast<RealType>(rc.ray_direction[1]),
+                        static_cast<RealType>(rc.ray_direction[2]));
+                s.ray_direction_world_space = rc.ray_direction_world_space;
+                s.max_distance = static_cast<RealType>(rc.max_distance_m);
+                s.reduction_mode = ParseRayReductionMode(rc.reduction_mode);
+                s.pattern_mode = ParseRayPatternMode(rc.pattern_mode);
+                s.grid_size = Vector2(
+                        static_cast<RealType>(rc.grid_size_m[0]),
+                        static_cast<RealType>(rc.grid_size_m[1]));
+                s.grid_resolution = static_cast<RealType>(rc.grid_resolution_m);
+                s.ray_alignment = ParseRayAlignmentMode(rc.ray_alignment);
+            }
+
+            if (!incomplete_diag.empty()) {
+                // Fail closed on unrecoverable legacy v1 sensors: keep metadata but clear channels
+                // and sample offsets so MuJoCoPhysicsWorld never binds or samples fabricated readings.
+                s.channel_names.clear();
+                s.sample_offsets.clear();
+                if (out_sensor_completeness != nullptr) {
+                    out_sensor_completeness->push_back({is_loose, robot_idx, sensor_idx, true, incomplete_diag});
+                }
+                if (out_sensor_diagnostics != nullptr) {
+                    out_sensor_diagnostics->push_back(incomplete_diag);
+                }
+            } else {
+                s.channel_names = !src_s.channel_names.empty()
+                                          ? src_s.channel_names
+                                          : ResolvePhysicsSensorChannelNames(s);
+                if (out_sensor_completeness != nullptr) {
+                    out_sensor_completeness->push_back({is_loose, robot_idx, sensor_idx, false, {}});
+                }
+            }
+            return s;
+        };
+
+        const std::size_t current_robot_index = snap.robots.size();
+        r.sensors.reserve(src_r.sensors.size());
+        for (std::size_t si = 0; si < src_r.sensors.size(); ++si) {
+            r.sensors.push_back(build_sensor_snapshot(src_r.sensors[si], false, current_robot_index, si));
             ++snap.total_sensor_count;
         }
 
         snap.robots.push_back(std::move(r));
+    }
+
+    // Loose (world-attached) sensors
+    snap.loose_sensors.reserve(desc.loose_sensors.size());
+    for (std::size_t si = 0; si < desc.loose_sensors.size(); ++si) {
+        const SensorDescriptor& src_s = desc.loose_sensors[si];
+        PhysicsSensorSnapshot s;
+        s.scene_order = sensor_scene_order++;
+        s.type = ParseSensorType(src_s.type);
+        s.name = src_s.identity.name;
+        s.scene_path = src_s.identity.scene_path;
+        s.stable_id = src_s.identity.stable_id;
+        s.link_name.clear();
+        s.local_transform = PoseDescriptorToAffine3(src_s.local_pose);
+        s.global_transform = PoseDescriptorToAffine3(src_s.world_pose);
+        s.enabled = src_s.enabled;
+        s.sensor_period = static_cast<RealType>(src_s.sensor_period_s);
+        s.noise_stddev = static_cast<RealType>(src_s.noise_stddev);
+        s.has_noise_model = src_s.has_noise_model;
+        s.visualize_debug = false;
+
+        const std::string sensor_label =
+                !src_s.identity.scene_path.empty() ? src_s.identity.scene_path : src_s.identity.name;
+        std::string incomplete_diag;
+        if (src_s.enabled) {
+            if (src_s.has_noise_model && !src_s.noise_model.has_value()) {
+                incomplete_diag = "Legacy v1 bundle loose sensor '" + sensor_label +
+                                  "' declares has_noise_model=true but omits noise_model parameters.";
+            } else if (IsRaycastPhysicsSensorType(s.type) && !src_s.raycast.has_value()) {
+                incomplete_diag = "Legacy v1 bundle loose raycast sensor '" + sensor_label + "' (type='" +
+                                  src_s.type + "') omits raycast parameters.";
+            } else if (!IsRaycastPhysicsSensorType(s.type)) {
+                incomplete_diag = "Loose sensor '" + sensor_label + "' (type='" + src_s.type +
+                                  "') is not supported as a world-attached MuJoCo sensor.";
+            }
+        }
+        if (src_s.noise_model.has_value()) {
+            const SensorNoiseModelDescriptor& nm = *src_s.noise_model;
+            s.noise_stddev = static_cast<RealType>(nm.white_noise_stddev);
+            s.noise_bias_mean = static_cast<RealType>(nm.bias_mean);
+            s.noise_bias_stddev = static_cast<RealType>(nm.bias_stddev);
+            s.noise_random_walk_stddev = static_cast<RealType>(nm.random_walk_stddev);
+            s.noise_quantization_step = static_cast<RealType>(nm.quantization_step);
+            s.noise_clip_min = nm.clip_min.has_value()
+                                       ? static_cast<RealType>(*nm.clip_min)
+                                       : -std::numeric_limits<RealType>::infinity();
+            s.noise_clip_max = nm.clip_max.has_value()
+                                       ? static_cast<RealType>(*nm.clip_max)
+                                       : std::numeric_limits<RealType>::infinity();
+            s.noise_seed_offset = nm.seed_offset;
+        }
+        if (src_s.raycast.has_value()) {
+            const RaycastSensorDescriptor& rc = *src_s.raycast;
+            s.sample_offsets.reserve(rc.sample_offsets_m.size());
+            for (const auto& pt : rc.sample_offsets_m) {
+                s.sample_offsets.emplace_back(
+                        static_cast<RealType>(pt[0]),
+                        static_cast<RealType>(pt[1]),
+                        static_cast<RealType>(pt[2]));
+            }
+            s.ray_direction = Vector3(
+                    static_cast<RealType>(rc.ray_direction[0]),
+                    static_cast<RealType>(rc.ray_direction[1]),
+                    static_cast<RealType>(rc.ray_direction[2]));
+            s.ray_direction_world_space = rc.ray_direction_world_space;
+            s.max_distance = static_cast<RealType>(rc.max_distance_m);
+            s.reduction_mode = ParseRayReductionMode(rc.reduction_mode);
+            s.pattern_mode = ParseRayPatternMode(rc.pattern_mode);
+            s.grid_size = Vector2(
+                    static_cast<RealType>(rc.grid_size_m[0]),
+                    static_cast<RealType>(rc.grid_size_m[1]));
+            s.grid_resolution = static_cast<RealType>(rc.grid_resolution_m);
+            s.ray_alignment = ParseRayAlignmentMode(rc.ray_alignment);
+        }
+        if (!incomplete_diag.empty()) {
+            s.channel_names.clear();
+            s.sample_offsets.clear();
+            if (out_sensor_completeness != nullptr) {
+                out_sensor_completeness->push_back({true, 0, si, true, incomplete_diag});
+            }
+            if (out_sensor_diagnostics != nullptr) {
+                out_sensor_diagnostics->push_back(incomplete_diag);
+            }
+        } else {
+            s.channel_names = !src_s.channel_names.empty()
+                                      ? src_s.channel_names
+                                      : ResolvePhysicsSensorChannelNames(s);
+            if (out_sensor_completeness != nullptr) {
+                out_sensor_completeness->push_back({true, 0, si, false, {}});
+            }
+        }
+        snap.loose_sensors.push_back(std::move(s));
+        ++snap.total_sensor_count;
     }
 
     snap.loose_collision_shapes.reserve(desc.loose_collision_shapes.size());
@@ -672,8 +900,20 @@ SceneBundleRuntimeLoadResult SceneBundleRuntime::Load(
     }
 
     PhysicsSceneSnapshot snapshot;
-    if (!BuildPhysicsSnapshotFromDescriptor(loaded.bundle.descriptor, &snapshot, &build_err)) {
+    std::vector<BuiltSensorCompletenessRecord> built_completeness;
+    std::vector<std::string> sensor_diagnostics;
+    if (!BuildPhysicsSnapshotFromDescriptor(
+                loaded.bundle.descriptor, &snapshot, &built_completeness, &sensor_diagnostics, &build_err)) {
         return fail(SceneBundleLoadErrorCode::ValidationError, std::move(build_err));
+    }
+
+    if (options.require_complete_sensor_descriptors && !sensor_diagnostics.empty()) {
+        std::string combined = "Strict sensor contract rejected incomplete legacy v1 bundle sensor(s): ";
+        for (std::size_t i = 0; i < sensor_diagnostics.size(); ++i) {
+            if (i > 0) combined += " | ";
+            combined += sensor_diagnostics[i];
+        }
+        return fail(SceneBundleLoadErrorCode::ValidationError, std::move(combined));
     }
 
     const double fixed_dt_s = loaded.bundle.descriptor.physics_settings.fixed_time_step_s;
@@ -724,6 +964,13 @@ SceneBundleRuntimeLoadResult SceneBundleRuntime::Load(
         }
     }
 
+    std::vector<SensorCompletenessMeta> sensor_completeness;
+    sensor_completeness.reserve(built_completeness.size());
+    for (BuiltSensorCompletenessRecord& rec : built_completeness) {
+        sensor_completeness.push_back({
+                rec.is_loose, rec.robot_index, rec.sensor_index, rec.incomplete, std::move(rec.diagnostic)});
+    }
+
     // 6. Commit atomically.
     Unload();
     bundle_ = std::move(loaded.bundle);
@@ -731,6 +978,8 @@ SceneBundleRuntimeLoadResult SceneBundleRuntime::Load(
     executor_ = std::move(executor);
     session_ = std::move(session);
     pad_identities_ = std::move(pad_identities);
+    sensor_completeness_ = std::move(sensor_completeness);
+    sensor_diagnostics_ = std::move(sensor_diagnostics);
     fixed_time_step_s_ = fixed_dt_s;
     accumulator_s_ = 0.0;
     default_max_sub_steps_ = options.default_max_sub_steps;
@@ -755,6 +1004,8 @@ void SceneBundleRuntime::Unload() {
     world_.Reset();
     bundle_.reset();
     pad_identities_.clear();
+    sensor_completeness_.clear();
+    sensor_diagnostics_.clear();
     fixed_time_step_s_ = 0.0;
     accumulator_s_ = 0.0;
     paused_ = true;
@@ -1407,12 +1658,11 @@ BundleRuntimeObservation SceneBundleRuntime::GetObservation() const {
             ro.joints.push_back(std::move(jo));
         }
 
-        ro.sensors.reserve(rs.sensors.size());
-        for (std::size_t si = 0; si < rs.sensors.size(); ++si) {
-            const PhysicsSensorState& ss = rs.sensors[si];
-            const SensorDescriptor* sd =
-                    (rd != nullptr && si < rd->sensors.size()) ? &rd->sensors[si] : nullptr;
-
+        auto build_sensor_obs = [&](const PhysicsSensorState& ss,
+                                    const SensorDescriptor* sd,
+                                    bool is_loose,
+                                    std::size_t robot_index,
+                                    std::size_t sensor_index) -> BundleRuntimeSensorObservation {
             BundleRuntimeSensorObservation so;
             so.name = ss.sensor_name;
             so.link_name = ss.link_name;
@@ -1425,15 +1675,94 @@ BundleRuntimeObservation SceneBundleRuntime::GetObservation() const {
             so.enabled = ss.enabled;
             so.timestamp_s = static_cast<double>(ss.timestamp);
             so.sample_count = ss.sample_count;
+            const SensorCompletenessMeta* comp = FindSensorCompleteness(is_loose, robot_index, sensor_index);
+            so.descriptor_incomplete = (comp != nullptr && comp->incomplete);
+            if (comp != nullptr) {
+                so.diagnostic = comp->diagnostic;
+            }
+            so.valid = ss.valid && !so.descriptor_incomplete;
+            so.channel_names = ss.channel_names;
+            so.sample_tick = ss.sample_tick;
+            so.timing_domain = ss.timing_domain;
+            so.state_time_s = static_cast<double>(ss.state_time_s);
+            so.dynamics_interval_start_time_s = static_cast<double>(ss.dynamics_interval_start_time_s);
+            so.dynamics_interval_end_time_s = static_cast<double>(ss.dynamics_interval_end_time_s);
             so.values.reserve(ss.values.size());
             for (const RealType v : ss.values) {
                 so.values.push_back(static_cast<double>(v));
             }
-            ro.sensors.push_back(std::move(so));
+            so.hits.reserve(ss.hits.size());
+            for (const PhysicsSensorRaycastHit& h : ss.hits) {
+                BundleRuntimeRaycastHitObservation ho;
+                ho.hit = h.hit;
+                ho.origin_m = ToDouble3(h.origin);
+                ho.point_m = ToDouble3(h.point);
+                ho.normal = ToDouble3(h.normal);
+                ho.distance_m = static_cast<double>(h.distance);
+                ho.terrain_name = h.terrain_name;
+                so.hits.push_back(std::move(ho));
+            }
+            return so;
+        };
+
+        ro.sensors.reserve(rs.sensors.size());
+        for (std::size_t si = 0; si < rs.sensors.size(); ++si) {
+            const PhysicsSensorState& ss = rs.sensors[si];
+            const SensorDescriptor* sd =
+                    (rd != nullptr && si < rd->sensors.size()) ? &rd->sensors[si] : nullptr;
+            ro.sensors.push_back(build_sensor_obs(ss, sd, false, ri, si));
         }
 
         obs.robots.push_back(std::move(ro));
     }
+
+    obs.loose_sensors.reserve(phys_state.loose_sensors.size());
+    for (std::size_t si = 0; si < phys_state.loose_sensors.size(); ++si) {
+        const PhysicsSensorState& ss = phys_state.loose_sensors[si];
+        const SensorDescriptor* sd =
+                si < bundle_->descriptor.loose_sensors.size() ? &bundle_->descriptor.loose_sensors[si] : nullptr;
+        BundleRuntimeSensorObservation so;
+        so.name = ss.sensor_name;
+        so.link_name = ss.link_name;
+        if (sd != nullptr) {
+            so.stable_id = sd->identity.stable_id;
+            so.stable_key = sd->identity.stable_key;
+            so.scene_path = sd->identity.scene_path;
+            so.type = sd->type;
+        }
+        so.enabled = ss.enabled;
+        so.timestamp_s = static_cast<double>(ss.timestamp);
+        so.sample_count = ss.sample_count;
+        const SensorCompletenessMeta* comp = FindSensorCompleteness(true, 0, si);
+        so.descriptor_incomplete = (comp != nullptr && comp->incomplete);
+        if (comp != nullptr) {
+            so.diagnostic = comp->diagnostic;
+        }
+        so.valid = ss.valid && !so.descriptor_incomplete;
+        so.channel_names = ss.channel_names;
+        so.sample_tick = ss.sample_tick;
+        so.timing_domain = ss.timing_domain;
+        so.state_time_s = static_cast<double>(ss.state_time_s);
+        so.dynamics_interval_start_time_s = static_cast<double>(ss.dynamics_interval_start_time_s);
+        so.dynamics_interval_end_time_s = static_cast<double>(ss.dynamics_interval_end_time_s);
+        so.values.reserve(ss.values.size());
+        for (const RealType v : ss.values) {
+            so.values.push_back(static_cast<double>(v));
+        }
+        so.hits.reserve(ss.hits.size());
+        for (const PhysicsSensorRaycastHit& h : ss.hits) {
+            BundleRuntimeRaycastHitObservation ho;
+            ho.hit = h.hit;
+            ho.origin_m = ToDouble3(h.origin);
+            ho.point_m = ToDouble3(h.point);
+            ho.normal = ToDouble3(h.normal);
+            ho.distance_m = static_cast<double>(h.distance);
+            ho.terrain_name = h.terrain_name;
+            so.hits.push_back(std::move(ho));
+        }
+        obs.loose_sensors.push_back(std::move(so));
+    }
+    obs.sensor_diagnostics = sensor_diagnostics_;
 
     obs.contacts.reserve(phys_state.contacts.size());
     for (const PhysicsContactState& c : phys_state.contacts) {
@@ -1488,6 +1817,91 @@ BundleRuntimeObservation SceneBundleRuntime::GetObservation() const {
     }
 
     return obs;
+}
+
+const SceneBundleRuntime::SensorCompletenessMeta* SceneBundleRuntime::FindSensorCompleteness(
+        bool is_loose, std::size_t robot_index, std::size_t sensor_index) const noexcept {
+    for (const SensorCompletenessMeta& meta : sensor_completeness_) {
+        if (meta.is_loose == is_loose &&
+            meta.robot_index == robot_index &&
+            meta.sensor_index == sensor_index) {
+            return &meta;
+        }
+    }
+    return nullptr;
+}
+
+bool SceneBundleRuntime::HasIncompleteSensors() const noexcept {
+    return !sensor_diagnostics_.empty();
+}
+
+const std::vector<std::string>& SceneBundleRuntime::GetSensorDiagnostics() const noexcept {
+    return sensor_diagnostics_;
+}
+
+bool SceneBundleRuntime::ValidateRequiredSensorsForClosedLoop(
+        const std::vector<std::string>& sensor_refs,
+        std::string* out_error) const {
+    auto fail = [&](std::string msg) -> bool {
+        if (out_error != nullptr) {
+            *out_error = std::move(msg);
+        }
+        return false;
+    };
+    if (out_error != nullptr) {
+        out_error->clear();
+    }
+    if (!IsLoaded()) {
+        return fail("SceneBundleRuntime is not loaded.");
+    }
+    if (IsFaulted() || !IsStateValid()) {
+        return fail("SceneBundleRuntime is faulted or state_valid is false.");
+    }
+
+    const BundleRuntimeObservation obs = GetObservation();
+    for (const std::string& ref : sensor_refs) {
+        if (ref.empty()) {
+            return fail("Closed-loop required sensor reference must not be empty.");
+        }
+        const BundleRuntimeSensorObservation* matched = nullptr;
+        std::size_t match_count = 0;
+        for (const BundleRuntimeRobotObservation& r : obs.robots) {
+            for (const BundleRuntimeSensorObservation& s : r.sensors) {
+                if (ref == (r.name + "::" + s.name) ||
+                    (!s.link_name.empty() && ref == (r.name + "::" + s.link_name + "::" + s.name)) ||
+                    (!s.stable_key.empty() && ref == s.stable_key) ||
+                    (!s.scene_path.empty() && ref == s.scene_path)) {
+                    matched = &s;
+                    ++match_count;
+                }
+            }
+        }
+        for (const BundleRuntimeSensorObservation& s : obs.loose_sensors) {
+            if (ref == s.name ||
+                (!s.stable_key.empty() && ref == s.stable_key) ||
+                (!s.scene_path.empty() && ref == s.scene_path)) {
+                matched = &s;
+                ++match_count;
+            }
+        }
+        if (match_count == 0 || matched == nullptr) {
+            return fail("Closed-loop required sensor '" + ref + "' does not exist in loaded bundle.");
+        }
+        if (match_count > 1) {
+            return fail("Closed-loop required sensor reference '" + ref + "' is ambiguous.");
+        }
+        if (!matched->enabled) {
+            return fail("Closed-loop required sensor '" + ref + "' is disabled.");
+        }
+        if (matched->descriptor_incomplete) {
+            return fail("Closed-loop required sensor '" + ref + "' is truncated in legacy v1 bundle: " +
+                        matched->diagnostic);
+        }
+        if (!matched->valid || matched->values.empty()) {
+            return fail("Closed-loop required sensor '" + ref + "' has no valid runtime observation.");
+        }
+    }
+    return true;
 }
 
 bool SceneBundleRuntime::QueryGeneralizedState(PhysicsGeneralizedState* out_state) const {
@@ -1823,9 +2237,19 @@ Json SceneBundleRuntime::ToJson(const BundleRuntimeObservation& obs) {
             });
         }
 
-        Json sensors = Json::array();
-        for (const BundleRuntimeSensorObservation& s : r.sensors) {
-            sensors.push_back(Json{
+        auto sensor_obs_to_json = [](const BundleRuntimeSensorObservation& s) -> Json {
+            Json hits = Json::array();
+            for (const BundleRuntimeRaycastHitObservation& h : s.hits) {
+                hits.push_back(Json{
+                        {"hit", h.hit},
+                        {"origin_m", Array3ToJson(h.origin_m)},
+                        {"point_m", Array3ToJson(h.point_m)},
+                        {"normal", Array3ToJson(h.normal)},
+                        {"distance_m", h.distance_m},
+                        {"terrain_name", h.terrain_name},
+                });
+            }
+            return Json{
                     {"name", s.name},
                     {"link_name", s.link_name},
                     {"stable_id", s.stable_id},
@@ -1833,10 +2257,25 @@ Json SceneBundleRuntime::ToJson(const BundleRuntimeObservation& obs) {
                     {"scene_path", s.scene_path},
                     {"type", s.type},
                     {"enabled", s.enabled},
+                    {"valid", s.valid},
+                    {"descriptor_incomplete", s.descriptor_incomplete},
+                    {"diagnostic", s.diagnostic},
+                    {"channel_names", s.channel_names},
                     {"timestamp_s", s.timestamp_s},
+                    {"sample_tick", s.sample_tick},
                     {"sample_count", s.sample_count},
+                    {"timing_domain", SensorTimingDomainToString(s.timing_domain)},
+                    {"state_time_s", s.state_time_s},
+                    {"dynamics_interval_start_time_s", s.dynamics_interval_start_time_s},
+                    {"dynamics_interval_end_time_s", s.dynamics_interval_end_time_s},
                     {"values", s.values},
-            });
+                    {"hits", std::move(hits)},
+            };
+        };
+
+        Json sensors = Json::array();
+        for (const BundleRuntimeSensorObservation& s : r.sensors) {
+            sensors.push_back(sensor_obs_to_json(s));
         }
 
         robots.push_back(Json{
@@ -1901,6 +2340,43 @@ Json SceneBundleRuntime::ToJson(const BundleRuntimeObservation& obs) {
         });
     }
 
+    Json loose_sensors = Json::array();
+    for (const BundleRuntimeSensorObservation& s : obs.loose_sensors) {
+        Json hits = Json::array();
+        for (const BundleRuntimeRaycastHitObservation& h : s.hits) {
+            hits.push_back(Json{
+                    {"hit", h.hit},
+                    {"origin_m", Array3ToJson(h.origin_m)},
+                    {"point_m", Array3ToJson(h.point_m)},
+                    {"normal", Array3ToJson(h.normal)},
+                    {"distance_m", h.distance_m},
+                    {"terrain_name", h.terrain_name},
+            });
+        }
+        loose_sensors.push_back(Json{
+                {"name", s.name},
+                {"link_name", s.link_name},
+                {"stable_id", s.stable_id},
+                {"stable_key", s.stable_key},
+                {"scene_path", s.scene_path},
+                {"type", s.type},
+                {"enabled", s.enabled},
+                {"valid", s.valid},
+                {"descriptor_incomplete", s.descriptor_incomplete},
+                {"diagnostic", s.diagnostic},
+                {"channel_names", s.channel_names},
+                {"timestamp_s", s.timestamp_s},
+                {"sample_tick", s.sample_tick},
+                {"sample_count", s.sample_count},
+                {"timing_domain", SensorTimingDomainToString(s.timing_domain)},
+                {"state_time_s", s.state_time_s},
+                {"dynamics_interval_start_time_s", s.dynamics_interval_start_time_s},
+                {"dynamics_interval_end_time_s", s.dynamics_interval_end_time_s},
+                {"values", s.values},
+                {"hits", std::move(hits)},
+        });
+    }
+
     return Json{
             {"loaded", obs.loaded},
             {"episode", obs.episode},
@@ -1915,6 +2391,8 @@ Json SceneBundleRuntime::ToJson(const BundleRuntimeObservation& obs) {
             {"descriptor_sha256", obs.descriptor_sha256},
             {"compiled_xml_sha256", obs.compiled_xml_sha256},
             {"robots", std::move(robots)},
+            {"loose_sensors", std::move(loose_sensors)},
+            {"sensor_diagnostics", obs.sensor_diagnostics},
             {"contacts", std::move(contacts)},
             {"dynamic_attachments", std::move(dynamic_attachments)},
             {"attachment_pads", std::move(attachment_pads)},

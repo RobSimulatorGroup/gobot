@@ -462,6 +462,38 @@ pub struct AttachmentPadDescriptor {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct SensorNoiseModel {
+    pub white_noise_stddev: f64,
+    pub bias_mean: f64,
+    pub bias_stddev: f64,
+    pub random_walk_stddev: f64,
+    pub quantization_step: f64,
+    pub clip_min: Option<f64>,
+    pub clip_max: Option<f64>,
+    pub seed_offset: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContactSensorParams {
+    pub radius_m: f64,
+    pub min_threshold_n: f64,
+    pub max_threshold_n: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RaycastSensorParams {
+    pub sample_offsets_m: Vec<[f64; 3]>,
+    pub ray_direction: [f64; 3],
+    pub ray_direction_world_space: bool,
+    pub max_distance_m: f64,
+    pub reduction_mode: String,
+    pub pattern_mode: String,
+    pub grid_size_m: [f64; 2],
+    pub grid_resolution_m: f64,
+    pub ray_alignment: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SensorDescriptor {
     pub identity: EntityIdentity,
     pub sensor_type: String,
@@ -472,6 +504,10 @@ pub struct SensorDescriptor {
     pub sensor_period_s: f64,
     pub noise_stddev: f64,
     pub has_noise_model: bool,
+    pub channel_names: Vec<String>,
+    pub noise_model: Option<SensorNoiseModel>,
+    pub contact: Option<ContactSensorParams>,
+    pub raycast: Option<RaycastSensorParams>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -710,6 +746,7 @@ pub struct SceneProvenance {
     pub referenced_resources: Vec<ReferencedResourceProvenance>,
     pub scene_instances: Vec<SceneInstanceProvenance>,
     pub staged_assets: Vec<StagedAssetProvenance>,
+    pub required_features: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -740,6 +777,7 @@ pub struct SceneDescriptor {
     pub initial_state: SceneInitialState,
     pub diagnostics: Vec<SceneDiagnostic>,
     pub compiled_physics_artifact: Option<CompiledPhysicsArtifact>,
+    pub loose_sensors: Vec<SensorDescriptor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -762,6 +800,7 @@ pub struct BundleManifest {
     pub compiled_mujoco_xml_relpath: String,
     pub compiled_mujoco_xml_sha256: String,
     pub files: Vec<ManifestFileEntry>,
+    pub required_features: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -226,8 +226,7 @@ py::dict BundleRuntimeObservationToPythonDict(const BundleRuntimeObservation& ob
         }
         rd["joints"] = std::move(joints);
 
-        py::list sensors;
-        for (const BundleRuntimeSensorObservation& s : r.sensors) {
+        auto sensor_obs_to_py = [&](const BundleRuntimeSensorObservation& s) -> py::dict {
             py::dict sd;
             sd["name"] = s.name;
             sd["link_name"] = s.link_name;
@@ -236,16 +235,91 @@ py::dict BundleRuntimeObservationToPythonDict(const BundleRuntimeObservation& ob
             sd["scene_path"] = s.scene_path;
             sd["type"] = s.type;
             sd["enabled"] = s.enabled;
+            sd["valid"] = s.valid;
+            sd["descriptor_incomplete"] = s.descriptor_incomplete;
+            sd["diagnostic"] = s.diagnostic;
+            sd["channel_names"] = s.channel_names;
             sd["timestamp_s"] = s.timestamp_s;
+            sd["sample_tick"] = s.sample_tick;
             sd["sample_count"] = s.sample_count;
+            sd["timing_domain"] =
+                    s.timing_domain == PhysicsSensorTimingDomain::MixedStateAndStepDynamics
+                            ? "mixed_state_and_step_dynamics"
+                            : (s.timing_domain == PhysicsSensorTimingDomain::CompletedStepInterval
+                                       ? "completed_step_interval"
+                                       : "current_state");
+            sd["state_time_s"] = s.state_time_s;
+            sd["dynamics_interval_start_time_s"] = s.dynamics_interval_start_time_s;
+            sd["dynamics_interval_end_time_s"] = s.dynamics_interval_end_time_s;
             sd["values"] = DoubleArrayToPython(s.values.data(), s.values.size(), as_numpy);
-            sensors.append(std::move(sd));
+            py::list hits;
+            for (const BundleRuntimeRaycastHitObservation& h : s.hits) {
+                py::dict hd;
+                hd["hit"] = h.hit;
+                hd["origin_m"] = DoubleArrayToPython(h.origin_m.data(), 3, as_numpy);
+                hd["point_m"] = DoubleArrayToPython(h.point_m.data(), 3, as_numpy);
+                hd["normal"] = DoubleArrayToPython(h.normal.data(), 3, as_numpy);
+                hd["distance_m"] = h.distance_m;
+                hd["terrain_name"] = h.terrain_name;
+                hits.append(std::move(hd));
+            }
+            sd["hits"] = std::move(hits);
+            return sd;
+        };
+
+        py::list sensors;
+        for (const BundleRuntimeSensorObservation& s : r.sensors) {
+            sensors.append(sensor_obs_to_py(s));
         }
         rd["sensors"] = std::move(sensors);
 
         robots.append(std::move(rd));
     }
     out["robots"] = std::move(robots);
+
+    py::list loose_sensors;
+    for (const BundleRuntimeSensorObservation& s : obs.loose_sensors) {
+        py::dict sd;
+        sd["name"] = s.name;
+        sd["link_name"] = s.link_name;
+        sd["stable_id"] = s.stable_id;
+        sd["stable_key"] = s.stable_key;
+        sd["scene_path"] = s.scene_path;
+        sd["type"] = s.type;
+        sd["enabled"] = s.enabled;
+        sd["valid"] = s.valid;
+        sd["descriptor_incomplete"] = s.descriptor_incomplete;
+        sd["diagnostic"] = s.diagnostic;
+        sd["channel_names"] = s.channel_names;
+        sd["timestamp_s"] = s.timestamp_s;
+        sd["sample_tick"] = s.sample_tick;
+        sd["sample_count"] = s.sample_count;
+        sd["timing_domain"] =
+                s.timing_domain == PhysicsSensorTimingDomain::MixedStateAndStepDynamics
+                        ? "mixed_state_and_step_dynamics"
+                        : (s.timing_domain == PhysicsSensorTimingDomain::CompletedStepInterval
+                                   ? "completed_step_interval"
+                                   : "current_state");
+        sd["state_time_s"] = s.state_time_s;
+        sd["dynamics_interval_start_time_s"] = s.dynamics_interval_start_time_s;
+        sd["dynamics_interval_end_time_s"] = s.dynamics_interval_end_time_s;
+        sd["values"] = DoubleArrayToPython(s.values.data(), s.values.size(), as_numpy);
+        py::list hits;
+        for (const BundleRuntimeRaycastHitObservation& h : s.hits) {
+            py::dict hd;
+            hd["hit"] = h.hit;
+            hd["origin_m"] = DoubleArrayToPython(h.origin_m.data(), 3, as_numpy);
+            hd["point_m"] = DoubleArrayToPython(h.point_m.data(), 3, as_numpy);
+            hd["normal"] = DoubleArrayToPython(h.normal.data(), 3, as_numpy);
+            hd["distance_m"] = h.distance_m;
+            hd["terrain_name"] = h.terrain_name;
+            hits.append(std::move(hd));
+        }
+        sd["hits"] = std::move(hits);
+        loose_sensors.append(std::move(sd));
+    }
+    out["loose_sensors"] = std::move(loose_sensors);
+    out["sensor_diagnostics"] = obs.sensor_diagnostics;
 
     py::list contacts;
     for (const BundleRuntimeContactObservation& c : obs.contacts) {
@@ -435,13 +509,15 @@ void RegisterSceneBundleRuntimeBindings(py::module_& module) {
                     bool allow_f32_preview,
                     double keyframe_tolerance,
                     bool start_paused,
-                    int default_max_sub_steps) {
+                    int default_max_sub_steps,
+                    bool require_complete_sensor_descriptors) {
                      const std::string dir = PathLikeToString(bundle_dir);
                      SceneBundleRuntimeLoadOptions options;
                      options.allow_f32_preview = allow_f32_preview;
                      options.keyframe_tolerance = keyframe_tolerance;
                      options.start_paused = start_paused;
                      options.default_max_sub_steps = default_max_sub_steps;
+                     options.require_complete_sensor_descriptors = require_complete_sensor_descriptors;
                      py::gil_scoped_release release;
                      return self.Load(dir, options);
                  },
@@ -449,10 +525,23 @@ void RegisterSceneBundleRuntimeBindings(py::module_& module) {
                  py::arg("allow_f32_preview") = false,
                  py::arg("keyframe_tolerance") = 0.0,
                  py::arg("start_paused") = true,
-                 py::arg("default_max_sub_steps") = 8)
+                 py::arg("default_max_sub_steps") = 8,
+                 py::arg("require_complete_sensor_descriptors") = false)
             .def("unload", &SceneBundleRuntime::Unload, py::call_guard<py::gil_scoped_release>())
             .def_property_readonly("is_loaded", &SceneBundleRuntime::IsLoaded)
             .def_property_readonly("last_error", &SceneBundleRuntime::GetLastError)
+            .def_property_readonly("has_incomplete_sensors", &SceneBundleRuntime::HasIncompleteSensors)
+            .def_property_readonly("sensor_diagnostics", &SceneBundleRuntime::GetSensorDiagnostics)
+            .def("validate_required_sensors_for_closed_loop",
+                 [](const SceneBundleRuntime& self, const std::vector<std::string>& sensor_refs) {
+                     std::string error;
+                     const bool ok = self.ValidateRequiredSensorsForClosedLoop(sensor_refs, &error);
+                     py::dict out;
+                     out["ok"] = ok;
+                     out["error"] = error;
+                     return out;
+                 },
+                 py::arg("sensor_refs"))
             .def("get_bundle_info",
                  [](const SceneBundleRuntime& self) -> py::object {
                      const VerifiedSceneBundle* bundle = self.GetBundle();
@@ -474,6 +563,7 @@ void RegisterSceneBundleRuntimeBindings(py::module_& module) {
                      info["compiled_mujoco_xml_relpath"] = bundle->compiled_mujoco_xml_relpath;
                      info["compiled_mujoco_xml_sha256"] = bundle->compiled_mujoco_xml_sha256;
                      info["has_compiled_physics_artifact"] = bundle->HasCompiledPhysicsArtifact();
+                     info["required_features"] = bundle->required_features;
                      return info;
                  })
             .def("get_descriptor",

@@ -5,6 +5,7 @@
  */
 
 #include "gobot/physics/physics_scene_compiler.hpp"
+#include "gobot/physics/physics_sensor_utils.hpp"
 #include "gobot/core/constraint_impedance.hpp"
 
 #include <algorithm>
@@ -383,27 +384,6 @@ PhysicsShapeSnapshot CaptureShapeSnapshot(const CollisionShape3D* collision_shap
     return snapshot;
 }
 
-std::vector<std::string> ChannelNamesForSensorType(PhysicsSensorType type) {
-    switch (type) {
-        case PhysicsSensorType::IMU:
-            return {
-                    "orientation_w", "orientation_x", "orientation_y", "orientation_z",
-                    "angular_velocity_x", "angular_velocity_y", "angular_velocity_z",
-                    "linear_velocity_x", "linear_velocity_y", "linear_velocity_z",
-                    "linear_acceleration_x", "linear_acceleration_y", "linear_acceleration_z"};
-        case PhysicsSensorType::AngularMomentum:
-            return {"angular_momentum_x", "angular_momentum_y", "angular_momentum_z"};
-        case PhysicsSensorType::Contact:
-            return {"contact_strength"};
-        case PhysicsSensorType::RayCast:
-        case PhysicsSensorType::TerrainHeight:
-        case PhysicsSensorType::HeightScanner:
-        case PhysicsSensorType::Unknown:
-            return {};
-    }
-    return {};
-}
-
 PhysicsSensorSnapshot CaptureSensorSnapshot(const Sensor3D* sensor,
                                             const std::string& link_name,
                                             const Affine3& global_transform) {
@@ -498,20 +478,7 @@ PhysicsSensorSnapshot CaptureSensorSnapshot(const Sensor3D* sensor,
         snapshot.tactile = std::move(data);
     }
 
-    snapshot.channel_names = ChannelNamesForSensorType(snapshot.type);
-    if (snapshot.type == PhysicsSensorType::RayCast || snapshot.type == PhysicsSensorType::HeightScanner) {
-        for (std::size_t index = 0; index < snapshot.sample_offsets.size(); ++index) {
-            snapshot.channel_names.push_back(fmt::format("distance_{}", index));
-        }
-    } else if (snapshot.type == PhysicsSensorType::TerrainHeight) {
-        if (snapshot.reduction_mode == RayReductionMode::None) {
-            for (std::size_t index = 0; index < snapshot.sample_offsets.size(); ++index) {
-                snapshot.channel_names.push_back(fmt::format("height_{}", index));
-            }
-        } else {
-            snapshot.channel_names.push_back("height");
-        }
-    }
+    snapshot.channel_names = ResolvePhysicsSensorChannelNames(snapshot);
     return snapshot;
 }
 

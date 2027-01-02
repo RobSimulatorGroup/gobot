@@ -722,3 +722,91 @@ fn optional_live_exported_bundle_verification() {
         assert!(xml.is_file());
     }
 }
+
+#[test]
+fn sensor_extensions_loose_sensors_and_required_features_gate() {
+    let tmp = TempDirGuard::new("sensor_v1_ext");
+    write_bundle_fixture(&tmp.path, "f64", false, 1, 2002, 1.0, 1.0);
+    let desc_path = tmp.path.join("scene_descriptor.v1.json");
+    let manifest_path = tmp.path.join("manifest.json");
+    let orig_desc = fs::read_to_string(&desc_path).unwrap();
+    let orig_manifest = fs::read_to_string(&manifest_path).unwrap();
+
+    // 1. Valid optional sensor_noise_model_v1 + loose_sensors_v1 + required_features parses cleanly.
+    let valid_desc = orig_desc
+        .replace(
+            "\"source_scene_path\": \"res://workstation.jscn\",",
+            "\"required_features\": [\"loose_sensors_v1\", \"sensor_noise_model_v1\", \"sensor_raycast_v1\"],\n    \"source_scene_path\": \"res://workstation.jscn\",",
+        )
+        .replace(
+            "\"terrains\": []",
+            "\"loose_sensors\": [{\n      \"channel_names\": [\"distance_0\"],\n      \"enabled\": true,\n      \"has_noise_model\": true,\n      \"link_name\": \"\",\n      \"local_pose\": {\"position_m\": [0.0, 0.0, 1.0], \"quaternion_wxyz\": [1.0, 0.0, 0.0, 0.0]},\n      \"name\": \"world_ray\",\n      \"noise_model\": {\n        \"bias_mean\": 0.01,\n        \"bias_stddev\": 0.002,\n        \"clip_max\": 5.0,\n        \"clip_min\": null,\n        \"quantization_step\": 0.001,\n        \"random_walk_stddev\": 0.0005,\n        \"seed_offset\": 42,\n        \"white_noise_stddev\": 0.005\n      },\n      \"noise_stddev\": 0.005,\n      \"persistent_groups\": [],\n      \"raycast\": {\n        \"grid_resolution_m\": 0.1,\n        \"grid_size_m\": [1.0, 1.0],\n        \"max_distance_m\": 4.0,\n        \"pattern_mode\": \"custom\",\n        \"ray_alignment\": \"world\",\n        \"ray_direction\": [0.0, 0.0, -1.0],\n        \"ray_direction_world_space\": true,\n        \"reduction_mode\": \"none\",\n        \"sample_offsets_m\": [[0.0, 0.0, 0.0]]\n      },\n      \"scene_path\": \"/Workstation/world_ray\",\n      \"semantic_label\": \"\",\n      \"sensor_period_s\": 0.02,\n      \"stable_id\": 9901,\n      \"stable_id_source\": \"authored\",\n      \"stable_key\": \"world_ray_key\",\n      \"type\": \"raycast\",\n      \"world_pose\": {\"position_m\": [0.0, 0.0, 1.0], \"quaternion_wxyz\": [1.0, 0.0, 0.0, 0.0]}\n    }],\n  \"terrains\": []",
+        );
+    let valid_manifest = orig_manifest.replace(
+        "\"schema_version\": 1,",
+        "\"required_features\": [\"loose_sensors_v1\", \"sensor_noise_model_v1\", \"sensor_raycast_v1\"],\n  \"schema_version\": 1,",
+    );
+    fs::write(&desc_path, &valid_desc).unwrap();
+    fs::write(&manifest_path, &valid_manifest).unwrap();
+
+    let bundle = SceneBundle::load_verified(
+        &tmp.path,
+        VerifyOptions {
+            require_double_precision: true,
+            verify_sha256: false,
+        },
+    )
+    .expect("valid v1 sensor extensions + required_features must pass");
+    assert_eq!(bundle.descriptor().loose_sensors.len(), 1);
+    let ls = &bundle.descriptor().loose_sensors[0];
+    assert_eq!(ls.channel_names, vec!["distance_0"]);
+    assert_eq!(ls.noise_model.as_ref().unwrap().seed_offset, 42);
+    assert_eq!(ls.noise_model.as_ref().unwrap().clip_min, None);
+    assert_eq!(ls.noise_model.as_ref().unwrap().clip_max, Some(5.0));
+    assert_eq!(ls.raycast.as_ref().unwrap().max_distance_m, 4.0);
+
+    // 2. Unknown required_features token MUST fail closed.
+    let future_manifest = orig_manifest.replace(
+        "\"schema_version\": 1,",
+        "\"required_features\": [\"sensor_lidar_v2\"],\n  \"schema_version\": 1,",
+    );
+    fs::write(&manifest_path, &future_manifest).unwrap();
+    let err = SceneBundle::load_verified(
+        &tmp.path,
+        VerifyOptions {
+            require_double_precision: true,
+            verify_sha256: false,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, SceneManifestError::ValidationError(ref m) if m.contains("sensor_lidar_v2")));
+
+    // 3. Manifest vs descriptor required_features disagreement MUST fail closed.
+    fs::write(&manifest_path, &orig_manifest).unwrap();
+    let err = SceneBundle::load_verified(
+        &tmp.path,
+        VerifyOptions {
+            require_double_precision: true,
+            verify_sha256: false,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, SceneManifestError::ValidationError(ref m) if m.contains("required_features")));
+
+    // 4. Stripping required_features from BOTH manifest and descriptor while retaining loose_sensors MUST fail closed.
+    let stripped_desc = valid_desc.replace(
+        "\"required_features\": [\"loose_sensors_v1\", \"sensor_noise_model_v1\", \"sensor_raycast_v1\"],\n    ",
+        "",
+    );
+    fs::write(&desc_path, &stripped_desc).unwrap();
+    fs::write(&manifest_path, &orig_manifest).unwrap();
+    let err = SceneBundle::load_verified(
+        &tmp.path,
+        VerifyOptions {
+            require_double_precision: true,
+            verify_sha256: false,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, SceneManifestError::ValidationError(ref m) if m.contains("required_features")));
+}

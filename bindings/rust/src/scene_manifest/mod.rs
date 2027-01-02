@@ -149,6 +149,12 @@ impl SceneBundle {
                     .to_string(),
             ));
         }
+        if descriptor.provenance.required_features != manifest.required_features {
+            return Err(SceneManifestError::ValidationError(
+                "manifest.json and scene_descriptor.v1.json disagree on required_features"
+                    .to_string(),
+            ));
+        }
         if options.require_double_precision
             && (descriptor.provenance.build_real_precision != "f64"
                 || descriptor.provenance.allow_f32_preview)
@@ -1498,6 +1504,154 @@ fn parse_collision_shape(v: &JsonValue, ctx: &str) -> Result<CollisionShape, Sce
     })
 }
 
+fn is_supported_bundle_v1_feature(feature: &str) -> bool {
+    matches!(
+        feature,
+        "sensor_noise_model_v1" | "sensor_contact_v1" | "sensor_raycast_v1" | "loose_sensors_v1"
+    )
+}
+
+fn parse_required_features(
+    obj: &BTreeMap<String, JsonValue>,
+    ctx: &str,
+) -> Result<Vec<String>, SceneManifestError> {
+    let mut features = Vec::new();
+    if let Some(val) = obj.get("required_features") {
+        if !matches!(val, JsonValue::Null) {
+            let arr = val.as_array().ok_or_else(|| {
+                SceneManifestError::ValidationError(format!(
+                    "{}.required_features: expected string array",
+                    ctx
+                ))
+            })?;
+            for entry in arr {
+                let s = entry.as_str().ok_or_else(|| {
+                    SceneManifestError::ValidationError(format!(
+                        "{}.required_features[]: expected string",
+                        ctx
+                    ))
+                })?;
+                if s.is_empty() || !is_supported_bundle_v1_feature(s) {
+                    return Err(SceneManifestError::ValidationError(format!(
+                        "{}.required_features contains unsupported v1 feature '{}'",
+                        ctx, s
+                    )));
+                }
+                features.push(s.to_string());
+            }
+            features.sort();
+            features.dedup();
+        }
+    }
+    Ok(features)
+}
+
+fn parse_sensor(v: &JsonValue, ctx: &str) -> Result<SensorDescriptor, SceneManifestError> {
+    let so = req_obj(v, ctx)?;
+    let has_noise_model = req_bool(so, "has_noise_model", ctx)?;
+    let mut channel_names = Vec::new();
+    if let Some(cn_val) = so.get("channel_names") {
+        if !matches!(cn_val, JsonValue::Null) {
+            let arr = cn_val.as_array().ok_or_else(|| {
+                SceneManifestError::ValidationError(format!("{}.channel_names: expected array", ctx))
+            })?;
+            for entry in arr {
+                let name = entry.as_str().ok_or_else(|| {
+                    SceneManifestError::ValidationError(format!("{}.channel_names[]: expected string", ctx))
+                })?;
+                channel_names.push(name.to_string());
+            }
+        }
+    }
+    let noise_model = match so.get("noise_model") {
+        None | Some(JsonValue::Null) => None,
+        Some(nm_val) => {
+            if !has_noise_model {
+                return Err(SceneManifestError::ValidationError(format!(
+                    "{}: noise_model present while has_noise_model is false",
+                    ctx
+                )));
+            }
+            let nm_obj = req_obj(nm_val, "sensor.noise_model")?;
+            let clip_min = match nm_obj.get("clip_min") {
+                None | Some(JsonValue::Null) => None,
+                Some(_) => Some(req_f64(nm_obj, "clip_min", "sensor.noise_model")?),
+            };
+            let clip_max = match nm_obj.get("clip_max") {
+                None | Some(JsonValue::Null) => None,
+                Some(_) => Some(req_f64(nm_obj, "clip_max", "sensor.noise_model")?),
+            };
+            Some(SensorNoiseModel {
+                white_noise_stddev: req_f64(nm_obj, "white_noise_stddev", "sensor.noise_model")?,
+                bias_mean: req_f64(nm_obj, "bias_mean", "sensor.noise_model")?,
+                bias_stddev: req_f64(nm_obj, "bias_stddev", "sensor.noise_model")?,
+                random_walk_stddev: req_f64(nm_obj, "random_walk_stddev", "sensor.noise_model")?,
+                quantization_step: req_f64(nm_obj, "quantization_step", "sensor.noise_model")?,
+                clip_min,
+                clip_max,
+                seed_offset: req_u64(nm_obj, "seed_offset", "sensor.noise_model")? as u32,
+            })
+        }
+    };
+    let contact = match so.get("contact") {
+        None | Some(JsonValue::Null) => None,
+        Some(c_val) => {
+            let c_obj = req_obj(c_val, "sensor.contact")?;
+            Some(ContactSensorParams {
+                radius_m: req_f64(c_obj, "radius_m", "sensor.contact")?,
+                min_threshold_n: req_f64(c_obj, "min_threshold_n", "sensor.contact")?,
+                max_threshold_n: req_f64(c_obj, "max_threshold_n", "sensor.contact")?,
+            })
+        }
+    };
+    let raycast = match so.get("raycast") {
+        None | Some(JsonValue::Null) => None,
+        Some(rc_val) => {
+            let rc_obj = req_obj(rc_val, "sensor.raycast")?;
+            let mut sample_offsets_m = Vec::new();
+            for ov in req_arr(rc_obj, "sample_offsets_m", "sensor.raycast")? {
+                sample_offsets_m.push(parse_f64_arr::<3>(ov, "sensor.raycast.sample_offsets_m[]")?);
+            }
+            Some(RaycastSensorParams {
+                sample_offsets_m,
+                ray_direction: parse_f64_arr::<3>(
+                    req_field(rc_obj, "ray_direction", "sensor.raycast")?,
+                    "sensor.raycast.ray_direction",
+                )?,
+                ray_direction_world_space: req_bool(
+                    rc_obj,
+                    "ray_direction_world_space",
+                    "sensor.raycast",
+                )?,
+                max_distance_m: req_f64(rc_obj, "max_distance_m", "sensor.raycast")?,
+                reduction_mode: req_str(rc_obj, "reduction_mode", "sensor.raycast")?,
+                pattern_mode: req_str(rc_obj, "pattern_mode", "sensor.raycast")?,
+                grid_size_m: parse_f64_arr::<2>(
+                    req_field(rc_obj, "grid_size_m", "sensor.raycast")?,
+                    "sensor.raycast.grid_size_m",
+                )?,
+                grid_resolution_m: req_f64(rc_obj, "grid_resolution_m", "sensor.raycast")?,
+                ray_alignment: req_str(rc_obj, "ray_alignment", "sensor.raycast")?,
+            })
+        }
+    };
+    Ok(SensorDescriptor {
+        identity: parse_identity(so, ctx)?,
+        sensor_type: req_str(so, "type", ctx)?,
+        link_name: req_str(so, "link_name", ctx)?,
+        local_pose: parse_pose(req_field(so, "local_pose", ctx)?, "sensor.local_pose")?,
+        world_pose: parse_pose(req_field(so, "world_pose", ctx)?, "sensor.world_pose")?,
+        enabled: req_bool(so, "enabled", ctx)?,
+        sensor_period_s: req_f64(so, "sensor_period_s", ctx)?,
+        noise_stddev: req_f64(so, "noise_stddev", ctx)?,
+        has_noise_model,
+        channel_names,
+        noise_model,
+        contact,
+        raycast,
+    })
+}
+
 fn parse_manifest(v: &JsonValue) -> Result<BundleManifest, SceneManifestError> {
     let ctx = "manifest.json";
     let obj = req_obj(v, ctx)?;
@@ -1508,6 +1662,7 @@ fn parse_manifest(v: &JsonValue) -> Result<BundleManifest, SceneManifestError> {
             expected: SCHEMA_VERSION,
         });
     }
+    let required_features = parse_required_features(obj, ctx)?;
     let files_arr = req_arr(obj, "files", ctx)?;
     let mut files = Vec::with_capacity(files_arr.len());
     for entry in files_arr {
@@ -1530,6 +1685,7 @@ fn parse_manifest(v: &JsonValue) -> Result<BundleManifest, SceneManifestError> {
         compiled_mujoco_xml_relpath: req_str(obj, "compiled_mujoco_xml_relpath", ctx)?,
         compiled_mujoco_xml_sha256: req_str(obj, "compiled_mujoco_xml_sha256", ctx)?,
         files,
+        required_features,
     })
 }
 
@@ -1622,6 +1778,7 @@ fn parse_descriptor(v: &JsonValue) -> Result<SceneDescriptor, SceneManifestError
             bytes: req_u64(ao, "bytes", "staged_assets[]")?,
         });
     }
+    let required_features = parse_required_features(prov_obj, "provenance")?;
     let provenance = SceneProvenance {
         schema_version: req_u64(prov_obj, "schema_version", "provenance")? as u32,
         gobot_version: req_str(prov_obj, "gobot_version", "provenance")?,
@@ -1633,6 +1790,7 @@ fn parse_descriptor(v: &JsonValue) -> Result<SceneDescriptor, SceneManifestError
         referenced_resources,
         scene_instances,
         staged_assets,
+        required_features,
     };
 
     // Conventions
@@ -1809,6 +1967,19 @@ fn parse_descriptor(v: &JsonValue) -> Result<SceneDescriptor, SceneManifestError
         other => Some(parse_compiled_artifact(other)?),
     };
 
+    // Optional loose_sensors
+    let mut loose_sensors = Vec::new();
+    if let Some(ls_val) = obj.get("loose_sensors") {
+        if !matches!(ls_val, JsonValue::Null) {
+            let ls_arr = ls_val.as_array().ok_or_else(|| {
+                SceneManifestError::ValidationError("loose_sensors: expected array".to_string())
+            })?;
+            for sv in ls_arr {
+                loose_sensors.push(parse_sensor(sv, "loose_sensors[]")?);
+            }
+        }
+    }
+
     Ok(SceneDescriptor {
         schema_version: sv as u32,
         provenance,
@@ -1821,6 +1992,7 @@ fn parse_descriptor(v: &JsonValue) -> Result<SceneDescriptor, SceneManifestError
         initial_state,
         diagnostics,
         compiled_physics_artifact,
+        loose_sensors,
     })
 }
 
@@ -1990,18 +2162,7 @@ fn parse_robot(v: &JsonValue) -> Result<RobotDescriptor, SceneManifestError> {
 
     let mut sensors = Vec::new();
     for sv in req_arr(obj, "sensors", ctx)? {
-        let so = req_obj(sv, "sensors[]")?;
-        sensors.push(SensorDescriptor {
-            identity: parse_identity(so, "sensors[]")?,
-            sensor_type: req_str(so, "type", "sensors[]")?,
-            link_name: req_str(so, "link_name", "sensors[]")?,
-            local_pose: parse_pose(req_field(so, "local_pose", "sensors[]")?, "sensor.local_pose")?,
-            world_pose: parse_pose(req_field(so, "world_pose", "sensors[]")?, "sensor.world_pose")?,
-            enabled: req_bool(so, "enabled", "sensors[]")?,
-            sensor_period_s: req_f64(so, "sensor_period_s", "sensors[]")?,
-            noise_stddev: req_f64(so, "noise_stddev", "sensors[]")?,
-            has_noise_model: req_bool(so, "has_noise_model", "sensors[]")?,
-        });
+        sensors.push(parse_sensor(sv, "sensors[]")?);
     }
 
     let mut collision_exclusions = Vec::new();
@@ -2253,6 +2414,47 @@ fn validate_descriptor_semantics(d: &SceneDescriptor) -> Result<(), SceneManifes
     }
     for shape in &d.loose_collision_shapes {
         check_id(&shape.identity, "CollisionShape3D")?;
+    }
+    for sensor in &d.loose_sensors {
+        check_id(&sensor.identity, "Sensor3D")?;
+        if !sensor.link_name.is_empty() {
+            return Err(SceneManifestError::ValidationError(format!(
+                "loose sensor '{}' must have empty link_name",
+                sensor.identity.name
+            )));
+        }
+    }
+    let mut used_features: BTreeSet<&'static str> = BTreeSet::new();
+    let mut inspect_sensor = |s: &SensorDescriptor| {
+        if s.noise_model.is_some() {
+            used_features.insert("sensor_noise_model_v1");
+        }
+        if s.contact.is_some() {
+            used_features.insert("sensor_contact_v1");
+        }
+        if s.raycast.is_some() {
+            used_features.insert("sensor_raycast_v1");
+        }
+    };
+    for robot in &d.robots {
+        for sensor in &robot.sensors {
+            inspect_sensor(sensor);
+        }
+    }
+    for sensor in &d.loose_sensors {
+        inspect_sensor(sensor);
+    }
+    drop(inspect_sensor);
+    if !d.loose_sensors.is_empty() {
+        used_features.insert("loose_sensors_v1");
+    }
+    for needed in used_features {
+        if !d.provenance.required_features.iter().any(|f| f == needed) {
+            return Err(SceneManifestError::ValidationError(format!(
+                "provenance.required_features must declare '{}' when v1 sensor extension is present",
+                needed
+            )));
+        }
     }
     for ij in &d.initial_state.joints {
         if !is_supported_v1_scalar_joint_type(&ij.joint_type) {

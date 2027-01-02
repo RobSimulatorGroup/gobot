@@ -1004,6 +1004,217 @@ out_path.write_text(json.dumps({"trajectory": traj, "trajectory_ep1": traj_ep1})
             self.assertFalse((iso_home / "imgui.ini").exists())
             self.assertFalse((iso_cwd / "imgui.ini").exists())
 
+    def test_sensor_v1_values_and_legacy_truncated_fail_closed(self) -> None:
+        if not _has_mujoco_cpu():
+            self.skipTest("MuJoCo CPU backend not available in this build.")
+        cli_bin = os.environ.get("GOBOT_BUNDLE_RUN_BIN", "")
+        self.assertTrue(cli_bin and Path(cli_bin).is_file(), f"Missing CLI binary: {cli_bin}")
+
+        with tempfile.TemporaryDirectory(prefix="gobot_s47c1b_py_") as tmp:
+            root_dir = Path(tmp)
+            project_dir = root_dir / "proj"
+            bundle_dir = root_dir / "bundle"
+            project_dir.mkdir(parents=True, exist_ok=True)
+
+            gobot.set_project_path(str(project_dir))
+            ctx = gobot.app.create_context()
+            ctx.set_project_path(str(project_dir))
+
+            scene_root = gobot.create_node("Node3D", "PySensorScene")
+            ps = gobot.create_node("PhysicsSettings", "PhysicsSettings")
+            ps.fixed_time_step = 0.005
+            scene_root.add_child(ps)
+
+            terrain = gobot.create_node("Terrain3D", "py_floor")
+            terrain.stable_id = "py_floor"
+            terrain.add_box((0.0, 0.0, -0.5), (4.0, 4.0, 1.0))
+            scene_root.add_child(terrain)
+
+            bot = gobot.create_node("Robot3D", "arm_bot")
+            bot.stable_id = "arm_bot"
+            base = gobot.create_node("Link3D", "base_link")
+            base.stable_id = "base_link"
+            base.position = (0.0, 0.0, 0.5)
+            base.has_inertial = True
+            base.mass = 2.0
+            base.inertia_diagonal = (0.02, 0.02, 0.02)
+            base_col = gobot.create_box_collision("base_col", (0.2, 0.2, 0.2))
+            base_col.stable_id = "base_col"
+            base.add_child(base_col)
+
+            clean_imu = gobot.create_node("IMUSensor3D", "clean_imu")
+            clean_imu.stable_id = "clean_imu"
+            base.add_child(clean_imu)
+
+            foot_contact = gobot.create_node("ContactSensor3D", "foot_contact")
+            foot_contact.stable_id = "foot_contact"
+            base.add_child(foot_contact)
+
+            down_scan = gobot.create_node("HeightScanner3D", "down_scan")
+            down_scan.stable_id = "down_scan"
+            down_scan.sample_offsets = [(0.0, 0.0, 0.0)]
+            down_scan.ray_direction = (0.0, 0.0, -1.0)
+            down_scan.ray_direction_world_space = True
+            down_scan.max_distance = 3.0
+            base.add_child(down_scan)
+
+            bot.add_child(base)
+            scene_root.add_child(bot)
+
+            world_scan = gobot.create_node("HeightScanner3D", "world_scan")
+            world_scan.stable_id = "world_scan"
+            world_scan.position = (0.2, 0.0, 1.5)
+            world_scan.sample_offsets = [(0.0, 0.0, 0.0)]
+            world_scan.ray_direction = (0.0, 0.0, -1.0)
+            world_scan.ray_direction_world_space = True
+            world_scan.max_distance = 3.0
+            scene_root.add_child(world_scan)
+
+            gobot.save_scene(scene_root, str(project_dir / "py_sensors.jscn"))
+            summary = gobot.export_readonly_scene_bundle(
+                "res://py_sensors.jscn",
+                str(bundle_dir),
+                require_double_precision=True,
+                include_compiled_mujoco_artifact=True,
+                check_initial_self_contacts=False,
+            )
+            self.assertTrue(summary["ok"], summary)
+
+            # 1. Full v1 bundle loads strictly with complete sensors and non-empty 13-ch IMU values.
+            rt = gobot.SceneBundleRuntime()
+            load_res = rt.load(
+                bundle_dir,
+                allow_f32_preview=False,
+                start_paused=True,
+                require_complete_sensor_descriptors=True,
+            )
+            self.assertTrue(load_res.ok, load_res.error)
+            self.assertFalse(rt.has_incomplete_sensors)
+            self.assertEqual(rt.sensor_diagnostics, [])
+            binfo = rt.get_bundle_info()
+            self.assertIsNotNone(binfo)
+            assert binfo is not None
+            self.assertEqual(
+                binfo["required_features"],
+                ["loose_sensors_v1", "sensor_contact_v1", "sensor_raycast_v1"],
+            )
+
+            obs = rt.get_observation(as_numpy=False)
+            obs_np = rt.get_observation(as_numpy=True)
+            sensors = {s["name"]: s for s in obs["robots"][0]["sensors"]}
+            self.assertTrue(sensors["clean_imu"]["valid"])
+            self.assertFalse(sensors["clean_imu"]["descriptor_incomplete"])
+            self.assertEqual(len(sensors["clean_imu"]["channel_names"]), 13)
+            self.assertEqual(len(sensors["clean_imu"]["values"]), 13)
+            imu_np_vals = obs_np["robots"][0]["sensors"][0]["values"]
+            self.assertIsInstance(imu_np_vals, np.ndarray)
+            self.assertEqual(imu_np_vals.dtype, np.float64)
+            self.assertEqual(imu_np_vals.shape, (13,))
+
+            self.assertTrue(sensors["down_scan"]["valid"])
+            self.assertEqual(len(sensors["down_scan"]["hits"]), 1)
+            self.assertTrue(sensors["down_scan"]["hits"][0]["hit"])
+            self.assertEqual(sensors["down_scan"]["hits"][0]["terrain_name"], "py_floor")
+
+            self.assertEqual(len(obs["loose_sensors"]), 1)
+            self.assertTrue(obs["loose_sensors"][0]["valid"])
+            self.assertEqual(obs["loose_sensors"][0]["hits"][0]["terrain_name"], "py_floor")
+
+            cl_ok = rt.validate_required_sensors_for_closed_loop(
+                ["arm_bot::clean_imu", "arm_bot::foot_contact", "arm_bot::down_scan", "world_scan"]
+            )
+            self.assertTrue(cl_ok["ok"], cl_ok["error"])
+            rt.unload()
+
+            # 2. Simulate legacy v1 bundle (strip optional v1 extensions & required_features, re-sign).
+            legacy_dir = root_dir / "legacy_bundle"
+            shutil.copytree(bundle_dir, legacy_dir)
+            desc_path = legacy_dir / "scene_descriptor.v1.json"
+            desc = json.loads(desc_path.read_text(encoding="utf-8"))
+            desc["provenance"].pop("required_features", None)
+            desc.pop("loose_sensors", None)
+            for r in desc["robots"]:
+                for s in r["sensors"]:
+                    s.pop("channel_names", None)
+                    s.pop("noise_model", None)
+                    s.pop("contact", None)
+                    s.pop("raycast", None)
+            desc_path.write_text(json.dumps(desc, indent=2) + "\n", encoding="utf-8")
+            manifest_path = legacy_dir / "manifest.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest.pop("required_features", None)
+            manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            _resign_bundle(legacy_dir)
+
+            # Strict load fails closed in Python.
+            strict_res = rt.load(
+                legacy_dir,
+                allow_f32_preview=False,
+                require_complete_sensor_descriptors=True,
+            )
+            self.assertFalse(strict_res.ok)
+            self.assertFalse(rt.is_loaded)
+
+            # Read-only load succeeds, keeps clean_imu valid, and marks contact/down_scan incomplete.
+            ro_res = rt.load(
+                legacy_dir,
+                allow_f32_preview=False,
+                require_complete_sensor_descriptors=False,
+            )
+            self.assertTrue(ro_res.ok, ro_res.error)
+            self.assertTrue(rt.has_incomplete_sensors)
+            self.assertEqual(len(rt.sensor_diagnostics), 2)
+            self.assertTrue(rt.step(3).ok)
+
+            lobs = rt.get_observation(as_numpy=False)
+            lsensors = {s["name"]: s for s in lobs["robots"][0]["sensors"]}
+            self.assertTrue(lsensors["clean_imu"]["valid"])
+            self.assertEqual(len(lsensors["clean_imu"]["values"]), 13)
+            for name in ("foot_contact", "down_scan"):
+                self.assertFalse(lsensors[name]["valid"])
+                self.assertTrue(lsensors[name]["descriptor_incomplete"])
+                self.assertEqual(lsensors[name]["values"], [])
+                self.assertEqual(lsensors[name]["sample_count"], 0)
+
+            self.assertTrue(
+                rt.validate_required_sensors_for_closed_loop(["arm_bot::clean_imu"])["ok"]
+            )
+            self.assertFalse(
+                rt.validate_required_sensors_for_closed_loop(["arm_bot::foot_contact"])["ok"]
+            )
+            self.assertFalse(
+                rt.validate_required_sensors_for_closed_loop(["arm_bot::down_scan"])["ok"]
+            )
+            rt.unload()
+
+            # CLI --strict-sensors rejects legacy truncated bundle while default succeeds.
+            iso_home = root_dir / "iso_home"
+            iso_cwd = root_dir / "iso_cwd"
+            iso_home.mkdir()
+            iso_cwd.mkdir()
+            cli_env = _display_free_env(iso_home)
+            strict_proc = subprocess.run(
+                [cli_bin, "run", "--bundle", str(legacy_dir), "--steps", "2", "--strict-sensors"],
+                capture_output=True,
+                text=True,
+                env=cli_env,
+                cwd=iso_cwd,
+                check=False,
+            )
+            self.assertNotEqual(strict_proc.returncode, 0)
+            ok_proc = subprocess.run(
+                [cli_bin, "run", "--bundle", str(legacy_dir), "--steps", "2"],
+                capture_output=True,
+                text=True,
+                env=cli_env,
+                cwd=iso_cwd,
+                check=False,
+            )
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+            self.assertEqual(
+                len(json.loads(ok_proc.stdout)["final_observation"]["sensor_diagnostics"]), 2
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

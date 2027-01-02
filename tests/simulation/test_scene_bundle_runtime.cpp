@@ -39,6 +39,7 @@
 #include "gobot/scene/resources/cylinder_shape_3d.hpp"
 #include "gobot/scene/resources/joint_actuator_config.hpp"
 #include "gobot/scene/resources/packed_scene.hpp"
+#include "gobot/scene/resources/sensor_noise_model.hpp"
 #include "gobot/scene/rigid_body_3d.hpp"
 #include "gobot/scene/robot_3d.hpp"
 #include "gobot/scene/scene_bundle_reader.hpp"
@@ -1883,6 +1884,26 @@ TEST(SceneBundleRuntimeTest, live_simulation_server_trajectory_parity) {
                 EXPECT_NEAR(static_cast<double>(sr.links[li].linear_velocity.z()),
                             br.links[li].linear_velocity_world_mps[2], tol);
             }
+            ASSERT_EQ(sr.sensors.size(), br.sensors.size());
+            for (std::size_t si = 0; si < sr.sensors.size(); ++si) {
+                EXPECT_EQ(sr.sensors[si].sensor_name, br.sensors[si].name);
+                EXPECT_EQ(sr.sensors[si].enabled, br.sensors[si].enabled);
+                EXPECT_EQ(sr.sensors[si].valid, br.sensors[si].valid);
+                EXPECT_FALSE(br.sensors[si].descriptor_incomplete);
+                EXPECT_EQ(sr.sensors[si].channel_names, br.sensors[si].channel_names);
+                EXPECT_EQ(sr.sensors[si].sample_count, br.sensors[si].sample_count);
+                EXPECT_EQ(sr.sensors[si].sample_tick, br.sensors[si].sample_tick);
+                EXPECT_EQ(sr.sensors[si].timing_domain, br.sensors[si].timing_domain);
+                EXPECT_NEAR(static_cast<double>(sr.sensors[si].timestamp), br.sensors[si].timestamp_s, tol);
+                ASSERT_EQ(sr.sensors[si].values.size(), br.sensors[si].values.size());
+                if (sr.sensors[si].sensor_name == "wrist_imu") {
+                    EXPECT_TRUE(br.sensors[si].valid);
+                    EXPECT_EQ(br.sensors[si].values.size(), 13u);
+                }
+                for (std::size_t vi = 0; vi < sr.sensors[si].values.size(); ++vi) {
+                    EXPECT_NEAR(static_cast<double>(sr.sensors[si].values[vi]), br.sensors[si].values[vi], tol);
+                }
+            }
         }
         EXPECT_EQ(sim_state.contacts.size(), obs.contacts.size());
     };
@@ -2638,3 +2659,553 @@ TEST(SceneBundleRuntimeTest, cross_precision_f64_bundle_reset_preserves_bit_exac
 }
 #endif
 #endif
+
+TEST(SceneBundleRuntimeTest, multisensor_live_vs_bundle_parity_across_all_types_noise_terrain_and_reset) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend not compiled in.";
+    }
+
+    TempDirGuard tmp("multisensor_parity");
+    TempProject proj("multisensor_parity");
+
+    auto* root = Object::New<Node3D>();
+    root->SetName("MultiSensorWorkcell");
+    root->SetStableId("multisensor_workcell");
+
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetFixedTimeStep(static_cast<RealType>(0.004));
+    ps->SetGravity(Vector3(0.0, 0.0, static_cast<RealType>(-9.81)));
+    root->AddChild(ps);
+
+    // 1. Box terrain under the robot at z_top = 0.0
+    auto* box_terrain = Object::New<Terrain3D>();
+    box_terrain->SetName("terrain_box_pad");
+    box_terrain->SetStableId("terrain_box_pad");
+    TerrainBox tb;
+    tb.center = Vector3(0.0, 0.0, -0.5);
+    tb.size = Vector3(3.0, 3.0, 1.0);
+    box_terrain->SetBoxes({tb});
+    root->AddChild(box_terrain);
+
+    // 2. Sloped 3x3 heightfield terrain at x = 2.5
+    auto* hf_terrain = Object::New<Terrain3D>();
+    hf_terrain->SetName("terrain_slope_hf");
+    hf_terrain->SetStableId("terrain_slope_hf");
+    TerrainHeightField hf;
+    hf.center = Vector3(2.5, 0.0, 0.0);
+    hf.size = Vector2(2.0, 2.0);
+    hf.rows = 3;
+    hf.cols = 3;
+    hf.heights = {
+            0.0, 0.2, 0.4,
+            0.0, 0.2, 0.4,
+            0.0, 0.2, 0.4,
+    };
+    hf.base_thickness = 0.2;
+    hf_terrain->SetHeightFields({hf});
+    root->AddChild(hf_terrain);
+
+    // 3. Sloped mesh patch terrain at x = -2.5
+    auto* mesh_terrain = Object::New<Terrain3D>();
+    mesh_terrain->SetName("terrain_wedge_mesh");
+    mesh_terrain->SetStableId("terrain_wedge_mesh");
+    TerrainMeshPatch patch;
+    patch.center = Vector3(-2.5, 0.0, 0.0);
+    patch.vertices = {
+            Vector3(-0.8, -0.8, 0.0),
+            Vector3(0.8, -0.8, 0.4),
+            Vector3(0.8, 0.8, 0.4),
+            Vector3(-0.8, 0.8, 0.0),
+            Vector3(-0.8, -0.8, -0.2),
+            Vector3(0.8, -0.8, -0.2),
+            Vector3(0.8, 0.8, -0.2),
+            Vector3(-0.8, 0.8, -0.2),
+    };
+    patch.indices = {
+            0, 1, 2, 0, 2, 3,
+            4, 6, 5, 4, 7, 6,
+            0, 4, 5, 0, 5, 1,
+            1, 5, 6, 1, 6, 2,
+            2, 6, 7, 2, 7, 3,
+            3, 7, 4, 3, 4, 0,
+    };
+    mesh_terrain->SetMeshPatches({patch});
+    root->AddChild(mesh_terrain);
+
+    // 4. Non-terrain loose obstacle directly between sensors and terrains (must be ignored by mj_ray terrain filter!)
+    auto* blocker = Object::New<CollisionShape3D>();
+    blocker->SetName("overhead_blocker");
+    blocker->SetStableId("overhead_blocker");
+    blocker->SetPosition(Vector3(2.5, 0.0, 1.0));
+    blocker->SetShape(MakeBox(1.5, 1.5, 0.1));
+    root->AddChild(blocker);
+
+    // 5. Robot with foot resting on box terrain + moving arm carrying all 6 sensor types
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("field_bot");
+    robot->SetStableId("field_bot");
+    root->AddChild(robot);
+
+    auto* foot = Object::New<Link3D>();
+    foot->SetName("foot_link");
+    foot->SetStableId("field_foot");
+    foot->SetPosition(Vector3(0.0, 0.0, 0.05));
+    foot->SetHasInertial(true);
+    foot->SetMass(static_cast<RealType>(3.0));
+    foot->SetInertiaDiagonal(Vector3(0.02, 0.02, 0.02));
+    auto* foot_col = Object::New<CollisionShape3D>();
+    foot_col->SetName("foot_col");
+    foot_col->SetStableId("field_foot_col");
+    foot_col->SetShape(MakeBox(0.20, 0.20, 0.10));
+    foot->AddChild(foot_col);
+    robot->AddChild(foot);
+
+    auto* foot_free = Object::New<Joint3D>();
+    foot_free->SetName("root_free");
+    foot_free->SetStableId("field_root_free");
+    foot_free->SetChildLink("foot_link");
+    foot_free->SetJointType(JointType::Floating);
+    foot->AddChild(foot_free);
+
+    auto* arm = Object::New<Link3D>();
+    arm->SetName("arm_link");
+    arm->SetStableId("field_arm");
+    arm->SetPosition(Vector3(0.0, 0.0, 0.45));
+    arm->SetHasInertial(true);
+    arm->SetMass(static_cast<RealType>(1.2));
+    arm->SetInertiaDiagonal(Vector3(0.01, 0.01, 0.01));
+    auto* arm_col = Object::New<CollisionShape3D>();
+    arm_col->SetName("arm_col");
+    arm_col->SetStableId("field_arm_col");
+    arm_col->SetShape(MakeBox(0.10, 0.10, 0.20));
+    arm->AddChild(arm_col);
+    foot->AddChild(arm);
+
+    auto* hinge = Object::New<Joint3D>();
+    hinge->SetName("arm_hinge");
+    hinge->SetStableId("field_arm_hinge");
+    hinge->SetParentLink("foot_link");
+    hinge->SetChildLink("arm_link");
+    hinge->SetJointType(JointType::Revolute);
+    hinge->SetAxis(Vector3(0.0, 1.0, 0.0));
+    hinge->SetLowerLimit(static_cast<RealType>(-1.2));
+    hinge->SetUpperLimit(static_cast<RealType>(1.2));
+    hinge->SetDriveMode(JointDriveMode::Position);
+    hinge->SetDriveStiffness(static_cast<RealType>(30.0));
+    hinge->SetDriveDamping(static_cast<RealType>(3.0));
+    hinge->SetInitialPosition(static_cast<RealType>(0.15));
+    arm->AddChild(hinge);
+
+    // Sensor 1: IMU with full SensorNoiseModel + period 0.008
+    auto* imu = Object::New<IMUSensor3D>();
+    imu->SetName("imu_main");
+    imu->SetStableId("field_imu_main");
+    imu->SetPosition(Vector3(0.02, -0.01, 0.04));
+    imu->SetQuaternion(Quaternion(Eigen::AngleAxis<RealType>(static_cast<RealType>(0.2), Vector3(0.0, 0.0, 1.0))));
+    imu->SetSensorPeriod(static_cast<RealType>(0.008));
+    auto imu_noise = MakeRef<SensorNoiseModel>();
+    imu_noise->SetWhiteNoiseStddev(static_cast<RealType>(0.004));
+    imu_noise->SetBiasMean(static_cast<RealType>(0.02));
+    imu_noise->SetBiasStddev(static_cast<RealType>(0.003));
+    imu_noise->SetRandomWalkStddev(static_cast<RealType>(0.001));
+    imu_noise->SetQuantizationStep(static_cast<RealType>(0.0005));
+    imu_noise->SetClipMin(static_cast<RealType>(-50.0));
+    imu_noise->SetClipMax(static_cast<RealType>(50.0));
+    imu_noise->SetSeedOffset(19u);
+    imu->SetNoiseModel(imu_noise);
+    arm->AddChild(imu);
+
+    // Sensor 2: AngularMomentum
+    auto* angmom = Object::New<AngularMomentumSensor3D>();
+    angmom->SetName("angmom_main");
+    angmom->SetStableId("field_angmom");
+    angmom->SetSensorPeriod(static_cast<RealType>(0.004));
+    arm->AddChild(angmom);
+
+    // Sensor 3: ContactSensor on foot bottom (min_threshold=0.2, max_threshold=50.0, radius=0.06)
+    auto* contact = Object::New<ContactSensor3D>();
+    contact->SetName("foot_touch");
+    contact->SetStableId("field_foot_touch");
+    contact->SetPosition(Vector3(0.0, 0.0, -0.05));
+    contact->SetRadius(static_cast<RealType>(0.06));
+    contact->SetMinThreshold(static_cast<RealType>(0.2));
+    contact->SetMaxThreshold(static_cast<RealType>(50.0));
+    foot->AddChild(contact);
+
+    // Sensor 4: RayCastSensor3D aiming at box terrain and mesh terrain
+    auto* ray = Object::New<RayCastSensor3D>();
+    ray->SetName("arm_ray");
+    ray->SetStableId("field_arm_ray");
+    ray->SetSampleOffsets({Vector3(0.0, 0.0, 0.0), Vector3(-2.5, 0.0, 0.5)});
+    ray->SetRayDirection(Vector3(0.0, 0.0, -1.0));
+    ray->SetRayDirectionWorldSpace(true);
+    ray->SetRayAlignment(RayAlignmentMode::World);
+    ray->SetMaxDistance(static_cast<RealType>(5.0));
+    arm->AddChild(ray);
+
+    // Sensor 5: TerrainHeightSensor3D over heightfield (through overhead blocker!)
+    auto* th = Object::New<TerrainHeightSensor3D>();
+    th->SetName("hf_height");
+    th->SetStableId("field_hf_height");
+    th->SetSampleOffsets({Vector3(2.5, 0.0, 1.0), Vector3(2.8, 0.0, 1.0)});
+    th->SetRayDirection(Vector3(0.0, 0.0, -1.0));
+    th->SetRayDirectionWorldSpace(true);
+    th->SetRayAlignment(RayAlignmentMode::World);
+    th->SetReductionMode(RayReductionMode::Min);
+    th->SetMaxDistance(static_cast<RealType>(5.0));
+    arm->AddChild(th);
+
+    // Sensor 6: HeightScanner3D grid over box terrain
+    auto* hs = Object::New<HeightScanner3D>();
+    hs->SetName("box_grid");
+    hs->SetStableId("field_box_grid");
+    hs->SetPatternMode(RayPatternMode::Grid);
+    hs->SetGridSize(Vector2(static_cast<RealType>(0.2), static_cast<RealType>(0.2)));
+    hs->SetGridResolution(static_cast<RealType>(0.2));
+    hs->SetReductionMode(RayReductionMode::None);
+    hs->SetRayAlignment(RayAlignmentMode::Yaw);
+    hs->SetMaxDistance(static_cast<RealType>(4.0));
+    arm->AddChild(hs);
+
+    // Sensor 7: Loose world-attached RayCastSensor3D hitting heightfield (through blocker) and mesh patch
+    auto* loose_ray = Object::New<RayCastSensor3D>();
+    loose_ray->SetName("world_scanner");
+    loose_ray->SetStableId("field_world_scanner");
+    loose_ray->SetPosition(Vector3(0.0, 0.0, 2.0));
+    loose_ray->SetSampleOffsets({Vector3(2.5, 0.0, 0.0), Vector3(-2.5, 0.0, 0.0)});
+    loose_ray->SetRayDirection(Vector3(0.0, 0.0, -1.0));
+    loose_ray->SetRayDirectionWorldSpace(true);
+    loose_ray->SetRayAlignment(RayAlignmentMode::World);
+    loose_ray->SetMaxDistance(static_cast<RealType>(5.0));
+    auto loose_noise = MakeRef<SensorNoiseModel>();
+    loose_noise->SetWhiteNoiseStddev(static_cast<RealType>(0.002));
+    loose_noise->SetSeedOffset(31u);
+    loose_ray->SetNoiseModel(loose_noise);
+    root->AddChild(loose_ray);
+
+    const auto bundle_dir = tmp.dir / "multisensor_bundle";
+    std::string export_err;
+    ASSERT_TRUE(ExportWorkcellBundle(root, bundle_dir, true, &export_err)) << export_err;
+
+    SimulationServer sim(PhysicsBackendType::MuJoCoCpu, /*register_singleton=*/false);
+    ASSERT_TRUE(sim.BuildWorldFromScene(root)) << sim.GetLastError();
+
+    SceneBundleRuntime rt;
+    SceneBundleRuntimeLoadOptions load_opts = MakeRuntimeLoadOptions(/*start_paused=*/true);
+    load_opts.require_complete_sensor_descriptors = true;
+    const auto load_res = rt.Load(bundle_dir.string(), load_opts);
+    ASSERT_TRUE(load_res.ok) << load_res.error;
+    EXPECT_FALSE(rt.HasIncompleteSensors());
+    EXPECT_TRUE(rt.GetSensorDiagnostics().empty());
+
+    std::string req_err;
+    EXPECT_TRUE(rt.ValidateRequiredSensorsForClosedLoop(
+            {"field_bot::imu_main", "field_bot::arm_link::angmom_main", "field_bot::foot_touch",
+             "field_bot::arm_ray", "field_bot::hf_height", "field_bot::box_grid", "world_scanner"},
+            &req_err))
+            << req_err;
+
+    constexpr double tol = 1.0e-12;
+    auto compare_sensor = [&](const PhysicsSensorState& s_live,
+                              const BundleRuntimeSensorObservation& s_bun,
+                              const std::string& label) {
+        SCOPED_TRACE(label);
+        EXPECT_EQ(s_live.sensor_name, s_bun.name);
+        EXPECT_EQ(s_live.enabled, s_bun.enabled);
+        EXPECT_EQ(s_live.valid, s_bun.valid);
+        EXPECT_TRUE(s_bun.valid);
+        EXPECT_FALSE(s_bun.descriptor_incomplete);
+        EXPECT_EQ(s_live.channel_names, s_bun.channel_names);
+        EXPECT_EQ(s_live.sample_count, s_bun.sample_count);
+        EXPECT_EQ(s_live.sample_tick, s_bun.sample_tick);
+        EXPECT_EQ(s_live.timing_domain, s_bun.timing_domain);
+        EXPECT_NEAR(static_cast<double>(s_live.timestamp), s_bun.timestamp_s, tol);
+        EXPECT_NEAR(static_cast<double>(s_live.state_time_s), s_bun.state_time_s, tol);
+        EXPECT_NEAR(static_cast<double>(s_live.dynamics_interval_start_time_s),
+                    s_bun.dynamics_interval_start_time_s, tol);
+        EXPECT_NEAR(static_cast<double>(s_live.dynamics_interval_end_time_s),
+                    s_bun.dynamics_interval_end_time_s, tol);
+        ASSERT_EQ(s_live.values.size(), s_bun.values.size());
+        EXPECT_FALSE(s_bun.values.empty());
+        for (std::size_t i = 0; i < s_live.values.size(); ++i) {
+            EXPECT_NEAR(static_cast<double>(s_live.values[i]), s_bun.values[i], tol);
+        }
+        ASSERT_EQ(s_live.hits.size(), s_bun.hits.size());
+        for (std::size_t hi = 0; hi < s_live.hits.size(); ++hi) {
+            EXPECT_EQ(s_live.hits[hi].hit, s_bun.hits[hi].hit);
+            EXPECT_EQ(s_live.hits[hi].terrain_name, s_bun.hits[hi].terrain_name);
+            EXPECT_NEAR(static_cast<double>(s_live.hits[hi].distance), s_bun.hits[hi].distance_m, tol);
+            for (int k = 0; k < 3; ++k) {
+                EXPECT_NEAR(static_cast<double>(s_live.hits[hi].origin[k]),
+                            s_bun.hits[hi].origin_m[static_cast<std::size_t>(k)], tol);
+                EXPECT_NEAR(static_cast<double>(s_live.hits[hi].point[k]),
+                            s_bun.hits[hi].point_m[static_cast<std::size_t>(k)], tol);
+                EXPECT_NEAR(static_cast<double>(s_live.hits[hi].normal[k]),
+                            s_bun.hits[hi].normal[static_cast<std::size_t>(k)], tol);
+            }
+        }
+    };
+
+    auto compare_all = [&](const std::string& stage) {
+        SCOPED_TRACE(stage);
+        const PhysicsSceneState& sim_state = sim.GetWorld()->GetSceneState();
+        const BundleRuntimeObservation obs = rt.GetObservation();
+        ASSERT_EQ(sim_state.robots.size(), obs.robots.size());
+        ASSERT_EQ(sim_state.robots[0].sensors.size(), obs.robots[0].sensors.size());
+        ASSERT_EQ(obs.robots[0].sensors.size(), 6u);
+        for (std::size_t si = 0; si < obs.robots[0].sensors.size(); ++si) {
+            compare_sensor(sim_state.robots[0].sensors[si], obs.robots[0].sensors[si],
+                           stage + "::robot_sensor_" + obs.robots[0].sensors[si].name);
+        }
+        ASSERT_EQ(sim_state.loose_sensors.size(), obs.loose_sensors.size());
+        ASSERT_EQ(obs.loose_sensors.size(), 1u);
+        compare_sensor(sim_state.loose_sensors[0], obs.loose_sensors[0], stage + "::loose_world_scanner");
+
+        // Verify authored terrain_name resolution across box, heightfield, and mesh patch!
+        const auto& loose_hits = obs.loose_sensors[0].hits;
+        ASSERT_EQ(loose_hits.size(), 2u);
+        EXPECT_TRUE(loose_hits[0].hit);
+        EXPECT_EQ(loose_hits[0].terrain_name, "terrain_slope_hf");
+        EXPECT_NEAR(loose_hits[0].point_m[2], 0.2, 1.0e-6); // Center of 0.0..0.4 linear slope!
+        EXPECT_TRUE(loose_hits[1].hit);
+        EXPECT_EQ(loose_hits[1].terrain_name, "terrain_wedge_mesh");
+        EXPECT_NEAR(loose_hits[1].point_m[2], 0.2, 1.0e-6); // Center of 0.0..0.4 mesh wedge!
+    };
+
+    compare_all("t0");
+    bool saw_contact_force = false;
+    for (int t = 0; t < 25; ++t) {
+        if (t == 5) {
+            ASSERT_TRUE(sim.GetWorld()->SetJointControl("field_bot", "arm_hinge", PhysicsJointControlMode::Position, -0.35));
+            ASSERT_TRUE(rt.SetJointControl("field_bot", "arm_hinge", PhysicsJointControlMode::Position, -0.35));
+        }
+        ASSERT_TRUE(sim.StepOnce()) << sim.GetLastError();
+        ASSERT_TRUE(rt.Step(1).ok) << rt.GetLastError();
+        compare_all("step_" + std::to_string(t + 1));
+        const auto obs = rt.GetObservation();
+        if (!obs.robots[0].sensors[2].values.empty() && obs.robots[0].sensors[2].values[0] > 0.2) {
+            saw_contact_force = true;
+        }
+    }
+    EXPECT_TRUE(saw_contact_force);
+
+    // Reset and verify exact parity for 10 more ticks (including deterministic noise RNG reset!).
+    ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+    ASSERT_TRUE(rt.Reset()) << rt.GetLastError();
+    compare_all("post_reset_t0");
+    for (int t = 0; t < 10; ++t) {
+        ASSERT_TRUE(sim.StepOnce()) << sim.GetLastError();
+        ASSERT_TRUE(rt.Step(1).ok) << rt.GetLastError();
+        compare_all("post_reset_step_" + std::to_string(t + 1));
+    }
+
+    sim.ClearWorld();
+    Object::Delete(root);
+}
+
+TEST(SceneBundleRuntimeTest, legacy_v1_bundle_sensor_compat_and_fail_closed_gates) {
+    if (!PhysicsServer::IsBackendAvailable(PhysicsBackendType::MuJoCoCpu)) {
+        GTEST_SKIP() << "MuJoCo CPU backend not compiled in.";
+    }
+
+    TempDirGuard tmp("legacy_v1_sensors");
+    TempProject proj("legacy_v1_sensors");
+
+    auto* root = Object::New<Node3D>();
+    root->SetName("LegacySensorScene");
+    root->SetStableId("legacy_sensor_scene");
+
+    auto* ps = Object::New<PhysicsSettings>();
+    ps->SetName("PhysicsSettings");
+    ps->SetFixedTimeStep(static_cast<RealType>(0.005));
+    root->AddChild(ps);
+
+    auto* terrain = Object::New<Terrain3D>();
+    terrain->SetName("legacy_floor");
+    terrain->SetStableId("legacy_floor");
+    TerrainBox tb;
+    tb.center = Vector3(0.0, 0.0, -0.5);
+    tb.size = Vector3(4.0, 4.0, 1.0);
+    terrain->SetBoxes({tb});
+    root->AddChild(terrain);
+
+    auto* robot = Object::New<Robot3D>();
+    robot->SetName("legacy_bot");
+    robot->SetStableId("legacy_bot");
+    root->AddChild(robot);
+
+    auto* base = Object::New<Link3D>();
+    base->SetName("base_link");
+    base->SetStableId("legacy_base");
+    base->SetPosition(Vector3(0.0, 0.0, 0.25));
+    base->SetHasInertial(true);
+    base->SetMass(static_cast<RealType>(2.0));
+    base->SetInertiaDiagonal(Vector3(0.02, 0.02, 0.02));
+    auto* base_col = Object::New<CollisionShape3D>();
+    base_col->SetName("base_col");
+    base_col->SetStableId("legacy_base_col");
+    base_col->SetShape(MakeBox(0.2, 0.2, 0.2));
+    base->AddChild(base_col);
+    robot->AddChild(base);
+
+    // 1. Clean un-noised IMU (fully recoverable in legacy v1!)
+    auto* clean_imu = Object::New<IMUSensor3D>();
+    clean_imu->SetName("clean_imu");
+    clean_imu->SetStableId("legacy_clean_imu");
+    base->AddChild(clean_imu);
+
+    // 2. Noisy IMU (has_noise_model=true -> unrecoverable when noise_model stripped)
+    auto* noisy_imu = Object::New<IMUSensor3D>();
+    noisy_imu->SetName("noisy_imu");
+    noisy_imu->SetStableId("legacy_noisy_imu");
+    auto nm = MakeRef<SensorNoiseModel>();
+    nm->SetWhiteNoiseStddev(static_cast<RealType>(0.01));
+    nm->SetBiasMean(static_cast<RealType>(0.05));
+    noisy_imu->SetNoiseModel(nm);
+    base->AddChild(noisy_imu);
+
+    // 3. Contact sensor (unrecoverable when contact block stripped)
+    auto* contact = Object::New<ContactSensor3D>();
+    contact->SetName("foot_contact");
+    contact->SetStableId("legacy_foot_contact");
+    contact->SetRadius(static_cast<RealType>(0.03));
+    contact->SetMinThreshold(static_cast<RealType>(0.5));
+    contact->SetMaxThreshold(static_cast<RealType>(40.0));
+    base->AddChild(contact);
+
+    // 4. Raycast sensor (unrecoverable when raycast block stripped)
+    auto* ray = Object::New<RayCastSensor3D>();
+    ray->SetName("down_ray");
+    ray->SetStableId("legacy_down_ray");
+    ray->SetSampleOffsets({Vector3(0.0, 0.0, 0.0), Vector3(0.1, 0.0, 0.0)});
+    ray->SetMaxDistance(static_cast<RealType>(3.0));
+    base->AddChild(ray);
+
+    const auto bundle_dir = tmp.dir / "legacy_bundle";
+    std::string export_err;
+    ASSERT_TRUE(ExportWorkcellBundle(root, bundle_dir, true, &export_err)) << export_err;
+    Object::Delete(root);
+
+    // Simulate a genuine pre-S4.7c.1b legacy v1 bundle by stripping all new optional sensor extensions
+    // and required_features from both scene_descriptor.v1.json and manifest.json, then re-signing.
+    {
+        Json desc = Json::parse(ReadWholeFile(bundle_dir / "scene_descriptor.v1.json"));
+        desc["provenance"].erase("required_features");
+        desc.erase("loose_sensors");
+        for (Json& r : desc["robots"]) {
+            for (Json& s : r["sensors"]) {
+                s.erase("channel_names");
+                s.erase("noise_model");
+                s.erase("contact");
+                s.erase("raycast");
+            }
+        }
+        WriteWholeFile(bundle_dir / "scene_descriptor.v1.json", desc.dump(2) + "\n");
+
+        Json manifest = Json::parse(ReadWholeFile(bundle_dir / "manifest.json"));
+        manifest.erase("required_features");
+        WriteWholeFile(bundle_dir / "manifest.json", manifest.dump(2) + "\n");
+        ReSignBundleDirectory(bundle_dir);
+    }
+
+    // 1. SceneBundleReader still accepts legacy v1 bundles cleanly.
+    SceneBundleLoadOptions reader_opts;
+    reader_opts.allow_f32_preview = false;
+    const auto reader_res = SceneBundleReader::LoadVerified(bundle_dir.string(), reader_opts);
+    ASSERT_TRUE(reader_res.ok) << reader_res.error;
+    EXPECT_TRUE(reader_res.bundle.required_features.empty());
+
+    // 2. Strict runtime load gate rejects truncated legacy v1 bundle fail-closed.
+    {
+        SceneBundleRuntime strict_rt;
+        SceneBundleRuntimeLoadOptions strict_opts = MakeRuntimeLoadOptions(true);
+        strict_opts.require_complete_sensor_descriptors = true;
+        const auto strict_res = strict_rt.Load(bundle_dir.string(), strict_opts);
+        EXPECT_FALSE(strict_res.ok);
+        EXPECT_EQ(strict_res.error_code, SceneBundleLoadErrorCode::ValidationError) << strict_res.error;
+        EXPECT_FALSE(strict_rt.IsLoaded());
+    }
+
+    // 3. Default inspection/read-only mode loads cleanly, keeps clean_imu valid, and marks the 3 truncated
+    //    sensors valid=false, descriptor_incomplete=true with empty values across t=0, Step, and Reset.
+    SceneBundleRuntime rt;
+    const auto load_res = rt.Load(bundle_dir.string(), MakeRuntimeLoadOptions(true));
+    ASSERT_TRUE(load_res.ok) << load_res.error;
+    EXPECT_TRUE(rt.HasIncompleteSensors());
+    EXPECT_EQ(rt.GetSensorDiagnostics().size(), 3u);
+
+    auto verify_legacy_obs = [&](const std::string& stage) {
+        SCOPED_TRACE(stage);
+        const BundleRuntimeObservation obs = rt.GetObservation();
+        EXPECT_EQ(obs.sensor_diagnostics.size(), 3u);
+        ASSERT_EQ(obs.robots.size(), 1u);
+        ASSERT_EQ(obs.robots[0].sensors.size(), 4u);
+
+        const auto& s_clean = obs.robots[0].sensors[0];
+        EXPECT_EQ(s_clean.name, "clean_imu");
+        EXPECT_TRUE(s_clean.valid);
+        EXPECT_FALSE(s_clean.descriptor_incomplete);
+        EXPECT_TRUE(s_clean.diagnostic.empty());
+        EXPECT_EQ(s_clean.channel_names.size(), 13u);
+        EXPECT_EQ(s_clean.values.size(), 13u);
+        EXPECT_GT(s_clean.sample_count, 0u);
+
+        for (std::size_t idx : {1u, 2u, 3u}) {
+            const auto& s_trunc = obs.robots[0].sensors[idx];
+            EXPECT_FALSE(s_trunc.valid) << s_trunc.name;
+            EXPECT_TRUE(s_trunc.descriptor_incomplete) << s_trunc.name;
+            EXPECT_FALSE(s_trunc.diagnostic.empty()) << s_trunc.name;
+            EXPECT_EQ(s_trunc.sample_count, 0u) << s_trunc.name;
+            EXPECT_TRUE(s_trunc.values.empty()) << s_trunc.name;
+            EXPECT_TRUE(s_trunc.hits.empty()) << s_trunc.name;
+        }
+    };
+
+    verify_legacy_obs("t0");
+    ASSERT_TRUE(rt.Step(5).ok);
+    verify_legacy_obs("step5");
+    ASSERT_TRUE(rt.Reset());
+    verify_legacy_obs("reset");
+
+    // 4. Closed-loop required sensor validation passes for clean_imu and fails closed for any truncated sensor.
+    std::string cl_err;
+    EXPECT_TRUE(rt.ValidateRequiredSensorsForClosedLoop({"legacy_bot::clean_imu"}, &cl_err)) << cl_err;
+    EXPECT_FALSE(rt.ValidateRequiredSensorsForClosedLoop({"legacy_bot::noisy_imu"}, &cl_err));
+    EXPECT_NE(cl_err.find("legacy v1"), std::string::npos) << cl_err;
+    EXPECT_FALSE(rt.ValidateRequiredSensorsForClosedLoop({"legacy_bot::foot_contact"}, &cl_err));
+    EXPECT_FALSE(rt.ValidateRequiredSensorsForClosedLoop({"legacy_bot::down_ray"}, &cl_err));
+    EXPECT_FALSE(rt.ValidateRequiredSensorsForClosedLoop({"legacy_bot::clean_imu", "legacy_bot::down_ray"}, &cl_err));
+
+#if !defined(_WIN32) && defined(GOBOT_BUNDLE_RUN_BIN)
+    // 5. CLI --strict-sensors rejects legacy truncated bundle; default CLI succeeds with diagnostics.
+    const std::string cli_bin = GOBOT_BUNDLE_RUN_BIN;
+    const std::filesystem::path cli_home = tmp.dir / "cli_home";
+    const std::filesystem::path cli_cwd = tmp.dir / "cli_cwd";
+    std::filesystem::create_directories(cli_home);
+    std::filesystem::create_directories(cli_cwd);
+
+    const CliSubprocessResult strict_cli = RunCliDisplayFree(
+            {cli_bin, "run", "--bundle", bundle_dir.string(), "--steps", "3", "--strict-sensors"},
+            cli_home, cli_cwd);
+    EXPECT_NE(strict_cli.exit_code, 0);
+
+    const CliSubprocessResult default_cli = RunCliDisplayFree(
+            {cli_bin, "run", "--bundle", bundle_dir.string(), "--steps", "3"},
+            cli_home, cli_cwd);
+    ASSERT_EQ(default_cli.exit_code, 0) << default_cli.stderr_text;
+    const Json cli_doc = Json::parse(default_cli.stdout_text);
+    EXPECT_TRUE(cli_doc["ok"].get<bool>());
+    ASSERT_TRUE(cli_doc["final_observation"].contains("sensor_diagnostics"));
+    EXPECT_EQ(cli_doc["final_observation"]["sensor_diagnostics"].size(), 3u);
+    const Json& cli_sensors = cli_doc["final_observation"]["robots"][0]["sensors"];
+    ASSERT_EQ(cli_sensors.size(), 4u);
+    EXPECT_TRUE(cli_sensors[0]["valid"].get<bool>());
+    EXPECT_EQ(cli_sensors[0]["values"].size(), 13u);
+    EXPECT_FALSE(cli_sensors[1]["valid"].get<bool>());
+    EXPECT_TRUE(cli_sensors[1]["descriptor_incomplete"].get<bool>());
+    EXPECT_TRUE(cli_sensors[1]["values"].empty());
+    EXPECT_FALSE(std::filesystem::exists(cli_home / "imgui.ini"));
+    EXPECT_FALSE(std::filesystem::exists(cli_cwd / "imgui.ini"));
+#endif
+}

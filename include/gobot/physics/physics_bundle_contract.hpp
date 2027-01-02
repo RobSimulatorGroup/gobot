@@ -101,6 +101,39 @@ struct PhysicsBundleActuatorContract {
     double affine_inherit_range{0.0};
 };
 
+enum class PhysicsBundleSensorKind : std::uint8_t {
+    ImuOrientation = 0,
+    ImuAngularVelocity = 1,
+    ImuLinearVelocity = 2,
+    ImuLinearAcceleration = 3,
+    AngularMomentum = 4,
+    ContactTouch = 5,
+};
+
+enum class PhysicsBundleSensorBindingTarget : std::uint8_t {
+    Site = 0,
+    Body = 1,
+};
+
+struct PhysicsBundleSensorContract {
+    std::string robot_name;
+    std::string link_name;
+    std::string sensor_name;
+    std::string runtime_sensor_name;
+    PhysicsBundleSensorKind kind{PhysicsBundleSensorKind::ContactTouch};
+    PhysicsBundleSensorBindingTarget binding_target{PhysicsBundleSensorBindingTarget::Site};
+    std::size_t expected_dim{0};
+    std::string expected_host_body_name;
+    std::string expected_site_name;
+    std::array<double, 3> expected_site_pos_m{0.0, 0.0, 0.0};
+    std::array<double, 4> expected_site_quat_wxyz{1.0, 0.0, 0.0, 0.0};
+    bool has_expected_site_radius{false};
+    double expected_site_radius_m{0.01};
+    double expected_interval_period_s{0.0};
+    bool has_expected_cutoff{false};
+    double expected_cutoff{0.0};
+};
+
 struct PhysicsBundleContract {
     // Already SHA-256-verified in-memory compiled physics XML payload (loaded exclusively via VFS).
     std::string compiled_xml_bytes;
@@ -152,6 +185,7 @@ struct PhysicsBundleContract {
     bool enable_sleep{false};
     bool enable_contact_override{false};
     std::string content_digest;
+    std::vector<PhysicsBundleSensorContract> sensors;
 };
 
 struct PhysicsBundleVerifiedLinkPose {
