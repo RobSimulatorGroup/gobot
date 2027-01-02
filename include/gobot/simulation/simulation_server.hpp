@@ -343,6 +343,7 @@ private:
     ObjectID external_scene_root_id_{};
     std::uint64_t external_session_token_{0};
     bool external_session_ready_{false};
+    bool external_reset_pending_{false};
     std::uint64_t next_session_token_{1};
     bool external_session_transitioning_{false};
     RealType saved_fixed_time_step_{1.0 / 60.0};

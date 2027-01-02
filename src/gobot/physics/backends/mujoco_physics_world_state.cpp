@@ -1524,7 +1524,7 @@ void MuJoCoPhysicsWorld::SyncSensorsFromMuJoCo(std::size_t environment_index, bo
         }
 
         PhysicsSensorState& sensor_state = robot_state.sensors[binding.sensor_index];
-        if (!sensor_state.enabled) {
+        if (!sensor_state.enabled || sensor_state.values.empty() || binding.components.empty()) {
             continue;
         }
         if (binding.robot_index >= scene_snapshot_.robots.size() ||
@@ -1537,26 +1537,45 @@ void MuJoCoPhysicsWorld::SyncSensorsFromMuJoCo(std::size_t environment_index, bo
             continue;
         }
 
+        std::size_t total_dimension = 0;
+        bool sample_valid = true;
         for (const MuJoCoSensorComponentBinding& component : binding.components) {
             const int sensor_id = component.sensor_id;
             if (sensor_id < 0 || sensor_id >= model->nsensor) {
-                continue;
+                sample_valid = false;
+                break;
             }
-
             const int address = model->sensor_adr[sensor_id];
             const int dimension = model->sensor_dim[sensor_id];
-            if (address < 0 || dimension < 0 || address + dimension > model->nsensordata) {
-                continue;
+            if (address < 0 || dimension <= 0 ||
+                address + dimension > model->nsensordata ||
+                component.value_offset > sensor_state.values.size() ||
+                static_cast<std::size_t>(dimension) > sensor_state.values.size() - component.value_offset) {
+                sample_valid = false;
+                break;
             }
+            for (int value_index = 0; value_index < dimension; ++value_index) {
+                if (!std::isfinite(static_cast<double>(data->sensordata[address + value_index]))) {
+                    sample_valid = false;
+                    break;
+                }
+            }
+            if (!sample_valid) {
+                break;
+            }
+            total_dimension += static_cast<std::size_t>(dimension);
+        }
+        if (!sample_valid || total_dimension == 0 || total_dimension != sensor_state.values.size()) {
+            continue;
+        }
 
-            const std::size_t value_offset = component.value_offset;
-            const std::size_t writable_count = sensor_state.values.size() > value_offset
-                                                       ? sensor_state.values.size() - value_offset
-                                                       : 0;
-            const std::size_t count = std::min<std::size_t>(static_cast<std::size_t>(dimension), writable_count);
-            for (std::size_t value_index = 0; value_index < count; ++value_index) {
-                sensor_state.values[value_offset + value_index] =
-                        static_cast<RealType>(data->sensordata[address + static_cast<int>(value_index)]);
+        for (const MuJoCoSensorComponentBinding& component : binding.components) {
+            const int sensor_id = component.sensor_id;
+            const int address = model->sensor_adr[sensor_id];
+            const int dimension = model->sensor_dim[sensor_id];
+            for (int value_index = 0; value_index < dimension; ++value_index) {
+                sensor_state.values[component.value_offset + static_cast<std::size_t>(value_index)] =
+                        static_cast<RealType>(data->sensordata[address + value_index]);
             }
         }
 
@@ -1586,6 +1605,150 @@ void MuJoCoPhysicsWorld::SyncSensorsFromMuJoCo(std::size_t environment_index, bo
             sensor_state.dynamics_interval_start_time_s = timestamp;
             sensor_state.dynamics_interval_end_time_s = timestamp;
         }
+    }
+}
+
+bool MuJoCoPhysicsWorld::HasEnabledBatchSensors() const {
+    return !sensor_bindings_.empty() || !raycast_sensor_bindings_.empty();
+}
+
+bool MuJoCoPhysicsWorld::HasAnySensorDueForEnvironment(std::size_t environment_index) const {
+    const auto* data = static_cast<const mjData*>(DataForEnvironment(environment_index));
+    if (data == nullptr) {
+        return false;
+    }
+    const RealType timestamp = static_cast<RealType>(data->time);
+    const PhysicsSceneState& state = EnvironmentState(environment_index);
+    for (const MuJoCoSensorBinding& binding : sensor_bindings_) {
+        if (binding.robot_index >= state.robots.size() ||
+            binding.robot_index >= scene_snapshot_.robots.size()) {
+            continue;
+        }
+        const PhysicsRobotState& robot_state = state.robots[binding.robot_index];
+        const PhysicsRobotSnapshot& robot_snapshot = scene_snapshot_.robots[binding.robot_index];
+        if (binding.sensor_index >= robot_state.sensors.size() ||
+            binding.sensor_index >= robot_snapshot.sensors.size()) {
+            continue;
+        }
+        const PhysicsSensorState& sensor_state = robot_state.sensors[binding.sensor_index];
+        if (!sensor_state.enabled || sensor_state.values.empty()) {
+            continue;
+        }
+        if (ShouldSampleSensor(sensor_state, robot_snapshot.sensors[binding.sensor_index], timestamp, false)) {
+            return true;
+        }
+    }
+    for (const MuJoCoRaycastSensorBinding& binding : raycast_sensor_bindings_) {
+        if (binding.is_loose) {
+            if (binding.sensor_index >= state.loose_sensors.size() ||
+                binding.sensor_index >= scene_snapshot_.loose_sensors.size()) {
+                continue;
+            }
+            const PhysicsSensorState& sensor_state = state.loose_sensors[binding.sensor_index];
+            const PhysicsSensorSnapshot& sensor_snapshot = scene_snapshot_.loose_sensors[binding.sensor_index];
+            if (sensor_state.enabled && !sensor_snapshot.sample_offsets.empty() &&
+                ShouldSampleSensor(sensor_state, sensor_snapshot, timestamp, false)) {
+                return true;
+            }
+        } else {
+            if (binding.robot_index >= state.robots.size() ||
+                binding.robot_index >= scene_snapshot_.robots.size()) {
+                continue;
+            }
+            const PhysicsRobotState& robot_state = state.robots[binding.robot_index];
+            const PhysicsRobotSnapshot& robot_snapshot = scene_snapshot_.robots[binding.robot_index];
+            if (binding.sensor_index >= robot_state.sensors.size() ||
+                binding.sensor_index >= robot_snapshot.sensors.size()) {
+                continue;
+            }
+            const PhysicsSensorState& sensor_state = robot_state.sensors[binding.sensor_index];
+            const PhysicsSensorSnapshot& sensor_snapshot = robot_snapshot.sensors[binding.sensor_index];
+            if (sensor_state.enabled && !sensor_snapshot.sample_offsets.empty() &&
+                ShouldSampleSensor(sensor_state, sensor_snapshot, timestamp, false)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void MuJoCoPhysicsWorld::SyncSensorsForBatchTick(std::size_t environment_index) {
+    GOBOT_PROFILE_ZONE("MuJoCoPhysicsWorld::SyncSensorsForBatchTick");
+    auto* model = static_cast<mjModel*>(ModelForEnvironment(environment_index));
+    auto* data = static_cast<mjData*>(DataForEnvironment(environment_index));
+    if (!model || !data) {
+        return;
+    }
+
+    PhysicsSceneState& state = EnvironmentState(environment_index);
+    const auto& timing = batch_runtime_->GetDynamicsTiming(static_cast<int>(environment_index));
+    state.physics_tick = timing.physics_tick;
+    state.simulation_time_s = static_cast<RealType>(data->time);
+    state.has_step_interval = timing.from_step;
+    state.dynamics_interval_start_time_s = static_cast<RealType>(timing.interval_start_time_s);
+    state.dynamics_interval_end_time_s = static_cast<RealType>(timing.interval_end_time_s);
+
+    if (!sensor_bindings_.empty()) {
+        SyncSensorsFromMuJoCo(environment_index, false);
+    }
+
+    if (raycast_sensor_bindings_.empty()) {
+        return;
+    }
+
+    const RealType timestamp = static_cast<RealType>(data->time);
+    for (const MuJoCoRaycastSensorBinding& binding : raycast_sensor_bindings_) {
+        if (binding.is_loose) {
+            if (binding.sensor_index >= state.loose_sensors.size() ||
+                binding.sensor_index >= scene_snapshot_.loose_sensors.size()) {
+                continue;
+            }
+            UpdateRaycastSensorState(state.loose_sensors[binding.sensor_index],
+                                     scene_snapshot_.loose_sensors[binding.sensor_index],
+                                     Affine3::Identity(),
+                                     timestamp,
+                                     environment_index,
+                                     state.physics_tick,
+                                     false);
+            continue;
+        }
+        if (binding.robot_index >= state.robots.size() ||
+            binding.robot_index >= scene_snapshot_.robots.size()) {
+            continue;
+        }
+        PhysicsRobotState& robot_state = state.robots[binding.robot_index];
+        const PhysicsRobotSnapshot& robot_snapshot = scene_snapshot_.robots[binding.robot_index];
+        if (binding.sensor_index >= robot_state.sensors.size() ||
+            binding.sensor_index >= robot_snapshot.sensors.size()) {
+            continue;
+        }
+        Affine3 parent_transform = Affine3::Identity();
+        if (binding.parent_body_id >= 0 && binding.parent_body_id < model->nbody) {
+            parent_transform.translation() = Vector3(
+                    data->xpos[3 * binding.parent_body_id + 0],
+                    data->xpos[3 * binding.parent_body_id + 1],
+                    data->xpos[3 * binding.parent_body_id + 2]);
+            Matrix3 rotation;
+            rotation << data->xmat[9 * binding.parent_body_id + 0],
+                        data->xmat[9 * binding.parent_body_id + 1],
+                        data->xmat[9 * binding.parent_body_id + 2],
+                        data->xmat[9 * binding.parent_body_id + 3],
+                        data->xmat[9 * binding.parent_body_id + 4],
+                        data->xmat[9 * binding.parent_body_id + 5],
+                        data->xmat[9 * binding.parent_body_id + 6],
+                        data->xmat[9 * binding.parent_body_id + 7],
+                        data->xmat[9 * binding.parent_body_id + 8];
+            parent_transform.linear() = rotation;
+        } else if (binding.parent_link_index < robot_state.links.size()) {
+            parent_transform = robot_state.links[binding.parent_link_index].global_transform;
+        }
+        UpdateRaycastSensorState(robot_state.sensors[binding.sensor_index],
+                                 robot_snapshot.sensors[binding.sensor_index],
+                                 parent_transform,
+                                 timestamp,
+                                 environment_index,
+                                 state.physics_tick,
+                                 false);
     }
 }
 

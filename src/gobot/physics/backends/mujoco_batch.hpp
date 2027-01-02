@@ -48,6 +48,7 @@ public:
         bool from_step{false};
     };
     using Task = std::function<void(int)>;
+    using Predicate = std::function<bool(int)>;
 
 private:
     struct Context {
@@ -183,11 +184,14 @@ public:
     // These callbacks do engine work only. Physics calls belong in Advance so
     // a MuJoCo longjmp never crosses a std::function or C++ automatic object.
     void Run(int count, int threads, const Task& task) {
-        Dispatch(count, threads, 0, task, {}, {});
+        Dispatch(count, threads, 0, task, {}, {}, {}, {});
     }
     void Advance(int count, int threads, std::uint64_t ticks,
-                 const Task& before = {}, const Task& after = {}, const Task& finish = {}) {
-        Dispatch(count, threads, ticks, before, after, finish);
+                 const Task& before = {}, const Task& after = {}, const Task& finish = {},
+                 const Predicate& needs_intermediate_kinematics = {},
+                 const Task& after_intermediate_kinematics = {}) {
+        Dispatch(count, threads, ticks, before, after, finish,
+                 needs_intermediate_kinematics, after_intermediate_kinematics);
     }
     void SetConst(const std::vector<int>& ids) {
         if (ids.empty()) return;
@@ -271,6 +275,8 @@ private:
         const Task* before;
         const Task* after;
         const Task* finish;
+        const Predicate* needs_intermediate_kinematics;
+        const Task* after_intermediate_kinematics;
         Operation operation;
         bool raw;
     };
@@ -392,6 +398,17 @@ private:
         Context* previous = current_;
         current_ = context;
         try { (*task)(context->sim); }
+        catch (const std::exception& e) { errors_[context->sim] = e.what(); }
+        catch (...) { errors_[context->sim] = "unknown engine callback failure"; }
+        current_ = previous;
+        return errors_[context->sim].empty();
+    }
+    bool InvokePredicate(const Predicate* predicate, Context* context, bool* out_result) noexcept {
+        *out_result = true;
+        if (!predicate || !*predicate) return true;
+        Context* previous = current_;
+        current_ = context;
+        try { *out_result = (*predicate)(context->sim); }
         catch (const std::exception& e) { errors_[context->sim] = e.what(); }
         catch (...) { errors_[context->sim] = "unknown engine callback failure"; }
         current_ = previous;
@@ -631,6 +648,7 @@ private:
                 mj_kinematics(&model, data);
                 mj_comPos(&model, data);
                 mj_comVel(&model, data);
+                data->flg_subtreevel = 0;
                 mj_sensorPos(&model, data);
                 mj_sensorVel(&model, data);
                 // Keep the completed-substep contacts and force workspace.
@@ -656,6 +674,7 @@ private:
             self->Cache(&model, data, sim, measured_time);
             return;
         }
+        const DynamicsTiming saved_timing = self->dynamics_timing_[static_cast<std::size_t>(sim)];
         for (std::uint64_t tick = 0; tick < std::max<std::uint64_t>(1, call->ticks); ++tick) {
             if (!self->Invoke(call->before, &context)) break;
             self->StoreOptions(&model, sim);
@@ -682,10 +701,32 @@ private:
                 if (!self->Cache(&model, data, sim, time)) break;
             }
             if (!self->Invoke(call->after, &context)) break;
+            if (call->ticks > 1 && tick + 1 < call->ticks &&
+                call->after_intermediate_kinematics && *call->after_intermediate_kinematics) {
+                bool need_kinematics = true;
+                if (!self->InvokePredicate(call->needs_intermediate_kinematics, &context, &need_kinematics)) {
+                    break;
+                }
+                if (need_kinematics) {
+                    // Refresh position/velocity kinematics and stage-pos/vel sensors outside
+                    // C++ callbacks so any MuJoCo longjmp stays safely inside mjb_apply.
+                    mj_kinematics(&model, data);
+                    mj_comPos(&model, data);
+                    mj_comVel(&model, data);
+                    data->flg_subtreevel = 0;
+                    mj_sensorPos(&model, data);
+                    mj_sensorVel(&model, data);
+                    if (!self->Invoke(call->after_intermediate_kinematics, &context)) break;
+                }
+            }
         }
         if (self->errors_[sim].empty()) self->Invoke(call->finish, &context);
-        if (!self->errors_[sim].empty()) mj_setState(&model, data, self->State(sim), mjSTATE_INTEGRATION);
-        else self->SaveOutputs(data, sim);
+        if (!self->errors_[sim].empty()) {
+            mj_setState(&model, data, self->State(sim), mjSTATE_INTEGRATION);
+            self->dynamics_timing_[static_cast<std::size_t>(sim)] = saved_timing;
+        } else {
+            self->SaveOutputs(data, sim);
+        }
     }
     void CheckNativeErrors(int failed, std::span<const int> ids) const {
         if (!failed) return;
@@ -710,7 +751,7 @@ private:
             self->ClearAllDynamicEqualityWrenches(sim);
             self->dynamics_timing_[static_cast<std::size_t>(sim)] = DynamicsTiming{};
         } else {
-            Call call{self, 0, nullptr, nullptr, nullptr, operation, true};
+            Call call{self, 0, nullptr, nullptr, nullptr, nullptr, nullptr, operation, true};
             failed = mjb_apply(self->batch_.get(), &sim, 1, Apply, &call, 1);
         }
         self->LoadScratch(sim);
@@ -719,13 +760,17 @@ private:
             throw std::runtime_error("environment " + std::to_string(sim) + ": " + self->errors_[sim]);
     }
     void Dispatch(int count, int threads, std::uint64_t ticks, const Task& before,
-                  const Task& after, const Task& finish) {
+                  const Task& after, const Task& finish,
+                  const Predicate& needs_intermediate_kinematics,
+                  const Task& after_intermediate_kinematics) {
         std::lock_guard lock(mutex_);
         if (count < 0 || count > num_sims()) throw std::out_of_range("MuJoCo batch count");
         if (!count) return;
         ConfigureWorkers(std::clamp(threads, 1, count));
         for (auto& error : errors_) error.clear();
-        Call call{this, ticks, &before, &after, &finish, Operation::Step, false};
+        Call call{this, ticks, &before, &after, &finish,
+                  &needs_intermediate_kinematics, &after_intermediate_kinematics,
+                  Operation::Step, false};
         const int failed = mjb_apply(batch_.get(), dispatch_ids_.data(), count, Apply, &call, 1);
         CheckNativeErrors(failed, std::span<const int>(dispatch_ids_.data(), static_cast<std::size_t>(count)));
         CheckCallbackErrors();

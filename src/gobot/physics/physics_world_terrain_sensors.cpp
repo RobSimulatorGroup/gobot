@@ -789,13 +789,19 @@ void PhysicsWorld::UpdateRaycastSensorState(PhysicsSensorState& sensor_state,
     if (!IsRaycastSensorType(sensor_state.type) || !sensor_state.enabled) {
         return;
     }
+    if (sensor_snapshot.sample_offsets.empty()) {
+        return;
+    }
+    const bool reduce_values = IsTerrainHeightSensorType(sensor_state.type) &&
+                               sensor_snapshot.reduction_mode != RayReductionMode::None;
+    const std::size_t value_count = reduce_values ? 1 : sensor_snapshot.sample_offsets.size();
+    if (value_count == 0) {
+        return;
+    }
     if (!ShouldSampleSensor(sensor_state, sensor_snapshot, timestamp, force_resample)) {
         return;
     }
 
-    const bool reduce_values = IsTerrainHeightSensorType(sensor_state.type) &&
-                               sensor_snapshot.reduction_mode != RayReductionMode::None;
-    const std::size_t value_count = reduce_values ? 1 : sensor_snapshot.sample_offsets.size();
     if (sensor_state.values.size() != value_count) {
         sensor_state.values.assign(value_count, 0.0);
     }

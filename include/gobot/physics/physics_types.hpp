@@ -1997,7 +1997,7 @@ struct PhysicsSensorState {
     // Canonical sampling and physical measurement timing contract (appended at tail).
     std::uint64_t sample_tick{0};
     RealType sample_time_s{0.0};
-    bool valid{true};
+    bool valid{false};
     PhysicsSensorTimingDomain timing_domain{PhysicsSensorTimingDomain::CurrentState};
     RealType state_time_s{0.0};
     RealType dynamics_interval_start_time_s{0.0};

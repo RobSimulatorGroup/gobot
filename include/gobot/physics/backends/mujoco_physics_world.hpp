@@ -363,6 +363,12 @@ private:
 
     void SyncSensorsFromMuJoCo(std::size_t environment_index, bool force_sensor_resample = false);
 
+    bool HasEnabledBatchSensors() const;
+
+    bool HasAnySensorDueForEnvironment(std::size_t environment_index) const;
+
+    void SyncSensorsForBatchTick(std::size_t environment_index);
+
     void SyncDynamicAttachmentsFromMuJoCo(std::size_t environment_index);
 
     void SyncAttachmentPadStatesFromMuJoCo(std::size_t environment_index);
@@ -493,6 +499,14 @@ private:
         std::vector<MuJoCoSensorComponentBinding> components;
     };
 
+    struct MuJoCoRaycastSensorBinding {
+        bool is_loose{false};
+        std::size_t robot_index{0};
+        std::size_t sensor_index{0};
+        int parent_body_id{-1};
+        std::size_t parent_link_index{0};
+    };
+
     struct MuJoCoAttachmentPadBinding {
         std::size_t pad_state_index{0};
         std::size_t robot_index{0};
@@ -570,6 +584,7 @@ private:
     std::vector<MuJoCoShapeBinding> shape_bindings_;
     std::vector<int> geom_id_to_shape_binding_;
     std::vector<MuJoCoSensorBinding> sensor_bindings_;
+    std::vector<MuJoCoRaycastSensorBinding> raycast_sensor_bindings_;
     std::unordered_map<std::string, int> link_body_id_lookup_;
     std::vector<MuJoCoAttachmentPadBinding> attachment_pad_bindings_;
     std::vector<std::vector<MuJoCoAttachmentPadRuntimeSlot>> env_attachment_pads_;

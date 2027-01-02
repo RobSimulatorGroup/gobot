@@ -44,6 +44,8 @@ public:
 
     virtual bool RestoreCompatibleState(const PhysicsSceneState& previous_state);
 
+    // Resets all configured environments in this world back to their authoritative
+    // initial state, clearing external forces and runtime attachments across all environments.
     virtual void Reset();
 
     virtual PhysicsStepResult Step(RealType delta_time);
@@ -54,6 +56,7 @@ public:
 
     virtual const PhysicsSceneState* GetEnvironmentState(std::size_t environment_index) const;
 
+    // Resets only `environment_index`, leaving all other environments completely untouched.
     virtual bool ResetEnvironment(std::size_t environment_index);
 
     virtual bool StepEnvironment(std::size_t environment_index, RealType delta_time);

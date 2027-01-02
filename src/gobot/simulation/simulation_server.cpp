@@ -818,6 +818,7 @@ std::shared_ptr<const SimulationStateFrame> SimulationServer::CaptureCompletedEx
     if (driver_frame->epoch == expected_epoch &&
         driver_frame->tick == expected_tick &&
         driver_frame->simulation_time == expected_time &&
+        driver_frame->episode_id == episode_id_ &&
         driver_frame->step.completed == step_result.completed &&
         driver_frame->step.state_valid == step_result.state_valid) {
         return driver_frame;
@@ -1197,6 +1198,7 @@ std::uint64_t SimulationServer::BeginExternalSession(Ref<ExternalSimulationDrive
     max_sub_steps_ = max_sub_steps;
     external_driver_ = std::move(driver);
     external_session_ready_ = !external_driver_->IsAsynchronous();
+    external_reset_pending_ = false;
     external_scene_root_id_ = requested_scene_root_id;
     external_session_token_ = next_session_token_++;
     if (external_session_token_ == 0) {
@@ -1246,11 +1248,12 @@ bool SimulationServer::ResetExternalSession(std::uint64_t session_token) {
         return false;
     }
     if (!reset_succeeded) {
+        external_reset_pending_ = false;
         SetLastError(driver->GetLastError());
         LatchFailure("external reset");
         return false;
     }
-    ResetClock();
+    ResetClock(/*preserve_episodes=*/true);
     try {
         driver->OnSessionClockEpochChanged(session_clock_epoch_);
     } catch (const std::exception& error) {
@@ -1264,6 +1267,7 @@ bool SimulationServer::ResetExternalSession(std::uint64_t session_token) {
     }
     if (driver->IsAsynchronous()) {
         external_session_ready_ = false;
+        external_reset_pending_ = true;
         last_error_.clear();
         return true;
     }
@@ -1280,6 +1284,10 @@ bool SimulationServer::ResetExternalSession(std::uint64_t session_token) {
         SetLastError(driver->GetLastError());
         LatchFailure("external reset synchronization");
         return false;
+    }
+    ++episode_id_;
+    if (!environment_clocks_.empty()) {
+        environment_clocks_[0].episode = episode_id_;
     }
     last_error_.clear();
     return true;
@@ -1557,10 +1565,10 @@ bool SimulationServer::Reset() {
             return false;
         }
         ResetClock(/*preserve_episodes=*/true);
-        ++episode_id_;
-        if (!environment_clocks_.empty()) {
-            environment_clocks_[0].episode = episode_id_;
+        for (EnvironmentClock& clock : environment_clocks_) {
+            ++clock.episode;
         }
+        episode_id_ = environment_clocks_.empty() ? (episode_id_ + 1) : environment_clocks_[0].episode;
         queued->DiscardCommands();
         completed_checkpoint_ = {};
         last_error_.clear();
@@ -1574,10 +1582,10 @@ bool SimulationServer::Reset() {
         return false;
     }
     ResetClock(/*preserve_episodes=*/true);
-    ++episode_id_;
-    if (!environment_clocks_.empty()) {
-        environment_clocks_[0].episode = episode_id_;
+    for (EnvironmentClock& clock : environment_clocks_) {
+        ++clock.episode;
     }
+    episode_id_ = environment_clocks_.empty() ? (episode_id_ + 1) : environment_clocks_[0].episode;
     if (!ApplyWorldStateToScene()) {
         LatchFailure("reset synchronization");
         return false;
@@ -1901,12 +1909,14 @@ int SimulationServer::PollExternalWorker() {
         result = driver->PollCompletion();
     } catch (const std::exception& error) {
         if (IsExternalSessionCurrent(driver, token) && session_clock_epoch_ == epoch) {
+            external_reset_pending_ = false;
             SetLastError(error.what());
             LatchFailure("provider completion");
         }
         return 0;
     } catch (...) {
         if (IsExternalSessionCurrent(driver, token) && session_clock_epoch_ == epoch) {
+            external_reset_pending_ = false;
             SetLastError("Provider completion threw an unknown exception.");
             LatchFailure("provider completion");
         }
@@ -1925,14 +1935,23 @@ int SimulationServer::PollExternalWorker() {
          std::abs(result->simulation_time - simulation_time_ - step.advanced_time) > clock_tolerance ||
          (step.completed && (!step.state_valid || result->tick != frame_count_ + 1 ||
                             std::abs(step.advanced_time - dt) > tolerance))))) {
+        external_reset_pending_ = false;
         SetLastError("Provider returned an invalid asynchronous clock or advancement.");
         LatchFailure("provider completion");
         return 0;
+    }
+    const bool completing_async_reset = external_reset_pending_ && !result->physics_step;
+    if (!result->physics_step) {
+        external_reset_pending_ = false;
     }
     last_physics_step_result_ = step;
     if (!result->physics_step && step.completed && step.state_valid) external_session_ready_ = true;
     simulation_time_ = result->simulation_time;
     frame_count_ = result->tick;
+    if (!environment_clocks_.empty()) {
+        environment_clocks_[0].simulation_time = static_cast<double>(simulation_time_);
+        environment_clocks_[0].tick = frame_count_;
+    }
     const int advanced = result->physics_step && step.completed && step.state_valid ? 1 : 0;
     external_diagnostics_.last_step_latency_ms = step.diagnostics.total_step_time_seconds * 1000;
     if (result->physics_step) {
@@ -1961,6 +1980,12 @@ int SimulationServer::PollExternalWorker() {
         SetLastError(step.error.empty() ? "Asynchronous provider failed." : step.error);
         LatchFailure("asynchronous provider");
         return advanced;
+    }
+    if (completing_async_reset) {
+        ++episode_id_;
+        if (!environment_clocks_.empty()) {
+            environment_clocks_[0].episode = episode_id_;
+        }
     }
     if (advanced > 0 && HasActiveFixedStepCompletedCallback()) {
         const auto completed_frame = CaptureCompletedExternalStateFrame(
@@ -2388,6 +2413,7 @@ void SimulationServer::ClearExternalSession() {
     external_scene_root_id_ = ObjectID{};
     external_session_token_ = 0;
     external_session_ready_ = false;
+    external_reset_pending_ = false;
     external_diagnostics_ = {};
     external_step_latency_sum_ms_ = 0.0;
     external_step_latency_count_ = 0;

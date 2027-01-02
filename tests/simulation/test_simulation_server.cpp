@@ -52,14 +52,14 @@ public:
 
     bool Reset() override {
         ++reset_count;
-        if (asynchronous) {
+        if (reset_result && asynchronous) {
             ready = false;
             completion.reset();
         }
         if (reset_callback) {
             reset_callback();
         }
-        return true;
+        return reset_result;
     }
 
     void OnSessionClockEpochChanged(std::uint64_t session_clock_epoch) override {
@@ -121,6 +121,7 @@ public:
     std::vector<RealType> step_deltas;
     std::string last_error;
     bool step_result{true};
+    bool reset_result{true};
     bool sync_result{true};
     std::function<void()> reset_callback;
     std::function<void()> sync_callback;
@@ -3629,4 +3630,160 @@ TEST(TestSimulationServer, async_external_session_fixed_dt_survives_debug_visual
     EXPECT_NEAR(server.GetFixedTimeStep(), kUnderlyingDt, kEps);
     EXPECT_EQ(server.GetMaxSubSteps(), 6);
     Object::Delete(root);
+}
+
+TEST(TestSimulationServer, external_simulation_driver_episode_id_increments_on_sync_and_async_reset) {
+    using namespace gobot;
+
+    // 1. Synchronous ExternalSimulationDriver: episode increments on every successful Reset(),
+    //    never increments on failed Reset() or failed SyncScene().
+    {
+        SimulationServer sim(PhysicsBackendType::Null, false);
+        auto* root = Object::New<Node>();
+        auto driver = MakeRef<TestExternalSimulationDriver>();
+        ASSERT_NE(sim.BeginExternalSession(driver, root, static_cast<RealType>(0.002), 1), 0u);
+        EXPECT_EQ(sim.GetEpisodeId(0), 0u);
+
+        ASSERT_TRUE(sim.StepOnce()) << sim.GetLastError();
+        EXPECT_EQ(sim.GetEpisodeId(0), 0u);
+
+        ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+        EXPECT_EQ(driver->reset_count, 1);
+        EXPECT_EQ(sim.GetEpisodeId(0), 1u);
+
+        ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+        EXPECT_EQ(driver->reset_count, 2);
+        EXPECT_EQ(sim.GetEpisodeId(0), 2u);
+
+        // Failed driver->Reset() must NOT increment episode_id.
+        driver->reset_result = false;
+        driver->last_error = "injected sync reset failure";
+        EXPECT_FALSE(sim.Reset());
+        EXPECT_EQ(driver->reset_count, 3);
+        EXPECT_EQ(sim.GetEpisodeId(0), 2u);
+
+        // Failed driver->SyncScene() during Reset() must NOT increment episode_id.
+        driver->reset_result = true;
+        driver->sync_result = false;
+        driver->last_error = "injected sync scene failure";
+        EXPECT_FALSE(sim.Reset());
+        EXPECT_EQ(driver->reset_count, 4);
+        EXPECT_EQ(sim.GetEpisodeId(0), 2u);
+
+        // Subsequent successful Reset() increments 2 -> 3 and propagates episode_id == 3 on stepped frame.
+        driver->sync_result = true;
+        driver->last_error.clear();
+        ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+        EXPECT_EQ(sim.GetEpisodeId(0), 3u);
+
+        std::uint64_t observed_episode = 0;
+        bool callback_fired = false;
+        const auto cb_id = sim.SetFixedStepCompletedCallback(
+                [&](const std::shared_ptr<const SimulationStateFrame>& frame) {
+                    callback_fired = true;
+                    observed_episode = frame ? frame->episode_id : 999u;
+                });
+        ASSERT_NE(cb_id, 0u);
+        ASSERT_TRUE(sim.StepOnce()) << sim.GetLastError();
+        EXPECT_TRUE(callback_fired);
+        EXPECT_EQ(observed_episode, 3u);
+
+        sim.ClearWorld();
+        Object::Delete(root);
+    }
+
+    // 2. Asynchronous ExternalSimulationDriver: initial build completion keeps episode == 0,
+    //    successful async Reset() + completion increments episode, and failed Reset() / failed
+    //    completion / failed SyncScene() NEVER increment episode.
+    {
+        SimulationServer sim(PhysicsBackendType::Null, false);
+        auto* root = Object::New<Node>();
+        auto driver = MakeRef<TestExternalSimulationDriver>();
+        driver->asynchronous = true;
+        ASSERT_NE(sim.BeginExternalSession(driver, root, static_cast<RealType>(0.002), 1), 0u);
+        EXPECT_EQ(sim.GetEpisodeId(0), 0u);
+
+        // Initial install completion is NOT a reset -> episode remains 0.
+        driver->completion = ExternalSimulationCompletion{.step = {.completed = true}};
+        EXPECT_EQ(sim.AdvanceRealtime(0), 0);
+        EXPECT_EQ(sim.GetEpisodeId(0), 0u);
+
+        // Normal async step keeps episode == 0.
+        ASSERT_TRUE(sim.RequestStep()) << sim.GetLastError();
+        driver->completion = ExternalSimulationCompletion{
+                .step = {.completed = true, .advanced_time = static_cast<RealType>(0.002)},
+                .tick = 1,
+                .simulation_time = static_cast<RealType>(0.002),
+                .physics_step = true};
+        EXPECT_EQ(sim.AdvanceRealtime(0), 1);
+        EXPECT_EQ(sim.GetEpisodeId(0), 0u);
+
+        // Async Reset #1: pending before completion, increments 0 -> 1 upon successful completion.
+        ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+        EXPECT_EQ(sim.GetEpisodeId(0), 0u);
+        driver->completion = ExternalSimulationCompletion{.step = {.completed = true}};
+        EXPECT_EQ(sim.AdvanceRealtime(0), 0);
+        EXPECT_EQ(sim.GetEpisodeId(0), 1u);
+
+        // Async Reset #2: increments 1 -> 2 upon completion.
+        ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+        driver->completion = ExternalSimulationCompletion{.step = {.completed = true}};
+        EXPECT_EQ(sim.AdvanceRealtime(0), 0);
+        EXPECT_EQ(sim.GetEpisodeId(0), 2u);
+
+        // Immediate driver->Reset() failure must NOT increment episode_id.
+        driver->reset_result = false;
+        driver->last_error = "injected async reset reject";
+        EXPECT_FALSE(sim.Reset());
+        EXPECT_EQ(sim.GetEpisodeId(0), 2u);
+
+        // Worker-side async reset completion failure must NOT increment episode_id.
+        driver->reset_result = true;
+        driver->last_error.clear();
+        ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+        driver->completion = ExternalSimulationCompletion{
+                .step = {.completed = false, .state_valid = false, .error = "injected async reset crash"}};
+        EXPECT_EQ(sim.AdvanceRealtime(0), 0);
+        EXPECT_TRUE(sim.IsFaulted());
+        EXPECT_EQ(sim.GetEpisodeId(0), 2u);
+
+        // Async reset completion whose SyncScene() fails must NOT increment episode_id.
+        ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+        driver->sync_result = false;
+        driver->last_error = "injected async sync failure";
+        driver->completion = ExternalSimulationCompletion{.step = {.completed = true}};
+        EXPECT_EQ(sim.AdvanceRealtime(0), 0);
+        EXPECT_TRUE(sim.IsFaulted());
+        EXPECT_EQ(sim.GetEpisodeId(0), 2u);
+
+        // Recovery async Reset() succeeds -> episode increments 2 -> 3 and propagates on next step.
+        driver->sync_result = true;
+        driver->last_error.clear();
+        ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+        driver->completion = ExternalSimulationCompletion{.step = {.completed = true}};
+        EXPECT_EQ(sim.AdvanceRealtime(0), 0);
+        EXPECT_FALSE(sim.IsFaulted());
+        EXPECT_EQ(sim.GetEpisodeId(0), 3u);
+
+        std::uint64_t observed_episode = 0;
+        bool callback_fired = false;
+        ASSERT_NE(sim.SetFixedStepCompletedCallback(
+                          [&](const std::shared_ptr<const SimulationStateFrame>& frame) {
+                              callback_fired = true;
+                              observed_episode = frame ? frame->episode_id : 999u;
+                          }),
+                  0u);
+        ASSERT_TRUE(sim.RequestStep()) << sim.GetLastError();
+        driver->completion = ExternalSimulationCompletion{
+                .step = {.completed = true, .advanced_time = static_cast<RealType>(0.002)},
+                .tick = 1,
+                .simulation_time = static_cast<RealType>(0.002),
+                .physics_step = true};
+        EXPECT_EQ(sim.AdvanceRealtime(0), 1);
+        EXPECT_TRUE(callback_fired);
+        EXPECT_EQ(observed_episode, 3u);
+
+        sim.ClearWorld();
+        Object::Delete(root);
+    }
 }

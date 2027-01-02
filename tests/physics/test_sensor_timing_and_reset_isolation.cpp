@@ -912,9 +912,9 @@ TEST(TestSensorTimingAndResetIsolation, multi_env_reset_environment_isolates_ext
         const Ref<PhysicsRuntimeCheckpoint> ckpt = world->CaptureCheckpoint();
         ASSERT_TRUE(ckpt.IsValid());
 
-        // Clear env 1's force only; Reset() env 0 only; step 5 more ticks.
+        // Clear env 1's force only; ResetEnvironment(0) resets env 0 only; step 5 more ticks.
         ASSERT_TRUE(world->ClearEnvironmentExternalForces(1));
-        world->Reset(); // Resets env 0 only, must NOT touch env 1, 2, 3!
+        ASSERT_TRUE(world->ResetEnvironment(0)); // Resets env 0 only, must NOT touch env 1, 2, 3!
         ASSERT_TRUE(world->StepEnvironmentBatch(0.01, 5, 2));
 
         // Env 0: reset & zero force -> stays at vx == 0.0
@@ -939,6 +939,20 @@ TEST(TestSensorTimingAndResetIsolation, multi_env_reset_environment_isolates_ext
         EXPECT_NEAR(world->GetEnvironmentState(2)->robots[0].links[0].linear_velocity.x(), -0.90, 1e-12);
         // Envs 0, 1, 3 unchanged by env 2 restore & step.
         EXPECT_NEAR(world->GetEnvironmentState(3)->robots[0].links[0].linear_velocity.x(), 3.0, 1e-12);
+
+        // World-level Reset() resets ALL environments and clears external forces on every environment.
+        world->Reset();
+        for (std::size_t env = 0; env < 4; ++env) {
+            EXPECT_EQ(world->GetEnvironmentState(env)->physics_tick, 0u) << "env=" << env;
+            EXPECT_NEAR(world->GetEnvironmentState(env)->robots[0].links[0].linear_velocity.x(), 0.0, 1e-12)
+                    << "env=" << env;
+        }
+        ASSERT_TRUE(world->StepEnvironmentBatch(0.01, 5, 2));
+        for (std::size_t env = 0; env < 4; ++env) {
+            EXPECT_EQ(world->GetEnvironmentState(env)->physics_tick, 5u) << "env=" << env;
+            EXPECT_NEAR(world->GetEnvironmentState(env)->robots[0].links[0].linear_velocity.x(), 0.0, 1e-12)
+                    << "env=" << env;
+        }
     }
 
     Object::Delete(root);
@@ -1045,6 +1059,423 @@ TEST(TestSensorTimingAndResetIsolation, null_backend_advances_timestamp_and_simu
         EXPECT_EQ(af_reset->episode_id, 1u);
         EXPECT_EQ(af_reset->physics_tick, 0u);
         EXPECT_EQ(af_reset->control_tick, 0u);
+    }
+#endif
+
+    Object::Delete(root);
+}
+
+TEST(TestSensorTimingAndResetIsolation, batch_step_matches_single_step_and_segmented_sensors_noise_and_checkpoint) {
+#ifdef GOBOT_HAS_MUJOCO
+    SceneInitGuard init_guard;
+    PhysicsServer physics_server;
+
+    auto expect_sensor_exact = [](const PhysicsSensorState& actual,
+                                  const PhysicsSensorState& expected,
+                                  const std::string& label) {
+        SCOPED_TRACE(label + " sensor=" + expected.sensor_name);
+        EXPECT_EQ(actual.valid, expected.valid);
+        EXPECT_EQ(actual.sample_count, expected.sample_count);
+        EXPECT_EQ(actual.sample_tick, expected.sample_tick);
+        EXPECT_DOUBLE_EQ(actual.timestamp, expected.timestamp);
+        EXPECT_DOUBLE_EQ(actual.sample_time_s, expected.sample_time_s);
+        EXPECT_EQ(actual.timing_domain, expected.timing_domain);
+        EXPECT_DOUBLE_EQ(actual.state_time_s, expected.state_time_s);
+        EXPECT_DOUBLE_EQ(actual.dynamics_interval_start_time_s, expected.dynamics_interval_start_time_s);
+        EXPECT_DOUBLE_EQ(actual.dynamics_interval_end_time_s, expected.dynamics_interval_end_time_s);
+        ASSERT_EQ(actual.values.size(), expected.values.size());
+        for (std::size_t i = 0; i < expected.values.size(); ++i) {
+            EXPECT_DOUBLE_EQ(actual.values[i], expected.values[i]) << "ch=" << i;
+        }
+        EXPECT_EQ(actual.noise_bias, expected.noise_bias);
+        EXPECT_EQ(actual.noise_random_walk, expected.noise_random_walk);
+        ASSERT_EQ(actual.hits.size(), expected.hits.size());
+        for (std::size_t h = 0; h < expected.hits.size(); ++h) {
+            EXPECT_EQ(actual.hits[h].hit, expected.hits[h].hit) << "hit=" << h;
+            EXPECT_DOUBLE_EQ(actual.hits[h].distance, expected.hits[h].distance) << "hit=" << h;
+        }
+    };
+
+    auto expect_scene_sensors_exact = [&](const PhysicsSceneState& actual,
+                                          const PhysicsSceneState& expected,
+                                          const std::string& label) {
+        SCOPED_TRACE(label);
+        EXPECT_EQ(actual.physics_tick, expected.physics_tick);
+        EXPECT_DOUBLE_EQ(actual.simulation_time_s, expected.simulation_time_s);
+        EXPECT_EQ(actual.has_step_interval, expected.has_step_interval);
+        EXPECT_DOUBLE_EQ(actual.dynamics_interval_start_time_s, expected.dynamics_interval_start_time_s);
+        EXPECT_DOUBLE_EQ(actual.dynamics_interval_end_time_s, expected.dynamics_interval_end_time_s);
+        ASSERT_EQ(actual.robots.size(), expected.robots.size());
+        for (std::size_t r = 0; r < expected.robots.size(); ++r) {
+            ASSERT_EQ(actual.robots[r].sensors.size(), expected.robots[r].sensors.size());
+            for (std::size_t s = 0; s < expected.robots[r].sensors.size(); ++s) {
+                expect_sensor_exact(actual.robots[r].sensors[s], expected.robots[r].sensors[s], label);
+            }
+        }
+        ASSERT_EQ(actual.loose_sensors.size(), expected.loose_sensors.size());
+        for (std::size_t s = 0; s < expected.loose_sensors.size(); ++s) {
+            expect_sensor_exact(actual.loose_sensors[s], expected.loose_sensors[s], label);
+        }
+    };
+
+    // Part A: Spring accelerometer fixture (100 Hz + 50 Hz IMU) — 5x1 vs 1x5 vs 2+3 exact parity.
+    {
+        Node3D* root = CreateSpringAccelerometerFixture(0.01, 0.02);
+        Ref<PhysicsWorld> w_5x1 = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu);
+        Ref<PhysicsWorld> w_1x5 = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu);
+        Ref<PhysicsWorld> w_2p3 = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu);
+        for (const auto& w : {w_5x1, w_1x5, w_2p3}) {
+            ASSERT_TRUE(BuildWorldFromScene(w, root, /*zero_default_gains=*/true)) << w->GetLastError();
+            ASSERT_TRUE(w->SetJointControl("spring_bot", "slide_x", PhysicsJointControlMode::Position, 0.0));
+        }
+
+        for (int i = 0; i < 5; ++i) {
+            ASSERT_TRUE(w_5x1->Step(0.01).completed);
+        }
+        ASSERT_TRUE(w_1x5->StepEnvironmentBatch(0.01, 5, 1));
+        ASSERT_TRUE(w_2p3->StepEnvironmentBatch(0.01, 2, 1));
+        ASSERT_TRUE(w_2p3->StepEnvironmentBatch(0.01, 3, 1));
+
+        const PhysicsSceneState& ref = w_5x1->GetSceneState();
+        EXPECT_EQ(ref.physics_tick, 5u);
+        EXPECT_EQ(ref.robots[0].sensors[0].sample_count, 6u);
+        EXPECT_EQ(ref.robots[0].sensors[0].sample_tick, 5u);
+        EXPECT_EQ(ref.robots[0].sensors[1].sample_count, 3u);
+        EXPECT_EQ(ref.robots[0].sensors[1].sample_tick, 4u);
+        EXPECT_NEAR(ref.robots[0].sensors[1].sample_time_s, 0.04, 1e-12);
+        EXPECT_NEAR(ref.robots[0].sensors[1].dynamics_interval_start_time_s, 0.03, 1e-12);
+        EXPECT_NEAR(ref.robots[0].sensors[1].dynamics_interval_end_time_s, 0.04, 1e-12);
+        EXPECT_NE(ref.robots[0].sensors[1].values[7], ref.robots[0].sensors[0].values[7]);
+
+        expect_scene_sensors_exact(w_1x5->GetSceneState(), ref, "spring 1x5 vs 5x1");
+        expect_scene_sensors_exact(w_2p3->GetSceneState(), ref, "spring 2+3 vs 5x1");
+        Object::Delete(root);
+    }
+
+    // Part B: Multi-env (4 envs, worker_count=4) noisy IMU + AngMom + Contact + decimated IMU +
+    // TerrainHeight + decimated TerrainHeight + loose RayCast — 5x1 vs 1x5 vs 2+3 vs Checkpoint restore!
+    {
+        Node3D* root = CreateMultiSensorNoisyFixture();
+        // Add a decimated 50 Hz IMU and decimated 50 Hz TerrainHeight with random walk noise.
+        auto* bot = Object::PointerCastTo<Robot3D>(root->GetChild(2));
+        ASSERT_NE(bot, nullptr);
+        auto* base = Object::PointerCastTo<Link3D>(bot->GetChild(0));
+        ASSERT_NE(base, nullptr);
+        auto make_decimated_noise = [](int seed) {
+            auto noise = MakeRef<SensorNoiseModel>();
+            noise->SetWhiteNoiseStddev(0.015);
+            noise->SetBiasMean(-0.01);
+            noise->SetBiasStddev(0.004);
+            noise->SetRandomWalkStddev(0.06);
+            noise->SetSeedOffset(seed);
+            return noise;
+        };
+        auto* imu_50hz = Object::New<IMUSensor3D>();
+        imu_50hz->SetName("imu_50hz");
+        imu_50hz->SetStableId("imu_50hz");
+        imu_50hz->SetSensorPeriod(0.02);
+        imu_50hz->SetNoiseModel(make_decimated_noise(31));
+        base->AddChild(imu_50hz);
+
+        auto* height_50hz = Object::New<TerrainHeightSensor3D>();
+        height_50hz->SetName("height_50hz");
+        height_50hz->SetStableId("height_50hz");
+        height_50hz->SetSensorPeriod(0.02);
+        height_50hz->SetSampleOffsets({{0.0, 0.0, 0.0}});
+        height_50hz->SetMaxDistance(3.0);
+        height_50hz->SetNoiseModel(make_decimated_noise(37));
+        base->AddChild(height_50hz);
+
+        constexpr std::size_t kEnvs = 4;
+        Ref<PhysicsWorld> w_5x1 = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu);
+        Ref<PhysicsWorld> w_1x5 = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu);
+        Ref<PhysicsWorld> w_2p3 = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu);
+        for (const auto& w : {w_5x1, w_1x5, w_2p3}) {
+            ASSERT_TRUE(BuildWorldFromScene(w, root, /*zero_default_gains=*/true)) << w->GetLastError();
+            ASSERT_TRUE(w->ConfigureEnvironmentBatch(kEnvs)) << w->GetLastError();
+            for (std::size_t env = 0; env < kEnvs; ++env) {
+                ASSERT_TRUE(w->SetEnvironmentLinkExternalForce(
+                        env, "sensor_bot", "base", {0.0, 0.0, 1.0}, {static_cast<RealType>(env) * 2.5, 0.0, 0.0}));
+            }
+        }
+
+        for (int step = 0; step < 5; ++step) {
+            for (std::size_t env = 0; env < kEnvs; ++env) {
+                ASSERT_TRUE(w_5x1->StepEnvironment(env, 0.01));
+            }
+        }
+        ASSERT_TRUE(w_1x5->StepEnvironmentBatch(0.01, 5, 4));
+        ASSERT_TRUE(w_2p3->StepEnvironmentBatch(0.01, 2, 2));
+        const Ref<PhysicsRuntimeCheckpoint> ckpt_tick2 = w_2p3->CaptureCheckpoint();
+        ASSERT_TRUE(ckpt_tick2.IsValid());
+        ASSERT_TRUE(w_2p3->StepEnvironmentBatch(0.01, 3, 4));
+
+        for (std::size_t env = 0; env < kEnvs; ++env) {
+            const PhysicsSceneState& ref_env = *w_5x1->GetEnvironmentState(env);
+            expect_scene_sensors_exact(*w_1x5->GetEnvironmentState(env), ref_env,
+                                       "multi-env 1x5 vs 5x1 env=" + std::to_string(env));
+            expect_scene_sensors_exact(*w_2p3->GetEnvironmentState(env), ref_env,
+                                       "multi-env 2+3 vs 5x1 env=" + std::to_string(env));
+        }
+        // Verify distinct environments received distinct random-walk noise streams & trajectories.
+        EXPECT_NE(w_1x5->GetEnvironmentState(0)->robots[0].sensors[0].values,
+                  w_1x5->GetEnvironmentState(1)->robots[0].sensors[0].values);
+        EXPECT_NE(w_1x5->GetEnvironmentState(0)->robots[0].sensors[5].values,
+                  w_1x5->GetEnvironmentState(2)->robots[0].sensors[5].values);
+
+        // Restore tick-2 checkpoint and advance 3 ticks via BOTH 1x3 batch and 3x1 single steps.
+        ASSERT_TRUE(w_2p3->RestoreCheckpoint(ckpt_tick2));
+        ASSERT_TRUE(w_2p3->StepEnvironmentBatch(0.01, 3, 4));
+        for (std::size_t env = 0; env < kEnvs; ++env) {
+            expect_scene_sensors_exact(*w_2p3->GetEnvironmentState(env), *w_5x1->GetEnvironmentState(env),
+                                       "ckpt->1x3 vs 5x1 env=" + std::to_string(env));
+        }
+        ASSERT_TRUE(w_2p3->RestoreCheckpoint(ckpt_tick2));
+        for (int step = 0; step < 3; ++step) {
+            for (std::size_t env = 0; env < kEnvs; ++env) {
+                ASSERT_TRUE(w_2p3->StepEnvironment(env, 0.01));
+            }
+        }
+        for (std::size_t env = 0; env < kEnvs; ++env) {
+            expect_scene_sensors_exact(*w_2p3->GetEnvironmentState(env), *w_5x1->GetEnvironmentState(env),
+                                       "ckpt->3x1 vs 5x1 env=" + std::to_string(env));
+        }
+
+        Object::Delete(root);
+    }
+#else
+    GTEST_SKIP() << "MuJoCo backend unavailable";
+#endif
+}
+
+TEST(TestSensorTimingAndResetIsolation, multi_env_reset_unifies_physics_state_server_clocks_episodes_and_checkpoint) {
+#ifdef GOBOT_HAS_MUJOCO
+    SceneInitGuard init_guard;
+    Node3D* root = CreateFloatingBoxFixture();
+
+    SimulationServer sim(PhysicsBackendType::MuJoCoCpu, false);
+    ASSERT_TRUE(sim.BuildWorldFromScene(root)) << sim.GetLastError();
+    ASSERT_TRUE(sim.ConfigureEnvironmentBatch(2)) << sim.GetLastError();
+
+    ASSERT_TRUE(sim.GetWorld()->SetEnvironmentLinkExternalForce(0, "box", "box", {0.0, 0.0, 1.0}, {10.0, 0.0, 0.0}));
+    ASSERT_TRUE(sim.GetWorld()->SetEnvironmentLinkExternalForce(1, "box", "box", {0.0, 0.0, 1.0}, {-15.0, 0.0, 0.0}));
+
+    ASSERT_TRUE(sim.StepEnvironmentBatch(5, 1)) << sim.GetLastError();
+    for (std::size_t env = 0; env < 2; ++env) {
+        EXPECT_EQ(sim.GetEnvironmentState(env)->physics_tick, 5u);
+        EXPECT_EQ(sim.GetEpisodeId(env), 0u);
+    }
+
+    // World-level sim.Reset() MUST reset ALL environments and increment EVERY environment's episode_id,
+    // so physics state, clocks, episodes, and checkpoints never diverge!
+    ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+    ASSERT_TRUE(sim.RequestCheckpoint()) << sim.GetLastError();
+    const SimulationCheckpoint ckpt_after_reset = sim.GetCompletedCheckpoint();
+    ASSERT_TRUE(ckpt_after_reset.physics.IsValid());
+    ASSERT_EQ(ckpt_after_reset.environment_ticks.size(), 2u);
+    ASSERT_EQ(ckpt_after_reset.environment_times.size(), 2u);
+    ASSERT_EQ(ckpt_after_reset.environment_episodes.size(), 2u);
+    for (std::size_t env = 0; env < 2; ++env) {
+        EXPECT_EQ(sim.GetEnvironmentState(env)->physics_tick, 0u) << "env=" << env;
+        EXPECT_DOUBLE_EQ(sim.GetEnvironmentState(env)->simulation_time_s, 0.0) << "env=" << env;
+        EXPECT_EQ(ckpt_after_reset.environment_ticks[env], 0u) << "env=" << env;
+        EXPECT_DOUBLE_EQ(ckpt_after_reset.environment_times[env], 0.0) << "env=" << env;
+        EXPECT_EQ(sim.GetEpisodeId(env), 1u) << "env=" << env;
+        EXPECT_EQ(ckpt_after_reset.environment_episodes[env], 1u) << "env=" << env;
+        EXPECT_NEAR(sim.GetEnvironmentState(env)->robots[0].links[0].linear_velocity.x(), 0.0, 1e-12);
+    }
+    // External forces on BOTH envs must have been cleared by Reset().
+    ASSERT_TRUE(sim.StepEnvironmentBatch(3, 1)) << sim.GetLastError();
+    for (std::size_t env = 0; env < 2; ++env) {
+        EXPECT_EQ(sim.GetEnvironmentState(env)->physics_tick, 3u) << "env=" << env;
+        EXPECT_NEAR(sim.GetEnvironmentState(env)->robots[0].links[0].linear_velocity.x(), 0.0, 1e-12);
+    }
+
+    // ResetEnvironment(1) MUST reset ONLY env 1 (leaving env 0 at tick=3, ep=1) and checkpoint cleanly.
+    ASSERT_TRUE(sim.GetWorld()->SetEnvironmentLinkExternalForce(0, "box", "box", {0.0, 0.0, 1.0}, {8.0, 0.0, 0.0}));
+    ASSERT_TRUE(sim.GetWorld()->SetEnvironmentLinkExternalForce(1, "box", "box", {0.0, 0.0, 1.0}, {12.0, 0.0, 0.0}));
+    ASSERT_TRUE(sim.StepEnvironmentBatch(2, 1)) << sim.GetLastError(); // env0=5, env1=5
+    ASSERT_TRUE(sim.ResetEnvironment(1)) << sim.GetLastError();        // env0=5 ep=1, env1=0 ep=2
+    ASSERT_TRUE(sim.RequestCheckpoint()) << sim.GetLastError();
+    const SimulationCheckpoint ckpt_mixed = sim.GetCompletedCheckpoint();
+    ASSERT_TRUE(ckpt_mixed.physics.IsValid());
+    EXPECT_EQ(sim.GetEnvironmentState(0)->physics_tick, 5u);
+    EXPECT_EQ(ckpt_mixed.environment_ticks[0], 5u);
+    EXPECT_EQ(sim.GetEpisodeId(0), 1u);
+    EXPECT_EQ(ckpt_mixed.environment_episodes[0], 1u);
+    EXPECT_EQ(sim.GetEnvironmentState(1)->physics_tick, 0u);
+    EXPECT_EQ(ckpt_mixed.environment_ticks[1], 0u);
+    EXPECT_EQ(sim.GetEpisodeId(1), 2u);
+    EXPECT_EQ(ckpt_mixed.environment_episodes[1], 2u);
+
+    const double env0_vx_at_ckpt = sim.GetEnvironmentState(0)->robots[0].links[0].linear_velocity.x();
+    EXPECT_GT(env0_vx_at_ckpt, 0.1);
+
+    // Advance & Reset() everything, then RestoreCheckpoint(ckpt_mixed) and verify exact restoration!
+    ASSERT_TRUE(sim.StepEnvironmentBatch(4, 1)) << sim.GetLastError();
+    ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+    EXPECT_EQ(sim.GetEpisodeId(0), 2u);
+    EXPECT_EQ(sim.GetEpisodeId(1), 3u);
+
+    ASSERT_TRUE(sim.RequestRestoreCheckpoint(ckpt_mixed)) << sim.GetLastError();
+    EXPECT_EQ(sim.GetEnvironmentState(0)->physics_tick, 5u);
+    EXPECT_EQ(sim.GetEnvironmentState(1)->physics_tick, 0u);
+    EXPECT_EQ(sim.GetEpisodeId(0), 1u);
+    EXPECT_EQ(sim.GetEpisodeId(1), 2u);
+    EXPECT_DOUBLE_EQ(sim.GetEnvironmentState(0)->robots[0].links[0].linear_velocity.x(), env0_vx_at_ckpt);
+    EXPECT_DOUBLE_EQ(sim.GetEnvironmentState(1)->robots[0].links[0].linear_velocity.x(), 0.0);
+
+    ASSERT_TRUE(sim.RequestCheckpoint()) << sim.GetLastError();
+    const SimulationCheckpoint ckpt_reverified = sim.GetCompletedCheckpoint();
+    EXPECT_EQ(ckpt_reverified.environment_ticks[0], 5u);
+    EXPECT_EQ(ckpt_reverified.environment_ticks[1], 0u);
+    EXPECT_EQ(ckpt_reverified.environment_episodes[0], 1u);
+    EXPECT_EQ(ckpt_reverified.environment_episodes[1], 2u);
+
+    Object::Delete(root);
+#else
+    GTEST_SKIP() << "MuJoCo backend unavailable";
+#endif
+}
+
+TEST(TestSensorTimingAndResetIsolation, sensor_validity_contract_for_unsampled_disabled_missing_binding_and_downsampling) {
+    SceneInitGuard init_guard;
+    PhysicsServer physics_server;
+
+    // Default-constructed PhysicsSensorState MUST have valid == false.
+    {
+        PhysicsSensorState default_state;
+        EXPECT_FALSE(default_state.valid);
+        EXPECT_EQ(default_state.sample_count, 0u);
+    }
+
+    // Build fixture with enabled IMU, disabled IMU, decimated IMU, enabled TerrainHeight,
+    // disabled TerrainHeight, and empty-offset RayCast.
+    Node3D* root = CreateSpringAccelerometerFixture(0.01, 0.02);
+    auto* bot = Object::PointerCastTo<Robot3D>(root->GetChild(1));
+    ASSERT_NE(bot, nullptr);
+    auto* base = Object::PointerCastTo<Link3D>(bot->GetChild(0));
+    ASSERT_NE(base, nullptr);
+    auto* mass_link = Object::PointerCastTo<Link3D>(base->GetChild(0));
+    ASSERT_NE(mass_link, nullptr);
+
+    auto* disabled_imu = Object::New<IMUSensor3D>();
+    disabled_imu->SetName("disabled_imu");
+    disabled_imu->SetStableId("disabled_imu");
+    disabled_imu->SetEnabled(false);
+    mass_link->AddChild(disabled_imu);
+
+    auto* enabled_height = Object::New<TerrainHeightSensor3D>();
+    enabled_height->SetName("enabled_height");
+    enabled_height->SetStableId("enabled_height");
+    enabled_height->SetSampleOffsets({{0.0, 0.0, 0.0}});
+    enabled_height->SetMaxDistance(3.0);
+    mass_link->AddChild(enabled_height);
+
+    auto* disabled_height = Object::New<TerrainHeightSensor3D>();
+    disabled_height->SetName("disabled_height");
+    disabled_height->SetStableId("disabled_height");
+    disabled_height->SetSampleOffsets({{0.0, 0.0, 0.0}});
+    disabled_height->SetEnabled(false);
+    mass_link->AddChild(disabled_height);
+
+    auto* empty_ray = Object::New<RayCastSensor3D>();
+    empty_ray->SetName("empty_ray");
+    empty_ray->SetStableId("empty_ray");
+    empty_ray->SetSampleOffsets({});
+    mass_link->AddChild(empty_ray);
+
+    // 1. Null backend: IMUs are NEVER sampled -> valid == false even when enabled!
+    //    Enabled raycast with valid offsets -> valid == true; disabled or empty-offset -> valid == false.
+    {
+        Ref<PhysicsWorld> null_world = physics_server.CreateWorld(PhysicsBackendType::Null);
+        ASSERT_TRUE(BuildWorldFromScene(null_world, root)) << null_world->GetLastError();
+        auto check_null = [&](const PhysicsSceneState& st, std::uint64_t expected_height_samples) {
+            ASSERT_EQ(st.robots[0].sensors.size(), 6u);
+            // mass_imu (enabled, unsampled by Null)
+            EXPECT_EQ(st.robots[0].sensors[0].sample_count, 0u);
+            EXPECT_FALSE(st.robots[0].sensors[0].valid);
+            // mass_imu_decimated (enabled, unsampled by Null)
+            EXPECT_EQ(st.robots[0].sensors[1].sample_count, 0u);
+            EXPECT_FALSE(st.robots[0].sensors[1].valid);
+            // disabled_imu
+            EXPECT_EQ(st.robots[0].sensors[2].sample_count, 0u);
+            EXPECT_FALSE(st.robots[0].sensors[2].valid);
+            // enabled_height
+            EXPECT_EQ(st.robots[0].sensors[3].sample_count, expected_height_samples);
+            EXPECT_TRUE(st.robots[0].sensors[3].valid);
+            // disabled_height
+            EXPECT_EQ(st.robots[0].sensors[4].sample_count, 0u);
+            EXPECT_FALSE(st.robots[0].sensors[4].valid);
+            // empty_ray (no valid channels / offsets)
+            EXPECT_EQ(st.robots[0].sensors[5].sample_count, 0u);
+            EXPECT_FALSE(st.robots[0].sensors[5].valid);
+        };
+        check_null(null_world->GetSceneState(), 1u);
+        ASSERT_TRUE(null_world->Step(0.01).completed);
+        check_null(null_world->GetSceneState(), 2u);
+    }
+
+#ifdef GOBOT_HAS_MUJOCO
+    // 2. MuJoCo backend: enabled IMU/height valid==true; disabled/empty-offset valid==false;
+    //    decimated IMU retains valid==true + original sample_tick=0 during downsampled tick 1.
+    {
+        Ref<PhysicsWorld> mj_world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu);
+        ASSERT_TRUE(BuildWorldFromScene(mj_world, root, /*zero_default_gains=*/true)) << mj_world->GetLastError();
+        ASSERT_TRUE(mj_world->SetJointControl("spring_bot", "slide_x", PhysicsJointControlMode::Position, 0.0));
+        {
+            const auto& sensors = mj_world->GetSceneState().robots[0].sensors;
+            ASSERT_EQ(sensors.size(), 6u);
+            EXPECT_EQ(sensors[0].sample_count, 1u);
+            EXPECT_TRUE(sensors[0].valid);
+            EXPECT_EQ(sensors[1].sample_count, 1u);
+            EXPECT_TRUE(sensors[1].valid);
+            EXPECT_EQ(sensors[2].sample_count, 0u);
+            EXPECT_FALSE(sensors[2].valid);
+            EXPECT_EQ(sensors[3].sample_count, 1u);
+            EXPECT_TRUE(sensors[3].valid);
+            EXPECT_EQ(sensors[4].sample_count, 0u);
+            EXPECT_FALSE(sensors[4].valid);
+            EXPECT_EQ(sensors[5].sample_count, 0u);
+            EXPECT_FALSE(sensors[5].valid);
+        }
+        ASSERT_TRUE(mj_world->Step(0.01).completed);
+        {
+            const auto& sensors = mj_world->GetSceneState().robots[0].sensors;
+            // mass_imu sampled at tick 1
+            EXPECT_EQ(sensors[0].sample_count, 2u);
+            EXPECT_EQ(sensors[0].sample_tick, 1u);
+            EXPECT_TRUE(sensors[0].valid);
+            // mass_imu_decimated held its t=0 valid observation on tick 1
+            EXPECT_EQ(sensors[1].sample_count, 1u);
+            EXPECT_EQ(sensors[1].sample_tick, 0u);
+            EXPECT_DOUBLE_EQ(sensors[1].sample_time_s, 0.0);
+            EXPECT_TRUE(sensors[1].valid);
+            // disabled_imu, disabled_height, empty_ray remain valid == false
+            EXPECT_EQ(sensors[2].sample_count, 0u);
+            EXPECT_FALSE(sensors[2].valid);
+            EXPECT_EQ(sensors[4].sample_count, 0u);
+            EXPECT_FALSE(sensors[4].valid);
+            EXPECT_EQ(sensors[5].sample_count, 0u);
+            EXPECT_FALSE(sensors[5].valid);
+        }
+
+        // 3. Snapshot with empty channel_names or Unknown/missing MuJoCo binding stays valid == false.
+        CompiledPhysicsScene compiled;
+        std::string err;
+        ASSERT_TRUE(PhysicsSceneCompiler::Compile(root, &compiled, &err)) << err;
+        ASSERT_GE(compiled.snapshot.robots[0].sensors.size(), 2u);
+        compiled.snapshot.robots[0].sensors[0].channel_names.clear(); // empty channels
+        compiled.snapshot.robots[0].sensors[1].type = PhysicsSensorType::Unknown; // missing binding
+        Ref<PhysicsWorld> invalid_sensor_world = physics_server.CreateWorld(PhysicsBackendType::MuJoCoCpu);
+        ASSERT_TRUE(invalid_sensor_world->Build(std::move(compiled.snapshot)))
+                << invalid_sensor_world->GetLastError();
+        ASSERT_TRUE(invalid_sensor_world->Step(0.01).completed);
+        const auto& invalid_sensors = invalid_sensor_world->GetSceneState().robots[0].sensors;
+        EXPECT_EQ(invalid_sensors[0].sample_count, 0u);
+        EXPECT_FALSE(invalid_sensors[0].valid);
+        EXPECT_EQ(invalid_sensors[1].sample_count, 0u);
+        EXPECT_FALSE(invalid_sensors[1].valid);
     }
 #endif
 

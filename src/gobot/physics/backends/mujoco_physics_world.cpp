@@ -696,32 +696,14 @@ void MuJoCoPhysicsWorld::Reset() {
         return;
     }
     ClearDeformableExternalForces();
-    ClearEnvironmentExternalForces(0);
-    mujoco_detail::MuJoCoBatch::Lease runtime_access(batch_runtime_.get(), 0);
-    auto* model = static_cast<mjModel*>(ModelForEnvironment(0));
-    auto* data = static_cast<mjData*>(DataForEnvironment(0));
-    if (model && data) {
-        if (has_bundle_initial_state_ && model_ != nullptr) {
-            model->opt = static_cast<const mjModel*>(model_)->opt;
-        } else {
-            ApplyMuJoCoOptions(&model->opt, settings_);
+    external_forces_.clear();
+    const std::size_t environment_count = GetEnvironmentCount();
+    for (std::size_t i = 0; i < environment_count; ++i) {
+        if (!ResetEnvironment(i)) {
+            return;
         }
-        RestoreBaselineActuatorGains(static_cast<const mjModel*>(model_), model);
-        RestoreBaselineDynamicEqualities(0);
-        EnvironmentState(0) = MakeSceneStateFromSnapshot();
-        for (MuJoCoJointBinding& binding : joint_bindings_) {
-            if (!binding.controllers.empty()) {
-                binding.controllers[0].Reset();
-                binding.controllers[0].SetGains(settings_.default_joint_gains);
-            }
-        }
-        InitializeDynamicAttachmentStatesForEnvironment(0);
-        AdvanceDynamicAttachmentGenerationBarrier(0);
-        mujoco_detail::MuJoCoBatch::Reset(model, data);
-        RestoreAuthoritativeInitialStateToMuJoCo(0);
-        SyncStateFromMuJoCo(0);
-        last_error_.clear();
     }
+    last_error_.clear();
 #else
     PhysicsWorld::Reset();
 #endif
@@ -1605,6 +1587,18 @@ bool MuJoCoPhysicsWorld::StepEnvironmentBatchInternal(RealType delta_time,
         return false;
     }
 
+    const bool track_intermediate_sensors = (ticks > 1) && HasEnabledBatchSensors();
+    mujoco_detail::MuJoCoBatch::Predicate needs_intermediate_kinematics;
+    mujoco_detail::MuJoCoBatch::Task after_intermediate_kinematics;
+    if (track_intermediate_sensors) {
+        needs_intermediate_kinematics = [this](int environment_index) {
+            return HasAnySensorDueForEnvironment(static_cast<std::size_t>(environment_index));
+        };
+        after_intermediate_kinematics = [this](int environment_index) {
+            SyncSensorsForBatchTick(static_cast<std::size_t>(environment_index));
+        };
+    }
+
     try {
         batch_runtime_->Advance(static_cast<int>(environment_count),
                 static_cast<int>(ResolveBatchWorkerCount(worker_count, environment_count)), ticks,
@@ -1624,7 +1618,9 @@ bool MuJoCoPhysicsWorld::StepEnvironmentBatchInternal(RealType delta_time,
                     MarkDynamicAttachmentsStepped(env);
                     EvaluateAttachmentPadsAfterStep(env, static_cast<double>(delta_time));
                 },
-                {});
+                {},
+                needs_intermediate_kinematics,
+                after_intermediate_kinematics);
         for (std::size_t i = 0; i < environment_count; ++i) {
             auto access = batch_runtime_->Access(static_cast<int>(i));
             mujoco_detail::MuJoCoBatch::RefreshKinematics(batch_runtime_->Model(i), batch_runtime_->Data(i));
@@ -2098,14 +2094,59 @@ void MuJoCoPhysicsWorld::BuildJointBindings() {
 
 void MuJoCoPhysicsWorld::BuildSensorBindings() {
     sensor_bindings_.clear();
+    raycast_sensor_bindings_.clear();
 
     auto* model = static_cast<mjModel*>(model_);
     if (!model) {
         return;
     }
 
+    const auto is_raycast_sensor_type = [](PhysicsSensorType type) {
+        return type == PhysicsSensorType::RayCast ||
+               type == PhysicsSensorType::TerrainHeight ||
+               type == PhysicsSensorType::HeightScanner;
+    };
+
     for (std::size_t robot_index = 0; robot_index < scene_state_.robots.size(); ++robot_index) {
         PhysicsRobotState& robot_state = scene_state_.robots[robot_index];
+        if (robot_index >= scene_snapshot_.robots.size()) {
+            continue;
+        }
+        const PhysicsRobotSnapshot& robot_snapshot = scene_snapshot_.robots[robot_index];
+
+        for (std::size_t sensor_index = 0; sensor_index < robot_state.sensors.size(); ++sensor_index) {
+            if (sensor_index >= robot_snapshot.sensors.size()) {
+                continue;
+            }
+            const PhysicsSensorSnapshot& sensor_snapshot = robot_snapshot.sensors[sensor_index];
+            if (!sensor_snapshot.enabled || !is_raycast_sensor_type(sensor_snapshot.type) ||
+                sensor_snapshot.sample_offsets.empty()) {
+                continue;
+            }
+            int parent_body_id = -1;
+            std::string lookup_key;
+            lookup_key.reserve(robot_state.name.size() + 1 + sensor_snapshot.link_name.size());
+            lookup_key.append(robot_state.name);
+            lookup_key.push_back('\0');
+            lookup_key.append(sensor_snapshot.link_name);
+            if (const auto it = link_body_id_lookup_.find(lookup_key); it != link_body_id_lookup_.end()) {
+                parent_body_id = it->second;
+            }
+            std::size_t parent_link_index = robot_snapshot.links.size();
+            for (std::size_t link_index = 0; link_index < robot_snapshot.links.size(); ++link_index) {
+                if (robot_snapshot.links[link_index].name == sensor_snapshot.link_name) {
+                    parent_link_index = link_index;
+                    break;
+                }
+            }
+            raycast_sensor_bindings_.push_back({
+                    /*is_loose=*/false,
+                    robot_index,
+                    sensor_index,
+                    parent_body_id,
+                    parent_link_index});
+        }
+
         const std::string prefix = GetRobotPrefix(robot_index);
         if (prefix.empty()) {
             LOG_WARN("MuJoCo has no loaded model prefix for Gobot robot '{}'. Its sensors will not be synchronized.",
@@ -2113,37 +2154,44 @@ void MuJoCoPhysicsWorld::BuildSensorBindings() {
             continue;
         }
 
-        if (robot_index >= scene_snapshot_.robots.size()) {
-            continue;
-        }
-
-        const PhysicsRobotSnapshot& robot_snapshot = scene_snapshot_.robots[robot_index];
         for (std::size_t sensor_index = 0; sensor_index < robot_state.sensors.size(); ++sensor_index) {
             if (sensor_index >= robot_snapshot.sensors.size()) {
                 continue;
             }
 
             const PhysicsSensorSnapshot& sensor_snapshot = robot_snapshot.sensors[sensor_index];
-            if (!sensor_snapshot.enabled) {
+            if (!sensor_snapshot.enabled || sensor_snapshot.channel_names.empty()) {
                 continue;
             }
 
             MuJoCoSensorBinding binding;
             binding.robot_index = robot_index;
             binding.sensor_index = sensor_index;
+            std::size_t expected_components = 0;
+            std::size_t total_component_dim = 0;
+            bool component_bounds_ok = true;
 
             auto add_component = [&](std::string_view component, std::size_t value_offset) {
+                ++expected_components;
                 const std::string component_name = SensorComponentName(prefix, sensor_snapshot, component);
                 const int sensor_id = mj_name2id(model, mjOBJ_SENSOR, component_name.c_str());
-                if (sensor_id < 0) {
+                if (sensor_id < 0 || sensor_id >= model->nsensor) {
                     LOG_WARN("MuJoCo model does not contain sensor '{}' for Gobot sensor '{}::{}::{}'.",
                              component_name,
                              robot_state.name,
                              sensor_snapshot.link_name,
                              sensor_snapshot.name);
+                    component_bounds_ok = false;
                     return;
                 }
-
+                const int dimension = model->sensor_dim[sensor_id];
+                if (dimension <= 0 ||
+                    value_offset > sensor_snapshot.channel_names.size() ||
+                    static_cast<std::size_t>(dimension) > sensor_snapshot.channel_names.size() - value_offset) {
+                    component_bounds_ok = false;
+                    return;
+                }
+                total_component_dim += static_cast<std::size_t>(dimension);
                 binding.components.push_back({sensor_id, value_offset});
             };
 
@@ -2161,19 +2209,33 @@ void MuJoCoPhysicsWorld::BuildSensorBindings() {
                     add_component("contact", 0);
                     break;
                 case PhysicsSensorType::RayCast:
-                    break;
                 case PhysicsSensorType::TerrainHeight:
-                    break;
                 case PhysicsSensorType::HeightScanner:
-                    break;
                 case PhysicsSensorType::Unknown:
                     break;
             }
 
-            if (!binding.components.empty()) {
+            if (expected_components > 0 &&
+                component_bounds_ok &&
+                binding.components.size() == expected_components &&
+                total_component_dim == sensor_snapshot.channel_names.size()) {
                 sensor_bindings_.emplace_back(std::move(binding));
             }
         }
+    }
+
+    for (std::size_t sensor_index = 0; sensor_index < scene_snapshot_.loose_sensors.size(); ++sensor_index) {
+        const PhysicsSensorSnapshot& sensor_snapshot = scene_snapshot_.loose_sensors[sensor_index];
+        if (!sensor_snapshot.enabled || !is_raycast_sensor_type(sensor_snapshot.type) ||
+            sensor_snapshot.sample_offsets.empty()) {
+            continue;
+        }
+        raycast_sensor_bindings_.push_back({
+                /*is_loose=*/true,
+                0,
+                sensor_index,
+                -1,
+                0});
     }
 
     LOG_INFO("MuJoCo sensor bindings built: {} of {} Gobot sensors.",
@@ -2378,6 +2440,7 @@ void MuJoCoPhysicsWorld::FreeModel() {
     }
 
     sensor_bindings_.clear();
+    raycast_sensor_bindings_.clear();
     link_bindings_.clear();
     body_id_to_link_binding_.clear();
     link_body_id_lookup_.clear();

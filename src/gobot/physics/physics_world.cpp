@@ -87,7 +87,7 @@ PhysicsSensorState MakeSensorStateFromSnapshot(const PhysicsSensorSnapshot& sens
     sensor_state.global_transform = sensor_snapshot.global_transform;
     sensor_state.channel_names = sensor_snapshot.channel_names;
     sensor_state.values.assign(sensor_state.channel_names.size(), 0.0);
-    sensor_state.valid = true;
+    sensor_state.valid = false;
     if (sensor_snapshot.type == PhysicsSensorType::IMU) {
         sensor_state.timing_domain = PhysicsSensorTimingDomain::MixedStateAndStepDynamics;
     } else if (sensor_snapshot.type == PhysicsSensorType::Contact) {
