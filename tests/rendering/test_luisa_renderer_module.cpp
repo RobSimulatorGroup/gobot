@@ -107,6 +107,45 @@ TEST(LuisaRendererModule, RejectsMismatchedAbiAndUsesCpuRenderProduct) {
     Object::Delete(root);
 }
 
+TEST(LuisaRendererModule, HonorsExplicitMissingLibraryOverrideWithoutAutoDiscovery) {
+    ASSERT_EQ(setenv("GOBOT_LUISA_RENDERER_LIBRARY",
+                     "/nonexistent/gobot_missing_luisa_renderer_override.so",
+                     1),
+              0);
+    HeadlessRenderContext context;
+    ASSERT_TRUE(context.Initialize()) << context.GetLastError();
+    RenderServer* render_server = RenderServer::GetInstance();
+    ASSERT_NE(render_server, nullptr);
+
+    const SceneRendererCapabilities capabilities =
+            render_server->GetSceneRendererCapabilities();
+    EXPECT_FALSE(capabilities.ray_tracing_available);
+    EXPECT_FALSE(capabilities.cuda_render_products);
+    EXPECT_NE(capabilities.status.find("GOBOT_LUISA_RENDERER_LIBRARY"), std::string::npos)
+            << capabilities.status;
+
+    auto* root = Object::New<Node3D>();
+    auto* mesh = Object::New<MeshInstance3D>();
+    mesh->SetName("box");
+    mesh->SetMesh(MakeRef<BoxMesh>());
+    root->AddChild(mesh);
+    Camera3D camera;
+    camera.SetViewMatrix({0.0, -3.0, 0.0},
+                         {0.0, 0.0, 0.0},
+                         {0.0, 0.0, 1.0});
+
+    RenderProductDesc cuda_desc;
+    cuda_desc.width = 8;
+    cuda_desc.height = 8;
+    cuda_desc.device = RenderDevice::Cuda;
+    RenderProduct cuda_product(cuda_desc);
+    EXPECT_THROW(cuda_product.Capture(CaptureRenderSceneSnapshot(root),
+                                      CaptureRenderViewSnapshot(camera)),
+                 std::runtime_error);
+    Object::Delete(root);
+    unsetenv("GOBOT_LUISA_RENDERER_LIBRARY");
+}
+
 TEST(LuisaRendererGpu, RendersCudaRenderProductAovs) {
     const char* run_gpu_test = std::getenv("GOBOT_RUN_LUISA_GPU_TEST");
     if (run_gpu_test == nullptr || std::string{run_gpu_test} != "1") {

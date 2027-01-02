@@ -701,24 +701,26 @@ bool GLRasterizerScene::TryLoadLuisaModule() {
     luisa_lifetime_ = std::make_shared<LuisaRendererLifetime>();
 
     std::vector<std::filesystem::path> candidates;
-    if (const char* explicit_path = std::getenv("GOBOT_LUISA_RENDERER_LIBRARY");
-        explicit_path != nullptr && explicit_path[0] != '\0') {
+    const char* explicit_path = std::getenv("GOBOT_LUISA_RENDERER_LIBRARY");
+    const bool has_explicit_path = (explicit_path != nullptr && explicit_path[0] != '\0');
+    if (has_explicit_path) {
         candidates.emplace_back(explicit_path);
-    }
-    candidates.emplace_back("libgobot_luisa_renderer.so");
-    candidates.emplace_back(std::filesystem::current_path() / "libgobot_luisa_renderer.so");
-    candidates.emplace_back(std::filesystem::current_path() / "build" / "libgobot_luisa_renderer.so");
-    Dl_info module_info{};
-    if (dladdr(reinterpret_cast<void*>(&LuisaModuleAnchor), &module_info) != 0 &&
-        module_info.dli_fname != nullptr) {
-        AddModuleCandidateDirectory(&candidates,
-                                    std::filesystem::path(module_info.dli_fname).parent_path());
-    }
-    std::error_code executable_error;
-    const std::filesystem::path executable = std::filesystem::read_symlink(
-            "/proc/self/exe", executable_error);
-    if (!executable_error) {
-        AddModuleCandidateDirectory(&candidates, executable.parent_path());
+    } else {
+        candidates.emplace_back("libgobot_luisa_renderer.so");
+        candidates.emplace_back(std::filesystem::current_path() / "libgobot_luisa_renderer.so");
+        candidates.emplace_back(std::filesystem::current_path() / "build" / "libgobot_luisa_renderer.so");
+        Dl_info module_info{};
+        if (dladdr(reinterpret_cast<void*>(&LuisaModuleAnchor), &module_info) != 0 &&
+            module_info.dli_fname != nullptr) {
+            AddModuleCandidateDirectory(&candidates,
+                                        std::filesystem::path(module_info.dli_fname).parent_path());
+        }
+        std::error_code executable_error;
+        const std::filesystem::path executable = std::filesystem::read_symlink(
+                "/proc/self/exe", executable_error);
+        if (!executable_error) {
+            AddModuleCandidateDirectory(&candidates, executable.parent_path());
+        }
     }
 
     for (const std::filesystem::path& candidate : candidates) {
@@ -729,7 +731,9 @@ bool GLRasterizerScene::TryLoadLuisaModule() {
         }
     }
     if (luisa_module_library_ == nullptr) {
-        luisa_status_ = "LuisaCompute module not found; configure GOB_BUILD_LUISA_RENDERER=ON or set GOBOT_LUISA_RENDERER_LIBRARY.";
+        luisa_status_ = has_explicit_path
+                ? "LuisaCompute module specified by GOBOT_LUISA_RENDERER_LIBRARY could not be loaded."
+                : "LuisaCompute module not found; configure GOB_BUILD_LUISA_RENDERER=ON or set GOBOT_LUISA_RENDERER_LIBRARY.";
         return false;
     }
 

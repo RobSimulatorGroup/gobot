@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 from dataclasses import dataclass
 import math
 from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence
@@ -272,6 +273,9 @@ def clear_debug_arrows() -> None:
 
 def _shutdown_headless_render_context() -> None:
     _core._shutdown_headless_render_context()
+
+
+atexit.register(_shutdown_headless_render_context)
 
 
 def shutdown() -> None:

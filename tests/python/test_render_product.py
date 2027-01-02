@@ -1,4 +1,6 @@
 import gc
+import os
+import subprocess
 import sys
 
 import gobot
@@ -168,9 +170,15 @@ def main() -> int:
         outputs=("rgb",),
         device="cuda",
     )
+    cuda_available = False
     try:
-        cuda_sensor.capture()
-        raise AssertionError("explicit CUDA capture must not silently fall back")
+        cuda_frame = cuda_sensor.capture()
+        cuda_available = True
+        assert cuda_sensor.render_product.device == "cuda", (
+            "explicit CUDA capture must never silently fall back to CPU"
+        )
+        assert cuda_frame["rgb"].device == "cuda"
+        cuda_frame = None
     except RuntimeError as error:
         assert "does not fall back" in str(error) or "CUDA render-product" in str(error)
 
@@ -180,6 +188,80 @@ def main() -> int:
     frame = None
     gc.collect()
     gobot.render._shutdown_headless_render_context()
+
+    if cuda_available:
+        # Even on CUDA-enabled hosts, verify that disabling the Luisa module
+        # via an explicit missing override still rejects device="cuda" without
+        # silently falling back to CPU.
+        no_cuda_env = dict(os.environ)
+        no_cuda_env["GOBOT_LUISA_RENDERER_LIBRARY"] = "/nonexistent/gobot_missing_luisa_module.so"
+        no_cuda_probe = subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                "-c",
+                (
+                    "import gobot\n"
+                    "root = gobot.create_node('Node3D', 'World')\n"
+                    "root.add_child(gobot.create_box_visual('box', (1.0, 1.0, 1.0)))\n"
+                    "cam = gobot.create_node('Camera3D', 'camera')\n"
+                    "cam.set('eye', (0.0, -3.0, 0.0))\n"
+                    "cam.set('target', (0.0, 0.0, 0.0))\n"
+                    "cam.set('up', (0.0, 0.0, 1.0))\n"
+                    "cpu = gobot.render.CameraSensor(cam, root=root, width=8, height=8, outputs=('rgb',), device='cpu')\n"
+                    "assert cpu.capture()['rgb'].device == 'cpu'\n"
+                    "cuda = gobot.render.CameraSensor(cam, root=root, width=8, height=8, outputs=('rgb',), device='cuda')\n"
+                    "try:\n"
+                    "    cuda.capture()\n"
+                    "    raise AssertionError('explicit CUDA capture must not silently fall back')\n"
+                    "except RuntimeError as err:\n"
+                    "    assert 'does not fall back' in str(err) or 'CUDA render-product' in str(err), str(err)\n"
+                ),
+            ],
+            env=no_cuda_env,
+            capture_output=True,
+            text=True,
+        )
+        assert no_cuda_probe.returncode == 0, (
+            f"missing-Luisa non-fallback probe failed (rc={no_cuda_probe.returncode}):\n"
+            f"stdout={no_cuda_probe.stdout}\nstderr={no_cuda_probe.stderr}"
+        )
+
+        # Verify abnormal process exit (uncaught exception while holding a live
+        # CUDA RenderFrame, without calling _shutdown_headless_render_context())
+        # tears down cleanly via atexit/Py_FinalizeEx instead of aborting with
+        # SIGABRT / fmt::format_error during static destruction.
+        abnormal_probe = subprocess.run(
+            [
+                sys.executable,
+                "-S",
+                "-c",
+                (
+                    "import gobot\n"
+                    "root = gobot.create_node('Node3D', 'World')\n"
+                    "root.add_child(gobot.create_box_visual('box', (1.0, 1.0, 1.0)))\n"
+                    "cam = gobot.create_node('Camera3D', 'camera')\n"
+                    "cam.set('eye', (0.0, -3.0, 0.0))\n"
+                    "cam.set('target', (0.0, 0.0, 0.0))\n"
+                    "cam.set('up', (0.0, 0.0, 1.0))\n"
+                    "cuda = gobot.render.CameraSensor(cam, root=root, width=8, height=8, outputs=('rgb',), device='cuda')\n"
+                    "held_frame = cuda.capture()\n"
+                    "assert held_frame['rgb'].device == 'cuda'\n"
+                    "raise RuntimeError('intentional abnormal exit probe')\n"
+                ),
+            ],
+            env=dict(os.environ),
+            capture_output=True,
+            text=True,
+        )
+        assert abnormal_probe.returncode == 1, (
+            f"expected clean Python exit code 1, got {abnormal_probe.returncode}:\n"
+            f"stderr={abnormal_probe.stderr}"
+        )
+        assert "intentional abnormal exit probe" in abnormal_probe.stderr
+        assert "format_error" not in abnormal_probe.stderr
+        assert "terminate called" not in abnormal_probe.stderr
+
     return 0
 
 
