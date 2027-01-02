@@ -4481,11 +4481,15 @@ TEST(TestPhysicsServer, mujoco_reset_joint_state_clears_immediate_effort_and_pre
         ASSERT_TRUE(BuildWorldFromScene(world, robot));
         const RealType fresh_effort_at_06 = world->GetSceneState().robots[0].joints[0].effort;
 
-        if (drive_mode == JointDriveMode::Position) {
-            EXPECT_NEAR(fresh_effort_at_06, -3.0, 1e-4);
-        } else {
-            EXPECT_NEAR(fresh_effort_at_06, 0.0, 1e-6);
-        }
+        // Freshly built joint has d->ctrl aligned with its authored initial_position (0.6) and velocity (0.0),
+        // so equilibrium initial effort is 0.0 across Passive, Motor, and Position drive modes.
+        EXPECT_NEAR(fresh_effort_at_06, 0.0, 1e-6);
+
+        // ResetJointState explicitly transitions the joint into Passive mode with d->ctrl = 0.0 and
+        // baseline actuator gains restored; a native Position actuator (kp=200, limit=3.0) at q=0.6
+        // with ctrl=0.0 therefore produces -3.0 N*m immediately and on the next Passive step.
+        const RealType expected_passive_reset_effort =
+                drive_mode == JointDriveMode::Position ? RealType{-3.0} : RealType{0.0};
 
         // Apply +2.0 feedforward effort in unified torque mode and verify it actually takes effect.
         JointControllerCommand ff_cmd;
@@ -4499,7 +4503,7 @@ TEST(TestPhysicsServer, mujoco_reset_joint_state_clears_immediate_effort_and_pre
         EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].applied_effort, 2.0, 1e-4);
 
         // Immediately after ResetJointState (BEFORE any subsequent Step):
-        // effort & applied_effort must match a freshly built/reset joint in Passive mode (NO stale 2.0!).
+        // effort & applied_effort must match Passive mode with baseline gains and ctrl=0 (NO stale 2.0!).
         ASSERT_TRUE(world->ResetJointState("reset_effort_bot", "hinge", 0.6, 0.0))
                 << world->GetLastError();
         {
@@ -4507,14 +4511,14 @@ TEST(TestPhysicsServer, mujoco_reset_joint_state_clears_immediate_effort_and_pre
             EXPECT_EQ(immediate.control_mode, PhysicsJointControlMode::Passive);
             EXPECT_NEAR(immediate.position, 0.6, 1e-6);
             EXPECT_NEAR(immediate.velocity, 0.0, 1e-6);
-            EXPECT_NEAR(immediate.effort, fresh_effort_at_06, 1e-4);
-            EXPECT_NEAR(immediate.applied_effort, fresh_effort_at_06, 1e-4);
+            EXPECT_NEAR(immediate.effort, expected_passive_reset_effort, 1e-4);
+            EXPECT_NEAR(immediate.applied_effort, expected_passive_reset_effort, 1e-4);
         }
 
         // Next Step in Passive mode matches the immediate post-reset effort consistently.
         ASSERT_TRUE(world->Step(0.002).completed);
-        EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].effort, fresh_effort_at_06, 1e-4);
-        EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].applied_effort, fresh_effort_at_06, 1e-4);
+        EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].effort, expected_passive_reset_effort, 1e-4);
+        EXPECT_NEAR(world->GetSceneState().robots[0].joints[0].applied_effort, expected_passive_reset_effort, 1e-4);
 
         // Position topology history-independence: legacy Position (unmuted) -> ResetJointState(0.6, 0.0)
         // produces the exact same immediate effort (-3.0), and ResetJointState(0.0, 0.0) produces 0.0.

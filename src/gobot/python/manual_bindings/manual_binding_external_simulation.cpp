@@ -205,12 +205,13 @@ public:
                 SimulationSnapshot snapshot;
                 snapshot.epoch = epoch;
                 snapshot.environments = contact_environments_;
+                const std::uint64_t episode = simulation != nullptr ? simulation->GetEpisodeId(0) : 0;
                 const std::uint64_t tick = simulation != nullptr ? simulation->GetFrameCount() : 0;
                 const double sim_time =
                         simulation != nullptr ? static_cast<double>(simulation->GetSimulationTime()) : 0.0;
                 snapshot.clocks.reserve(contact_environments_.size());
                 for (std::size_t i = 0; i < contact_environments_.size(); ++i) {
-                    snapshot.clocks.push_back({.tick = tick, .microstep = tick, .time = sim_time});
+                    snapshot.clocks.push_back({.episode = episode, .tick = tick, .microstep = tick, .time = sim_time});
                 }
                 snapshot.contacts = std::move(*decoded);
                 contact_frame_ = CaptureContactStateFrame(snapshot, transforms);

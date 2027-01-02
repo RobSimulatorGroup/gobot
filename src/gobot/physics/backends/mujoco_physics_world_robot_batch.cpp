@@ -1068,9 +1068,16 @@ bool MuJoCoPhysicsWorld::StepRobotBatch(const PhysicsRobotBatchStepRequest& requ
                                                          : 0;
                     const std::size_t count = std::min<std::size_t>(static_cast<std::size_t>(dimension), writable);
                     for (std::size_t value_index = 0; value_index < count; ++value_index) {
+                        RealType raw = static_cast<RealType>(
+                                data->sensordata[address + static_cast<int>(value_index)]);
+                        if (sensor_snapshot->type == PhysicsSensorType::Contact &&
+                            sensor_snapshot->min_threshold > 0.0 &&
+                            component.value_offset + value_index == 0 &&
+                            raw < sensor_snapshot->min_threshold) {
+                            raw = 0.0;
+                        }
                         arrays.sensor_values[(environment_index * sensor_count + sensor_index) * max_sensor_values +
-                                             component.value_offset + value_index] =
-                                static_cast<RealType>(data->sensordata[address + static_cast<int>(value_index)]);
+                                             component.value_offset + value_index] = raw;
                     }
                 }
             }

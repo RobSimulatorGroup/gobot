@@ -42,8 +42,15 @@ public:
             const PhysicsBundleContract& contract,
             PhysicsBundleVerificationReport* out_report = nullptr);
 
+    // Preserves compatible mechanical state and joint control targets while resetting
+    // the simulation and sensor sampling timeline to t = 0 and performing a fresh
+    // initial sensor sample. Disabled, unbound, or channel-incompatible sensors remain
+    // invalid. Unlike RestoreCheckpoint(), prior timestamps, sample counts, and noise
+    // state are intentionally discarded.
     virtual bool RestoreCompatibleState(const PhysicsSceneState& previous_state);
 
+    // Resets all configured environments in this world back to their authoritative
+    // initial state, clearing external forces and runtime attachments across all environments.
     virtual void Reset();
 
     virtual PhysicsStepResult Step(RealType delta_time);
@@ -54,6 +61,7 @@ public:
 
     virtual const PhysicsSceneState* GetEnvironmentState(std::size_t environment_index) const;
 
+    // Resets only `environment_index`, leaving all other environments completely untouched.
     virtual bool ResetEnvironment(std::size_t environment_index);
 
     virtual bool StepEnvironment(std::size_t environment_index, RealType delta_time);
@@ -163,11 +171,24 @@ public:
                                       const Vector3& point,
                                       const Vector3& force);
 
+    virtual bool SetEnvironmentLinkExternalForce(std::size_t environment_index,
+                                                 const std::string& robot_name,
+                                                 const std::string& link_name,
+                                                 const Vector3& point,
+                                                 const Vector3& force);
+
     virtual bool SetLinkSpringForce(const std::string& robot_name,
                                     const std::string& link_name,
                                     const Vector3& local_point,
                                     const Vector3& target_point,
                                     const Vector3& force_hint);
+
+    virtual bool SetEnvironmentLinkSpringForce(std::size_t environment_index,
+                                               const std::string& robot_name,
+                                               const std::string& link_name,
+                                               const Vector3& local_point,
+                                               const Vector3& target_point,
+                                               const Vector3& force_hint);
 
     virtual bool SetDeformableExternalForces(std::uint64_t stable_id,
                                              const std::vector<Vector3>& forces);
@@ -175,6 +196,8 @@ public:
     virtual void ClearDeformableExternalForces();
 
     virtual void ClearExternalForces();
+
+    virtual bool ClearEnvironmentExternalForces(std::size_t environment_index);
 
     virtual DynamicAttachmentPoolCapacity GetDynamicAttachmentPoolCapacity() const;
 
@@ -288,11 +311,14 @@ protected:
                                   const PhysicsSensorSnapshot& sensor_snapshot,
                                   const Affine3& parent_transform,
                                   RealType timestamp,
-                                  std::size_t environment_index = 0);
+                                  std::size_t environment_index = 0,
+                                  std::uint64_t sample_tick = 0,
+                                  bool force_resample = false);
 
     bool ShouldSampleSensor(const PhysicsSensorState& sensor_state,
                             const PhysicsSensorSnapshot& sensor_snapshot,
-                            RealType timestamp) const;
+                            RealType timestamp,
+                            bool force_resample = false) const;
 
     void ApplySensorNoise(PhysicsSensorState& sensor_state,
                           const PhysicsSensorSnapshot& sensor_snapshot,
@@ -301,7 +327,23 @@ protected:
 
     void UpdateSensorGlobalTransformsAndRaycastSensors(PhysicsSceneState& scene_state,
                                                        RealType timestamp,
-                                                       std::size_t environment_index = 0);
+                                                       std::size_t environment_index = 0,
+                                                       bool force_resample = false);
+
+    bool SetLinkExternalForceIn(std::vector<PhysicsExternalForce>& target_forces,
+                                const PhysicsSceneState& scene_state,
+                                const std::string& robot_name,
+                                const std::string& link_name,
+                                const Vector3& point,
+                                const Vector3& force);
+
+    bool SetLinkSpringForceIn(std::vector<PhysicsExternalForce>& target_forces,
+                              const PhysicsSceneState& scene_state,
+                              const std::string& robot_name,
+                              const std::string& link_name,
+                              const Vector3& local_point,
+                              const Vector3& target_point,
+                              const Vector3& force_hint);
 
     PhysicsJointState* FindJointState(const std::string& robot_name,
                                       const std::string& joint_name);
@@ -350,6 +392,8 @@ protected:
     bool ClearJointGainsIn(PhysicsSceneState& scene_state,
                            const std::string& robot_name,
                            const std::string& joint_name);
+
+    void RestoreCompatibleMechanicalState(const PhysicsSceneState& previous_state);
 
     PhysicsSceneState MakeSceneStateFromSnapshot() const;
 

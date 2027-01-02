@@ -52,14 +52,14 @@ public:
 
     bool Reset() override {
         ++reset_count;
-        if (asynchronous) {
+        if (reset_result && asynchronous) {
             ready = false;
             completion.reset();
         }
         if (reset_callback) {
             reset_callback();
         }
-        return true;
+        return reset_result;
     }
 
     void OnSessionClockEpochChanged(std::uint64_t session_clock_epoch) override {
@@ -121,6 +121,7 @@ public:
     std::vector<RealType> step_deltas;
     std::string last_error;
     bool step_result{true};
+    bool reset_result{true};
     bool sync_result{true};
     std::function<void()> reset_callback;
     std::function<void()> sync_callback;
@@ -3629,4 +3630,390 @@ TEST(TestSimulationServer, async_external_session_fixed_dt_survives_debug_visual
     EXPECT_NEAR(server.GetFixedTimeStep(), kUnderlyingDt, kEps);
     EXPECT_EQ(server.GetMaxSubSteps(), 6);
     Object::Delete(root);
+}
+
+TEST(TestSimulationServer, external_simulation_driver_episode_id_increments_on_sync_and_async_reset) {
+    using namespace gobot;
+
+    // 1. Synchronous ExternalSimulationDriver: episode increments on every successful Reset(),
+    //    never increments on failed Reset() or failed SyncScene().
+    {
+        SimulationServer sim(PhysicsBackendType::Null, false);
+        auto* root = Object::New<Node>();
+        auto driver = MakeRef<TestExternalSimulationDriver>();
+        ASSERT_NE(sim.BeginExternalSession(driver, root, static_cast<RealType>(0.002), 1), 0u);
+        EXPECT_EQ(sim.GetEpisodeId(0), 0u);
+
+        ASSERT_TRUE(sim.StepOnce()) << sim.GetLastError();
+        EXPECT_EQ(sim.GetEpisodeId(0), 0u);
+
+        ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+        EXPECT_EQ(driver->reset_count, 1);
+        EXPECT_EQ(sim.GetEpisodeId(0), 1u);
+
+        ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+        EXPECT_EQ(driver->reset_count, 2);
+        EXPECT_EQ(sim.GetEpisodeId(0), 2u);
+
+        // Failed driver->Reset() must NOT increment episode_id.
+        driver->reset_result = false;
+        driver->last_error = "injected sync reset failure";
+        EXPECT_FALSE(sim.Reset());
+        EXPECT_EQ(driver->reset_count, 3);
+        EXPECT_EQ(sim.GetEpisodeId(0), 2u);
+
+        // Failed driver->SyncScene() during Reset() must NOT increment episode_id.
+        driver->reset_result = true;
+        driver->sync_result = false;
+        driver->last_error = "injected sync scene failure";
+        EXPECT_FALSE(sim.Reset());
+        EXPECT_EQ(driver->reset_count, 4);
+        EXPECT_EQ(sim.GetEpisodeId(0), 2u);
+
+        // Subsequent successful Reset() increments 2 -> 3 and propagates episode_id == 3 on stepped frame.
+        driver->sync_result = true;
+        driver->last_error.clear();
+        ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+        EXPECT_EQ(sim.GetEpisodeId(0), 3u);
+
+        std::uint64_t observed_episode = 0;
+        bool callback_fired = false;
+        const auto cb_id = sim.SetFixedStepCompletedCallback(
+                [&](const std::shared_ptr<const SimulationStateFrame>& frame) {
+                    callback_fired = true;
+                    observed_episode = frame ? frame->episode_id : 999u;
+                });
+        ASSERT_NE(cb_id, 0u);
+        ASSERT_TRUE(sim.StepOnce()) << sim.GetLastError();
+        EXPECT_TRUE(callback_fired);
+        EXPECT_EQ(observed_episode, 3u);
+
+        sim.ClearWorld();
+        Object::Delete(root);
+    }
+
+    // 2. Asynchronous ExternalSimulationDriver: initial build completion keeps episode == 0,
+    //    successful async Reset() + completion increments episode, and failed Reset() / failed
+    //    completion / failed SyncScene() NEVER increment episode.
+    {
+        SimulationServer sim(PhysicsBackendType::Null, false);
+        auto* root = Object::New<Node>();
+        auto driver = MakeRef<TestExternalSimulationDriver>();
+        driver->asynchronous = true;
+        ASSERT_NE(sim.BeginExternalSession(driver, root, static_cast<RealType>(0.002), 1), 0u);
+        EXPECT_EQ(sim.GetEpisodeId(0), 0u);
+
+        // Initial install completion is NOT a reset -> episode remains 0.
+        driver->completion = ExternalSimulationCompletion{.step = {.completed = true}};
+        EXPECT_EQ(sim.AdvanceRealtime(0), 0);
+        EXPECT_EQ(sim.GetEpisodeId(0), 0u);
+
+        // Normal async step keeps episode == 0.
+        ASSERT_TRUE(sim.RequestStep()) << sim.GetLastError();
+        driver->completion = ExternalSimulationCompletion{
+                .step = {.completed = true, .advanced_time = static_cast<RealType>(0.002)},
+                .tick = 1,
+                .simulation_time = static_cast<RealType>(0.002),
+                .physics_step = true};
+        EXPECT_EQ(sim.AdvanceRealtime(0), 1);
+        EXPECT_EQ(sim.GetEpisodeId(0), 0u);
+
+        // Async Reset #1: pending before completion, increments 0 -> 1 upon successful completion.
+        ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+        EXPECT_EQ(sim.GetEpisodeId(0), 0u);
+        driver->completion = ExternalSimulationCompletion{.step = {.completed = true}};
+        EXPECT_EQ(sim.AdvanceRealtime(0), 0);
+        EXPECT_EQ(sim.GetEpisodeId(0), 1u);
+
+        // Async Reset #2: increments 1 -> 2 upon completion.
+        ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+        driver->completion = ExternalSimulationCompletion{.step = {.completed = true}};
+        EXPECT_EQ(sim.AdvanceRealtime(0), 0);
+        EXPECT_EQ(sim.GetEpisodeId(0), 2u);
+
+        // Immediate driver->Reset() failure must NOT increment episode_id.
+        driver->reset_result = false;
+        driver->last_error = "injected async reset reject";
+        EXPECT_FALSE(sim.Reset());
+        EXPECT_EQ(sim.GetEpisodeId(0), 2u);
+
+        // Worker-side async reset completion failure must NOT increment episode_id.
+        driver->reset_result = true;
+        driver->last_error.clear();
+        ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+        driver->completion = ExternalSimulationCompletion{
+                .step = {.completed = false, .state_valid = false, .error = "injected async reset crash"}};
+        EXPECT_EQ(sim.AdvanceRealtime(0), 0);
+        EXPECT_TRUE(sim.IsFaulted());
+        EXPECT_EQ(sim.GetEpisodeId(0), 2u);
+
+        // Async reset completion whose SyncScene() fails must NOT increment episode_id.
+        ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+        driver->sync_result = false;
+        driver->last_error = "injected async sync failure";
+        driver->completion = ExternalSimulationCompletion{.step = {.completed = true}};
+        EXPECT_EQ(sim.AdvanceRealtime(0), 0);
+        EXPECT_TRUE(sim.IsFaulted());
+        EXPECT_EQ(sim.GetEpisodeId(0), 2u);
+
+        // Recovery async Reset() succeeds -> episode increments 2 -> 3 and propagates on next step.
+        driver->sync_result = true;
+        driver->last_error.clear();
+        ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+        driver->completion = ExternalSimulationCompletion{.step = {.completed = true}};
+        EXPECT_EQ(sim.AdvanceRealtime(0), 0);
+        EXPECT_FALSE(sim.IsFaulted());
+        EXPECT_EQ(sim.GetEpisodeId(0), 3u);
+
+        std::uint64_t observed_episode = 0;
+        bool callback_fired = false;
+        ASSERT_NE(sim.SetFixedStepCompletedCallback(
+                          [&](const std::shared_ptr<const SimulationStateFrame>& frame) {
+                              callback_fired = true;
+                              observed_episode = frame ? frame->episode_id : 999u;
+                          }),
+                  0u);
+        ASSERT_TRUE(sim.RequestStep()) << sim.GetLastError();
+        driver->completion = ExternalSimulationCompletion{
+                .step = {.completed = true, .advanced_time = static_cast<RealType>(0.002)},
+                .tick = 1,
+                .simulation_time = static_cast<RealType>(0.002),
+                .physics_step = true};
+        EXPECT_EQ(sim.AdvanceRealtime(0), 1);
+        EXPECT_TRUE(callback_fired);
+        EXPECT_EQ(observed_episode, 3u);
+
+        sim.ClearWorld();
+        Object::Delete(root);
+    }
+}
+
+TEST(TestSimulationServer, external_contact_and_state_frame_propagates_non_unit_microstep_clocks) {
+    using namespace gobot;
+
+    // 1. Direct CaptureContactStateFrame clock propagation: non-1:1 microstep & legacy fallback.
+    {
+        SimulationSnapshot snap;
+        snap.epoch = 7u;
+        snap.clocks.push_back({.episode = 2u, .tick = 3u, .microstep = 12u, .time = 0.006});
+        auto frame = CaptureContactStateFrame(snap);
+        ASSERT_TRUE(frame);
+        EXPECT_EQ(frame->epoch, 7u);
+        EXPECT_EQ(frame->episode_id, 2u);
+        EXPECT_EQ(frame->tick, 3u);
+        EXPECT_EQ(frame->control_tick, 3u);
+        EXPECT_EQ(frame->physics_tick, 12u);
+        EXPECT_EQ(frame->state.physics_tick, 12u);
+        EXPECT_DOUBLE_EQ(frame->simulation_time, 0.006);
+        EXPECT_DOUBLE_EQ(frame->state.simulation_time_s, 0.006);
+        EXPECT_FALSE(frame->has_full_physics_state);
+        EXPECT_TRUE(frame->has_contact_state);
+
+        SimulationSnapshot legacy_snap;
+        legacy_snap.epoch = 7u;
+        legacy_snap.clocks.push_back({.episode = 0u, .tick = 3u, .microstep = 0u, .time = 0.006});
+        auto legacy_frame = CaptureContactStateFrame(legacy_snap);
+        ASSERT_TRUE(legacy_frame);
+        EXPECT_EQ(legacy_frame->tick, 3u);
+        EXPECT_EQ(legacy_frame->control_tick, 3u);
+        EXPECT_EQ(legacy_frame->physics_tick, 3u);
+        EXPECT_EQ(legacy_frame->state.physics_tick, 3u);
+    }
+
+    // 2. Synchronous ExternalSimulationDriver with tick:microstep = 1:4 before and after Reset():
+    //    both FixedStepCompleted callback and direct CaptureStateFrame() agree on all clocks.
+    {
+        SimulationServer sim(PhysicsBackendType::Null, false);
+        auto* root = Object::New<Node>();
+        auto driver = MakeRef<TestExternalSimulationDriver>();
+        ASSERT_NE(sim.BeginExternalSession(driver, root, static_cast<RealType>(0.002), 1), 0u);
+
+        for (std::uint64_t ep = 0; ep < 2; ++ep) {
+            if (ep > 0) {
+                ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+            }
+            ASSERT_EQ(sim.GetEpisodeId(0), ep);
+            for (std::uint64_t step = 1; step <= 2; ++step) {
+                SimulationSnapshot snap;
+                snap.epoch = sim.GetSessionClockEpoch();
+                snap.clocks.push_back({.episode = ep,
+                                       .tick = step,
+                                       .microstep = step * 4u,
+                                       .time = static_cast<double>(step) * 0.002});
+                SimulationContact contact;
+                contact.body.robot_name = "bot";
+                contact.body.link_name = "foot";
+                contact.normal = {0.0, 0.0, 1.0};
+                contact.force = {0.0, 0.0, 20.0};
+                snap.contacts.push_back(contact);
+                driver->frame = CaptureContactStateFrame(snap);
+
+                std::shared_ptr<const SimulationStateFrame> seen;
+                ASSERT_NE(sim.SetFixedStepCompletedCallback(
+                                  [&](const std::shared_ptr<const SimulationStateFrame>& f) { seen = f; },
+                                  true),
+                          0u);
+                ASSERT_TRUE(sim.StepOnce()) << sim.GetLastError();
+                ASSERT_TRUE(seen);
+                EXPECT_FALSE(seen->has_full_physics_state);
+                EXPECT_TRUE(seen->has_contact_state);
+                EXPECT_EQ(seen->state.contacts.size(), 1u);
+                EXPECT_EQ(seen->episode_id, ep);
+                EXPECT_EQ(seen->tick, step);
+                EXPECT_EQ(seen->control_tick, step);
+                EXPECT_EQ(seen->physics_tick, step * 4u);
+                EXPECT_EQ(seen->state.physics_tick, step * 4u);
+                EXPECT_NEAR(seen->simulation_time, static_cast<RealType>(step) * 0.002, 1.0e-12);
+
+                const auto direct = sim.CaptureStateFrame();
+                ASSERT_TRUE(direct);
+                EXPECT_EQ(direct->epoch, seen->epoch);
+                EXPECT_EQ(direct->episode_id, seen->episode_id);
+                EXPECT_EQ(direct->tick, seen->tick);
+                EXPECT_EQ(direct->control_tick, seen->control_tick);
+                EXPECT_EQ(direct->physics_tick, seen->physics_tick);
+                EXPECT_EQ(direct->state.physics_tick, seen->state.physics_tick);
+                EXPECT_NEAR(direct->simulation_time, seen->simulation_time, 1.0e-12);
+            }
+        }
+
+        sim.ClearWorld();
+        Object::Delete(root);
+    }
+
+    // 3. Asynchronous ExternalSimulationDriver with tick=1, microstep=4 before and after Reset().
+    {
+        SimulationServer sim(PhysicsBackendType::Null, false);
+        auto* root = Object::New<Node>();
+        auto driver = MakeRef<TestExternalSimulationDriver>();
+        driver->asynchronous = true;
+        ASSERT_NE(sim.BeginExternalSession(driver, root, static_cast<RealType>(0.002), 1), 0u);
+
+        driver->completion = ExternalSimulationCompletion{.step = {.completed = true}};
+        EXPECT_EQ(sim.AdvanceRealtime(0), 0);
+        ASSERT_EQ(sim.GetEpisodeId(0), 0u);
+
+        for (std::uint64_t ep = 0; ep < 2; ++ep) {
+            if (ep > 0) {
+                ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+                driver->completion = ExternalSimulationCompletion{.step = {.completed = true}};
+                EXPECT_EQ(sim.AdvanceRealtime(0), 0);
+                ASSERT_EQ(sim.GetEpisodeId(0), ep);
+            }
+
+            std::shared_ptr<const SimulationStateFrame> seen;
+            ASSERT_NE(sim.SetFixedStepCompletedCallback(
+                              [&](const std::shared_ptr<const SimulationStateFrame>& f) { seen = f; },
+                              true),
+                      0u);
+            ASSERT_TRUE(sim.RequestStep()) << sim.GetLastError();
+
+            SimulationSnapshot snap;
+            snap.epoch = sim.GetSessionClockEpoch();
+            snap.clocks.push_back({.episode = ep, .tick = 1u, .microstep = 4u, .time = 0.002});
+            SimulationContact contact;
+            contact.body.robot_name = "bot";
+            contact.body.link_name = "foot";
+            contact.normal = {0.0, 0.0, 1.0};
+            contact.force = {0.0, 0.0, 15.0};
+            snap.contacts.push_back(contact);
+            driver->frame = CaptureContactStateFrame(snap);
+            driver->completion = ExternalSimulationCompletion{
+                    .step = {.completed = true, .advanced_time = static_cast<RealType>(0.002)},
+                    .tick = 1u,
+                    .simulation_time = static_cast<RealType>(0.002),
+                    .physics_step = true};
+
+            EXPECT_EQ(sim.AdvanceRealtime(0), 1);
+            ASSERT_TRUE(seen);
+            EXPECT_TRUE(seen->has_contact_state);
+            EXPECT_EQ(seen->episode_id, ep);
+            EXPECT_EQ(seen->tick, 1u);
+            EXPECT_EQ(seen->control_tick, 1u);
+            EXPECT_EQ(seen->physics_tick, 4u);
+            EXPECT_EQ(seen->state.physics_tick, 4u);
+
+            const auto direct = sim.CaptureStateFrame();
+            ASSERT_TRUE(direct);
+            EXPECT_EQ(direct->episode_id, seen->episode_id);
+            EXPECT_EQ(direct->tick, seen->tick);
+            EXPECT_EQ(direct->control_tick, seen->control_tick);
+            EXPECT_EQ(direct->physics_tick, seen->physics_tick);
+            EXPECT_EQ(direct->state.physics_tick, seen->state.physics_tick);
+        }
+
+        sim.ClearWorld();
+        Object::Delete(root);
+    }
+
+    // 4. Legacy external drivers omitting physics_tick / control_tick / episode_id retain safe
+    //    fallback (both fast-path on ep=0 and normalized path on ep=1), and drivers populating
+    //    only state.physics_tick preserve that count consistently across callback & CaptureStateFrame().
+    {
+        SimulationServer sim(PhysicsBackendType::Null, false);
+        auto* root = Object::New<Node>();
+        auto driver = MakeRef<TestExternalSimulationDriver>();
+        ASSERT_NE(sim.BeginExternalSession(driver, root, static_cast<RealType>(0.002), 1), 0u);
+
+        auto make_legacy_frame = [&](std::uint64_t epoch, std::uint64_t tick, std::uint64_t state_ptick) {
+            auto f = std::make_shared<SimulationStateFrame>();
+            f->epoch = epoch;
+            f->tick = tick;
+            f->simulation_time = static_cast<RealType>(tick) * 0.002;
+            f->step = {.completed = true, .advanced_time = static_cast<RealType>(0.002)};
+            f->has_full_physics_state = true;
+            f->has_contact_state = false;
+            f->state.physics_tick = state_ptick;
+            // Deliberately leave episode_id = 0, physics_tick = 0, control_tick = 0.
+            return f;
+        };
+
+        // ep=0, legacy frame with all new clock fields 0 -> must NOT slip past fast path with 0s.
+        driver->frame = make_legacy_frame(sim.GetSessionClockEpoch(), 1u, 0u);
+        std::shared_ptr<const SimulationStateFrame> seen;
+        ASSERT_NE(sim.SetFixedStepCompletedCallback(
+                          [&](const std::shared_ptr<const SimulationStateFrame>& f) { seen = f; },
+                          false),
+                  0u);
+        ASSERT_TRUE(sim.StepOnce()) << sim.GetLastError();
+        ASSERT_TRUE(seen);
+        EXPECT_EQ(seen->episode_id, 0u);
+        EXPECT_EQ(seen->tick, 1u);
+        EXPECT_EQ(seen->control_tick, 1u);
+        EXPECT_EQ(seen->physics_tick, 1u);
+        EXPECT_EQ(seen->state.physics_tick, 1u);
+        {
+            const auto direct = sim.CaptureStateFrame();
+            ASSERT_TRUE(direct);
+            EXPECT_EQ(direct->episode_id, 0u);
+            EXPECT_EQ(direct->control_tick, 1u);
+            EXPECT_EQ(direct->physics_tick, 1u);
+            EXPECT_EQ(direct->state.physics_tick, 1u);
+        }
+
+        // After Reset (ep=1): legacy frame omitting episode_id and populating only state.physics_tick=6.
+        ASSERT_TRUE(sim.Reset()) << sim.GetLastError();
+        ASSERT_EQ(sim.GetEpisodeId(0), 1u);
+        driver->frame = make_legacy_frame(sim.GetSessionClockEpoch(), 1u, 6u);
+        seen.reset();
+        ASSERT_TRUE(sim.StepOnce()) << sim.GetLastError();
+        ASSERT_TRUE(seen);
+        EXPECT_EQ(seen->episode_id, 1u);
+        EXPECT_EQ(seen->tick, 1u);
+        EXPECT_EQ(seen->control_tick, 1u);
+        EXPECT_EQ(seen->physics_tick, 6u);
+        EXPECT_EQ(seen->state.physics_tick, 6u);
+        {
+            const auto direct = sim.CaptureStateFrame();
+            ASSERT_TRUE(direct);
+            EXPECT_EQ(direct->episode_id, 1u);
+            EXPECT_EQ(direct->tick, 1u);
+            EXPECT_EQ(direct->control_tick, 1u);
+            EXPECT_EQ(direct->physics_tick, 6u);
+            EXPECT_EQ(direct->state.physics_tick, 6u);
+        }
+
+        sim.ClearWorld();
+        Object::Delete(root);
+    }
 }

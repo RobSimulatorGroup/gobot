@@ -58,6 +58,11 @@ struct SimulationEnvironmentClock {
     std::uint64_t microstep{0};
     double time{0};
     bool faulted{false};
+
+    [[nodiscard]] constexpr std::uint64_t episode_id() const noexcept { return episode; }
+    [[nodiscard]] constexpr std::uint64_t control_tick() const noexcept { return tick; }
+    [[nodiscard]] constexpr std::uint64_t physics_tick() const noexcept { return microstep; }
+    [[nodiscard]] constexpr double simulation_time_s() const noexcept { return time; }
 };
 
 class SimulationExecutor {

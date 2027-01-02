@@ -1962,6 +1962,21 @@ struct PhysicsSensorRaycastHit {
     std::string terrain_name;
 };
 
+enum class PhysicsSensorTimingDomain : std::uint8_t {
+    // All channels represent instantaneous state at `state_time_s` (e.g. RayCast, AngularMomentum).
+    CurrentState = 0,
+    // All channels represent completed-step interval dynamics over
+    // `[dynamics_interval_start_time_s, dynamics_interval_end_time_s]` (or instantaneous
+    // forward `[t, t]` immediately after Build/Reset/state-teleport), e.g. ContactSensor3D.
+    CompletedStepInterval = 1,
+    // Kinematic channels (`orientation`, `angular_velocity`, `linear_velocity`) represent
+    // instantaneous state at `state_time_s`, while dynamics/acceleration channels
+    // (`linear_acceleration`) represent completed-step dynamics over
+    // `[dynamics_interval_start_time_s, dynamics_interval_end_time_s]` (or `[t, t]` on
+    // instantaneous forward), e.g. IMUSensor3D.
+    MixedStateAndStepDynamics = 2,
+};
+
 struct PhysicsSensorState {
     std::string robot_name;
     std::string link_name;
@@ -1979,6 +1994,14 @@ struct PhysicsSensorState {
     std::vector<std::string> channel_names;
     RealType timestamp{0.0};
     std::uint64_t sample_count{0};
+    // Canonical sampling and physical measurement timing contract (appended at tail).
+    std::uint64_t sample_tick{0};
+    RealType sample_time_s{0.0};
+    bool valid{false};
+    PhysicsSensorTimingDomain timing_domain{PhysicsSensorTimingDomain::CurrentState};
+    RealType state_time_s{0.0};
+    RealType dynamics_interval_start_time_s{0.0};
+    RealType dynamics_interval_end_time_s{0.0};
 };
 
 struct PhysicsExternalForce {
@@ -2035,6 +2058,19 @@ struct PhysicsSceneState {
     std::size_t total_joint_count{0};
     std::size_t total_sensor_count{0};
     std::size_t total_deformable_count{0};
+    // Canonical physics clock and dynamics measurement interval (appended at tail):
+    // - `physics_tick` and `simulation_time_s` identify the current state observation time t_curr.
+    // - When `has_step_interval` is true, completed-step dynamics quantities (contacts,
+    //   normal_impulse, attachment pad wrenches, joint efforts, ContactSensor3D, and
+    //   IMUSensor3D linear_acceleration) correspond to the last integrated interval
+    //   `[dynamics_interval_start_time_s, dynamics_interval_end_time_s]`.
+    // - When `has_step_interval` is false (immediately after Build/Reset/state-teleport),
+    //   all state and dynamics quantities come from instantaneous forward evaluation at `[t, t]`.
+    std::uint64_t physics_tick{0};
+    RealType simulation_time_s{0.0};
+    bool has_step_interval{false};
+    RealType dynamics_interval_start_time_s{0.0};
+    RealType dynamics_interval_end_time_s{0.0};
 };
 
 struct PhysicsGeneralizedLinkPose {
@@ -2117,6 +2153,7 @@ private:
     RealType fixed_time_step_{0.0};
     std::vector<PhysicsSceneState> scene_states_;
     std::vector<PhysicsExternalForce> external_forces_;
+    std::vector<std::vector<PhysicsExternalForce>> env_external_forces_;
     std::vector<PhysicsDeformableExternalForces> deformable_external_forces_;
     std::vector<std::vector<double>> backend_states_;
     std::vector<std::vector<std::uint8_t>> backend_state_blobs_;

@@ -205,13 +205,28 @@ public:
                               const Vector3& point,
                               const Vector3& force) override;
 
+    bool SetEnvironmentLinkExternalForce(std::size_t environment_index,
+                                         const std::string& robot_name,
+                                         const std::string& link_name,
+                                         const Vector3& point,
+                                         const Vector3& force) override;
+
     bool SetLinkSpringForce(const std::string& robot_name,
                             const std::string& link_name,
                             const Vector3& local_point,
                             const Vector3& target_point,
                             const Vector3& force_hint) override;
 
+    bool SetEnvironmentLinkSpringForce(std::size_t environment_index,
+                                       const std::string& robot_name,
+                                       const std::string& link_name,
+                                       const Vector3& local_point,
+                                       const Vector3& target_point,
+                                       const Vector3& force_hint) override;
+
     void ClearExternalForces() override;
+
+    bool ClearEnvironmentExternalForces(std::size_t environment_index) override;
 
     DynamicAttachmentPoolCapacity GetDynamicAttachmentPoolCapacity() const override;
 
@@ -334,11 +349,17 @@ private:
 
     void ApplyControlsToMuJoCo(std::size_t environment_index, RealType delta_time);
 
+    void ApplyControlsToMuJoCoInternal(std::size_t environment_index,
+                                       RealType delta_time,
+                                       bool advance_controller_state);
+
     void ApplyExternalForcesToMuJoCo(std::size_t environment_index);
 
     void FreeModel();
 
-    void SyncStateFromMuJoCo(std::size_t environment_index);
+    void SyncStateFromMuJoCo(std::size_t environment_index, bool force_sensor_resample = false);
+
+    void WriteStateToMuJoCoBuffers(std::size_t environment_index);
 
     void SyncStateToMuJoCo(std::size_t environment_index);
 
@@ -346,7 +367,13 @@ private:
 
     void SyncContactsFromMuJoCo(std::size_t environment_index);
 
-    void SyncSensorsFromMuJoCo(std::size_t environment_index);
+    void SyncSensorsFromMuJoCo(std::size_t environment_index, bool force_sensor_resample = false);
+
+    bool HasEnabledBatchSensors() const;
+
+    bool HasAnySensorDueForEnvironment(std::size_t environment_index) const;
+
+    void SyncSensorsForBatchTick(std::size_t environment_index);
 
     void SyncDynamicAttachmentsFromMuJoCo(std::size_t environment_index);
 
@@ -478,6 +505,14 @@ private:
         std::vector<MuJoCoSensorComponentBinding> components;
     };
 
+    struct MuJoCoRaycastSensorBinding {
+        bool is_loose{false};
+        std::size_t robot_index{0};
+        std::size_t sensor_index{0};
+        int parent_body_id{-1};
+        std::size_t parent_link_index{0};
+    };
+
     struct MuJoCoAttachmentPadBinding {
         std::size_t pad_state_index{0};
         std::size_t robot_index{0};
@@ -546,6 +581,7 @@ private:
     void* model_{nullptr};
     std::unique_ptr<mujoco_detail::MuJoCoBatch> batch_runtime_;
     std::vector<PhysicsSceneState> environment_states_;
+    std::vector<std::vector<PhysicsExternalForce>> env_external_forces_;
     std::vector<std::vector<PhysicsContactState>> env_contact_recycle_pools_;
     std::vector<MuJoCoRobotBinding> robot_bindings_;
     std::vector<MuJoCoJointBinding> joint_bindings_;
@@ -554,6 +590,7 @@ private:
     std::vector<MuJoCoShapeBinding> shape_bindings_;
     std::vector<int> geom_id_to_shape_binding_;
     std::vector<MuJoCoSensorBinding> sensor_bindings_;
+    std::vector<MuJoCoRaycastSensorBinding> raycast_sensor_bindings_;
     std::unordered_map<std::string, int> link_body_id_lookup_;
     std::vector<MuJoCoAttachmentPadBinding> attachment_pad_bindings_;
     std::vector<std::vector<MuJoCoAttachmentPadRuntimeSlot>> env_attachment_pads_;
@@ -565,7 +602,7 @@ private:
     bool has_bundle_initial_state_{false};
     std::vector<double> bundle_initial_qpos_;
     std::vector<double> bundle_initial_qvel_;
-    std::vector<double> bundle_initial_ctrl_;
+    std::vector<double> authoritative_initial_ctrl_;
 
 #endif
 };
