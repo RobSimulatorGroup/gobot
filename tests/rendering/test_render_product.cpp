@@ -466,6 +466,30 @@ TEST(RenderProduct, gpu_numeric_guard_categories_and_aces_overflow_safety) {
         EXPECT_NEAR(transformed.z(), 0.0f, 1.0e-5f);
     }
 
+    // Orthogonal/uniform-scale fast path (including reflections) and near-orthogonal
+    // FullPivLU fallback must match exact inverse-transpose to float32 precision.
+    {
+        const Matrix3 rot = AngleAxis(0.63, Vector3{1.0, 2.0, -0.5}.normalized()).toRotationMatrix();
+        const std::array<Vector3, 4> diag_cases = {
+                Vector3{1.0, 1.0, 1.0},
+                Vector3{-2.5, -2.5, -2.5},
+                Vector3{3.0, 3.0, -3.0},
+                Vector3{1.0, 1.0 + 1.0e-5, 1.0},
+        };
+        for (const Vector3& diag : diag_cases) {
+            Matrix4 m = Matrix4::Identity();
+            m.block<3, 3>(0, 0) = rot * diag.asDiagonal();
+            const Eigen::Matrix3f actual = ComputeSafeNormalMatrix3(m);
+            const Eigen::Matrix3f expected =
+                    m.block<3, 3>(0, 0).cast<double>().inverse().transpose().cast<float>();
+            EXPECT_TRUE(actual.allFinite());
+            EXPECT_TRUE(actual.isApprox(expected, 1.0e-5f))
+                    << "diag=(" << diag.transpose() << ")\nactual:\n"
+                    << actual << "\nexpected:\n"
+                    << expected;
+        }
+    }
+
     // Non-uniform scales including (10000, 0.005, 0.005) (normalized det = 2.5e-13)
     // and negative reflection scale must preserve exact normal directions and sign.
     const Matrix3 rot_x30 = AngleAxis(Math_PI / 6.0, Vector3::UnitX()).toRotationMatrix();
@@ -560,12 +584,14 @@ TEST(RenderProduct, gpu_numeric_guard_categories_and_aces_overflow_safety) {
         EXPECT_NEAR(safe_dir_mat(1, 0), 1.0f, 1.0e-6f);
         EXPECT_NEAR(safe_dir_mat(2, 2), 1.0f, 1.0e-6f);
 
-        for (const double extreme_scale : {1.0e100, 1.0e-100}) {
+        for (const double extreme_scale : {1.0e100, 1.0e200, 1.0e-100}) {
             Matrix4 scaled_model = Matrix4::Identity();
             scaled_model.block<3, 3>(0, 0) =
                     AngleAxis(Math_PI * 0.5, Vector3::UnitZ()).toRotationMatrix() *
                     static_cast<RealType>(extreme_scale);
+            std::feclearexcept(FE_ALL_EXCEPT);
             const Eigen::Matrix3f normal_mat = ComputeSafeNormalMatrix3(scaled_model);
+            EXPECT_EQ(std::fetestexcept(FE_OVERFLOW), 0) << "extreme_scale=" << extreme_scale;
             EXPECT_TRUE(normal_mat.allFinite());
             const Eigen::Vector3f transformed =
                     (normal_mat * Eigen::Vector3f{1.0f, 0.0f, 0.0f}).normalized();

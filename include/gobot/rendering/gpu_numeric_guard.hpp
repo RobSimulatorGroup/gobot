@@ -290,6 +290,30 @@ template <int Rows, int Cols>
     if (!linear_d.allFinite()) {
         return Eigen::Matrix3f::Identity();
     }
+    // Fast path for rigid / uniformly scaled (including reflected) transforms
+    // where A^T A = s^2 I with s in (1e-6, 1e6), well inside float32 normal
+    // range [kMinGpuRescaleThreshold, kMaxGpuMatrixEntry]. Checking max_abs
+    // first avoids squaring extreme scales (e.g. 1e200) and triggering FE_OVERFLOW.
+    const double linear_max_abs = linear_d.cwiseAbs().maxCoeff();
+    if (linear_max_abs > 1.0e-6 && linear_max_abs < 1.0e6) {
+        const Eigen::Vector3d c0 = linear_d.col(0);
+        const Eigen::Vector3d c1 = linear_d.col(1);
+        const Eigen::Vector3d c2 = linear_d.col(2);
+        const double n0 = c0.squaredNorm();
+        const double n1 = c1.squaredNorm();
+        const double n2 = c2.squaredNorm();
+        if (n0 > 1.0e-12 && n0 < 1.0e12) {
+            const double tol = 1.0e-12 * n0;
+            if (std::abs(n1 - n0) <= tol && std::abs(n2 - n0) <= tol &&
+                std::abs(c0.dot(c1)) <= tol && std::abs(c0.dot(c2)) <= tol &&
+                std::abs(c1.dot(c2)) <= tol) {
+                const Eigen::Matrix3d fast_inv_t = linear_d * (1.0 / n0);
+                if (fast_inv_t.allFinite()) {
+                    return fast_inv_t.cast<float>();
+                }
+            }
+        }
+    }
     // Column-equilibrate linear_d = equilibrated * diag(col_scales) so valid
     // non-uniform scales (e.g. (10000, 0.005, 0.005)) or extreme uniform scales
     // (1e100 / 1e-100) do not artificially collapse determinant/pivot checks.
