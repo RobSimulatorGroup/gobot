@@ -1765,8 +1765,8 @@ SceneWorkflowInfoReport SceneBundleWorkflow::GetWorkflowInfo() {
     report.capabilities.info = true;
     report.capabilities.strict_f64_export = true;
     report.capabilities.strict_f64_validate = true;
-    report.capabilities.f32_preview_export = true;
-    report.capabilities.f32_preview_validate = true;
+    report.capabilities.f32_preview_export = false;
+    report.capabilities.f32_preview_validate = false;
     report.capabilities.verify_bundle = true;
     report.capabilities.verify_bundle_against_project = true;
     report.capabilities.verify_f64_bundle = true;

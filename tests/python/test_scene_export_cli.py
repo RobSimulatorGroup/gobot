@@ -248,8 +248,95 @@ def test_live_native_binary_info_if_configured() -> None:
     assert doc["real_t_bytes"] == 8
     assert isinstance(doc["mujoco_enabled"], bool)
     assert doc["capabilities"]["strict_f64_export"] is True
+    assert doc["capabilities"]["strict_f64_validate"] is True
+    assert doc["capabilities"]["f32_preview_export"] is False
+    assert doc["capabilities"]["f32_preview_validate"] is False
+    assert doc["capabilities"]["verify_bundle"] is True
     assert doc["capabilities"]["verify_f64_bundle"] is True
+    assert doc["capabilities"]["diff_bundles"] is True
     assert doc["capabilities"]["diff_f64_bundle"] is True
+
+    # Legacy --allow-f32 on export & validate remains accepted while always producing f64 bundles.
+    cartpole_project = ROOT / "examples" / "cartpole"
+    if (cartpole_project / "cartpole.jscn").is_file():
+        with tempfile.TemporaryDirectory() as temp:
+            bundle_dir = Path(temp) / "cartpole_allow_f32_bundle"
+            export_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-m",
+                    "gobot_cli.scene_export",
+                    "export",
+                    "--project",
+                    os.fspath(cartpole_project),
+                    "--scene",
+                    "res://cartpole.jscn",
+                    "--out",
+                    os.fspath(bundle_dir),
+                    "--allow-f32",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            assert export_proc.returncode == 0, export_proc.stderr
+            export_doc = json.loads(export_proc.stdout)
+            assert export_doc["ok"] is True
+            assert export_doc["build_real_precision"] == "f64"
+            assert export_doc["allow_f32_preview"] is False
+
+            manifest = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
+            assert manifest["build_real_precision"] == "f64"
+            assert manifest["allow_f32_preview"] is False
+
+            verify_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-m",
+                    "gobot_cli.scene_export",
+                    "verify-bundle",
+                    "--bundle",
+                    os.fspath(bundle_dir),
+                    "--against-project",
+                    os.fspath(cartpole_project),
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            assert verify_proc.returncode == 0, verify_proc.stderr
+            verify_doc = json.loads(verify_proc.stdout)
+            assert verify_doc["ok"] is True
+            assert verify_doc["build_real_precision"] == "f64"
+            assert verify_doc["allow_f32_preview"] is False
+
+            validate_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-m",
+                    "gobot_cli.scene_export",
+                    "validate",
+                    "--project",
+                    os.fspath(cartpole_project),
+                    "--scene",
+                    "res://cartpole.jscn",
+                    "--allow-f32",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            assert validate_proc.returncode == 0, validate_proc.stderr
+            validate_doc = json.loads(validate_proc.stdout)
+            assert validate_doc["ok"] is True
+            assert validate_doc["build_real_precision"] == "f64"
+            assert validate_doc["allow_f32_preview"] is False
 
 
 def main() -> None:

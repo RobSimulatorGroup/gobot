@@ -1026,6 +1026,70 @@ TEST(TestSceneBundleWorkflow, cli_subcommands_exit_codes_and_pure_json_stdout) {
         EXPECT_TRUE(doc.at("ok").get<bool>());
         EXPECT_EQ(doc.at("passed_count").get<std::uint64_t>(), 2u);
     }
+
+    // Legacy --allow-f32 on export, validate, and batch export remains accepted for CLI compatibility
+    // while always producing strict f64 bundles (allow_f32_preview=false).
+    const std::filesystem::path b1_allow_f32 = project.dir / "b1_allow_f32";
+    {
+        auto [rc, doc] = run_cli("validate --project \"" + project.dir.string() + "\" --scene \"" + s1 +
+                                 "\" --allow-f32");
+        EXPECT_EQ(rc, 0);
+        EXPECT_TRUE(doc.at("ok").get<bool>());
+        EXPECT_EQ(doc.at("build_real_precision").get<std::string>(), "f64");
+        EXPECT_FALSE(doc.at("allow_f32_preview").get<bool>());
+    }
+    {
+        auto [rc, doc] = run_cli("export --project \"" + project.dir.string() + "\" --scene \"" + s1 +
+                                 "\" --out \"" + b1_allow_f32.string() + "\" --allow-f32");
+        EXPECT_EQ(rc, 0);
+        EXPECT_TRUE(doc.at("ok").get<bool>());
+        EXPECT_EQ(doc.at("build_real_precision").get<std::string>(), "f64");
+        EXPECT_FALSE(doc.at("allow_f32_preview").get<bool>());
+
+        const Json manifest = Json::parse(ReadFileBytes(b1_allow_f32 / "manifest.json"));
+        EXPECT_EQ(manifest.at("build_real_precision").get<std::string>(), "f64");
+        EXPECT_FALSE(manifest.at("allow_f32_preview").get<bool>());
+
+        const Json desc = Json::parse(ReadFileBytes(b1_allow_f32 / "scene_descriptor.v1.json"));
+        EXPECT_EQ(desc.at("provenance").at("build_real_precision").get<std::string>(), "f64");
+        EXPECT_FALSE(desc.at("provenance").at("allow_f32_preview").get<bool>());
+    }
+    {
+        auto [rc, doc] = run_cli("verify-bundle --bundle \"" + b1_allow_f32.string() +
+                                 "\" --against-project \"" + project.dir.string() + "\"");
+        EXPECT_EQ(rc, 0);
+        EXPECT_TRUE(doc.at("ok").get<bool>());
+        EXPECT_EQ(doc.at("build_real_precision").get<std::string>(), "f64");
+        EXPECT_FALSE(doc.at("allow_f32_preview").get<bool>());
+    }
+    const std::filesystem::path batch_allow_cat = project.dir / "catalog_allow_f32.json";
+    Json allow_cat = {
+            {"schema_version", 1},
+            {"project_root", "."},
+            {"default_export_options", {{"require_double_precision", true}}},
+            {"scenes", Json::array({
+                    {{"id", "s1"}, {"scene", s1}, {"bundle_dir", "b1_batch_allow_f32"}},
+            })},
+    };
+    WriteFileBytes(batch_allow_cat, allow_cat.dump(2) + "\n");
+    {
+        auto [rc, doc] = run_cli("batch --catalog \"" + batch_allow_cat.string() +
+                                 "\" --mode export --allow-f32");
+        EXPECT_EQ(rc, 0);
+        EXPECT_TRUE(doc.at("ok").get<bool>());
+        EXPECT_EQ(doc.at("passed_count").get<std::uint64_t>(), 1u);
+
+        const std::filesystem::path batch_bundle = project.dir / "b1_batch_allow_f32";
+        const Json manifest = Json::parse(ReadFileBytes(batch_bundle / "manifest.json"));
+        EXPECT_EQ(manifest.at("build_real_precision").get<std::string>(), "f64");
+        EXPECT_FALSE(manifest.at("allow_f32_preview").get<bool>());
+
+        auto [vrc, vdoc] = run_cli("verify-bundle --bundle \"" + batch_bundle.string() +
+                                   "\" --against-project \"" + project.dir.string() + "\"");
+        EXPECT_EQ(vrc, 0);
+        EXPECT_TRUE(vdoc.at("ok").get<bool>());
+        EXPECT_FALSE(vdoc.at("allow_f32_preview").get<bool>());
+    }
 }
 #endif
 
@@ -1291,6 +1355,10 @@ TEST(TestSceneBundleWorkflow, initial_self_contact_preflight_aggregates_respects
 }
 
 TEST(TestSceneBundleWorkflow, workflow_info_and_precision_capability_contract) {
+    const SceneWorkflowCapabilities default_caps{};
+    EXPECT_FALSE(default_caps.f32_preview_export);
+    EXPECT_FALSE(default_caps.f32_preview_validate);
+
     const SceneWorkflowInfoReport info = SceneBundleWorkflow::GetWorkflowInfo();
     EXPECT_TRUE(ReadOnlySceneExtractor::IsDoublePrecisionBuild());
     EXPECT_STREQ(ReadOnlySceneExtractor::GetBuildRealPrecision(), "f64");
@@ -1308,8 +1376,8 @@ TEST(TestSceneBundleWorkflow, workflow_info_and_precision_capability_contract) {
     EXPECT_TRUE(info.capabilities.info);
     EXPECT_TRUE(info.capabilities.strict_f64_export);
     EXPECT_TRUE(info.capabilities.strict_f64_validate);
-    EXPECT_TRUE(info.capabilities.f32_preview_export);
-    EXPECT_TRUE(info.capabilities.f32_preview_validate);
+    EXPECT_FALSE(info.capabilities.f32_preview_export);
+    EXPECT_FALSE(info.capabilities.f32_preview_validate);
     EXPECT_TRUE(info.capabilities.verify_bundle);
     EXPECT_TRUE(info.capabilities.verify_bundle_against_project);
     EXPECT_TRUE(info.capabilities.verify_f64_bundle);
@@ -1325,6 +1393,9 @@ TEST(TestSceneBundleWorkflow, workflow_info_and_precision_capability_contract) {
     EXPECT_EQ(info_json.at("bundle_format_version").get<std::uint32_t>(), 1u);
     EXPECT_EQ(info_json.at("mujoco_enabled").get<bool>(), info.mujoco_enabled);
     EXPECT_TRUE(info_json.at("capabilities").at("strict_f64_export").get<bool>());
+    EXPECT_TRUE(info_json.at("capabilities").at("strict_f64_validate").get<bool>());
+    EXPECT_FALSE(info_json.at("capabilities").at("f32_preview_export").get<bool>());
+    EXPECT_FALSE(info_json.at("capabilities").at("f32_preview_validate").get<bool>());
     EXPECT_TRUE(info_json.at("capabilities").at("verify_bundle_against_project").get<bool>());
 
 #ifdef GOBOT_SCENE_EXPORT_BIN
@@ -1347,10 +1418,49 @@ TEST(TestSceneBundleWorkflow, workflow_info_and_precision_capability_contract) {
         EXPECT_EQ(doc.at("bundle_format_version").get<std::uint32_t>(), 1u);
         EXPECT_EQ(doc.at("mujoco_enabled").get<bool>(), info.mujoco_enabled);
         EXPECT_TRUE(doc.at("capabilities").at("strict_f64_export").get<bool>());
+        EXPECT_TRUE(doc.at("capabilities").at("strict_f64_validate").get<bool>());
+        EXPECT_FALSE(doc.at("capabilities").at("f32_preview_export").get<bool>());
+        EXPECT_FALSE(doc.at("capabilities").at("f32_preview_validate").get<bool>());
     }
+
+    auto normalize_ws = [](const std::string& text) -> std::string {
+        std::string out;
+        out.reserve(text.size());
+        bool in_ws = false;
+        for (const char ch : text) {
+            if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+                if (!in_ws) {
+                    out.push_back(' ');
+                    in_ws = true;
+                }
+            } else {
+                out.push_back(ch);
+                in_ws = false;
+            }
+        }
+        return out;
+    };
 
     EXPECT_EQ(run_raw("info --help"), 0);
     EXPECT_NE(ReadFileBytes(out_file).find("--json"), std::string::npos);
+    EXPECT_EQ(run_raw("export --help"), 0);
+    {
+        const std::string help_text = normalize_ws(ReadFileBytes(out_file));
+        EXPECT_NE(help_text.find("--allow-f32"), std::string::npos);
+        EXPECT_NE(help_text.find("always exports f64"), std::string::npos);
+    }
+    EXPECT_EQ(run_raw("validate --help"), 0);
+    {
+        const std::string help_text = normalize_ws(ReadFileBytes(out_file));
+        EXPECT_NE(help_text.find("--allow-f32"), std::string::npos);
+        EXPECT_NE(help_text.find("always validates in f64"), std::string::npos);
+    }
+    EXPECT_EQ(run_raw("batch --help"), 0);
+    {
+        const std::string help_text = normalize_ws(ReadFileBytes(out_file));
+        EXPECT_NE(help_text.find("--allow-f32"), std::string::npos);
+        EXPECT_NE(help_text.find("always uses f64"), std::string::npos);
+    }
     EXPECT_EQ(run_raw("info --unknown-flag"), 2);
 #endif
 }

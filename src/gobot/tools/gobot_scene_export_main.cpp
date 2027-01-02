@@ -121,7 +121,7 @@ int RunExportCommand(int argc, char** argv) {
              cxxopts::value<bool>()->default_value("false"))
             ("with-mujoco-artifact", "Also compile and bundle self-contained compiled_model.xml + topology",
              cxxopts::value<bool>()->default_value("false"))
-            ("allow-f32", "Allow preview export on f32 builds (explicitly flagged allow_f32_preview=true)",
+            ("allow-f32", "Legacy compatibility option (no-op: single-build Gobot always exports f64 bundles with allow_f32_preview=false)",
              cxxopts::value<bool>()->default_value("false"))
             ("allow-unresolved-overrides", "Do not fail on unresolved/rejected scene instance overrides",
              cxxopts::value<bool>()->default_value("false"))
@@ -217,7 +217,7 @@ int RunValidateCommand(int argc, char** argv) {
              cxxopts::value<std::string>())
             ("with-mujoco-artifact", "Also dry-run MuJoCo physics artifact compilation",
              cxxopts::value<bool>()->default_value("false"))
-            ("allow-f32", "Allow preview validation on f32 builds",
+            ("allow-f32", "Legacy compatibility option (no-op: single-build Gobot always validates in f64)",
              cxxopts::value<bool>()->default_value("false"))
             ("allow-unresolved-overrides", "Do not fail on unresolved/rejected scene instance overrides",
              cxxopts::value<bool>()->default_value("false"))
@@ -349,7 +349,7 @@ int RunBatchCommand(int argc, char** argv) {
              cxxopts::value<std::string>()->default_value("validate"))
             ("overwrite", "Safely overwrite existing verified bundles in export mode",
              cxxopts::value<bool>()->default_value("false"))
-            ("allow-f32", "Override catalog default to allow f32 preview builds",
+            ("allow-f32", "Allow verifying historical f32 preview bundles in verify mode (legacy no-op in export/validate: single-build Gobot always uses f64)",
              cxxopts::value<bool>()->default_value("false"))
             ("fail-on-warnings", "Promote physics compile warnings to errors across all catalog scenes",
              cxxopts::value<bool>()->default_value("false"))
